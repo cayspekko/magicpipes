@@ -227,6 +227,11 @@ pub fn test_message(server: &str) -> Mail {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
     use super::*;
 
     fn config(text: &str) -> SmtpConfig {
@@ -311,6 +316,104 @@ mod tests {
         let several = alert_digest(server, &[line("Opened", "Offline", "a", None), line("Opened", "Check failing", "b", None), line("Closed", "Offline", "c", None)], 4);
         assert_eq!(several.subject, "MagicPipes alerts: 2 opened, 1 closed");
         assert!(several.body.contains("\nAnd 4 more.\n"));
+    }
+
+    /// How [`fake_smtp`] answers `EHLO`.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Ehlo {
+        /// A normal answer that doesn't offer STARTTLS (what a man in the middle who strips it sends).
+        NoStarttls,
+        /// A line of only white space (RUSTSEC-2026-0562).
+        WhiteSpace,
+        /// A line that never ends, up to 64 MiB (RUSTSEC-2026-0565).
+        Endless,
+    }
+
+    const ENDLESS: usize = 64 << 20;
+
+    /// A mail server on loopback for one connection: the commands it was sent, the bytes of an
+    /// endless line it got written, and whether it has finished.
+    async fn fake_smtp(ehlo: Ehlo) -> (u16, Arc<Mutex<Vec<String>>>, Arc<AtomicUsize>, Arc<AtomicBool>) {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        let (said, written, ended) = (Arc::new(Mutex::new(Vec::new())), Arc::new(AtomicUsize::new(0)), Arc::new(AtomicBool::new(false)));
+        let (s, w, e) = (said.clone(), written.clone(), ended.clone());
+        tokio::spawn(async move {
+            let Ok((c, _)) = l.accept().await else { return };
+            let (r, mut c) = c.into_split();
+            let mut lines = BufReader::new(r).lines();
+            let _ = c.write_all(b"220 fake ESMTP\r\n").await;
+            while let Ok(Some(line)) = lines.next_line().await {
+                s.lock().unwrap().push(line.clone());
+                let verb = line.split(' ').next().unwrap_or("").to_ascii_uppercase();
+                let answer: &[u8] = match (verb.as_str(), ehlo) {
+                    ("EHLO", Ehlo::NoStarttls) => b"250-fake\r\n250 8BITMIME\r\n",
+                    ("EHLO", Ehlo::WhiteSpace) => b"250-fake\r\n250-   \r\n250 8BITMIME\r\n",
+                    ("EHLO", Ehlo::Endless) => {
+                        let chunk = vec![b'a'; 64 * 1024];
+                        if c.write_all(b"250-").await.is_ok() {
+                            while w.load(Ordering::SeqCst) < ENDLESS && c.write_all(&chunk).await.is_ok() {
+                                w.fetch_add(chunk.len(), Ordering::SeqCst);
+                            }
+                        }
+                        break;
+                    }
+                    ("QUIT", _) => b"221 bye\r\n",
+                    _ => b"250 ok\r\n",
+                };
+                if c.write_all(answer).await.is_err() || verb == "QUIT" {
+                    break;
+                }
+            }
+            e.store(true, Ordering::SeqCst);
+        });
+        (port, said, written, ended)
+    }
+
+    fn local(port: u16, tls: &str) -> Mailer {
+        Mailer::new(&config(&format!("host = \"127.0.0.1\"\nport = {port}\ntls = \"{tls}\"\nfrom = \"a@example.com\"\n")), None, "mp.example.com").unwrap()
+    }
+
+    async fn wait_for(flag: &AtomicBool) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while !flag.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(flag.load(Ordering::SeqCst), "the fake mail server finished");
+    }
+
+    /// RUSTSEC-2026-0560 (T07): `starttls` (the default) is never opportunistic: a mail server, or
+    /// a man in the middle, that doesn't offer STARTTLS gets no command after `EHLO`, so mail is
+    /// never sent in the clear to it. Control: the same server with `tls = "none"` is used.
+    #[tokio::test]
+    async fn starttls_mail_is_never_sent_without_tls() {
+        let (port, said, _, ended) = fake_smtp(Ehlo::NoStarttls).await;
+        assert!(local(port, "none").check().await.is_ok(), "control: the server works without TLS");
+        wait_for(&ended).await;
+        assert!(said.lock().unwrap().iter().any(|l| l.starts_with("NOOP")), "{:?}", said.lock().unwrap());
+
+        let (port, said, _, ended) = fake_smtp(Ehlo::NoStarttls).await;
+        assert!(local(port, "starttls").check().await.is_err());
+        wait_for(&ended).await;
+        let said = said.lock().unwrap().clone();
+        assert!(said.first().is_some_and(|l| l.starts_with("EHLO")), "{said:?}");
+        assert!(said.iter().skip(1).all(|l| l.starts_with("QUIT")), "nothing but QUIT after EHLO: {said:?}");
+    }
+
+    /// RUSTSEC-2026-0562, -0565 (T07): with lettre 0.11.24 a hostile mail server (or a man in the
+    /// middle of `starttls`/`none`) gets an error out of a white-space `EHLO` line rather than a
+    /// panic, and can't make the client buffer a line without end.
+    #[tokio::test]
+    async fn a_hostile_mail_server_gets_an_error_not_a_panic_or_our_memory() {
+        let (port, _, _, ended) = fake_smtp(Ehlo::WhiteSpace).await;
+        let outcome = tokio::spawn(async move { local(port, "none").check().await.is_ok() }).await;
+        assert!(outcome.is_ok(), "the check panicked on a white-space EHLO line");
+        wait_for(&ended).await;
+
+        let (port, _, written, ended) = fake_smtp(Ehlo::Endless).await;
+        assert!(local(port, "none").check().await.is_err());
+        wait_for(&ended).await;
+        assert!(written.load(Ordering::SeqCst) < ENDLESS, "the whole 64 MiB line was read");
     }
 
     /// `lettre` should keep these out of the headers whatever a message says.

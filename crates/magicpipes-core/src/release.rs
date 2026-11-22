@@ -264,6 +264,20 @@ pub(crate) mod tests {
         assert!(Version::parse(crate::VERSION).is_some(), "this build's version parses");
     }
 
+    /// LR-38 (T07): pre-release identifiers compare as SemVer says (numeric parts as numbers), so
+    /// a release source carrying `-rc.10` is offered to a machine on `-rc.9`, and not the reverse.
+    #[test]
+    #[ignore = "SEC candidate T07-20: pre-release versions compare as strings, so -rc.10 sorts before -rc.9"]
+    fn a_tenth_release_candidate_is_newer_than_the_ninth() {
+        let v = |s: &str| Version::parse(s).unwrap();
+        // Control: single-digit candidates and the release itself already order correctly.
+        assert!(v("0.3.0-rc.2") > v("0.3.0-rc.1"));
+        assert!(v("0.3.0") > v("0.3.0-rc.9"));
+        assert!(v("0.3.0-rc.10") > v("0.3.0-rc.9"), "rc.10 must be newer than rc.9");
+        assert!(v("0.3.0-rc.9") < v("0.3.0-rc.10"));
+        assert!(v("0.3.0-beta.11") > v("0.3.0-beta.2"));
+    }
+
     #[test]
     fn the_release_key_list_holds_only_real_keys() {
         for k in RELEASE_KEYS {

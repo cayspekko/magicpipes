@@ -17,7 +17,7 @@ use crate::store::Store;
 
 pub(crate) struct Fixture {
     pub(crate) cp: Arc<ControlPlane>,
-    data: Arc<DataPlane>,
+    pub(crate) data: Arc<DataPlane>,
     dir: std::path::PathBuf,
 }
 
@@ -1598,4 +1598,47 @@ async fn a_panic_under_the_registry_lock_does_not_stop_every_registration() {
     assert!(poisoned.is_err() && f.cp.state.is_poisoned(), "the control: the lock is poisoned");
     let later = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f.cp.register(&a, None, &http("after")).is_ok()));
     assert!(later.is_ok(), "after one panic under the registry's lock, every later registration panics");
+}
+
+/// SEC-066, ISO-Q3: what one machine writes to the audit log can't push out what others wrote.
+/// An administrator's entry, then one agent's register and unregister churn through the real
+/// registry (500 cycles, with no rate limit in the way), then, to reach `MAX_AUDIT_ROWS` (100,000;
+/// a constant, so no test-sized limit without product code) in seconds, the same agent's rows
+/// copied in one transaction; then the hourly `prune`. Control: the entry is there before.
+#[tokio::test]
+#[ignore = "SEC-066: prune keeps the newest 100,000 rows whoever wrote them"]
+async fn one_machines_registrations_cannot_push_an_administrators_entry_out_of_the_audit_log() {
+    use crate::authz::Role;
+    let dir = std::env::temp_dir().join(format!("mp-control-{}", secret::random_string(8)));
+    std::fs::create_dir_all(&dir).unwrap();
+    let f = fixture_in(dir.clone(), "");
+    let admin = Principal::AdminToken;
+    let (ann, _) = f.cp.create_user(&admin, "ann@example.com", "", Role::Member, Some("correct horse battery")).await.unwrap();
+    let kept = || f.cp.store.audit_entries(1_000_000).unwrap().iter().any(|a| a.action == "user.create" && a.resource == ann.id);
+    assert!(kept(), "control: the administrator's entry is there");
+
+    let mallory = f.agent("mallory");
+    for _ in 0..500 {
+        let t = f.cp.register(&mallory, None, &http("churn")).unwrap();
+        f.cp.unregister(&mallory, None, &t.id).unwrap();
+    }
+    let theirs: Vec<_> = f.cp.store.audit_entries(1_000_000).unwrap().into_iter().filter(|a| a.action.starts_with("tunnel.")).collect();
+    assert_eq!(theirs.len(), 1_000, "one row for each registration and each removal");
+
+    let mut db = rusqlite::Connection::open(dir.join("db.sqlite")).unwrap();
+    let tx = db.transaction().unwrap();
+    {
+        let mut insert = tx.prepare("INSERT INTO audit_log (at, org_id, actor, action, resource, detail) SELECT at, org_id, actor, action, resource, detail FROM audit_log WHERE action LIKE 'tunnel.%' ORDER BY id LIMIT 1000").unwrap();
+        for _ in 0..100 {
+            insert.execute([]).unwrap();
+        }
+    }
+    tx.commit().unwrap();
+    drop(db);
+    assert!(kept(), "control: still there before the prune");
+
+    f.cp.prune();
+    let left = f.cp.store.audit_entries(1_000_000).unwrap();
+    assert!(left.iter().all(|a| a.action.starts_with("tunnel.")), "only the machine's rows are left");
+    assert!(kept(), "one machine's registrations pushed the administrator's entry out of the audit log");
 }

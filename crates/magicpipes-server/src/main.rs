@@ -616,4 +616,117 @@ mod tests {
         assert!(store.admin_token_count().is_ok(), "it still opens");
         std::fs::remove_dir_all(&dir).ok();
     }
+
+    const UMASK_CHILD: &str = "MP_TEST_UMASK_ZERO_DATA_DIR";
+
+    /// L37 (T07): with umask 000, every file under `data_dir` that holds a secret is 0600 and
+    /// every directory 0700, after first start and after each is written: the database and its
+    /// -wal and -shm (open, written), `admin-token`, `session-key`, `ssh-host-key`, `ssh-user-ca`,
+    /// the development CA's key, a provider secret as `settings` writes it, a backup made with
+    /// `VACUUM INTO` in `backups/`, and a key rewritten over a file another user could read. The
+    /// umask is process-wide, so the work runs in a copy of this test binary.
+    #[test]
+    fn secrets_are_private_under_umask_zero() {
+        if let Some(dir) = std::env::var_os(UMASK_CHILD) {
+            return in_umask_zero(Path::new(&dir));
+        }
+        let dir = std::env::temp_dir().join(format!("mp-umask-{}", magicpipes_core::secret::random_string(8)));
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::secrets_are_private_under_umask_zero", "--nocapture", "--test-threads=1"])
+            .env(UMASK_CHILD, &dir)
+            .output()
+            .unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && said.contains("ALL PRIVATE"), "{said}\n{}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    fn in_umask_zero(dir: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: umask only sets this process's file-creation mask; this process runs this test only.
+        unsafe { libc::umask(0) };
+        // Control: the umask took, so a plain write is readable by everyone.
+        std::fs::create_dir_all(std::env::temp_dir()).unwrap();
+        let probe = std::env::temp_dir().join(format!("mp-umask-probe-{}", magicpipes_core::secret::random_string(8)));
+        std::fs::write(&probe, b"x").unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&probe), 0o666, "umask 000 is in force");
+        std::fs::remove_file(&probe).unwrap();
+
+        let cfg: Config = toml::from_str(&format!(
+            "base_domain = \"t.test\"\ndata_dir = \"{}\"\n[management]\nhostname = \"m.t.test\"\n[tls]\nmode = \"dev-ca\"",
+            dir.display()
+        ))
+        .unwrap();
+        let store = open_store(&cfg).unwrap();
+        bootstrap_admin(&cfg, &store).unwrap();
+        tunnel_auth::Signer::load_or_create(&cfg.data_dir).unwrap();
+        data::ssh::load_key(&cfg.data_dir, "ssh-host-key", "host").unwrap();
+        data::ssh::load_key(&cfg.data_dir, "ssh-user-ca", "ca").unwrap();
+        certs::devca::DevCa::load_or_create(&cfg.data_dir.join("dev-ca"), &["t.test"]).unwrap();
+        // A provider secret, as `control::settings::write_secret` makes its directory and file.
+        let mut secrets = std::fs::DirBuilder::new();
+        secrets.recursive(true);
+        std::os::unix::fs::DirBuilderExt::mode(&mut secrets, 0o700);
+        secrets.create(cfg.data_dir.join("secrets")).unwrap();
+        certs::write_private(&cfg.data_dir.join("secrets").join("p1"), b"provider secret\n").unwrap();
+        // Rewritten over a file left world-readable: the new one is private.
+        std::fs::write(cfg.data_dir.join("smtp-password"), b"old\n").unwrap();
+        assert_eq!(mode(&cfg.data_dir.join("smtp-password")), 0o666);
+        certs::write_private(&cfg.data_dir.join("smtp-password"), b"new\n").unwrap();
+        // A backup, as `handover` makes one.
+        let mut backups = std::fs::DirBuilder::new();
+        backups.recursive(true);
+        std::os::unix::fs::DirBuilderExt::mode(&mut backups, 0o700);
+        backups.create(cfg.data_dir.join("backups")).unwrap();
+        store.copy_to(&cfg.data_dir.join("backups").join("magicpipes-test.db")).unwrap();
+        bootstrap_admin(&cfg, &store).unwrap();
+
+        let secret_files = [
+            "magicpipes.db",
+            "magicpipes.db-wal",
+            "magicpipes.db-shm",
+            "admin-token",
+            "session-key",
+            "ssh-host-key",
+            "ssh-user-ca",
+            "dev-ca/ca.key",
+            "secrets/p1",
+            "smtp-password",
+            "backups/magicpipes-test.db",
+        ];
+        let mut wrong = Vec::new();
+        for f in secret_files {
+            let p = cfg.data_dir.join(f);
+            match std::fs::metadata(&p) {
+                Ok(m) if m.permissions().mode() & 0o777 == 0o600 => {}
+                Ok(m) => wrong.push(format!("{f}: {:o}", m.permissions().mode() & 0o777)),
+                Err(e) => wrong.push(format!("{f}: {e}")),
+            }
+        }
+        for d in ["", "dev-ca", "secrets", "backups"] {
+            let m = mode(&cfg.data_dir.join(d));
+            if m != 0o700 {
+                wrong.push(format!("{d}/: {m:o}"));
+            }
+        }
+        // Everything else, listed so the report can say what isn't private and needn't be.
+        let mut others = Vec::new();
+        let mut stack = vec![cfg.data_dir.clone()];
+        while let Some(d) = stack.pop() {
+            for e in std::fs::read_dir(&d).unwrap().flatten() {
+                let p = e.path();
+                let rel = p.strip_prefix(&cfg.data_dir).unwrap().display().to_string();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if !secret_files.contains(&rel.as_str()) {
+                    others.push(format!("{rel}: {:o}", mode(&p)));
+                }
+            }
+        }
+        println!("other files: {others:?}");
+        drop(store);
+        assert!(wrong.is_empty(), "not private under umask 000: {wrong:?}");
+        println!("ALL PRIVATE");
+    }
 }

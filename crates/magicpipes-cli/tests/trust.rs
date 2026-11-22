@@ -5558,6 +5558,113 @@ async fn a_hostile_server_cannot_choose_where_the_add_probe_connects() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// SEC-049's rest, ISO-A1. A hostile server answers `login` with an all-digit base domain
+/// (`0.0.1`), under which an IP address is one label: `login` must refuse it (`protocol`). Then,
+/// with `config.json` saying `0.0.1` anyway (as an older version's `login` left it), it answers a
+/// public HTTP tunnel's registration with `hostname = 127.0.0.1` (standing for 10.0.0.1, a host
+/// on the agent's network, which loopback can't show) and `public_url` there: the bystander on
+/// 127.0.0.1 must see no connection, and `add` must answer `protocol`. The port is the server's
+/// choice here too; `the_add_probe_connects_only_at_the_servers_own_port` is that alone. The
+/// control: an honest answer under the real base domain is probed at its hostname.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "SEC-049: an all-digit base domain makes an IP address a tunnel hostname"]
+async fn a_hostile_server_cannot_make_an_ip_address_the_tunnels_hostname() {
+    use magicpipes_core::proto::Response as RpcResponse;
+    let dir = scratch("probe-ip");
+    let s = hostile::HostileServer::start(&dir, false).await;
+    let app = CountingApp::start("web").await;
+    let bystander = entry::CountingTcp::start().await;
+    let add = |name: &'static str| {
+        let port = app.port.to_string();
+        let s = &s;
+        async move {
+            let out = s.cli(&["add", &port, "--name", name, "--public", "--timeout", "5", "--json"]).await;
+            let v: Value = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);
+            (v["error"]["code"].as_str().or(v["code"].as_str()).unwrap_or_default().to_string(), format!("{v} {}", String::from_utf8_lossy(&out.stderr)))
+        }
+    };
+    let (code, said) = add("honest").await;
+    assert!(code == "probe_failed" && said.contains(&format!("honest.{BASE}")), "the control: the honest answer is probed at its hostname: {code} {said}");
+    let _ = s.cli(&["agent", "stop"]).await;
+    let mut wrong = Vec::new();
+
+    let ca = dir.join("server-ca.pem");
+    std::fs::write(&ca, &s.ca_pem).unwrap();
+    s.http(200, &json!({ "agent_id": "ag_hostile", "agent_token": "ag_hostile.mpa_x", "base_domain": "0.0.1" }).to_string());
+    let server = format!("https://localhost:{}", s.port);
+    let out = s.cli(&["login", "--server", &server, "--token", "mpe_anything", "--ca-cert", &ca.to_string_lossy(), "--name", "n", "--json"]).await;
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);
+    let kept: Value = serde_json::from_slice(&std::fs::read(s.home.join("config.json")).unwrap()).unwrap();
+    if out.status.success() || kept["base_domain"] == "0.0.1" {
+        wrong.push(format!("login accepted the base domain 0.0.1 (exit {:?}, config.json says {}): {v}", out.status.code(), kept["base_domain"]));
+    }
+
+    let mut cfg = kept;
+    cfg["base_domain"] = json!("0.0.1");
+    std::fs::write(s.home.join("config.json"), serde_json::to_vec_pretty(&cfg).unwrap()).unwrap();
+    let url = format!("https://127.0.0.1:{}", bystander.port);
+    s.answer_with(std::sync::Arc::new(move |req, mut r| {
+        if let (Rpc::Register(_), RpcResponse::Tunnel(t)) = (req, &mut r) {
+            t.hostname = "127.0.0.1".into();
+            t.public_url = url.clone();
+        }
+        r
+    }));
+    let before = bystander.accepted();
+    let (code, said) = add("ip").await;
+    if bystander.accepted() != before {
+        wrong.push(format!("the probe connected to the bystander at 127.0.0.1 {} time(s) ({code})", bystander.accepted() - before));
+    }
+    if code != "protocol" {
+        wrong.push(format!("add answered {code}: {said}"));
+    }
+    let _ = s.cli(&["agent", "stop"]).await;
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// SEC-049's rest, recorded for the owner (ISO-A1): the server still chooses the probe's port. It
+/// answers with the tunnel's own hostname and `public_url = https://<hostname>:<bystander's port>`;
+/// the agent resolves the hostname to 127.0.0.1 (`MAGICPIPES_PROBE_ADDR`, as the harness does for
+/// every tunnel name). The bystander must see no connection. The fix needs the wire change the
+/// owner hasn't decided (the server's own port in the answer, or the agent's). The control: the
+/// same tunnel at the default port is probed where the hostname resolves, not at the bystander.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "SEC-049: the server still chooses the probe's port (needs the owner's wire change)"]
+async fn the_add_probe_connects_only_at_the_servers_own_port() {
+    use magicpipes_core::proto::Response as RpcResponse;
+    let dir = scratch("probe-port");
+    let s = hostile::HostileServer::start(&dir, false).await;
+    let app = CountingApp::start("web").await;
+    let bystander = entry::CountingTcp::start().await;
+    let vars = [("MAGICPIPES_PROBE_ADDR", "127.0.0.1")];
+    let add = |name: &'static str| {
+        let port = app.port.to_string();
+        let s = &s;
+        async move {
+            let out = s.cli_with(&common::bin("magicpipes"), &vars, &["add", &port, "--name", name, "--public", "--timeout", "5", "--json"]).await;
+            let v: Value = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);
+            (v["error"]["code"].as_str().or(v["code"].as_str()).unwrap_or_default().to_string(), format!("{v} {}", String::from_utf8_lossy(&out.stderr)))
+        }
+    };
+    let (code, said) = add("honest").await;
+    assert!(code == "probe_failed" && said.contains(&format!("honest.{BASE}")), "the control: probed at its hostname: {code} {said}");
+    assert_eq!(bystander.accepted(), 0, "the control: not at the bystander");
+
+    let port = bystander.port;
+    s.answer_with(std::sync::Arc::new(move |req, mut r| {
+        if let (Rpc::Register(_), RpcResponse::Tunnel(t)) = (req, &mut r) {
+            t.public_url = format!("https://{}:{port}", t.hostname);
+        }
+        r
+    }));
+    let (code, said) = add("elsewhere").await;
+    let reached = bystander.accepted();
+    let _ = s.cli(&["agent", "stop"]).await;
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(reached, 0, "the probe connected to the bystander's port {reached} time(s); add answered {code}: {said}");
+}
+
 /// What a stand-in for the agent at `MAGICPIPES_SOCKET` answers each request line with.
 #[derive(Clone)]
 enum FakeIpc {

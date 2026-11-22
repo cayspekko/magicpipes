@@ -621,4 +621,24 @@ mod tests {
         assert!(taken < 100, "each user has a bounded share");
         assert!(dp.use_code("us_b", "n0"), "others still sign in");
     }
+
+    /// ISO-Q4: the `use_code` table (`data/mod.rs`). Holding codes of 10,000 users within a code's
+    /// lifetime fills it, and then a sign-in of a user it doesn't hold is refused (fails closed)
+    /// while the users it holds still sign in; its size stays bounded. Filling it takes 10,000 real
+    /// accounts each signing in to a private tunnel within `CODE_TTL_SECS`, since codes are signed
+    /// for real users: no anonymous client can. This pins today's edge (passes).
+    #[test]
+    fn the_used_code_table_is_bounded_and_full_refuses_only_newcomers() {
+        let cfg: crate::config::Config =
+            toml::from_str("base_domain = \"t.test\"\n[management]\nhostname = \"m.t.test\"\n[tls]\nmode = \"dev-ca\"").unwrap();
+        let settings = super::super::ProxySettings::from_config(&cfg, crate::tunnel_auth::Signer::for_tests());
+        let dp = DataPlane::new(settings, tokio_util::sync::CancellationToken::new());
+        assert!(dp.use_code("us_newcomer_control", "n0"), "the control: a sign-in goes through");
+        for i in 1..10_000 {
+            assert!(dp.use_code(&format!("us_{i}"), "n0"));
+        }
+        assert!(dp.use_code("us_1", "n1"), "a user the table holds still signs in");
+        assert!(!dp.use_code("us_newcomer", "n0"), "a full table refuses a user it doesn't hold");
+        assert_eq!(dp.used_codes.lock().unwrap().len(), 10_000, "bounded");
+    }
 }

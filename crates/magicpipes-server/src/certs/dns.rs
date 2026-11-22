@@ -544,6 +544,91 @@ mod tests {
         }
         stop.cancel();
     }
+
+    /// Another address on loopback for the second client where the system has one (Linux has all
+    /// of 127.0.0.0/8; macOS only 127.0.0.1, so there both clients share an address).
+    fn second_loopback() -> &'static str {
+        if std::net::UdpSocket::bind("127.0.0.2:0").is_ok() { "127.0.0.2" } else { "127.0.0.1" }
+    }
+
+    /// One answer to `q` from `client` within `wait`, its TXT strings; `None` if nothing came.
+    async fn udp_answer(client: &UdpSocket, to: SocketAddr, q: &[u8], wait: Duration) -> Option<Vec<String>> {
+        client.send_to(q, to).await.ok()?;
+        let mut buf = [0u8; 600];
+        let n = tokio::time::timeout(wait, client.recv(&mut buf)).await.ok()?.ok()?;
+        Some(txts(&buf[..n], q.len() - 12))
+    }
+
+    /// SEC-065, ISO-Q1: one source's burst of queries (twice the burst, for names that aren't this
+    /// server's, never reading the refusals) must not leave a certificate authority's resolver,
+    /// asking from another socket for a name with a live challenge, without an answer. Controls:
+    /// the resolver is answered before, and again once the flood has passed.
+    #[tokio::test]
+    #[ignore = "SEC-065: one global rate for every source"]
+    async fn one_sources_flood_of_udp_queries_leaves_a_resolver_its_answer() {
+        let ch = Arc::new(responder());
+        ch.publish("example.com", "live-challenge");
+        let stop = CancellationToken::new();
+        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = udp.local_addr().unwrap();
+        tokio::spawn(serve_udp(udp, ch.clone(), stop.clone()));
+        let q = query("_acme-challenge.example.com", TYPE_TXT);
+        let resolver = UdpSocket::bind((second_loopback(), 0)).await.unwrap();
+        let wait = Duration::from_secs(1);
+        assert_eq!(udp_answer(&resolver, addr, &q, wait).await.as_deref(), Some(&["live-challenge".to_string()][..]), "control");
+
+        let eve = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let junk = query("example.org", TYPE_TXT);
+        for _ in 0..(2.0 * BURST) as usize {
+            let _ = eve.send_to(&junk, addr).await;
+        }
+        let during = udp_answer(&resolver, addr, &q, wait).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(udp_answer(&resolver, addr, &q, wait).await.as_deref(), Some(&["live-challenge".to_string()][..]), "control: once it passed");
+        stop.cancel();
+        assert_eq!(during.as_deref(), Some(&["live-challenge".to_string()][..]), "one source's flood took every answer");
+    }
+
+    /// SEC-065, ISO-Q1: `MAX_TCP_CONNECTIONS` idle connections from one address must not shut
+    /// another client out of DNS over TCP. Controls: answered before, and once they close.
+    #[tokio::test]
+    #[ignore = "SEC-065: TCP connections have no share per client"]
+    async fn one_address_with_every_idle_tcp_connection_leaves_another_client_its_answer() {
+        let ch = Arc::new(responder());
+        ch.publish("example.com", "live-challenge");
+        let stop = CancellationToken::new();
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = tcp.local_addr().unwrap();
+        tokio::spawn(serve_tcp(tcp, ch.clone(), stop.clone()));
+        let q = query("_acme-challenge.example.com", TYPE_TXT);
+        let ask = || async {
+            let socket = tokio::net::TcpSocket::new_v4().ok()?;
+            socket.bind(SocketAddr::new(second_loopback().parse().unwrap(), 0)).ok()?;
+            let mut s = socket.connect(addr).await.ok()?;
+            let work = async {
+                s.write_all(&[&(q.len() as u16).to_be_bytes()[..], &q].concat()).await.ok()?;
+                let mut len = [0u8; 2];
+                s.read_exact(&mut len).await.ok()?;
+                let mut a = vec![0u8; u16::from_be_bytes(len) as usize];
+                s.read_exact(&mut a).await.ok()?;
+                Some(txts(&a, q.len() - 12))
+            };
+            tokio::time::timeout(Duration::from_secs(1), work).await.ok()?
+        };
+        assert_eq!(ask().await.as_deref(), Some(&["live-challenge".to_string()][..]), "control");
+
+        let mut idle = Vec::new();
+        for _ in 0..MAX_TCP_CONNECTIONS {
+            idle.push(TcpStream::connect(addr).await.unwrap());
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let during = ask().await;
+        drop(idle);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(ask().await.as_deref(), Some(&["live-challenge".to_string()][..]), "control: once they close");
+        stop.cancel();
+        assert_eq!(during.as_deref(), Some(&["live-challenge".to_string()][..]), "one address held every TCP connection");
+    }
 }
 
 /// Seeded mutation tests: whatever arrives on the DNS port, the responder answers within the size

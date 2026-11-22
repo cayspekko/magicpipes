@@ -620,4 +620,104 @@ mod tests {
             PER_SERVER.0
         );
     }
+    /// SEC-068, ISO-Q4: 30 client addresses asking 10 times each (their limit) for links to 100
+    /// real accounts (3 each, their limit) use the links' share of 300 an hour. An account that has
+    /// had no link this hour then asks from a new address and must still get one, within the
+    /// server's total (which has 200 left). The mail server here refuses connections, so "got one"
+    /// is a message counted against the server's total on its way to the mail server. Control: the
+    /// first account's link went the same way.
+    #[tokio::test]
+    #[ignore = "SEC-068: the links' share is used up by thirty addresses"]
+    async fn an_account_with_no_link_this_hour_gets_one_after_thirty_addresses_used_the_share() {
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = closed.local_addr().unwrap().port();
+        drop(closed);
+        let dir = crate::control::tests::fixture().stop();
+        let smtp = format!("[smtp]\nhost = \"127.0.0.1\"\nport = {port}\ntls = \"none\"\nfrom = \"MagicPipes <mp@example.com>\"\n");
+        let f = crate::control::tests::fixture_in(dir, &smtp);
+        let hash = "$argon2id$v=19$m=19456,t=2,p=1$c2FsdHNhbHQ$aGFzaGhhc2hoYXNoaGFzaA";
+        let accounts: Vec<String> = (0..=100).map(|i| format!("person{i}@example.com")).collect();
+        for a in &accounts {
+            let id = f.cp.store.create_user(a, "", Role::Member, hash).unwrap().unwrap();
+            f.cp.store.mark_email_verified(&id).unwrap();
+        }
+        let (victim, flooded) = accounts.split_last().unwrap();
+        let mut waiting = f.cp.mail.waiting.lock().unwrap().take().unwrap();
+        let sent = || f.cp.mail.by_server.map.lock().unwrap().get(&()).map_or(0, |e| e.0);
+        let mut drain = async || {
+            while let Ok(email) = waiting.try_recv() {
+                f.cp.answer_sign_in_request(&email).await;
+            }
+        };
+
+        let mut asked = 0;
+        for client in 0..30u32 {
+            let ip: IpAddr = format!("2001:db8:0:{client:x}::1").parse().unwrap();
+            for _ in 0..PER_CLIENT.0 {
+                assert!(f.cp.request_sign_in_link(&flooded[asked % flooded.len()], Some(ip)).is_ok(), "within the per-client limit");
+                asked += 1;
+                drain().await;
+            }
+            if client == 0 {
+                assert_eq!(sent(), PER_CLIENT.0, "the control: each request went to the mail server");
+            }
+        }
+        assert_eq!(sent(), PER_SERVER_LINKS.0, "the links' share is used up");
+
+        let fresh: IpAddr = "2001:db8:1::1".parse().unwrap();
+        assert!(f.cp.request_sign_in_link(victim, Some(fresh)).is_ok());
+        drain().await;
+        assert!(sent() < PER_SERVER.0, "within the server's total");
+        assert_eq!(sent(), PER_SERVER_LINKS.0 + 1, "an account with no link this hour got none after 30 addresses used the links' share");
+    }
+
+    /// ISO-Q5: a mail server that accepts connections and never says a word holds every one of the
+    /// `CONCURRENT_SENDS` places, and an invitation more waits behind them; meanwhile another
+    /// person's password sign-in must not wait for mail. Then each send gives up within its
+    /// timeout (`SEND_TIMEOUT`, 12 s) and says so. Control: the invitations are still pending when
+    /// the sign-in is answered.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_mail_server_that_never_answers_holds_up_mail_and_nothing_else() {
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = silent.local_addr().unwrap().port();
+        let held = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let keep = held.clone();
+        let accepting = tokio::spawn(async move {
+            while let Ok((c, _)) = silent.accept().await {
+                keep.lock().unwrap().push(c);
+            }
+        });
+        let dir = crate::control::tests::fixture().stop();
+        let smtp = format!("[smtp]\nhost = \"127.0.0.1\"\nport = {port}\ntls = \"none\"\nfrom = \"MagicPipes <mp@example.com>\"\n");
+        let f = crate::control::tests::fixture_in(dir, &smtp);
+        let admin = Principal::AdminToken;
+        f.cp.create_user(&admin, "kim@example.com", "", Role::Member, Some("correct horse battery")).await.unwrap();
+
+        let started = Instant::now();
+        let invites: Vec<_> = (0..=CONCURRENT_SENDS)
+            .map(|i| {
+                let cp = f.cp.clone();
+                tokio::spawn(async move { cp.invite(&Principal::AdminToken, &format!("new{i}@example.org"), "", Role::Member, &[]).await })
+            })
+            .collect();
+        let until = Instant::now() + Duration::from_secs(5);
+        while held.lock().unwrap().len() < CONCURRENT_SENDS && Instant::now() < until {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(held.lock().unwrap().len(), CONCURRENT_SENDS, "the control: every place is held by the silent server");
+
+        let signing_in = Instant::now();
+        let kim = tokio::time::timeout(Duration::from_secs(5), f.cp.login_password("kim@example.com", "correct horse battery")).await;
+        assert!(matches!(kim, Ok(Ok(_))), "another person's sign-in waited for mail");
+        let waited = signing_in.elapsed();
+        assert!(invites.iter().all(|i| !i.is_finished()), "the control: the invitations were still waiting");
+
+        let mut answers = Vec::new();
+        for i in invites {
+            answers.push(tokio::time::timeout(Duration::from_secs(40), i).await.expect("every invitation gives up in time").unwrap());
+        }
+        accepting.abort();
+        assert!(answers.iter().all(|a| matches!(a, Err(e) if e.is(ErrorCode::MailFailed))), "{answers:?}");
+        println!("sign-in answered in {waited:?}; the {} invitations gave up after {:?}", answers.len(), started.elapsed());
+    }
 }

@@ -218,6 +218,38 @@ mod tests {
         assert_eq!(ct("blob"), "application/octet-stream");
     }
 
+    /// ISO-B6: a file in a served folder can't script against the visitor's session unless the
+    /// tunnel has `--site`. Every type a browser renders as a document (HTML, XHTML, SVG, XML and
+    /// what XSLT or XML namespaces turn into HTML, MHTML) must either be served as one that can't
+    /// run anything, or get the sandbox policy (`can_run_scripts`). Control: text and images
+    /// don't need it.
+    #[test]
+    fn every_type_a_browser_renders_as_a_document_gets_the_sandbox() {
+        let document = |m: &Mime| {
+            let (t, sub) = (m.type_().as_str(), m.subtype().as_str());
+            t == "multipart"
+                || matches!(sub, "html" | "xhtml" | "xml" | "xsl" | "xslt" | "svg" | "mathml")
+                || m.suffix().is_some_and(|s| s == mime::XML)
+                || (t == "text" && sub != "plain" && sub != "csv" && sub != "css")
+        };
+        let names = [
+            "a.html", "a.htm", "a.shtml", "a.xhtml", "a.xht", "a.svg", "a.svgz", "a.xml", "a.xsl", "a.xslt", "a.rss", "a.atom",
+            "a.mht", "a.mhtml", "a.mml", "a.rdf", "a.xsd", "a.kml", "a.gpx", "a.plist", "a.xul", "a.vtt", "a.ics", "a.vcf", "a.HTML", "a.Svg",
+        ];
+        let mut wrong = Vec::new();
+        for n in names {
+            let m = content_type(n);
+            if document(&m) && !can_run_scripts(&m) {
+                wrong.push(format!("{n}: {m}"));
+            }
+        }
+        for n in ["a.txt", "a.png", "a.css", "a.json", "a.js"] {
+            let m = content_type(n);
+            assert!(!can_run_scripts(&m) || n.ends_with(".json"), "the control: {n} ({m}) needs no sandbox");
+        }
+        assert!(wrong.is_empty(), "served without the sandbox: {wrong:?}");
+    }
+
     #[test]
     fn opening() {
         for n in ["a.mp3", "a.png", "a.pdf", "a.md", "a.rs", "a.csv", "a.mp4"] {

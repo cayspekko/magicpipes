@@ -343,6 +343,34 @@ mod tests {
         assert!(matches!(f.cp.poll_device_login(&device), DevicePoll::Pending), "the waiting login was pushed out ({refused} of the flood refused)");
     }
 
+    /// SEC-023's documented edge, LR-43, ISO-Q4: with 1,001 networks (IPv6 /48s) each holding
+    /// one waiting login, the table is full and no network holds more than another, so each
+    /// newcomer from yet another network pushes out the oldest login of whichever single holder
+    /// the map lists last: someone else's included. This pins what happens today (it passes): the
+    /// victim's login, one of the thousand, is gone within 10,000 newcomers (were the choice
+    /// uniform, it would survive them with odds of about e^-10), and no newcomer is refused. Whether
+    /// that is accepted (an exception) or changed is the auditor's and owner's call.
+    #[tokio::test]
+    async fn a_thousand_networks_holding_one_login_each_can_push_out_anyones() {
+        let net = |i: u32| IpAddr::from(((0x2001_0db8u128 << 96) | (u128::from(i) << 80) | 1).to_be_bytes());
+        let f = crate::control::tests::fixture();
+        for i in 0..(MAX_PENDING - 1) as u32 {
+            f.cp.start_device_login("x", net(i), Purpose::Enroll).unwrap();
+        }
+        let (device, _) = f.cp.start_device_login("laptop", IpAddr::from([198, 51, 100, 7]), Purpose::Enroll).unwrap();
+        assert!(matches!(f.cp.poll_device_login(&device), DevicePoll::Pending), "the control");
+        let mut gone_after = None;
+        for n in 0..10_000u32 {
+            assert!(f.cp.start_device_login("x", net(100_000 + n), Purpose::Enroll).is_ok(), "a newcomer from a network holding nothing is never refused");
+            if !matches!(f.cp.poll_device_login(&device), DevicePoll::Pending) {
+                gone_after = Some(n + 1);
+                break;
+            }
+        }
+        println!("the waiting login was pushed out after {gone_after:?} newcomers from other networks");
+        assert!(gone_after.is_some(), "the waiting login outlasted 10,000 newcomers, one network each");
+    }
+
     /// LR-21. A device login approved twice at once (two tabs, or a double click that sends the form
     /// twice) makes one enrollment: the CLI is handed one secret, so a second enrollment would be a
     /// token nobody ever sees that still counts against the person's machines

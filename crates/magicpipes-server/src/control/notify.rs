@@ -627,6 +627,57 @@ mod tests {
         }
     }
 
+    /// A loopback listener that takes each connection, writes `greeting` and closes it; counts
+    /// connections.
+    async fn listener(greeting: &'static [u8]) -> (u16, Arc<std::sync::atomic::AtomicUsize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        let seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let s = seen.clone();
+        tokio::spawn(async move {
+            while let Ok((mut c, _)) = l.accept().await {
+                s.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut buf = [0u8; 4096];
+                let _ = tokio::time::timeout(Duration::from_millis(200), c.read(&mut buf)).await;
+                let _ = c.write_all(greeting).await;
+            }
+        });
+        (port, seen)
+    }
+
+    /// L36, EXC-19 (T07): pins what EXC-19 allows today, in every build: a webhook may name any
+    /// port and path on this machine over plain HTTP, and the administrator who tests it reads
+    /// the status that service answered.
+    #[tokio::test]
+    async fn a_webhook_reaches_any_port_and_path_on_this_machine() {
+        let (port, seen) = listener(b"HTTP/1.1 418 I'm a teapot\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+        let (url, host) = check_url(&format!("http://127.0.0.1:{port}/internal/admin/shutdown")).unwrap();
+        let target = Target { url, secret: "s".into() };
+        let said = post(&target, &host, "test", &Bytes::from_static(b"{}")).await.unwrap_err();
+        assert_eq!(said, "127.0.0.1 answered 418 I'm a teapot");
+        assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// L36 (T07): a webhook is an administrator's way to make the server connect anywhere it can
+    /// reach, so a failed test delivery must not say what is listening there: an address whose
+    /// port is closed and one where something other than a web server answers read the same.
+    #[tokio::test]
+    #[ignore = "SEC candidate T07-21: a webhook's error tells an administrator whether a port behind the server is open"]
+    async fn a_failed_webhook_does_not_tell_an_open_port_from_a_closed_one() {
+        // Control: both addresses pass the check and both deliveries fail.
+        let (open, seen) = listener(b"SSH-2.0-OpenSSH_9.9\r\n").await;
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let mut said = Vec::new();
+        for port in [open, closed] {
+            let (url, host) = check_url(&format!("https://127.0.0.1:{port}/")).unwrap();
+            said.push(post(&Target { url, secret: "s".into() }, &host, "test", &Bytes::from_static(b"{}")).await.unwrap_err());
+        }
+        assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 1, "the open port was reached");
+        let generic = |s: &str| s.replace(&open.to_string(), "PORT").replace(&closed.to_string(), "PORT");
+        assert_eq!(generic(&said[0]), generic(&said[1]), "open: {:?}, closed: {:?}", said[0], said[1]);
+    }
+
     fn view(id: &str, subject: &str, severity: Severity) -> AlertView {
         AlertView {
             id: id.into(),

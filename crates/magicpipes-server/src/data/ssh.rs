@@ -493,6 +493,31 @@ mod tests {
     use crate::authz::Role;
     use crate::data::TunnelUser;
 
+    /// LR-26, V16: what the gateway, terminals, desktops and `connect` report waits in a queue of
+    /// `REPORT_QUEUE` for the control threads, which write the audit log. While they are held up
+    /// (here: not started yet; in life, a slow or stuck database, or a backup's `VACUUM INTO`), a
+    /// burst of 300 `connect`s by 300 people must still each leave an audit entry once they catch
+    /// up, or say somewhere that some were dropped. Control: the queued ones are written.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "SEC candidate T07-2: a burst over REPORT_QUEUE drops audit entries silently"]
+    async fn a_burst_of_reports_while_the_control_threads_are_busy_loses_no_audit_entry() {
+        let f = crate::control::tests::fixture();
+        let client: std::net::IpAddr = "203.0.113.5".parse().unwrap();
+        let queued = (0..300)
+            .filter(|i| f.data.ssh_reports.try_send(Report::Connect { user_id: format!("us_{i}"), tunnel_id: "tn_x".into(), client }).is_ok())
+            .count();
+        let stop = CancellationToken::new();
+        f.cp.start(stop.clone());
+        let written = || f.cp.audit_entries(&crate::authz::Principal::AdminToken, 1000).unwrap().iter().filter(|a| a.action == "tunnel.connect").count();
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        while written() < queued && std::time::Instant::now() < until {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        stop.cancel();
+        assert_eq!(written(), queued, "the control: what was queued is written");
+        assert_eq!(written(), 300, "{} of 300 people's connections left no audit entry, and nothing says so", 300 - written());
+    }
+
     #[test]
     fn machines_are_named_with_or_without_the_domain() {
         for asked in ["dev-box", "DEV-BOX", "dev-box.mp.example.com", "dev-box.mp.example.com."] {

@@ -686,6 +686,48 @@ mod tests {
         assert!(l.overflow.lock().unwrap().len() <= OVERFLOW_BUCKETS);
     }
 
+    /// SEC-067, ISO-Q4: in a blocked overflow bucket, Eve fails once from a fresh network the
+    /// moment each shared attempt opens, so it is always spent; an innocent client of the same
+    /// bucket that tries 10 s after each opening (any fixed offset) must still get in some of the
+    /// time. No clock: "the spacing has passed" and "10 s later" are made by moving the bucket's
+    /// `next`, as a wait would. Control: with nobody spending the attempt, the innocent client gets
+    /// in at the same offset.
+    #[test]
+    #[ignore = "SEC-067: the blocked bucket's one attempt can be kept spent"]
+    fn an_attempt_spent_as_it_opens_does_not_keep_an_innocent_client_out() {
+        let l = full_of_blocked_clients();
+        let innocent: IpAddr = "198.51.100.20".parse().unwrap();
+        let bucket = l.bucket(innocent);
+        let mut eve = (0u32..).map(|n| IpAddr::from((0xc000_0000 + (n << 8) + 1).to_be_bytes())).filter(|ip| l.bucket(*ip) == bucket && !same_24(*ip, innocent));
+        for _ in 0..MAX_FAILURES {
+            l.reject(eve.next());
+        }
+        let shift = |by: Duration| {
+            let mut overflow = l.overflow.lock().unwrap();
+            let b = overflow.get_mut(&bucket).unwrap();
+            assert!(blocked(&b.failures), "the bucket is blocked");
+            b.next = b.next.checked_sub(by).unwrap();
+        };
+        // As if the spacing passed, then 10 s more.
+        let open = || shift(BUCKET_SPACING);
+        let offset = Duration::from_secs(10);
+
+        open();
+        shift(offset);
+        assert!(!l.over_limit(Some(innocent)), "the control: with nobody spending it, the attempt is the innocent client's");
+
+        let mut got_in = 0;
+        for _ in 0..60 {
+            open();
+            assert!(!l.reject(eve.next()), "a fresh network of Eve's fails the moment the attempt opens");
+            shift(offset);
+            if !l.over_limit(Some(innocent)) {
+                got_in += 1;
+            }
+        }
+        assert!(got_in > 0, "in 60 openings (30 minutes) the innocent client never got to try");
+    }
+
     #[test]
     fn limiter_memory_is_bounded() {
         let l = FailureLimiter::default();

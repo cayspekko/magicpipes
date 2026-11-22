@@ -665,6 +665,118 @@ mod tests {
         drop(site_conn);
     }
 
+    /// SEC-064, ISO-Q1: four connections that send a PROXY header naming four clients and then
+    /// nothing hold every place of a listener with `max_connections = 4` while they "set up"; a
+    /// fifth connection asking for the management host (`Site`) must still be answered. Controls:
+    /// the site answers before the four connect, and again once they close.
+    #[tokio::test]
+    #[ignore = "SEC-064: connections still in their handshake share one count with the management host"]
+    async fn connections_that_never_finish_their_handshake_leave_the_site_its_places() {
+        use http_body_util::{BodyExt, Full};
+        use rustls_pki_types::pem::PemObject;
+        use rustls_pki_types::{CertificateDer, ServerName};
+
+        let dir = std::env::temp_dir().join(format!("mp-listen-{}", magicpipes_core::secret::random_string(8)));
+        let ca = crate::certs::devca::DevCa::load_or_create(&dir, &["t.test"]).unwrap();
+        let resolver = Arc::new(crate::certs::CertResolver::default());
+        for name in ["app.t.test", "m.t.test"] {
+            let (chain, key) = ca.issue(name).unwrap();
+            resolver.insert(name, crate::certs::load_pem(chain.as_bytes(), key.as_bytes()).unwrap().key);
+        }
+        let mut roots = rustls::RootCertStore::empty();
+        for cert in CertificateDer::pem_file_iter(ca.ca_path()).unwrap() {
+            roots.add(cert.unwrap()).unwrap();
+        }
+        std::fs::remove_dir_all(&dir).ok();
+        let client = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let client = tokio_rustls::TlsConnector::from(Arc::new(client));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let answer = |body: &'static str| {
+            move |_: ConnInfo| {
+                hyper::service::service_fn(move |_: Request<Incoming>| async move { Ok::<_, Infallible>(Response::new(Full::new(bytes::Bytes::from_static(body.as_bytes())))) })
+            }
+        };
+        let trusted = TrustedProxies::new(vec![magicpipes_core::cidr::Cidr::parse("127.0.0.1/32").unwrap()]);
+        let behind_proxy = ListenOpts { max_connections: 4, proxy_protocol: true, trusted_proxies: trusted, ..opts(4) };
+        let site = Site { host: "m.t.test".into(), opts: behind_proxy.clone(), make_service: answer("site") };
+        let acceptor = TlsAcceptor::from(crate::certs::server_config(resolver));
+        tokio::spawn(serve_with_site(listener, acceptor, behind_proxy, Stop::default(), TaskTracker::new(), answer("tunnels"), site));
+
+        // A request to `name` from `client` (named in a PROXY header), answered within 2 s.
+        let ask = |name: &'static str, from: &'static str| {
+            let client_tls = client.clone();
+            async move {
+                let mut tcp = tokio::net::TcpStream::connect(addr).await.ok()?;
+                tcp.write_all(format!("PROXY TCP4 {from} 127.0.0.1 40000 443\r\n").as_bytes()).await.ok()?;
+                let work = async {
+                    let tls = client_tls.connect(ServerName::try_from(name).unwrap(), tcp).await.ok()?;
+                    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls)).await.ok()?;
+                    tokio::spawn(conn);
+                    let req = Request::get("/").header("host", name).body(Empty::<bytes::Bytes>::new()).unwrap();
+                    let body = sender.send_request(req).await.ok()?.into_body().collect().await.ok()?.to_bytes();
+                    Some(String::from_utf8_lossy(&body).into_owned())
+                };
+                tokio::time::timeout(Duration::from_secs(2), work).await.ok()?
+            }
+        };
+        assert_eq!(ask("m.t.test", "198.51.100.9").await.as_deref(), Some("site"), "control: the site answers");
+
+        // Eve: four connections from four clients, each a PROXY header and then nothing.
+        let mut held = Vec::new();
+        for i in 1..=4 {
+            let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+            s.write_all(format!("PROXY TCP4 203.0.113.{i} 127.0.0.1 40000 443\r\n").as_bytes()).await.unwrap();
+            held.push(s);
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let during = ask("m.t.test", "198.51.100.9").await;
+        drop(held);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(ask("m.t.test", "198.51.100.9").await.as_deref(), Some("site"), "control: the site answers once they close");
+        assert_eq!(during.as_deref(), Some("site"), "four half-open connections must not keep the management host from answering");
+    }
+
+    /// LR-42, ISO-Q1, with test-sized limits (4 connections, 2 per client, as 10,000 and 64 scale):
+    /// two client addresses, named in PROXY headers, open their two connections each and send no
+    /// request, which the listener keeps for `header_read_timeout`. A third client's request must
+    /// still be answered. Control: it is answered before, and once they close.
+    #[tokio::test]
+    #[ignore = "SEC candidate T07-1: max_connections / max_per_client addresses hold every place"]
+    async fn a_few_addresses_cannot_hold_every_established_connection() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let make = |_: ConnInfo| hyper::service::service_fn(|_: Request<Incoming>| async { Ok::<_, Infallible>(Response::new(Empty::<bytes::Bytes>::new())) });
+        let trusted = TrustedProxies::new(vec![magicpipes_core::cidr::Cidr::parse("127.0.0.1/32").unwrap()]);
+        let opts = ListenOpts { max_connections: 4, proxy_protocol: true, trusted_proxies: trusted, ..opts(2) };
+        tokio::spawn(serve(listener, None, opts, Stop::default(), TaskTracker::new(), make));
+        let ask = |from: &'static str| async move {
+            let mut s = tokio::net::TcpStream::connect(addr).await.ok()?;
+            s.write_all(format!("PROXY TCP4 {from} 127.0.0.1 40000 443\r\nGET / HTTP/1.1\r\nhost: x\r\n\r\n").as_bytes()).await.ok()?;
+            let mut buf = [0u8; 12];
+            let n = tokio::time::timeout(Duration::from_secs(2), s.read(&mut buf)).await.ok()?.ok()?;
+            Some(buf[..n].starts_with(b"HTTP/1.1 200"))
+        };
+        assert_eq!(ask("198.51.100.9").await, Some(true), "control");
+        let mut held = Vec::new();
+        for from in ["203.0.113.1", "203.0.113.1", "203.0.113.2", "203.0.113.2"] {
+            let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+            s.write_all(format!("PROXY TCP4 {from} 127.0.0.1 40000 443\r\n").as_bytes()).await.unwrap();
+            held.push(s);
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let during = ask("198.51.100.9").await;
+        drop(held);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(ask("198.51.100.9").await, Some(true), "control: once they close");
+        assert_eq!(during, Some(true), "two addresses held every connection of the listener");
+    }
+
     #[tokio::test]
     async fn upgraded_connections_keep_their_slot() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

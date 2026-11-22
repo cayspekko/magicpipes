@@ -1256,4 +1256,174 @@ mod tests {
             assert!(!allowed_url(bad), "{bad}");
         }
     }
+
+    /// L36, EXC-19 (T07): plain HTTP goes to this machine only, named in one of three spellings;
+    /// no other spelling of loopback, no private, link-local or unspecified address, no userinfo
+    /// trick, no other scheme. HTTPS goes anywhere, private addresses included (pinned as it is:
+    /// only a certificate from a public CA is trusted, see `tls_config`). The plain-HTTP rule is
+    /// the same in release builds: nothing here depends on `debug_assertions`.
+    #[tokio::test]
+    async fn plain_http_goes_only_to_this_machine_named_plainly() {
+        for ok in ["http://127.0.0.1:1/any/path", "http://localhost/x", "http://[::1]:8080/", "https://10.0.0.1/", "https://169.254.169.254/latest", "https://[fd00::1]/"] {
+            assert!(allowed_url(ok), "{ok}");
+        }
+        let refused = [
+            "http://10.0.0.1/",
+            "http://192.168.1.1/",
+            "http://172.16.0.1/",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://[fd00::1]/",
+            "http://[fe80::1]/",
+            "http://0.0.0.0/",
+            "http://127.0.0.2/",
+            "http://127.1/",
+            "http://2130706433/",
+            "http://0x7f000001/",
+            "http://[::ffff:127.0.0.1]/",
+            "http://[0:0:0:0:0:0:0:1]/",
+            "http://localhost.example.com/",
+            "http://127.0.0.1@example.com/",
+            "http://example.com\\@127.0.0.1/",
+            "file:///etc/passwd",
+            "gopher://127.0.0.1/",
+            "ws://127.0.0.1/",
+        ];
+        for bad in refused {
+            assert!(!allowed_url(bad), "{bad}");
+            // And the request functions refuse before connecting to anything.
+            let e = request(Method::GET, bad, None, None).await.unwrap_err();
+            assert!(format!("{e:#}").contains("refusing to talk to"), "{bad}: {e:#}");
+            let e = post_json(bad, &[], Bytes::from_static(b"{}"), Duration::from_secs(1)).await.unwrap_err();
+            assert!(format!("{e:#}").contains("refusing to talk to"), "{bad}: {e:#}");
+        }
+    }
+
+    /// What [`raw_server`] does with each connection.
+    #[derive(Clone)]
+    enum Answer {
+        /// Writes these bytes and closes.
+        Bytes(Vec<u8>),
+        /// Reads the request and says nothing, holding the connection open.
+        Silent,
+        /// Writes this head, then up to 64 MiB of body for as long as the client reads.
+        Endless(Vec<u8>),
+    }
+
+    const ENDLESS: usize = 64 << 20;
+
+    /// A listener on loopback for one test: `http://127.0.0.1:port`, the connections it accepted,
+    /// the body bytes an `Endless` answer got written, and whether that writing has ended.
+    async fn raw_server(answer: Answer) -> (String, Arc<std::sync::atomic::AtomicUsize>, Arc<std::sync::atomic::AtomicUsize>, Arc<std::sync::atomic::AtomicBool>) {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (conns, written, ended) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)), Arc::new(AtomicBool::new(false)));
+        let (c, w, e) = (conns.clone(), written.clone(), ended.clone());
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else { return };
+                c.fetch_add(1, Ordering::SeqCst);
+                let (answer, w, e) = (answer.clone(), w.clone(), e.clone());
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 16 * 1024];
+                    let _ = s.read(&mut buf).await;
+                    match answer {
+                        Answer::Bytes(b) => {
+                            let _ = s.write_all(&b).await;
+                            let _ = s.shutdown().await;
+                        }
+                        Answer::Silent => {
+                            // Hold the connection until the client goes away.
+                            while s.read(&mut buf).await.is_ok_and(|n| n > 0) {}
+                        }
+                        Answer::Endless(head) => {
+                            let chunk = vec![b'a'; 64 * 1024];
+                            if s.write_all(&head).await.is_ok() {
+                                while w.load(Ordering::SeqCst) < ENDLESS && s.write_all(&chunk).await.is_ok() {
+                                    w.fetch_add(chunk.len(), Ordering::SeqCst);
+                                }
+                            }
+                            e.store(true, Ordering::SeqCst);
+                        }
+                    }
+                });
+            }
+        });
+        (url, conns, written, ended)
+    }
+
+    fn http_answer(status: &str, extra: &str, body: &str) -> Answer {
+        Answer::Bytes(format!("HTTP/1.1 {status}\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).into_bytes())
+    }
+
+    /// L36 (T07): neither a provider request nor a webhook post follows a redirect, so an address
+    /// that passed [`allowed_url`] can't send the server on to another one; the target the
+    /// redirect names sees nothing.
+    #[tokio::test]
+    async fn outbound_requests_do_not_follow_redirects() {
+        use std::sync::atomic::Ordering;
+        let (target, target_conns, _, _) = raw_server(http_answer("200 OK", "", r#"{"ok":true}"#)).await;
+        let (redirect, redirect_conns, _, _) = raw_server(http_answer("302 Found", &format!("Location: {target}/elsewhere\r\n"), "")).await;
+        // Control: the target answers both kinds of request.
+        let v: serde_json::Value = get_json(&format!("{target}/x"), None).await.unwrap();
+        assert_eq!(v, serde_json::json!({"ok": true}));
+        assert_eq!(post_json(&target, &[], Bytes::from_static(b"{}"), Duration::from_secs(5)).await.unwrap(), http::StatusCode::OK);
+        assert_eq!(target_conns.load(Ordering::SeqCst), 2);
+
+        let e = request(Method::GET, &format!("{redirect}/x"), None, None).await.unwrap_err();
+        assert!(format!("{e:#}").contains("answered 302"), "{e:#}");
+        assert_eq!(post_json(&redirect, &[], Bytes::from_static(b"{}"), Duration::from_secs(5)).await.unwrap(), http::StatusCode::FOUND);
+        assert_eq!(redirect_conns.load(Ordering::SeqCst), 2);
+        assert_eq!(target_conns.load(Ordering::SeqCst), 2, "the redirect's target was never asked");
+    }
+
+    /// L36, ISO-Q5 (T07): an answer is read up to [`MAX_RESPONSE`] and no further, for a provider
+    /// request and a webhook post alike: a receiver that sends 64 MiB gets an error, not memory.
+    #[tokio::test]
+    async fn an_answer_is_read_up_to_its_limit_and_no_further() {
+        use std::sync::atomic::Ordering;
+        // Control: an answer just under the limit is read whole.
+        let fits = format!(r#"{{"a":"{}"}}"#, "x".repeat(MAX_RESPONSE - 16));
+        let (small, _, _, _) = raw_server(http_answer("200 OK", "", &fits)).await;
+        let v: serde_json::Value = get_json(&small, None).await.unwrap();
+        assert_eq!(v["a"].as_str().map(str::len), Some(MAX_RESPONSE - 16));
+
+        let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {ENDLESS}\r\nConnection: close\r\n\r\n").into_bytes();
+        for webhook in [false, true] {
+            let (big, _, written, ended) = raw_server(Answer::Endless(head.clone())).await;
+            let e = if webhook {
+                post_json(&big, &[], Bytes::from_static(b"{}"), Duration::from_secs(10)).await.map(|_| ()).unwrap_err()
+            } else {
+                request(Method::GET, &big, None, None).await.map(|_| ()).unwrap_err()
+            };
+            assert!(format!("{e:#}").contains("reading the answer"), "webhook {webhook}: {e:#}");
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !ended.load(Ordering::SeqCst) && Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(ended.load(Ordering::SeqCst), "the client hung up");
+            // What was written beyond the limit sat in socket buffers; the client stopped reading.
+            assert!(written.load(Ordering::SeqCst) < ENDLESS, "webhook {webhook}: the whole 64 MiB went out");
+        }
+    }
+
+    /// L36, ISO-Q5 (T07): a provider or webhook receiver that accepts the connection and never
+    /// answers is given up on: within `HTTP_TIMEOUT` for a provider, the caller's timeout for a
+    /// webhook. The outer timeout only keeps a hang from stalling the suite.
+    #[tokio::test]
+    async fn a_peer_that_never_answers_is_given_up_on() {
+        use std::sync::atomic::Ordering;
+        let (silent, conns, _, _) = raw_server(Answer::Silent).await;
+        // Control: a receiver that answers is heard within the same timeout.
+        let (answers, _, _, _) = raw_server(http_answer("204 No Content", "", "")).await;
+        assert_eq!(post_json(&answers, &[], Bytes::from_static(b"{}"), Duration::from_millis(500)).await.unwrap(), http::StatusCode::NO_CONTENT);
+
+        let guard = HTTP_TIMEOUT * 4;
+        let e = tokio::time::timeout(guard, post_json(&silent, &[], Bytes::from_static(b"{}"), Duration::from_millis(500))).await.expect("post_json hung").unwrap_err();
+        assert!(format!("{e:#}").contains("no answer within"), "{e:#}");
+        let e = tokio::time::timeout(guard, request(Method::GET, &silent, None, None)).await.expect("request hung").unwrap_err();
+        assert!(format!("{e:#}").contains("timed out"), "{e:#}");
+        assert_eq!(conns.load(Ordering::SeqCst), 2, "both reached the silent peer");
+    }
 }
