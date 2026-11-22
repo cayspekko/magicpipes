@@ -4680,7 +4680,6 @@ async fn one_more(w: &W4, name: &str, kind: magicpipes_core::proto::Kind, port: 
 /// been asked for a channel, and then still gets a shell on `box`. The control: `box` (a real sshd)
 /// gives her a shell before.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "SEC-034 (open): an sshd that never opens a channel holds a terminal slot for good"]
 async fn a_machine_that_never_opens_a_channel_cannot_use_up_a_persons_terminals() {
     let Some(w) = w4(None, "", "", "").await else { return };
     let env = &w.env;

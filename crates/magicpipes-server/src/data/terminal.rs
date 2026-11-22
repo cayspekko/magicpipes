@@ -41,7 +41,7 @@ use super::{DataPlane, Route, RouteTable, ports};
 const MAX_TERMINALS: usize = 256;
 pub(super) const MAX_PER_PERSON: usize = 8;
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
-/// Reaching the machine and logging in.
+/// Reaching the machine, logging in and starting a shell, all of it.
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(20);
 /// How long a certificate is good for. It's only used to log in, once, right away; a little before
 /// now as well, for a machine whose clock is behind.
@@ -203,10 +203,41 @@ where
         let message = format!("You have {MAX_PER_PERSON} terminals open already, or the server is at its limit. Close one first.");
         return finish(ws, json!({ "type": "error", "code": ErrorCode::Busy.as_str(), "message": message })).await;
     };
-    let (handle, mut channel) = match log_in(&dp, &o, &login, size(cols, rows)).await {
-        Ok(v) => v,
-        Err(r) => return finish(ws, json!({ "type": "error", "code": r.code, "message": r.message })).await,
+    // Everything the machine is waited for, under one deadline; a browser that goes meanwhile takes
+    // its slot with it. The page sends no keystrokes before `ready`, only a resize, kept for later.
+    let mut resized = None;
+    let started = {
+        let starting = tokio::time::timeout(LOGIN_TIMEOUT, log_in(&dp, &o, &login, size(cols, rows)));
+        tokio::pin!(starting);
+        loop {
+            tokio::select! {
+                r = &mut starting => break r,
+                msg = ws.next() => match msg {
+                    Some(Ok(Message::Text(t))) => {
+                        if let Ok(Control::Resize { cols, rows }) = serde_json::from_str(&t) {
+                            resized = Some(size(cols, rows));
+                        }
+                    }
+                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => {
+                        tracing::debug!(user = %o.user_id, tunnel = %o.tunnel_id, "browser terminal closed before the machine started a shell");
+                        return;
+                    }
+                    Some(Ok(_)) => {}
+                },
+            }
+        }
     };
+    let (handle, mut channel) = match started {
+        Ok(Ok(v)) => v,
+        Ok(Err(r)) => return finish(ws, json!({ "type": "error", "code": r.code, "message": r.message })).await,
+        Err(_) => {
+            let message = format!("{} did not answer. Is its sshd running?", o.name);
+            return finish(ws, json!({ "type": "error", "code": ErrorCode::LocalUnreachable.as_str(), "message": message })).await;
+        }
+    };
+    if let Some((cols, rows)) = resized {
+        let _ = channel.window_change(cols, rows, 0, 0).await;
+    }
     tracing::info!(user = %o.user_id, tunnel = %o.tunnel_id, %login, client = %o.client, "browser terminal opened");
     let _ = dp.ssh_reports.try_send(Report::Terminal { user_id: o.user_id.clone(), tunnel_id: o.tunnel_id.clone(), login, client: o.client });
     let last = pump(&dp, &mut ws, &mut channel, &o).await;
@@ -216,7 +247,8 @@ where
     }
 }
 
-/// Reaches the machine and logs in, as far as a shell in a pty.
+/// Reaches the machine and logs in, as far as a shell in a pty. The caller puts it under
+/// `LOGIN_TIMEOUT`.
 async fn log_in(dp: &DataPlane, o: &Opening, login: &str, (cols, rows): (u32, u32)) -> Result<(Handle<Machine>, russh::Channel<client::Msg>), Refusal> {
     let gone = || refusal(ErrorCode::NotFound, "You can't reach this machine, or it no longer exists.");
     let table = dp.table();
@@ -239,10 +271,9 @@ async fn log_in(dp: &DataPlane, o: &Opening, login: &str, (cols, rows): (u32, u3
         ..client::Config::default()
     });
     let machine = Machine { kept: route.host_key.clone(), seen: seen.clone() };
-    let connect = tokio::time::timeout(LOGIN_TIMEOUT, client::connect_stream(config, stream, machine));
-    let mut handle = match connect.await {
-        Ok(Ok(h)) => h,
-        Ok(Err(e)) => {
+    let mut handle = match client::connect_stream(config, stream, machine).await {
+        Ok(h) => h,
+        Err(e) => {
             let shown = seen.0.lock().unwrap_or_else(|e| e.into_inner()).clone();
             if let (Some(kept), Some(shown)) = (&route.host_key, shown)
                 && *kept != shown
@@ -261,14 +292,13 @@ async fn log_in(dp: &DataPlane, o: &Opening, login: &str, (cols, rows): (u32, u3
             tracing::debug!(tunnel = %o.tunnel_id, error = %e, "browser terminal: no SSH session");
             return Err(did_not_answer());
         }
-        Err(_) => return Err(did_not_answer()),
     };
     let (key, cert) = certificate(&ca, &o.email, &format!("magicpipes {} {}", o.user_id, o.name)).map_err(|e| {
         tracing::error!(error = %format!("{e:#}"), "could not make a certificate");
         refusal(ErrorCode::Internal, "The server couldn't make a certificate. Its log says why.")
     })?;
-    let auth = tokio::time::timeout(LOGIN_TIMEOUT, handle.authenticate_openssh_cert(login, Arc::new(key), cert)).await;
-    if !matches!(auth, Ok(Ok(AuthResult::Success))) {
+    let auth = handle.authenticate_openssh_cert(login, Arc::new(key), cert).await;
+    if !matches!(auth, Ok(AuthResult::Success)) {
         return Err(refusal(
             ErrorCode::Forbidden,
             format!(
@@ -306,10 +336,14 @@ async fn pump<S>(dp: &DataPlane, ws: &mut WebSocketStream<S>, channel: &mut russ
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    let mut changes = dp.generation.subscribe();
+    // A change published while the machine was logging in hasn't been seen yet.
+    if admitted(&dp.table(), o).is_none() {
+        return Some(json!({ "type": "ended", "message": "You can no longer reach this machine." }));
+    }
     if send(ws, json!({ "type": "ready", "writable": true })).await.is_err() {
         return None;
     }
-    let mut changes = dp.generation.subscribe();
     let mut ping = tokio::time::interval(PING_EVERY);
     ping.tick().await;
     let expiry = until(o.expires_at);
