@@ -5515,7 +5515,6 @@ async fn a_revocation_while_a_private_tunnels_answer_is_on_its_way_ends_it() {
 /// `authority_ca` too; the bystander sees no connection, and `add` fails with `server_outdated` or
 /// `protocol`. The control: an honest answer is probed at the tunnel's own hostname.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "SEC-049 (open): the add probe connects where the server's public_url says"]
 async fn a_hostile_server_cannot_choose_where_the_add_probe_connects() {
     use magicpipes_core::proto::Response as RpcResponse;
     let dir = scratch("probe");

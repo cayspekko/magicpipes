@@ -388,11 +388,16 @@ impl Agent {
         } else {
             None
         };
-        if let Some(message) = differs {
+        // The readiness probe connects where `public_url` says, so the server names a tunnel there,
+        // never an address (SEC-049): only the tunnel's own hostname will do.
+        let kept_hostname = existing.as_ref().filter(|t| t.custom_hostname).map(|t| t.hostname.as_str());
+        let foreign = req.kind.is_http().then(|| foreign_address(&info, hostname.as_deref().or(kept_hostname), &self.session.config().base_domain)).flatten();
+        if let Some(message) = differs.as_ref().or(foreign.as_ref()) {
             if info.created {
                 let _ = self.session.rpc(&Rpc::Unregister { id: info.id.clone() }, Duration::from_secs(10)).await;
             }
-            return Err(ErrorInfo::new(ErrorCode::ServerOutdated, message));
+            let code = if differs.is_some() { ErrorCode::ServerOutdated } else { ErrorCode::Protocol };
+            return Err(ErrorInfo::new(code, message.clone()));
         }
         let authority = info.authority.clone().zip(info.authority_ca.clone());
         let tunnel = LocalTunnel {
@@ -759,6 +764,39 @@ async fn https_certificate(host: &str, port: u16) -> Result<String, ErrorInfo> {
 /// How long `add` waits for an HTTPS app's handshake.
 const HTTPS_HANDSHAKE: Duration = Duration::from_secs(10);
 
+/// Why an HTTP tunnel's `public_url` isn't the tunnel's own address, if it isn't (SEC-049): it must
+/// be `https://<hostname>[:port]` with nothing more, where the hostname is the custom one this
+/// machine asked for (or kept), or one label under the base domain it enrolled with; and a CA the
+/// server sends for the probe must be for a domain that hostname is under.
+fn foreign_address(info: &TunnelInfo, custom: Option<&str>, base_domain: &str) -> Option<String> {
+    let host = info.hostname.to_ascii_lowercase();
+    let own_name = match custom {
+        Some(c) => host == c.to_ascii_lowercase(),
+        None => host
+            .strip_suffix(&base_domain.to_ascii_lowercase())
+            .and_then(|l| l.strip_suffix('.'))
+            .is_some_and(|label| !label.is_empty() && !label.contains('.')),
+    };
+    let url = info.public_url.parse::<http::Uri>().ok();
+    let own_url = url.as_ref().is_some_and(|u| {
+        u.scheme_str() == Some("https")
+            && u.authority().is_some_and(|a| !a.as_str().contains('@') && a.host().eq_ignore_ascii_case(&host))
+            && u.path() == "/"
+            && u.query().is_none()
+    });
+    let own_ca = match (&info.authority, &info.authority_ca) {
+        (_, None) => true,
+        (Some(domain), Some(_)) => host.strip_suffix(&domain.to_ascii_lowercase()).is_some_and(|l| l.ends_with('.')),
+        (None, Some(_)) => false,
+    };
+    (!(own_name && own_url && own_ca)).then(|| {
+        format!(
+            "the server answered with {} at {} for this tunnel, which isn't the tunnel's own address; nothing was probed",
+            info.public_url, info.hostname
+        )
+    })
+}
+
 fn check_host(h: &str) -> Result<(), ErrorInfo> {
     if h.is_empty() || !h.bytes().all(|b| b.is_ascii_alphanumeric() || b".-:".contains(&b)) {
         return Err(ErrorInfo::new(ErrorCode::InvalidHost, format!("invalid host '{h}'")));
@@ -790,4 +828,41 @@ async fn resolve_local(host: Option<&str>, port: u16, kind: Kind) -> Result<Stri
             if kind.is_http() { target_url(candidates[0], port) } else { address(kind.as_str(), candidates[0], port) }
         ),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn info(hostname: &str, url: &str, authority: Option<&str>) -> TunnelInfo {
+        let mut v = json!({ "id": "tn", "name": "web", "hostname": hostname, "public_url": url, "created": true });
+        if let Some(a) = authority {
+            v["authority"] = json!(a);
+            v["authority_ca"] = json!("PEM");
+        }
+        serde_json::from_value(v).unwrap()
+    }
+
+    #[test]
+    fn the_probe_goes_only_to_the_tunnels_own_hostname() {
+        let ours = |i: &TunnelInfo, custom: Option<&str>| foreign_address(i, custom, "t.example.com").is_none();
+        assert!(ours(&info("web.t.example.com", "https://web.t.example.com", None), None));
+        assert!(ours(&info("web.t.example.com", "https://web.t.example.com:8443", None), None));
+        assert!(ours(&info("shop.example.org", "https://shop.example.org", None), Some("shop.example.org")));
+        assert!(ours(&info("a.exhub.internal", "https://a.exhub.internal", Some("exhub.internal")), Some("a.exhub.internal")));
+        for (i, custom) in [
+            (info("web.t.example.com", "https://localhost:22", None), None),
+            (info("localhost", "https://localhost", None), None),
+            (info("a.b.t.example.com", "https://a.b.t.example.com", None), None),
+            (info("web.t.example.com", "http://web.t.example.com", None), None),
+            (info("web.t.example.com", "https://x@web.t.example.com", None), None),
+            (info("web.t.example.com", "https://web.t.example.com/x", None), None),
+            (info("shop.example.org", "https://shop.example.org", None), None),
+            (info("evil.example.org", "https://evil.example.org", None), Some("shop.example.org")),
+            (info("web.t.example.com", "https://web.t.example.com", Some("other.internal")), None),
+            (info("web.t.example.com", "https://web.t.example.com", Some("eb.t.example.com")), None),
+        ] {
+            assert!(!ours(&i, custom), "{} at {}", i.public_url, i.hostname);
+        }
+    }
 }
