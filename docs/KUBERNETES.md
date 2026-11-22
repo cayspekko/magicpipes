@@ -149,9 +149,12 @@ spec:
     metadata:
       labels: {app: magicpipes-gateway}
     spec:
+      # The agent doesn't use the Kubernetes API unless it serves Ingress objects (below).
+      automountServiceAccountToken: false
       securityContext:
         runAsNonRoot: true
         fsGroup: 65532
+        seccompProfile: {type: RuntimeDefault}
       containers:
         - name: agent
           image: registry.example.com/magicpipes-agent:0.2.0
@@ -190,6 +193,31 @@ spec:
 The agent reaches each Service the way any pod does, so the cluster's network policies apply to it.
 To pick up a changed ConfigMap, restart it: `kubectl rollout restart deployment/magicpipes-gateway`.
 
+Whoever takes over the agent's pod can reach whatever the pod can, so give it a network policy that
+lets it reach only the server and the Services it publishes. Where the cluster enforces policies:
+
+```yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: magicpipes-gateway
+spec:
+  podSelector:
+    matchLabels: {app: magicpipes-gateway}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    # Only the kubelet's probes, which most clusters let through anyway.
+    - ports: [{port: 9090}]
+  egress:
+    # The MagicPipes server (HTTPS; add its address range with ipBlock if you can).
+    - ports: [{port: 443, protocol: TCP}]
+    # Cluster DNS.
+    - to: [{namespaceSelector: {}, podSelector: {matchLabels: {k8s-app: kube-dns}}}]
+      ports: [{port: 53, protocol: UDP}, {port: 53, protocol: TCP}]
+    # The apps it publishes: here, pods labelled for it in this namespace.
+    - to: [{podSelector: {matchLabels: {magicpipes.io/published: "true"}}}]
+```
+
 ## A sidecar
 
 The same container, next to the app, with the app at `127.0.0.1`:
@@ -204,10 +232,22 @@ The same container, next to the app, with the app at `127.0.0.1`:
           env:
             - {name: MAGICPIPES_CONFIG, value: /etc/magicpipes/identity/config.json}
             - {name: MAGICPIPES_TUNNELS, value: "8080 --name shop --public"}
+          resources:
+            requests: {cpu: 50m, memory: 32Mi}
+            limits: {memory: 256Mi}
+          securityContext:
+            runAsNonRoot: true
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities: {drop: [ALL]}
+            seccompProfile: {type: RuntimeDefault}
           volumeMounts:
             - {name: identity, mountPath: /etc/magicpipes/identity, readOnly: true}
             - {name: data, mountPath: /data}
 ```
+
+The `identity` Secret and the `data` volume are as in the [gateway](#a-gateway). If the app doesn't
+use the Kubernetes API either, set `automountServiceAccountToken: false` on the pod.
 
 It doesn't matter which container starts first: the agent tries again until the app answers. A
 readiness probe on the sidecar makes the whole pod ready only once the tunnel works. That's right
@@ -240,6 +280,11 @@ rule is one tunnel, since a tunnel sends a whole hostname to one backend:
 
 Tunnels declared in `MAGICPIPES_TUNNELS` work alongside, and win if both name the same tunnel. Once
 the agent has listed the Ingress objects, it removes the tunnels it served that nothing declares.
+
+Where the agent watches one namespace (`MAGICPIPES_INGRESS_NAMESPACE`), which is the usual case,
+give it a Role and RoleBinding in that namespace: the same rules as the ClusterRole below, with
+`kind: Role` and `kind: RoleBinding` and `metadata.namespace` set. A ClusterRole lets anyone who
+takes over the pod read every namespace's Ingress objects and Services.
 
 ```yaml
 apiVersion: networking.k8s.io/v1
@@ -295,10 +340,11 @@ spec:
               service: {name: shop, port: {name: http}}
 ```
 
-In the [gateway](#a-gateway) Deployment, add `serviceAccountName: magicpipes-gateway` to the pod and
-`{name: MAGICPIPES_INGRESS_CLASS, value: magicpipes}` to its environment; the ConfigMap of declared
-tunnels becomes optional. To watch one namespace, set `MAGICPIPES_INGRESS_NAMESPACE` and use a Role
-and RoleBinding there instead.
+In the [gateway](#a-gateway) Deployment, add `serviceAccountName: magicpipes-gateway` and
+`automountServiceAccountToken: true` to the pod and `{name: MAGICPIPES_INGRESS_CLASS, value:
+magicpipes}` to its environment; the ConfigMap of declared tunnels becomes optional. Its network
+policy then also needs egress to the Kubernetes API server. To watch one namespace, set
+`MAGICPIPES_INGRESS_NAMESPACE` and use a Role and RoleBinding there instead, as above.
 
 Anyone who can create an Ingress of the class in a watched namespace can publish that namespace's
 Services through this machine, as with any ingress controller: limit who can, with the namespace or

@@ -35,6 +35,10 @@ services:
     tmpfs: [/tmp]
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
+    # Limits for what a fault or an attack can take from the host. Size them to your load (memory
+    # grows with connections and tunnels), then uncomment:
+    # mem_limit: 1g
+    # pids_limit: 256
     stop_grace_period: 20s
 
 volumes:
