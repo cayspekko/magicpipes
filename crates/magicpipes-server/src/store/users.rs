@@ -100,6 +100,7 @@ pub struct SessionRow {
     pub user_id: Option<String>,
     pub csrf: String,
     pub created_at: i64,
+    pub expires_at: i64,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -460,9 +461,9 @@ impl Store {
     pub fn session(&self, cookie: &str) -> anyhow::Result<Option<SessionRow>> {
         self.with(|c| {
             c.query_row(
-                "SELECT user_id, csrf, created_at FROM sessions WHERE id_hash = ?1 AND expires_at >= ?2",
+                "SELECT user_id, csrf, created_at, expires_at FROM sessions WHERE id_hash = ?1 AND expires_at >= ?2",
                 params![secret::sha256_hex(cookie), unix_now()],
-                |r| Ok(SessionRow { user_id: r.get(0)?, csrf: r.get(1)?, created_at: r.get(2)? }),
+                |r| Ok(SessionRow { user_id: r.get(0)?, csrf: r.get(1)?, created_at: r.get(2)?, expires_at: r.get(3)? }),
             )
             .optional()
         })

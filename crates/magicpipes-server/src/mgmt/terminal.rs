@@ -116,7 +116,7 @@ pub async fn socket(user: UiUser, State(app): State<AppState>, Path(name): Path<
         return (StatusCode::BAD_REQUEST, "connection is not upgradable\n").into_response();
     };
     let client = req.extensions().get::<ClientIp>().map(|c| c.0).unwrap_or(std::net::IpAddr::from([0, 0, 0, 0]));
-    let opening = Opening { user_id: t.user_id, email: t.email, tunnel_id: t.tunnel_id, name: t.name, client, signed_in_at: user.signed_in_at };
+    let opening = Opening { user_id: t.user_id, email: t.email, tunnel_id: t.tunnel_id, name: t.name, client, signed_in_at: user.signed_in_at, expires_at: user.session_expires_at };
     let dp = app.control.data_plane();
     // A session is traffic: it belongs on the traffic threads, with the agent's stream.
     dp.clone().on_traffic_threads(move || {

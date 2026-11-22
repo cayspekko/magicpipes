@@ -174,6 +174,8 @@ pub struct UiSession {
     pub csrf: String,
     /// When it was signed in.
     pub created_at: i64,
+    /// When it ends.
+    pub expires_at: i64,
     /// `None` for an admin-token session.
     pub user: Option<UserView>,
 }
@@ -400,13 +402,13 @@ impl ControlPlane {
     pub fn session(&self, cookie: &str) -> Option<UiSession> {
         let row = self.store.session(cookie).or_log().flatten()?;
         let Some(user_id) = row.user_id else {
-            return Some(UiSession { who: Principal::AdminToken, csrf: row.csrf, created_at: row.created_at, user: None });
+            return Some(UiSession { who: Principal::AdminToken, csrf: row.csrf, created_at: row.created_at, expires_at: row.expires_at, user: None });
         };
         let (who, user) = self.user_principal(&user_id)?;
         if !crate::tunnel_auth::outlives(row.created_at, user.sessions_valid_after) {
             return None;
         }
-        Some(UiSession { who, csrf: row.csrf, created_at: row.created_at, user: Some(self.user_view(user)) })
+        Some(UiSession { who, csrf: row.csrf, created_at: row.created_at, expires_at: row.expires_at, user: Some(self.user_view(user)) })
     }
 
     pub fn logout(&self, who: &Principal, cookie: &str) {

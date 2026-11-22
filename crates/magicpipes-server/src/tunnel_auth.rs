@@ -98,6 +98,8 @@ pub struct Claims {
     pub user_id: String,
     pub nonce: String,
     pub issued_at: i64,
+    /// When it stops counting, as a Unix time.
+    pub expires_at: i64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -252,7 +254,7 @@ impl Signer {
         let [k, user, h, nonce, issued, expires] = parts.as_slice() else { return None };
         let (issued, expires): (i64, i64) = (issued.parse().ok()?, expires.parse().ok()?);
         let ok = *k == kind.tag() && same_scope(h, host) && expires >= unix_now() && user.starts_with("us_");
-        ok.then(|| Claims { user_id: user.to_string(), nonce: nonce.to_string(), issued_at: issued })
+        ok.then(|| Claims { user_id: user.to_string(), nonce: nonce.to_string(), issued_at: issued, expires_at: expires })
     }
 
     pub fn verify_code(&self, token: &str, host: &str) -> Option<Claims> {

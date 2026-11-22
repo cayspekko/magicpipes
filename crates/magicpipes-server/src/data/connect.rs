@@ -36,6 +36,8 @@ pub struct Person {
     pub user_id: String,
     /// When the pass was issued: signing out everywhere after that ends it.
     pub issued_at: i64,
+    /// When the pass expires, as a Unix time: its connections end then (SEC-032).
+    pub expires_at: i64,
 }
 
 /// A tunnel the person may connect to, as the published table has it.
@@ -114,7 +116,7 @@ impl DataPlane {
     /// Who a connect pass stands for, if it's good and they may still sign in.
     pub fn connect_person(&self, pass: &str) -> Option<Person> {
         let claims = self.settings.signer.verify_pass(pass, &self.settings.management_host)?;
-        let person = Person { user_id: claims.user_id, issued_at: claims.issued_at };
+        let person = Person { user_id: claims.user_id, issued_at: claims.issued_at, expires_at: claims.expires_at };
         self.table().users.get(&person.user_id).filter(|u| crate::tunnel_auth::outlives(person.issued_at, u.valid_after))?;
         Some(person)
     }
@@ -186,6 +188,7 @@ impl DataPlane {
         tokio::select! {
             _ = super::io::bridge(io, stream, idle, CancellationToken::new(), found.route.stats.clone()) => {}
             _ = revoked => tracing::debug!(user = %person.user_id, tunnel = %tunnel_id, "connect: closing, no longer admitted"),
+            _ = super::terminal::until(person.expires_at) => tracing::debug!(user = %person.user_id, tunnel = %tunnel_id, "connect: closing, the pass expired"),
         }
     }
 }

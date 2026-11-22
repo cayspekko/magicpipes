@@ -171,19 +171,21 @@ fn is_navigation(req: &Request<Incoming>) -> bool {
     matches!(*req.method(), Method::GET | Method::HEAD) && accept.contains("text/html") && fetch("sec-fetch-mode", "navigate") && fetch("sec-fetch-dest", "document")
 }
 
-/// A request admitted to a private tunnel: the user, and when their cookie was issued.
+/// A request admitted to a private tunnel: the user, and when their cookie was issued and expires.
 pub(super) struct Admitted {
     pub user: TunnelUser,
     pub user_id: String,
     pub issued_at: i64,
+    /// A connection upgraded with the cookie ends then (SEC-032).
+    pub expires_at: i64,
 }
 
 /// The user a request's tunnel cookie stands for, if it is valid, current, and for this tunnel: one
 /// from the name's earlier tunnel is no cookie (SEC-027).
-fn cookie_user<'a>(dp: &DataPlane, table: &'a RouteTable, headers: &HeaderMap, host: &str, tunnel_id: &str) -> Option<(&'a TunnelUser, String, i64)> {
+fn cookie_user<'a>(dp: &DataPlane, table: &'a RouteTable, headers: &HeaderMap, host: &str, tunnel_id: &str) -> Option<(&'a TunnelUser, crate::tunnel_auth::Claims)> {
     let claims = dp.signer().verify_cookie(cookie(headers, TUNNEL_COOKIE)?, &tunnel_scope(host, tunnel_id))?;
     let user = table.users.get(&claims.user_id).filter(|u| outlives(claims.issued_at, u.valid_after))?;
-    Some((user, claims.user_id, claims.issued_at))
+    Some((user, claims))
 }
 
 fn may_connect(route: &Route, user: &TunnelUser) -> bool {
@@ -204,9 +206,9 @@ pub(super) fn still_admitted(table: &RouteTable, host: &str, tunnel: &str, who: 
 /// gives instead.
 pub(super) fn check(dp: &DataPlane, req: &Request<Incoming>, host: &str, route: &Route) -> Result<Admitted, Response<ProxyBody>> {
     let table = dp.table();
-    if let Some((user, user_id, issued_at)) = cookie_user(dp, &table, req.headers(), host, &route.tunnel_id) {
+    if let Some((user, claims)) = cookie_user(dp, &table, req.headers(), host, &route.tunnel_id) {
         if may_connect(route, user) {
-            return Ok(Admitted { user: user.clone(), user_id, issued_at });
+            return Ok(Admitted { user: user.clone(), user_id: claims.user_id, issued_at: claims.issued_at, expires_at: claims.expires_at });
         }
         let msg = format!(
             "You're signed in as {}, but you don't have access to {host}. Ask its owner or an administrator.",

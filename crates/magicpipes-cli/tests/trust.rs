@@ -3962,7 +3962,6 @@ async fn a_desktop_goes_to_its_own_machine_whatever_the_page_asks() {
 /// (`session_max_age_secs` = 20 here), as the session's next request is refused. The controls: all
 /// three work while the session does, and the session is then refused.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "T04 candidate T04-1: an open terminal, desktop or connect connection outlives the session or pass that opened it"]
 async fn an_open_terminal_desktop_or_connection_ends_with_the_credential_that_opened_it() {
     let top = "trusted_proxies = [\"127.0.0.1/32\"]\n[users]\nsession_max_age_secs = 20";
     let Some(w) = w4(Some(top), "", "", "").await else { return };

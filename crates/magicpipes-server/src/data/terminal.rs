@@ -62,6 +62,16 @@ pub struct Opening {
     pub client: IpAddr,
     /// When the browser signed in: signing out everywhere after that ends the session.
     pub signed_in_at: i64,
+    /// When the browser's session ends, as a Unix time: the terminal or desktop ends with it
+    /// (SEC-032).
+    pub expires_at: i64,
+}
+
+/// A timer that goes off at `expires_at` (a Unix time), or at once if that has passed. One per
+/// open terminal, desktop or connection, which their own limits bound.
+pub(super) fn until(expires_at: i64) -> tokio::time::Sleep {
+    let left = expires_at.saturating_sub(magicpipes_core::unix_now());
+    tokio::time::sleep(Duration::from_secs(u64::try_from(left).unwrap_or(0)))
 }
 
 pub(super) struct Limits {
@@ -302,11 +312,17 @@ where
     let mut changes = dp.generation.subscribe();
     let mut ping = tokio::time::interval(PING_EVERY);
     ping.tick().await;
+    let expiry = until(o.expires_at);
+    tokio::pin!(expiry);
     let (mut code, mut signal): (Option<u32>, Option<String>) = (None, None);
     let ended = |message: &str| Some(json!({ "type": "ended", "message": message }));
     loop {
         tokio::select! {
             _ = dp.shutdown.cancelled() => return ended("The server is restarting."),
+            _ = &mut expiry => {
+                tracing::debug!(user = %o.user_id, tunnel = %o.tunnel_id, "closing a browser terminal: its session ended");
+                return ended("Your session has ended. Sign in again to open the terminal.");
+            }
             r = changes.changed() => {
                 if r.is_err() || admitted(&dp.table(), o).is_none() {
                     tracing::debug!(user = %o.user_id, tunnel = %o.tunnel_id, "closing a browser terminal its user may no longer use");

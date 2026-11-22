@@ -162,7 +162,9 @@ connections:
   against the current table; the proxy strips MagicPipes' cookies from requests, drops an
   application's `Set-Cookie` for any of them (`gate::drop_our_set_cookies`), and adds
   `X-MagicPipes-User`. Upgraded connections watch the table's generation and close when their
-  user loses access. The exchange also sets `__Host-mp_cleared`, an HMAC of host and tunnel id
+  user loses access, and when the cookie they were opened with expires; so do browser terminals
+  and desktops at their session's expiry, and `connect` connections at their pass's
+  (`terminal::until`, one timer each, which their own limits bound; SEC-032). The exchange also sets `__Host-mp_cleared`, an HMAC of host and tunnel id
   (`Signer::cleared`): the sign-in redirect sends `Clear-Site-Data: "cache", "storage"` only to a
   browser without a valid one, so a name's next holder (a new tunnel id) clears what the previous
   one left, and a tunnel's own application keeps its storage after the first sign-in. A request

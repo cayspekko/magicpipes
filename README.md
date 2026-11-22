@@ -378,7 +378,8 @@ gives them one again.
 * **Single sign-on**: see below, or the **Settings** page.
 * **Sessions** last `[users] session_max_age_secs` (12 hours) and survive server restarts.
   Changing your password, being disabled, or "Sign out everywhere" ends them. Signing out here
-  doesn't sign you out at a single sign-on provider.
+  doesn't sign you out at a single sign-on provider. A browser terminal or desktop ends with the
+  session that opened it, and a WebSocket to a private tunnel with its tunnel cookie.
 * **API tokens** (Account page) act as their user with the user's current role:
   `Authorization: Bearer tok_…`. Disabling the user stops them. "Reset password" revokes them, and
   so does "Revoke API tokens" on the Users page; signing out everywhere doesn't.
@@ -1338,9 +1339,12 @@ psql -h 127.0.0.1 -p 5432 -U me mydb    # in another terminal
 * **Signing in.** The first time, `connect` shows an address and a code, and opens the address in a
   browser if it can: approve it there, or on any other device where you're signed in. That lasts as
   long as a browser session (`session_max_age_secs`, 12 hours by default), kept in
-  `~/.magicpipes/connect.json`, and then it asks again. `--no-browser` only shows them.
+  `~/.magicpipes/connect.json`, and then it asks again. A connection still open then ends, as
+  one does when you lose access. `--no-browser` only shows them.
 * **For scripts**, an API token from your account page signs in with no browser:
-  `MAGICPIPES_API_TOKEN`, or `--api-token-file`. Revoking the token stops it within 15 minutes.
+  `MAGICPIPES_API_TOKEN`, or `--api-token-file`. Revoking the token stops it within 15 minutes:
+  each connection is opened with a pass that lasts at most 15 minutes (renewed when 5 are left),
+  and ends with it.
 * **Any computer:** it needn't be enrolled. Without `magicpipes login`, name the server with
   `--server` (and `--ca-cert` for a private CA).
 * `--local` takes a port or `address:port`; without it, a free port on 127.0.0.1 is chosen and

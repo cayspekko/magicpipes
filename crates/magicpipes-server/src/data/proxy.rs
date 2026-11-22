@@ -222,9 +222,22 @@ async fn proxy(dp: &Arc<DataPlane>, conn: &ConnInfo, mut req: Request<Incoming>)
 }
 
 /// Returns once a long-lived connection may no longer use the tunnel it was opened to: at once if
-/// its access is gone. A removed tunnel's agent ends the connection itself, with a last word for
-/// the visitor if it has one (a web terminal's), so that gets a moment first.
+/// its access is gone, or when the tunnel cookie it was opened with expires (SEC-032). A removed
+/// tunnel's agent ends the connection itself, with a last word for the visitor if it has one (a
+/// web terminal's), so that gets a moment first.
 async fn revoked(dp: &DataPlane, host: &str, tunnel: &str, who: Option<&gate::Admitted>, client: IpAddr) {
+    match who {
+        Some(a) => {
+            tokio::select! {
+                _ = access_gone(dp, host, tunnel, who, client) => {}
+                _ = super::terminal::until(a.expires_at) => {}
+            }
+        }
+        None => access_gone(dp, host, tunnel, who, client).await,
+    }
+}
+
+async fn access_gone(dp: &DataPlane, host: &str, tunnel: &str, who: Option<&gate::Admitted>, client: IpAddr) {
     let mut changes = dp.generation.subscribe();
     loop {
         let table = dp.table();

@@ -42,6 +42,8 @@ pub struct UiUser {
     pub(super) sign_out: SignOut,
     /// When this browser signed in.
     pub(super) signed_in_at: i64,
+    /// When its session ends: what it opens (a terminal, a desktop) ends then too.
+    pub(super) session_expires_at: i64,
     /// Open alerts they may see, and whether one is serious: a count beside Health.
     pub(super) alerts: (usize, bool),
 }
@@ -74,6 +76,7 @@ impl FromRequestParts<AppState> for UiUser {
             user: s.user,
             sign_out,
             signed_in_at: s.created_at,
+            session_expires_at: s.expires_at,
             alerts,
             path: parts.uri.path().to_string(),
             done: Done::from_query(parts.uri.query()),

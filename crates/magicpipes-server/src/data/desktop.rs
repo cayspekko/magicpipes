@@ -336,10 +336,16 @@ where
     let mut changes = dp.generation.subscribe();
     let mut ping = tokio::time::interval(PING_EVERY);
     ping.tick().await;
+    let expiry = super::terminal::until(o.expires_at);
+    tokio::pin!(expiry);
     let mut buf = vec![0u8; COPY_BUFFER];
     loop {
         tokio::select! {
             _ = dp.shutdown.cancelled() => break,
+            _ = &mut expiry => {
+                tracing::debug!(user = %o.user_id, tunnel = %o.tunnel_id, "closing a remote desktop: its session ended");
+                break;
+            }
             r = changes.changed() => {
                 if r.is_err() || admitted(&dp.table(), o, kind).is_none() {
                     tracing::debug!(user = %o.user_id, tunnel = %o.tunnel_id, "closing a remote desktop its user may no longer use");
