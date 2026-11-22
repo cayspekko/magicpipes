@@ -5786,7 +5786,6 @@ async fn a_writable_terminal_cannot_read_the_agents_tokens_from_its_parent() {
 /// setting shortens), downloads nothing within 20 s. The control: the first ask downloads the
 /// release once, and the rollback puts the binary back byte for byte. Takes about 90 s.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "SEC-054 (open): a rolled-back upgrade is taken again after a minute; takes 90 s"]
 async fn an_upgrade_rolled_back_is_not_asked_for_again_at_once() {
     let dir = scratch("loop");
     let exe = dir.join("magicpipes");

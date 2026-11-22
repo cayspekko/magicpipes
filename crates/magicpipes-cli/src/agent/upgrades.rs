@@ -25,6 +25,22 @@ pub fn source() -> String {
 /// the agent read the release source once a minute at most.
 const ASK_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// After an upgrade the server asked for failed (and was rolled back), the next one it asks for
+/// waits this long, then twice as long after each further failure, up to [`MAX_BACK_OFF`]: a
+/// server can't keep the agent downloading, installing and rolling back (SEC-054). Kept only in
+/// this run: an agent that took over, whether the server asked or its user ran `--upgrade`, starts
+/// afresh.
+const BACK_OFF: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+const MAX_BACK_OFF: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+
+/// How long after an ask the next one is taken, after `failed` upgrades in a row.
+fn wait_after(failed: u32) -> std::time::Duration {
+    match failed {
+        0 => ASK_COOLDOWN,
+        n => BACK_OFF.saturating_mul(1 << (n - 1).min(16)).min(MAX_BACK_OFF),
+    }
+}
+
 /// Takes the server's requests to upgrade, one at a time.
 pub fn listen(agent: &Arc<Agent>) {
     let (tx, mut rx) = mpsc::channel::<()>(1);
@@ -32,20 +48,29 @@ pub fn listen(agent: &Arc<Agent>) {
     let agent = agent.clone();
     tokio::spawn(async move {
         let mut last: Option<tokio::time::Instant> = None;
+        let mut failed = 0u32;
         loop {
             tokio::select! {
                 _ = agent.shutdown.cancelled() => return,
                 asked = rx.recv() => if asked.is_none() { return },
             }
-            if last.is_some_and(|t| t.elapsed() < ASK_COOLDOWN) {
-                tracing::info!("the server asked again to upgrade within a minute; not this time");
+            let wait = wait_after(failed);
+            if last.is_some_and(|t| t.elapsed() < wait) {
+                tracing::info!(failed, wait_secs = wait.as_secs(), "the server asked again to upgrade too soon; not this time");
                 continue;
             }
             last = Some(tokio::time::Instant::now());
             tracing::info!("the server asked this agent to upgrade itself");
             match upgrade_itself(&agent).await {
-                Ok(done) => tracing::info!(result = %done, "upgrade"),
-                Err(e) => tracing::warn!(code = %e.code, error = %e.message, "couldn't upgrade"),
+                Ok(done) => {
+                    failed = 0;
+                    tracing::info!(result = %done, "upgrade");
+                }
+                Err(e) => {
+                    failed = failed.saturating_add(1);
+                    let next = wait_after(failed).as_secs() / 60;
+                    tracing::warn!(code = %e.code, error = %e.message, next_in_minutes = next, "couldn't upgrade");
+                }
             }
         }
     });
@@ -78,5 +103,19 @@ pub async fn upgrade_itself(agent: &Agent) -> Result<Value, ErrorInfo> {
             let _ = upgrade::roll_back(&exe);
             Err(e)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_failed_upgrade_doubles_the_wait_for_the_next() {
+        assert_eq!(wait_after(0), ASK_COOLDOWN);
+        assert_eq!(wait_after(1), BACK_OFF);
+        assert_eq!(wait_after(2), BACK_OFF * 2);
+        assert_eq!(wait_after(9), MAX_BACK_OFF);
+        assert_eq!(wait_after(u32::MAX), MAX_BACK_OFF);
     }
 }

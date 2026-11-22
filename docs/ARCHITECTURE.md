@@ -1212,7 +1212,9 @@ machine, which the rule "the server names a tunnel, never an address" exists to 
 inside that rule: the message carries nothing, and the agent answers it only if its own user turned
 it on (`magicpipes --upgrade --allow-remote`, kept in `config.json`, which the server can't write).
 The agent then reads the release from its own source and checks the signature itself, so the most a
-compromised server can do is have an opted-in machine install a genuine newer release early.
+compromised server can do is have an opted-in machine install a genuine newer release early. It
+can't keep one installing and rolling back either: after a failed upgrade the next ask waits 10
+minutes, doubling after each further failure up to a day (`agent/upgrades.rs`, SEC-054).
 
 ## Security model (Milestone 1)
 

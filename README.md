@@ -1515,8 +1515,10 @@ on Windows, `magicpipes agent stop` and start it again.
 **Upgrades the server asks for.** `magicpipes --upgrade --allow-remote` lets whoever manages the
 machine on the server ask it to upgrade, from its page in the UI or the API: the agent then reads
 the latest release from its own source (`MAGICPIPES_RELEASE_SOURCE`, else the project's), checks the
-signature itself, and installs nothing else, so the server can only ask. Off unless you turn it on;
-`--deny-remote` turns it off again.
+signature itself, and installs nothing else, so the server can only ask. It takes one ask a minute
+at most; after an upgrade that fails and is rolled back, the next ask waits 10 minutes, then twice as
+long after each further failure (up to a day), until the agent restarts or upgrades. Off unless you
+turn it on; `--deny-remote` turns it off again.
 
 ### Connections to the server
 
