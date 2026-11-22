@@ -340,17 +340,19 @@ impl ControlPlane {
     /// The account an invitation becomes when accepted with a provider's identity.
     pub(super) fn accept_invitation_with(&self, token_hash: &str, source: &Source<'_>, person: &Person) -> Result<UserRow, SignInError> {
         let accepted = self.store.accept_invitation(token_hash, &clean_name(&person.name, 100), AcceptWith::Identity(source.issuer, &person.subject)).map_err(logged(SignInError::Internal))?;
-        let id = match accepted {
+        let (id, role) = match accepted {
             Accepted::Account(id, invitation) => {
                 self.audit_invited_tags(&id, &invitation);
-                id
+                (id, invitation.role)
             }
             Accepted::Gone => return Err(SignInError::InvitationGone),
             Accepted::EmailTaken => return Err(SignInError::AccountExists),
             Accepted::IdentityTaken => return Err(SignInError::IdentityTaken),
             Accepted::Full => return Err(SignInError::Internal),
         };
-        self.audit(&Principal::Anonymous, "invitation.accept", &id, &source.name);
+        // The person the provider vouched for accepts it, as with a password (SEC-024).
+        let who = Principal::User { id: id.clone(), role, tags: Vec::new() };
+        self.audit(&who, "invitation.accept", &id, &source.name);
         self.refresh();
         self.store.user(&id).map_err(logged(SignInError::Internal))?.ok_or(SignInError::Internal)
     }

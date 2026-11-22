@@ -1308,7 +1308,6 @@ async fn the_management_hosts_label_is_not_a_tunnel_name() {
 /// T03 (`user.link`, `user.create`, `user.rule_tags`): not `anonymous`, which reads as a change
 /// nobody signed in to make. The control: the entry is written and names the provider.
 #[tokio::test]
-#[ignore = "SEC-024 (open remainder): invitation.accept through a provider names anonymous as the actor"]
 async fn an_invitation_accepted_through_a_provider_is_logged_as_its_person() {
     use crate::authz::Role;
     let dir = fixture().stop();
