@@ -5627,7 +5627,6 @@ async fn cli_at(exe: &std::path::Path, dir: &std::path::Path, vars: &[(&str, &st
 /// without end: an answer that never ends its line is given up within 8 MiB. The control: an
 /// ordinary answer is shown.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "SEC-051 (open, Unix half): the CLI reads an IPC answer line without a limit"]
 async fn the_cli_reads_a_bounded_answer_from_whatever_holds_the_agents_socket() {
     let dir = scratch("ipcsize");
     std::fs::create_dir_all(dir.join("h")).unwrap();
@@ -5654,7 +5653,6 @@ async fn the_cli_reads_a_bounded_answer_from_whatever_holds_the_agents_socket() 
 /// names another file of the user's (`victim`) leaves it as it was. The control: with no agent
 /// running, `--upgrade` replaces the binary it was run as (and keeps the one it replaced).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "SEC-051 (open, Unix half): --upgrade writes over the path the socket names"]
 async fn magicpipes_upgrade_replaces_only_its_own_binary_whatever_the_socket_says() {
     use magicpipes_core::upgrade::kept_path;
     let dir = scratch("ipcupgrade");

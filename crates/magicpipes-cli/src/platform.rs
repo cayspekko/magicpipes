@@ -261,8 +261,24 @@ mod unix_ipc {
     /// waiting on one until it was killed.
     const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
 
+    /// A connection to the agent's socket, only if this user's own process serves it (SEC-051):
+    /// where `MAGICPIPES_SOCKET` names a directory others can write to, another user's socket
+    /// there is ignored, so this CLI sends it nothing and believes nothing from it.
     pub async fn ipc_connect() -> Option<IpcClient> {
-        tokio::time::timeout(CONNECT_TIMEOUT, UnixStream::connect(state::socket_path())).await.ok()?.ok()
+        use std::os::unix::fs::MetadataExt;
+        let sock = state::socket_path();
+        // SAFETY: getuid has no preconditions.
+        let uid = unsafe { libc::getuid() };
+        let owner = std::fs::metadata(&sock).ok()?.uid();
+        let stream = tokio::time::timeout(CONNECT_TIMEOUT, UnixStream::connect(&sock)).await.ok()?.ok()?;
+        match stream.peer_cred() {
+            Ok(c) if c.uid() == uid && owner == uid => Some(stream),
+            Ok(c) => {
+                eprintln!("Ignoring {}: it belongs to another user (uid {}, served by uid {}).", sock.display(), owner, c.uid());
+                None
+            }
+            Err(_) => None,
+        }
     }
 
     pub struct IpcListener {

@@ -1181,7 +1181,7 @@ async fn status(out: Output) -> Result<(), ErrorInfo> {
     }
     match &agent {
         Some(a) => {
-            println!("Agent:      running (pid {}, since {})", a["agent"]["pid"], a["agent"]["started_at"].as_str().unwrap_or(""));
+            println!("Agent:      running (pid {}, since {})", a["agent"]["pid"], shown_str(&a["agent"]["started_at"]));
             match a["connections"].as_u64() {
                 Some(n) if n > 1 => println!("Connection: {} ({n} connections)", shown_str(&a["connection"])),
                 _ => println!("Connection: {}", shown_str(&a["connection"])),

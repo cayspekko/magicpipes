@@ -44,13 +44,23 @@ async fn running() -> Option<Value> {
     client::request(&IpcRequest::Status, |_, _| {}).await.ok()
 }
 
-/// The binary to replace: the running agent's, else this one.
+/// The binary to replace: always this one, never a path an answer on the agent's socket names
+/// (SEC-051). When the running agent says it was started from another file, that file's own
+/// `--upgrade` is the one to run, and this says so instead of writing anywhere.
 fn binary(status: Option<&Value>) -> Result<PathBuf, ErrorInfo> {
-    status
-        .and_then(|s| s["agent"]["exe"].as_str())
-        .map(PathBuf::from)
-        .or_else(|| upgrade::exe().map(Path::to_path_buf))
-        .ok_or_else(|| ErrorInfo::new(ErrorCode::UpgradeNotPossible, "can't tell where magicpipes is installed"))
+    let ours = upgrade::exe()
+        .map(Path::to_path_buf)
+        .ok_or_else(|| ErrorInfo::new(ErrorCode::UpgradeNotPossible, "can't tell where magicpipes is installed"))?;
+    if let Some(theirs) = status.and_then(|s| s["agent"]["exe"].as_str())
+        && !std::fs::canonicalize(theirs).is_ok_and(|p| p == ours)
+    {
+        let theirs = crate::shown(theirs);
+        return Err(ErrorInfo::new(
+            ErrorCode::UpgradeNotPossible,
+            format!("the running agent was started from {theirs}, not from this binary ({}); run `{theirs} --upgrade` instead", ours.display()),
+        ));
+    }
+    Ok(ours)
 }
 
 pub async fn run(what: What, json: bool) -> Result<Value, ErrorInfo> {

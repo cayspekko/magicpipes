@@ -1539,7 +1539,7 @@ others go on serving while it reconnects. `magicpipes status` shows how many are
 | | |
 |---|---|
 | `MAGICPIPES_HOME` | State directory (default `~/.magicpipes`, mode 0700): `config.json`, `tunnels.json`, `connect.json`, `agent.sock`, `agent.lock`, `agent-start.lock`, `agent.pid`, `agent.log` |
-| `MAGICPIPES_SOCKET` | IPC endpoint override: Unix socket path (limited to ~104 bytes), or a named pipe name (`\\.\pipe\...`) on Windows |
+| `MAGICPIPES_SOCKET` | IPC endpoint override: Unix socket path (limited to ~104 bytes), or a named pipe name (`\\.\pipe\...`) on Windows. On Unix, put it in a directory only you can write to: the CLI ignores a socket another user owns or serves, and `--upgrade` only ever replaces the binary it was run as |
 | `MAGICPIPES_TOKEN` | Enrollment token for `login`, and for `agent run`'s first start (or `MAGICPIPES_TOKEN_FILE`) |
 | `MAGICPIPES_SERVER`, `MAGICPIPES_CA_CERT`, `MAGICPIPES_AGENT_NAME` | `login`'s `--server`, `--ca-cert` and `--name`; with a token, `agent run` enrolls with them at its first start |
 | `MAGICPIPES_CONFIG` | Read `config.json`, the machine's identity, from this file instead (a Kubernetes Secret) |

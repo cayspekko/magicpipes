@@ -7,9 +7,13 @@
 use magicpipes_core::error::ErrorCode;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 
 pub const MAX_LINE: usize = 64 * 1024;
+
+/// The longest answer line the CLI reads from whatever holds the agent's socket (SEC-051): `list`
+/// of a few thousand tunnels fits many times over, and an answer that never ends is given up.
+pub const MAX_ANSWER: usize = 4 << 20;
 
 /// Bumped when [`AddRequest`] gains fields that an older agent would silently ignore (it parses
 /// the request and drops what it doesn't know). Agents report it in `status` as
@@ -221,14 +225,19 @@ pub async fn call(
 ) -> Result<Value, ErrorInfo> {
     let (r, mut w) = tokio::io::split(stream);
     write_line(&mut w, req).await.map_err(|e| ErrorInfo::new(ErrorCode::AgentUnavailable, format!("talking to agent: {e}")))?;
-    let mut lines = BufReader::new(r).lines();
+    let mut reader = BufReader::new(r);
+    let mut line = Vec::new();
     loop {
-        let line = match lines.next_line().await {
-            Ok(Some(l)) => l,
-            Ok(None) => return Err(ErrorInfo::new(ErrorCode::AgentUnavailable, "agent closed the connection unexpectedly")),
+        line.clear();
+        match (&mut reader).take(MAX_ANSWER as u64 + 1).read_until(b'\n', &mut line).await {
+            Ok(0) => return Err(ErrorInfo::new(ErrorCode::AgentUnavailable, "agent closed the connection unexpectedly")),
+            Ok(_) if line.len() > MAX_ANSWER => {
+                return Err(ErrorInfo::new(ErrorCode::AgentProtocol, format!("the agent's answer is longer than {} MiB", MAX_ANSWER >> 20)));
+            }
+            Ok(_) => {}
             Err(e) => return Err(ErrorInfo::new(ErrorCode::AgentUnavailable, format!("reading from agent: {e}"))),
-        };
-        match serde_json::from_str::<IpcEvent>(&line) {
+        }
+        match serde_json::from_slice::<IpcEvent>(&line) {
             Ok(IpcEvent::Step { step, state }) => on_step(step, state),
             Ok(IpcEvent::Ok { data }) => return Ok(data),
             Ok(IpcEvent::Error(e)) => return Err(e),
