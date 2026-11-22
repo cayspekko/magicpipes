@@ -35,7 +35,9 @@ use crate::authz::Principal;
 use crate::forwarded::{TrustedProxies, client_key};
 use crate::listen::ConnInfo;
 
-pub type ProxyBody = BoxBody<Bytes, hyper::Error>;
+pub type ProxyBody = BoxBody<Bytes, BodyError>;
+/// What ends a response body early: the application's connection, or the visitor's access.
+pub type BodyError = Box<dyn std::error::Error + Send + Sync>;
 
 /// `Strict-Transport-Security` on the pages MagicPipes serves, on tunnel hosts and the management host.
 pub const HSTS: &str = "max-age=31536000";
@@ -94,7 +96,7 @@ async fn proxy(dp: &Arc<DataPlane>, conn: &ConnInfo, mut req: Request<Incoming>)
         return Err(gate::reserved(dp, req, &host).await);
     }
     // Public tunnels admit anyone; private ones a signed-in user who may connect.
-    let admitted = match route.access.admits(&Principal::Anonymous, client_ip) {
+    let mut admitted = match route.access.admits(&Principal::Anonymous, client_ip) {
         true => None,
         false => Some(gate::check(dp, &req, &host, &route)?),
     };
@@ -159,7 +161,7 @@ async fn proxy(dp: &Arc<DataPlane>, conn: &ConnInfo, mut req: Request<Incoming>)
     route.stats.latency.record(started.elapsed());
     // Back to the pool once the response has been read to the end; a response cut short closes
     // the connection instead. The client's place is kept until then.
-    let resp = match reuse {
+    let mut resp = match reuse {
         Some((mut sender, used, version, session)) => {
             let (dp, tunnel, back) = (dp.clone(), route.tunnel_id.clone(), ComingBack::new(session));
             tokio::spawn(async move {
@@ -169,11 +171,10 @@ async fn proxy(dp: &Arc<DataPlane>, conn: &ConnInfo, mut req: Request<Incoming>)
                 // Then wakes the requests waiting for a connection.
                 drop(back);
             });
-            resp.map(|inner| Sending { inner: Holding { inner, _used: used }, stats: route.stats.clone() }.boxed())
+            resp.map(|inner| Sending { inner: Holding { inner, _used: Some(used) }, stats: route.stats.clone() })
         }
-        None => resp.map(|inner| Sending { inner, stats: route.stats.clone() }.boxed()),
+        None => resp.map(|inner| Sending { inner: Holding { inner, _used: None }, stats: route.stats.clone() }),
     };
-    let mut resp = resp;
 
     if resp.status() == StatusCode::SWITCHING_PROTOCOLS {
         let Some(client_upgrade) = client_upgrade else {
@@ -185,7 +186,7 @@ async fn proxy(dp: &Arc<DataPlane>, conn: &ConnInfo, mut req: Request<Incoming>)
         // Recheck on every change to routes, users or tags, for everyone: a public tunnel can turn
         // private. Close once access is gone.
         {
-            let (dp, stop, host, tunnel) = (dp.clone(), stop.clone(), host.clone(), route.tunnel_id.clone());
+            let (dp, stop, host, tunnel, admitted) = (dp.clone(), stop.clone(), host.clone(), route.tunnel_id.clone(), admitted.take());
             tokio::spawn(async move {
                 tokio::select! {
                     _ = stop.cancelled() => {}
@@ -218,7 +219,76 @@ async fn proxy(dp: &Arc<DataPlane>, conn: &ConnInfo, mut req: Request<Incoming>)
         && let Ok(v) = HeaderValue::from_str(&format!("{} {}", route.tunnel_id, nonce)) {
             resp.headers_mut().insert(PROBE_ACK_HEADER, v);
         }
-    Ok(resp)
+    // A private tunnel's response ends with its visitor's access, as an upgraded connection does
+    // (SEC-035, and above for a 101); a public tunnel's goes on, even if the tunnel turns private
+    // meanwhile.
+    Ok(match admitted {
+        Some(who) => {
+            let changes = dp.generation.subscribe();
+            resp.map(|inner| Admitting { inner, dp: dp.clone(), host, route, who, client: client_ip, changes }.boxed())
+        }
+        None => resp.map(|inner| inner.map_err(BodyError::from).boxed()),
+    })
+}
+
+/// A private tunnel's response body, which ends (cutting the connection) at the first frame after
+/// its visitor may no longer use the tunnel: a publish that no longer admits them, or the expiry of
+/// the cookie they asked with. Checked as frames pass, so it needs no task or timer: a response
+/// that finishes at once costs a clock read per frame, and the table only after a publish. One the
+/// application has stopped sending ends at its next frame, or at `body_idle_timeout_secs`.
+struct Admitting<B> {
+    inner: B,
+    dp: Arc<DataPlane>,
+    host: String,
+    route: Arc<Route>,
+    who: gate::Admitted,
+    client: IpAddr,
+    changes: tokio::sync::watch::Receiver<u64>,
+}
+
+impl<B> Admitting<B> {
+    fn still_admitted(&mut self) -> bool {
+        // As `tunnel_auth` takes the cookie: through its last second.
+        if magicpipes_core::unix_now() > self.who.expires_at {
+            return false;
+        }
+        if !self.changes.has_changed().unwrap_or(true) {
+            return true;
+        }
+        self.changes.mark_unchanged();
+        gate::still_admitted(&self.dp.table(), &self.host, &self.route.tunnel_id, Some(&self.who), self.client)
+    }
+}
+
+impl<B> hyper::body::Body for Admitting<B>
+where
+    B: hyper::body::Body + Unpin,
+    B::Error: Into<BodyError>,
+{
+    type Data = B::Data;
+    type Error = BodyError;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
+        let polled = std::pin::Pin::new(&mut self.inner).poll_frame(cx);
+        if let std::task::Poll::Ready(Some(Ok(_))) = &polled
+            && !self.still_admitted()
+        {
+            tracing::debug!(tunnel = %self.route.tunnel_id, user = %self.who.user_id, "ending a response its visitor may no longer have");
+            return std::task::Poll::Ready(Some(Err("the visitor's access to the tunnel ended".into())));
+        }
+        polled.map(|f| f.map(|r| r.map_err(Into::into)))
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        self.inner.size_hint()
+    }
 }
 
 /// Returns once a long-lived connection may no longer use the tunnel it was opened to: at once if
@@ -370,7 +440,8 @@ async fn connect_shared(dp: &DataPlane, route: &Route, session: &MuxHandle) -> R
 /// A response body that keeps the client's place in the agent's budget until it is done.
 struct Holding<B> {
     inner: B,
-    _used: ClientUse,
+    /// `None` on a connection of the request's own (an upgrade or a probe).
+    _used: Option<ClientUse>,
 }
 
 impl<B: hyper::body::Body + Unpin> hyper::body::Body for Holding<B> {

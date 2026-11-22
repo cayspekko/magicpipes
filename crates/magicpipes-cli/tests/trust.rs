@@ -4773,7 +4773,6 @@ async fn events(env: &Env, host: &str, cookie: &str) -> (tokio_rustls::client::T
 /// it flowed before; her next request is refused; Eve's stream from a public tunnel on the same
 /// application goes on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "SEC-035 (open): a streaming response from a private tunnel outlives revocation"]
 async fn a_streaming_response_from_a_private_tunnel_ends_with_the_visitors_access() {
     let env = server().await;
     let cast = Cast::new(&env).await;
@@ -4821,7 +4820,6 @@ async fn a_websocket_to_a_private_tunnel_ends_when_its_cookie_expires() {
 /// SEC-035, ISO-I6. A response still being sent from a private tunnel ends when the tunnel cookie
 /// that asked for it expires. The controls: it flowed before, and the cookie is then refused.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "SEC-035 (open): a streaming response from a private tunnel outlives the cookie's expiry"]
 async fn a_streaming_response_from_a_private_tunnel_ends_when_its_cookie_expires() {
     let app = EvilApp::start(streaming("wiki")).await;
     let (env, _cast, wiki, cookie) = with_short_cookies(&app).await;
