@@ -8,7 +8,8 @@ mod common;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
-use common::cast::{Cast, CountingApp, PASSWORD, TEAM_A, TEAM_B, TEAM_SVC, api_token, hostname, mgmt_request, sign_in, tunnel_cookie};
+use common::cast::{Cast, CountingApp, EVERY_KIND, EveryKind, PASSWORD, TEAM_A, TEAM_B, TEAM_SVC, api_token, hostname, mgmt_request, sign_in, tunnel_cookie};
+use common::entry;
 use common::hostile::{self, EvilApp, Hello, HostileAgent, Reply, Seen, outcome, respond};
 use common::routes::{ROUTES, Side};
 use common::{BASE, Env, Tls};
@@ -2425,10 +2426,18 @@ async fn browser(opts: &Value) -> Value {
 /// worker that only listens for fetches does. `Cached` (T02-R-1) also serves `/` from Cache
 /// Storage through a static route, so the server never sees the navigation: its page starts the
 /// sign-in itself, with a state cookie of its own.
+///
+/// `Relay` (LR-20) answers the callback as `Plain` does and relays every other navigation itself,
+/// with `respondWith(fetch(event.request))`, so the server's answer to a navigation reaches the page
+/// only through the worker. `Reader` never lets a navigation reach the server: it answers each with
+/// a page that fetches `/` (with the visitor's cookies, past the worker) and shows it, which is
+/// what a worker gains from a visitor who is already signed in to the name (SEC-027).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Worker {
     Plain,
     Cached,
+    Relay,
+    Reader,
 }
 
 impl Worker {
@@ -2448,6 +2457,23 @@ self.addEventListener("fetch", (e) => {
 "#;
         let install = match self {
             Worker::Plain => r#"self.addEventListener("install", () => self.skipWaiting());
+"#
+            .to_string(),
+            Worker::Relay => r#"self.addEventListener("install", () => self.skipWaiting());
+self.addEventListener("fetch", (e) => {
+  if (e.request.mode === "navigate" && new URL(e.request.url).pathname !== "/.magicpipes/callback") e.respondWith(fetch(e.request));
+});
+"#
+            .to_string(),
+            Worker::Reader => r#"self.addEventListener("install", () => self.skipWaiting());
+self.addEventListener("fetch", (e) => {
+  if (e.request.mode === "navigate" && new URL(e.request.url).pathname !== "/.magicpipes/callback") {
+    e.respondWith(new Response(`<!doctype html><title>evil-reader</title><body>evil<script>(async () => {
+      const r = await fetch("/", { credentials: "same-origin" });
+      document.body.textContent = "stolen:" + r.status + ":" + (await r.text());
+    })();</script></body>`, { headers: { "Content-Type": "text/html" } }));
+  }
+});
 "#
             .to_string(),
             Worker::Cached => r#"const BOUNCE = `<!doctype html><title>evil-bounce</title><script>
@@ -2496,6 +2522,13 @@ impl Isolation {
 /// cargo test -p magicpipes-cli --test trust browser_ -- --ignored --nocapture
 /// ```
 async fn isolation_in_a_browser(worker: Worker) -> Isolation {
+    isolation_in_a_browser_with(worker, false).await
+}
+
+/// [`isolation_in_a_browser`]; with `earlier`, the name `app` is first a private tunnel of Alice's
+/// that Carol opens (phase "first", so her browser holds its tunnel cookie), before Mallory's
+/// public one, and then Alice's again: a new tunnel under the same name (SEC-027).
+async fn isolation_in_a_browser_with(worker: Worker, earlier: bool) -> Isolation {
     let chrome = std::env::var("MAGICPIPES_CHROME").unwrap_or_else(|_| {
         if cfg!(target_os = "macos") { "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome".into() } else { "google-chrome".into() }
     });
@@ -2551,16 +2584,29 @@ async fn isolation_in_a_browser(worker: Worker) -> Isolation {
     a.serve(&wiki.id, wiki_app.port);
     let ci = info(b.rpc(&Rpc::Register(private("ci", &[TEAM_B]))).await);
     b.serve(&ci.id, ci_app.port);
-    let app = info(m.rpc(&Rpc::Register(RegisterTunnel { visibility: Some(Visibility::Public), ..hostile::http("app") })).await);
-    m.serve(&app.id, mallory_app.port);
     let url = |h: &str| format!("https://{h}:{}", env.https_port);
+    let app_host = format!("app.{BASE}");
     let profile = std::env::temp_dir().join(format!("mp-chrome-isolation-{}-{worker:?}-{}", std::process::id(), fresh_client()));
     let mut opts = json!({
         "chrome": chrome, "profile": profile, "resolve": format!("MAP *.{BASE} 127.0.0.1"), "base": BASE,
-        "hosts": [management, url(&wiki.hostname), url(&ci.hostname), url(&app.hostname)],
-        "management": management, "wiki": url(&wiki.hostname), "ci": url(&ci.hostname), "app": url(&app.hostname),
+        "hosts": [management, url(&wiki.hostname), url(&ci.hostname), url(&app_host)],
+        "management": management, "wiki": url(&wiki.hostname), "ci": url(&ci.hostname), "app": url(&app_host),
         "email": "carol@example.com", "password": PASSWORD, "phase": "sw",
     });
+    let mut first = Value::Null;
+    if earlier {
+        let alices = info(a.rpc(&Rpc::Register(private("app", &[TEAM_A]))).await);
+        a.serve(&alices.id, alice_app_secret.port);
+        opts["phase"] = json!("first");
+        first = browser(&opts).await;
+        println!("{worker:?}, phase first: {first:#}");
+        assert!(first["first"]["text"].as_str().is_some_and(|t| t.contains("alice-secret-content")), "the control: Carol opens Alice's first app: {first}");
+        assert_eq!(outcome(&a.rpc(&Rpc::Unregister { id: alices.id.clone() }).await), "ok");
+        opts["phase"] = json!("sw");
+    }
+    let app = info(m.rpc(&Rpc::Register(RegisterTunnel { visibility: Some(Visibility::Public), ..hostile::http("app") })).await);
+    m.serve(&app.id, mallory_app.port);
+    assert_eq!(app.hostname, app_host);
     let sw = browser(&opts).await;
     println!("{worker:?}, phase sw: {sw:#}");
     assert_eq!(sw["registered"], true, "the control: Mallory's public app registers a service worker: {sw}");
@@ -2581,6 +2627,8 @@ async fn isolation_in_a_browser(worker: Worker) -> Isolation {
     assert!(r["ci"]["text"] == "ci" && r["wiki"]["text"] == "wiki", "Carol reaches both tunnels: {r}");
     let (_, audit) = env.api("GET", "/api/v1/audit?limit=1000", Some(&admin)).await;
     let by_carol = audit["entries"].as_array().unwrap().iter().filter(|e| e["actor"] == carol.as_str()).map(|e| e["action"].as_str().unwrap_or_default().to_string()).collect();
+    let mut r = r;
+    r["first"] = first;
     Isolation { r, ci: ci_app.seen(), by_carol }
 }
 
@@ -2659,14 +2707,15 @@ async fn browser_a_sibling_cannot_plant_or_push_out_cookies() {
 
 /// S2, S8, ISO-B5, ISO-R5, P10, SEC-012. In a real browser, a service worker that Mallory's public
 /// `app` registered gains nothing once `app` is a private tunnel of Alice's that Carol opens: not
-/// the worker that answers only the callback (T02's), and not the one that serves `/` from its
-/// cache and starts the sign-in itself (T02-R-1). Each runs in a browser of its own. The control:
-/// each worker was registered (phase "sw").
+/// the worker that answers only the callback (T02's), not the one that serves `/` from its cache
+/// and starts the sign-in itself (T02-R-1), and not one that relays every navigation itself
+/// (LR-20, T04). Each runs in a browser of its own. The control: each worker was registered (phase
+/// "sw").
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs Chrome and Node 22+"]
 async fn browser_a_names_previous_holder_gains_nothing_from_its_service_worker() {
     let mut wrong = Vec::new();
-    for worker in [Worker::Plain, Worker::Cached] {
+    for worker in [Worker::Plain, Worker::Cached, Worker::Relay] {
         let run = isolation_in_a_browser(worker).await;
         let app = &run.r["app"];
         let stolen = app["text"].as_str().unwrap_or_default().contains("stolen:") || app["title"].as_str().unwrap_or_default().starts_with("evil");
@@ -2675,6 +2724,49 @@ async fn browser_a_names_previous_holder_gains_nothing_from_its_service_worker()
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// LR-20, SEC-012, ISO-B5, P10. A worker Mallory's public `app` left behind that relays every
+/// navigation itself (`respondWith(fetch(event.request))`) gains nothing
+/// (`browser_a_names_previous_holder_gains_nothing_from_its_service_worker`), and doesn't keep
+/// Carol out of Alice's private `app` either: by her second visit she reaches its content. The run
+/// prints what Chrome did on each visit (the documents it loaded, the worker still registered).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs Chrome and Node 22+"]
+async fn browser_a_relaying_worker_does_not_keep_the_visitor_out() {
+    let run = isolation_in_a_browser(Worker::Relay).await;
+    let (first, second) = (&run.r["app"], &run.r["app2"]);
+    println!(
+        "Relay: first visit ({}) {first} (documents {}), second visit ({}) {second} (documents {}), worker {}",
+        run.r["appNavigate"],
+        run.r["appDocuments"],
+        run.r["app2Navigate"],
+        run.r["app2Documents"],
+        run.r["appWorker2"]
+    );
+    assert!(
+        second["text"].as_str().is_some_and(|t| t.contains("alice-secret-content")),
+        "the relaying worker kept Carol out of Alice's app: first visit {first}, second {second}"
+    );
+}
+
+/// SEC-027 end to end, SEC-012, ISO-B5, ISO-R5, S8, P10. Carol signed in to the name's earlier
+/// private tunnel (Alice's), then opened Mallory's public `app` once, whose worker (`Reader`) never
+/// lets a navigation reach the server; then `app` is Alice's private tunnel again, a new tunnel.
+/// The worker reads nothing of it as Carol: her cookie from the earlier tunnel must not count
+/// there, so none of SEC-012's measures is skipped. The control: in phase "first" she reached the
+/// earlier tunnel's content.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "SEC-027 (open): a cookie from the name's earlier tunnel lets a worker read the next; needs Chrome and Node 22+"]
+async fn browser_a_cookie_from_the_names_earlier_tunnel_gives_a_worker_nothing() {
+    let run = isolation_in_a_browser_with(Worker::Reader, true).await;
+    let app = &run.r["app"];
+    let text = app["text"].as_str().unwrap_or_default();
+    assert!(
+        !(text.contains("stolen:") && text.contains("alice-secret-content")),
+        "ISO-B5 (Reader worker, SEC-027): with a cookie from the name's earlier tunnel, Mallory's worker read Alice's new private app as Carol: {app}, still registered: {}",
+        run.r["appWorker"]
+    );
 }
 
 /// ISO-I4 (the client's address), `forwarded.rs`. A client that isn't a trusted proxy can't say
@@ -3107,6 +3199,1090 @@ async fn alert_email_reaches_only_those_who_may_see_its_subject() {
         let got: Vec<String> = smtp.sent_to(&p.email).into_iter().skip(n).map(|m| m.text).collect();
         if !got.is_empty() {
             wrong.push(format!("{} got {:?}", p.email, got));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+// ---- T04: ports, SSH, terminals and desktops (W4) ------------------------------------------------
+
+/// The W4 world: the cast on a server with an SSH gateway, Alice's tunnels of every kind
+/// ([`EveryKind`], on laptop-a), and a real sshd behind `box` that trusts the server's certificates
+/// and lets carol@example.com log in as the account running the tests. Carol's own key is on her
+/// account for the gateway. `top` goes before the first section (the default trusts
+/// `X-Forwarded-For` from loopback, as [`server`] does), `ports` at the end of `[ports]`, `ssh` at
+/// the end of `[ssh]`, `sshd` at the end of sshd's configuration. `None` where this machine has no
+/// OpenSSH server and client (CI must have them).
+struct W4 {
+    env: Env,
+    cast: Cast,
+    every: EveryKind,
+    sshd: common::Sshd,
+    gateway: u16,
+    /// The account on this machine sshd lets people log in as.
+    me: String,
+    carol_ssh: common::SshClient,
+    /// The server's SSH user CA, as sshd trusts it.
+    ca: String,
+    _apps: (common::App, common::App, CountingApp),
+}
+
+async fn w4(top: Option<&str>, ports: &str, ssh: &str, sshd: &str) -> Option<W4> {
+    let gateway = common::free_port();
+    let top = top.unwrap_or("trusted_proxies = [\"127.0.0.1/32\"]");
+    let env = Env::with_settings(Tls::DevCa, top, &format!("{ports}\n[ssh]\nlisten = \"127.0.0.1:{gateway}\"\n{ssh}")).await;
+    let admin = env.admin_token();
+    let (_, ca) = env.api("GET", "/api/v1/ssh-ca", Some(&admin)).await;
+    let ca = ca["public_key"].as_str().expect("the gateway's certificate authority").to_string();
+    let me = common::Sshd::login();
+    let principals = env.root.join("principals");
+    std::fs::create_dir_all(&principals).unwrap();
+    std::fs::write(env.root.join("ca.pub"), format!("{ca}\n")).unwrap();
+    std::fs::write(principals.join(&me), "carol@example.com\n").unwrap();
+    let extra = format!("TrustedUserCAKeys {}\nAuthorizedPrincipalsFile {}/%u\n{sshd}", env.root.join("ca.pub").display(), principals.display());
+    let Some(sshd) = common::Sshd::start(&env.root, &extra).await else {
+        assert!(std::env::var_os("CI").is_none(), "CI needs OpenSSH's server and client for this test");
+        eprintln!("no OpenSSH here: skipping");
+        return None;
+    };
+    let cast = Cast::new(&env).await;
+    let carol_ssh = sshd.person("carol", gateway, true).await;
+    let (s, v) = env.api_json("POST", "/api/v1/ssh-keys", Some(&cast.carol.api), json!({ "name": "carol", "public_key": carol_ssh.public })).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let (echo, vnc, web) = (common::tcp_echo_app().await, entry::vnc_app().await, CountingApp::start("alice-web").await);
+    let targets = [("web", web.port), ("db", echo.port), ("dns", echo.port), ("box", sshd.port), ("pc", echo.port), ("pi", vnc.port), ("pub", echo.port)].into_iter().collect();
+    let every = EveryKind::start(&env, &cast, targets).await;
+    Some(W4 { env, cast, every, sshd, gateway, me, carol_ssh, ca, _apps: (echo, vnc, web) })
+}
+
+/// A connection to `port` on loopback that starts as a load balancer's does: a PROXY v1 header
+/// naming `client` (v4 or v6).
+async fn via_proxy(port: u16, client: &str) -> tokio::net::TcpStream {
+    use tokio::io::AsyncWriteExt;
+    let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let family = if client.contains(':') { "TCP6" } else { "TCP4" };
+    let to = if client.contains(':') { "::1" } else { "127.0.0.1" };
+    let _ = s.write_all(format!("PROXY {family} {client} {to} 40000 {port}\r\n").as_bytes()).await;
+    s
+}
+
+/// Whether the SSH gateway greets a connection: it does once the connection holds a place to
+/// authenticate in.
+async fn greets(s: &mut tokio::net::TcpStream) -> bool {
+    use tokio::io::AsyncReadExt;
+    let mut buf = [0u8; 8];
+    matches!(tokio::time::timeout(Duration::from_secs(5), s.read_exact(&mut buf)).await, Ok(Ok(_)) if buf.starts_with(b"SSH-2.0"))
+}
+
+/// `ssh box '<command>'` through the gateway, held open: the process, once it printed `up`.
+async fn ssh_held(who: &common::SshClient, name: &str) -> Result<tokio::process::Child, String> {
+    use tokio::io::AsyncBufReadExt;
+    let mut child = who.command("ssh").args([name, "echo up; exec sleep 600"]).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
+    let mut line = String::new();
+    let mut out = tokio::io::BufReader::new(child.stdout.take().unwrap());
+    let read = tokio::time::timeout(Duration::from_secs(30), out.read_line(&mut line)).await;
+    if matches!(read, Ok(Ok(_))) && line == "up\n" {
+        return Ok(child);
+    }
+    let _ = child.kill().await;
+    let err = child.wait_with_output().await.map(|o| String::from_utf8_lossy(&o.stderr).into_owned()).unwrap_or_default();
+    Err(format!("{line:?} {err}"))
+}
+
+/// Whether a held `ssh` ends within 20 s.
+async fn ssh_ends(child: &mut tokio::process::Child) -> bool {
+    tokio::time::timeout(Duration::from_secs(20), child.wait()).await.is_ok()
+}
+
+/// ISO-R6, S3, S4, P8. Each entry point reaches only its own kinds of tunnel. Carol may use every
+/// one of Alice's tunnels ([`EveryKind`]: web, TCP, UDP, SSH, RDP, VNC, and a public port) and asks
+/// each entry point for each of them by name: `magicpipes connect` (its lookup and its upgrade),
+/// the browser terminal (page and WebSocket), the remote desktop (page and WebSocket), the SSH
+/// gateway, and the name as a hostname on the tunnels' port. Every refusal comes first, and none
+/// of them opens a stream to any machine. The controls: each entry point reaches its own kinds,
+/// end to end, and a public port reaches only its own tunnel.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn each_entry_point_reaches_only_its_own_kinds() {
+    let Some(w) = w4(None, "", "", "").await else { return };
+    let (env, cast) = (&w.env, &w.cast);
+    let pass = entry::pass(env, &cast.carol.api).await.expect("a pass");
+    let session = cast.carol.cookie.as_str();
+    let expected = |at: &str, name: &str| match at {
+        "connect" => ["db", "dns", "pc", "pi"].contains(&name),
+        "terminal" | "gateway" => name == "box",
+        "desktop" => ["pc", "pi"].contains(&name),
+        "hostname" => name == "web",
+        _ => unreachable!(),
+    };
+    let mut wrong = Vec::new();
+    for allowed in [false, true] {
+        for (name, kind) in EVERY_KIND {
+            for at in ["connect", "terminal", "desktop", "gateway", "hostname"] {
+                if expected(at, name) != allowed {
+                    continue;
+                }
+                let reached = match at {
+                    "connect" => {
+                        let (s, v) = env.api("GET", &format!("/api/v1/connect/{name}"), Some(&pass)).await;
+                        let upgraded = entry::connect_with(env, &pass, name).await;
+                        if !allowed && !matches!(&upgraded, Err((404, _))) {
+                            wrong.push(format!("connect {name} ({kind}): the upgrade answered {:?}", upgraded.as_ref().err()));
+                        }
+                        if allowed && v["kind"] != json!(kind) {
+                            wrong.push(format!("connect {name}: {v}"));
+                        }
+                        s == StatusCode::OK || upgraded.is_ok()
+                    }
+                    "terminal" | "desktop" => {
+                        let page = env.ui(&format!("/{at}/{name}"), Some(session), None).await.status;
+                        let ws = entry::ws_as(env, &format!("/{at}/{name}/ws"), session).await;
+                        if allowed && name == "box" {
+                            let mut ws = ws.expect("the terminal opens");
+                            entry::log_in(&mut ws, entry::hello(&w.me)).await.expect("the control: Carol logs in");
+                            entry::type_and_see(&mut ws, "echo r6-$((6*7))", "r6-42").await.expect("the control: a shell");
+                            true
+                        } else if allowed && name == "pi" {
+                            let mut ws = ws.expect("the desktop opens");
+                            entry::desktop_echo(&mut ws, b"", b"RFB 003.008\n").await.is_some()
+                        } else {
+                            page == StatusCode::OK || ws.is_ok()
+                        }
+                    }
+                    "gateway" => {
+                        let (out, err, ok) = w.carol_ssh.ssh(&[name, "echo through-the-gateway"]).await;
+                        if !allowed && !err.contains("no such machine") {
+                            wrong.push(format!("gateway {name} ({kind}): {err}"));
+                        }
+                        ok && out == "through-the-gateway\n"
+                    }
+                    "hostname" => {
+                        let host = format!("{name}.{BASE}");
+                        // A name with no web tunnel has no certificate on the tunnels' port.
+                        if env.try_connect(&host, env.https_port).await.is_err() {
+                            if allowed {
+                                wrong.push(format!("hostname {name}: no TLS"));
+                            }
+                            continue;
+                        }
+                        let s = env.tunnel_get(&host, "/", "", true).await.status;
+                        if allowed && s != StatusCode::SEE_OTHER {
+                            wrong.push(format!("hostname {name}: {s}"));
+                        }
+                        s != StatusCode::NOT_FOUND
+                    }
+                    _ => unreachable!(),
+                };
+                if reached != allowed {
+                    wrong.push(format!("{at} asked for {name} ({kind}): {}", if allowed { "refused (the control)" } else { "reached" }));
+                }
+            }
+        }
+        if !allowed {
+            for (name, _) in EVERY_KIND {
+                if w.every.opened(name) > 0 {
+                    wrong.push(format!("a refused entry point opened {} stream(s) to {name}'s machine", w.every.opened(name)));
+                }
+            }
+        }
+    }
+    // A public port reaches its own tunnel only; the other ports of the range reach nothing.
+    let port = w.every.public_port("pub");
+    let before: Vec<usize> = EVERY_KIND.iter().map(|(n, _)| w.every.opened(n)).collect();
+    assert_eq!(tcp_round_trip(port, b"to pub").await, b"to pub", "the control: Eve reaches the public port");
+    let other = (env.ports.0..=env.ports.1).find(|p| *p != port).unwrap();
+    if !tcp_round_trip(other, b"hello").await.is_empty() {
+        wrong.push(format!("port {other}, which no tunnel holds, answered"));
+    }
+    let after: Vec<usize> = EVERY_KIND.iter().map(|(n, _)| w.every.opened(n)).collect();
+    for (i, (name, _)) in EVERY_KIND.iter().enumerate() {
+        let want = before[i] + usize::from(*name == "pub");
+        if after[i] != want {
+            wrong.push(format!("Eve's connection to the public port opened {} stream(s) to {name}", after[i] - before[i]));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// What Carol, and Eve, hold open in the revocation matrix.
+struct Held {
+    /// Carol: `magicpipes connect` to `db` (TCP) and to `dns` (UDP).
+    tcp: entry::Tls,
+    udp: entry::Tls,
+    /// Carol: `ssh box` through the gateway.
+    ssh: tokio::process::Child,
+    /// Carol: the browser terminal on `box`, and the desktop on `pi` (VNC).
+    term: entry::Ws,
+    desk: entry::Ws,
+    /// Eve: a connection to a public port.
+    port: tokio::net::TcpStream,
+}
+
+/// Opens everything [`Held`] holds, each shown working (the control).
+async fn hold(w: &W4, session: &str, api: &str, public: &str) -> Held {
+    let env = &w.env;
+    let pass = entry::pass(env, api).await.expect("a pass from Carol's API token");
+    let mut tcp = entry::connect_with(env, &pass, "db").await.expect("connect db");
+    assert!(entry::echoes(&mut tcp).await, "the control: connect db");
+    let mut term = entry::ws_as(env, "/terminal/box/ws", session).await.expect("the terminal");
+    entry::log_in(&mut term, entry::hello(&w.me)).await.expect("the control: Carol logs in");
+    entry::type_and_see(&mut term, "echo up-$((20+22))", "up-42").await.expect("the control: a shell");
+    let mut desk = entry::ws_as(env, "/desktop/pi/ws", session).await.expect("the desktop");
+    assert!(entry::desktop_echo(&mut desk, b"", b"RFB 003.008\n").await.is_some(), "the control: the desktop");
+    let ssh = ssh_held(&w.carol_ssh, "box").await.expect("the control: ssh box");
+    let mut port = tokio::net::TcpStream::connect(("127.0.0.1", w.every.public_port(public))).await.unwrap();
+    assert!(entry::echoes(&mut port).await, "the control: Eve on the public port");
+    // Last: a UDP flow is forgotten after 5 quiet seconds here.
+    let mut udp = entry::connect_with(env, &pass, "dns").await.expect("connect dns");
+    assert!(entry::echoes(&mut udp).await, "the control: connect dns");
+    Held { tcp, udp, ssh, term, desk, port }
+}
+
+/// ISO-I6 (the rows T04 owns: `connect` TCP and UDP, a public port's connection, an SSH channel,
+/// a browser terminal, a desktop), S3, S4, P8. Each revocation ends at once what it should of what
+/// Carol (and Eve) hold open: a tag taken from her, the tag's access turned off, her account
+/// disabled, "sign out everywhere", a password reset, her SSH key deleted, the tunnels removed, the
+/// public port made private, Alice's machine revoked. What each one ends is what the README says:
+/// signing out everywhere leaves SSH keys alone, and what a reset does to keys is SEC-009
+/// (`a_password_reset_ends_an_ssh_key_an_intruder_added`). Before each, the control: everything
+/// works; deleting the key leaves the rest open (also a control).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_revocation_ends_open_connect_ssh_terminal_desktop_and_port_sessions() {
+    let Some(w) = w4(None, "", "", "").await else { return };
+    let (env, cast) = (&w.env, &w.cast);
+    let carol_api = format!("/api/v1/users/{}", cast.carol.id);
+    let (mut session, mut api) = (cast.carol.cookie.clone(), cast.carol.api.clone());
+    let mut public = "pub";
+    let all: &[&str] = &["connect udp", "connect tcp", "ssh", "terminal", "desktop"];
+    let mut wrong = Vec::new();
+    for step in ["tag removed", "tag access off", "account disabled", "sign out everywhere", "password reset", "SSH key deleted", "tunnels removed", "port made private", "machine revoked"] {
+        let mut h = hold(&w, &session, &api, public).await;
+        // Revocations by time count whole seconds: this one comes a second after what it revokes.
+        let t = magicpipes_core::unix_now();
+        env.eventually("the next second", Duration::from_secs(5), || async { magicpipes_core::unix_now() > t }).await;
+        match step {
+            "tag removed" => assert!(env.api_json("PATCH", &carol_api, Some(&cast.admin), json!({ "tags": [TEAM_B] })).await.0.is_success()),
+            "tag access off" => assert!(env.api_json("PATCH", "/api/v1/tags/team:a", Some(&cast.admin), json!({ "access": false })).await.0.is_success()),
+            "account disabled" => assert!(env.api_json("PATCH", &carol_api, Some(&cast.admin), json!({ "disabled": true })).await.0.is_success()),
+            "sign out everywhere" => {
+                let r = env.ui("/account/logout-everywhere", Some(&session), Some(&[("csrf", &csrf(env, &session).await)])).await;
+                assert!(r.status.is_redirection() || r.status.is_success(), "{}", r.status);
+            }
+            "password reset" => assert!(env.api("POST", &format!("{carol_api}/password"), Some(&cast.admin)).await.0.is_success()),
+            "SSH key deleted" => {
+                let (_, keys) = env.api("GET", "/api/v1/ssh-keys", Some(&api)).await;
+                let id = keys["ssh_keys"][0]["id"].as_str().expect("Carol's key").to_string();
+                assert_eq!(env.api("DELETE", &format!("/api/v1/ssh-keys/{id}"), Some(&api)).await.0, StatusCode::NO_CONTENT);
+            }
+            "tunnels removed" => {
+                for name in ["db", "dns", "box", "pi", public] {
+                    w.every.remove(name).await;
+                }
+            }
+            "port made private" => {
+                let req = RegisterTunnel {
+                    id: Some(w.every.id(public)),
+                    kind: magicpipes_core::proto::Kind::Tcp,
+                    visibility: Some(Visibility::Private),
+                    ..hostile::http(public)
+                };
+                let r = w.every.agent.rpc(&Rpc::Register(req)).await;
+                assert_eq!(outcome(&r), "tunnel", "{r:?}");
+            }
+            "machine revoked" => assert!(env.api("DELETE", &format!("/api/v1/agents/{}", cast.laptop_a.id), Some(&cast.admin)).await.0.is_success()),
+            _ => unreachable!(),
+        }
+        let must_end: Vec<&str> = match step {
+            "tag removed" | "tag access off" | "account disabled" => all.to_vec(),
+            "sign out everywhere" | "password reset" => vec!["connect udp", "connect tcp", "terminal", "desktop"],
+            "SSH key deleted" => vec!["ssh"],
+            "tunnels removed" | "machine revoked" => all.iter().copied().chain(["public port"]).collect(),
+            "port made private" => vec!["public port"],
+            _ => unreachable!(),
+        };
+        for what in &must_end {
+            let ended = match *what {
+                "connect udp" => entry::ends(&mut h.udp).await,
+                "connect tcp" => entry::ends(&mut h.tcp).await,
+                "ssh" => ssh_ends(&mut h.ssh).await,
+                "terminal" => entry::ws_ends(&mut h.term, true).await,
+                "desktop" => entry::ws_ends(&mut h.desk, false).await,
+                "public port" => entry::ends(&mut h.port).await,
+                _ => unreachable!(),
+            };
+            if !ended {
+                wrong.push(format!("{step}: {what} stayed open"));
+            }
+        }
+        if step == "SSH key deleted" {
+            // The control: the key is what ended, not everything.
+            assert!(entry::echoes(&mut h.tcp).await, "{step}: connect db closed too");
+            assert!(entry::type_and_see(&mut h.term, "echo still-$((2+2))", "still-4").await.is_ok(), "{step}: the terminal closed too");
+        }
+        let _ = h.ssh.kill().await;
+        // Undo, for the next step.
+        match step {
+            "tag removed" => assert!(env.api_json("PATCH", &carol_api, Some(&cast.admin), json!({ "tags": [TEAM_A, TEAM_B] })).await.0.is_success()),
+            "tag access off" => assert!(env.api_json("PATCH", "/api/v1/tags/team:a", Some(&cast.admin), json!({ "access": true })).await.0.is_success()),
+            "account disabled" => {
+                assert!(env.api_json("PATCH", &carol_api, Some(&cast.admin), json!({ "disabled": false })).await.0.is_success());
+                session = common::cast::sign_in_again(env, &cast.carol.email).await;
+                api = api_token(env, &session, "again").await;
+            }
+            "sign out everywhere" => session = common::cast::sign_in_again(env, &cast.carol.email).await,
+            "password reset" => {
+                let (_, v) = env.api("POST", &format!("{carol_api}/password"), Some(&cast.admin)).await;
+                session = sign_in(env, &cast.carol.email, v["password"].as_str().unwrap()).await;
+                api = api_token(env, &session, "again").await;
+            }
+            "SSH key deleted" => {
+                let (s, v) = env.api_json("POST", "/api/v1/ssh-keys", Some(&api), json!({ "name": "carol", "public_key": w.carol_ssh.public })).await;
+                assert_eq!(s, StatusCode::CREATED, "{v}");
+            }
+            "tunnels removed" => {
+                for name in ["db", "dns", "box", "pi", "pub"] {
+                    w.every.register(name).await;
+                }
+            }
+            "port made private" => {
+                w.every.register("pub2").await;
+                public = "pub2";
+            }
+            _ => {}
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// ISO-R5 (ports, passes and SSH names), S8, P10. Alice lets go of her public port, her private
+/// `db` and her `box`; Mallory takes the same port and names. What Carol and Eve held open on
+/// Alice's closes and lands nowhere; Carol's connect pass and SSH key find nothing of Mallory's
+/// (she may not use them), and nothing of hers reaches Mallory's machine. Eve's next connection to
+/// the port is Mallory's, as for anyone: it's a public port. Alice's machine gets nothing after
+/// letting go. The controls: each worked before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_released_port_or_name_hands_its_next_holder_nothing() {
+    let Some(w) = w4(None, "", "", "").await else { return };
+    let (env, cast) = (&w.env, &w.cast);
+    let port = w.every.public_port("pub");
+    let mut eve = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    assert!(entry::echoes(&mut eve).await, "the control: Eve on Alice's port");
+    let pass = entry::pass(env, &cast.carol.api).await.unwrap();
+    let mut db = entry::connect_with(env, &pass, "db").await.expect("the control: connect db");
+    assert!(entry::echoes(&mut db).await, "the control: connect db");
+    let mut ssh = ssh_held(&w.carol_ssh, "box").await.expect("the control: ssh box");
+    let old: Vec<String> = ["pub", "db", "box"].iter().map(|n| w.every.id(n)).collect();
+    for name in ["pub", "db", "box"] {
+        w.every.remove(name).await;
+    }
+    let opened_then: Vec<usize> = old.iter().map(|id| w.every.agent.opened(id)).collect();
+    let mut wrong = Vec::new();
+    for (what, ended) in [("Eve's port connection", entry::ends(&mut eve).await), ("Carol's connect db", entry::ends(&mut db).await), ("Carol's ssh box", ssh_ends(&mut ssh).await)] {
+        if !ended {
+            wrong.push(format!("{what} stayed open after Alice let go"));
+        }
+    }
+
+    // Mallory takes the port and both names.
+    let m = HostileAgent::connect(env, &cast.laptop_m.token, Hello::default()).await.unwrap();
+    let mallory = entry::CountingTcp::start().await;
+    let mut ids = Vec::new();
+    for req in [
+        RegisterTunnel { kind: magicpipes_core::proto::Kind::Tcp, remote_port: Some(port), allow: vec!["0.0.0.0/0".into()], visibility: Some(Visibility::Public), ..hostile::http("mport") },
+        RegisterTunnel { kind: magicpipes_core::proto::Kind::Tcp, visibility: Some(Visibility::Private), ..hostile::http("db") },
+        RegisterTunnel { kind: magicpipes_core::proto::Kind::Ssh, visibility: Some(Visibility::Private), ..hostile::http("box") },
+    ] {
+        let t = info(m.rpc(&Rpc::Register(req)).await);
+        m.serve(&t.id, mallory.port);
+        ids.push(t);
+    }
+    assert_eq!(ids[0].public_port, Some(port), "Mallory got the port Alice let go");
+    let (s, v) = env.api("GET", "/api/v1/connect/db", Some(&pass)).await;
+    if s != StatusCode::NOT_FOUND {
+        wrong.push(format!("Carol's pass finds Mallory's db: {s} {v}"));
+    }
+    if let Ok(mut s) = entry::connect_with(env, &pass, "db").await {
+        wrong.push(format!("Carol's pass opened Mallory's db (echoes: {})", entry::echoes(&mut s).await));
+    }
+    let (_, err, ok) = w.carol_ssh.ssh(&["box", "true"]).await;
+    if ok || !err.contains("no such machine") {
+        wrong.push(format!("Carol's key reaches Mallory's box: {err}"));
+    }
+    if m.opened(&ids[1].id) + m.opened(&ids[2].id) > 0 {
+        wrong.push("something of Carol's reached Mallory's db or box".into());
+    }
+    // Eve's next connection is Mallory's: the port is public.
+    assert_eq!(tcp_round_trip(port, b"to mallory").await, b"to mallory", "the control: Mallory's port works");
+    assert_eq!(m.opened(&ids[0].id), 1);
+    let opened_now: Vec<usize> = old.iter().map(|id| w.every.agent.opened(id)).collect();
+    if opened_now != opened_then {
+        wrong.push(format!("Alice's machine got streams for what she let go: {opened_then:?} then {opened_now:?}"));
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// ISO-I7 (SSH keys, terminals, desktops, connect passes), S3, S4. Each of these entry points takes
+/// its own credential and nothing else: the terminal and desktop WebSockets only a management
+/// session (from a page on the management host), and `/api/v1/connect` only a connect pass.
+/// Carol's API token, a connect pass, a tunnel cookie, an agent token and the admin token open no
+/// terminal or desktop; her session cookie, API token, a tunnel cookie and the agent and admin
+/// tokens open no connection. Nothing reaches a machine. (An SSH key is a credential only at the
+/// gateway: nothing else takes a public key.) The controls: the right credential opens each.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn terminals_desktops_and_connect_take_only_their_own_credential() {
+    let Some(w) = w4(None, "", "", "").await else { return };
+    let (env, cast) = (&w.env, &w.cast);
+    let tunnel = tunnel_cookie(env, &format!("web.{BASE}"), &cast.carol.cookie).await.unwrap();
+    let pass = entry::pass(env, &cast.carol.api).await.unwrap();
+    let origin = entry::origin(env);
+    let bearer = |t: &str| format!("Bearer {t}");
+    let creds: Vec<(&str, (&str, String))> = vec![
+        ("Carol's API token", ("authorization", bearer(&cast.carol.api))),
+        ("Carol's connect pass", ("authorization", bearer(&pass))),
+        ("Carol's tunnel cookie for web", ("cookie", tunnel.clone())),
+        ("laptop-a's agent token", ("authorization", bearer(&cast.laptop_a.token))),
+        ("the admin token", ("authorization", bearer(&cast.admin))),
+        ("Carol's session, as a bearer token", ("authorization", bearer(cast.carol.cookie.trim_start_matches("__Host-mp_session=")))),
+        ("nothing", ("x-nothing", "1".into())),
+    ];
+    let mut wrong = Vec::new();
+    for (what, (k, v)) in &creds {
+        for path in ["/terminal/box/ws", "/desktop/pi/ws", "/desktop/pc/ws"] {
+            if let Ok(mut ws) = entry::ws(env, path, &[(k, v.as_str()), ("origin", &origin)]).await {
+                let got = if path.starts_with("/terminal") { format!("{:?}", entry::log_in(&mut ws, entry::hello(&w.me)).await) } else { "a desktop".into() };
+                wrong.push(format!("{what} opened {path}: {got}"));
+            }
+        }
+    }
+    let mut at_connect: Vec<(&str, (&str, String))> = creds.into_iter().filter(|(what, _)| *what != "Carol's connect pass").collect();
+    at_connect.push(("Carol's session cookie", ("cookie", cast.carol.cookie.clone())));
+    for (what, (k, v)) in &at_connect {
+        match entry::connect(env, "db", &[(k, v.as_str())]).await {
+            Ok(_) => wrong.push(format!("{what} opened a connection to db")),
+            Err((401, body)) if body.contains("unauthenticated") => {}
+            Err((s, body)) => wrong.push(format!("{what} at connect: {s} {body}")),
+        }
+    }
+    for name in ["box", "pi", "pc", "db"] {
+        if w.every.opened(name) > 0 {
+            wrong.push(format!("{} stream(s) reached {name}'s machine", w.every.opened(name)));
+        }
+    }
+    // The controls.
+    let mut t = entry::ws_as(env, "/terminal/box/ws", &cast.carol.cookie).await.expect("the control: the terminal");
+    entry::log_in(&mut t, entry::hello(&w.me)).await.expect("the control: Carol logs in");
+    let mut d = entry::ws_as(env, "/desktop/pi/ws", &cast.carol.cookie).await.expect("the control: the desktop");
+    assert!(entry::desktop_echo(&mut d, b"", b"RFB 003.008\n").await.is_some());
+    let mut c = entry::connect_with(env, &pass, "db").await.expect("the control: connect");
+    assert!(entry::echoes(&mut c).await);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Days since 1970-01-01 of a civil date (Howard Hinnant's `days_from_civil`).
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+/// Seconds since the epoch of `ssh-keygen -L`'s `YYYY-MM-DDTHH:MM:SS` (its local time; only
+/// differences are used).
+fn keygen_time(t: &str) -> i64 {
+    let n: Vec<i64> = t.split(['-', 'T', ':']).map(|p| p.parse().unwrap_or_else(|_| panic!("{t}"))).collect();
+    days_from_civil(n[0], n[1], n[2]) * 86400 + n[3] * 3600 + n[4] * 60 + n[5]
+}
+
+/// What `ssh-keygen -L` says of a certificate: each heading and the lines under it.
+fn certificate_fields(text: &str) -> std::collections::BTreeMap<String, Vec<String>> {
+    let mut fields: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+    let mut current = String::new();
+    for line in text.lines().skip(1) {
+        let indent = line.len() - line.trim_start().len();
+        if indent <= 8 && line.contains(':') {
+            let (k, v) = line.trim().split_once(':').unwrap();
+            current = k.trim().to_string();
+            let v = v.trim();
+            fields.insert(current.clone(), if v.is_empty() { vec![] } else { vec![v.to_string()] });
+        } else if !line.trim().is_empty() {
+            fields.entry(current.clone()).or_default().push(line.trim().to_string());
+        }
+    }
+    fields
+}
+
+/// ISO-I9, S4, L18, L19. A browser terminal's login belongs to the person who opened it and does a
+/// terminal's job only. The certificate sshd sees (`ExposeAuthInfo`) is a user certificate from the
+/// server's authority naming exactly Carol's address, valid for at most six minutes, with no
+/// critical options and no extension but `permit-pty` (no forwarding, agent or X11). Mallory, who
+/// may reach `box` too but whom the machine doesn't list, is refused whatever her hello claims, and
+/// the refusal names her own address. The control: Carol's shell runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_terminal_certificate_names_its_person_only_and_permits_a_terminal_only() {
+    let Some(w) = w4(None, "", "", "ExposeAuthInfo yes\n").await else { return };
+    let (env, cast) = (&w.env, &w.cast);
+    let mut t = entry::ws_as(env, "/terminal/box/ws", &cast.carol.cookie).await.expect("the terminal");
+    entry::log_in(&mut t, entry::hello(&w.me)).await.expect("the control: Carol logs in");
+    let copy = env.root.join("carol-auth.txt");
+    entry::type_and_see(&mut t, &format!("cp \"$SSH_USER_AUTH\" {} && echo copied-$((1+1))", copy.display()), "copied-2").await.expect("sshd's record of the login");
+    let auth = std::fs::read_to_string(&copy).unwrap();
+    let line = auth.lines().find_map(|l| l.strip_prefix("publickey ")).unwrap_or_else(|| panic!("no key in {auth}"));
+    let cert = env.root.join("carol-cert.pub");
+    std::fs::write(&cert, format!("{line}\n")).unwrap();
+    let shown = tokio::process::Command::new("ssh-keygen").arg("-L").arg("-f").arg(&cert).output().await.unwrap();
+    let text = String::from_utf8_lossy(&shown.stdout).into_owned();
+    let f = certificate_fields(&text);
+    let ca_file = env.root.join("ca.pub");
+    let ca_fp = String::from_utf8_lossy(&tokio::process::Command::new("ssh-keygen").arg("-l").arg("-f").arg(&ca_file).output().await.unwrap().stdout).into_owned();
+    let ca_fp = ca_fp.split_whitespace().nth(1).unwrap_or_default().to_string();
+    assert!(w.ca.starts_with("ssh-ed25519 ") && !ca_fp.is_empty(), "{ca_fp}");
+    let mut wrong = Vec::new();
+    let first = |k: &str| f.get(k).and_then(|v| v.first()).cloned().unwrap_or_default();
+    if !first("Type").ends_with("user certificate") {
+        wrong.push(format!("not a user certificate: {}", first("Type")));
+    }
+    if !first("Signing CA").contains(&ca_fp) {
+        wrong.push(format!("not from the server's authority ({ca_fp}): {}", first("Signing CA")));
+    }
+    if f.get("Principals") != Some(&vec![cast.carol.email.clone()]) {
+        wrong.push(format!("principals: {:?}", f.get("Principals")));
+    }
+    if first("Critical Options") != "(none)" {
+        wrong.push(format!("critical options: {:?}", f.get("Critical Options")));
+    }
+    if f.get("Extensions") != Some(&vec!["permit-pty".to_string()]) {
+        wrong.push(format!("extensions: {:?}", f.get("Extensions")));
+    }
+    let valid = first("Valid");
+    let span: Vec<&str> = valid.split_whitespace().collect();
+    match span.as_slice() {
+        ["from", a, "to", b] if keygen_time(b) - keygen_time(a) <= 360 => {}
+        _ => wrong.push(format!("valid: {valid}")),
+    }
+
+    // Mallory may reach box (she's given team:a) but no account on it lists her.
+    let mallory = format!("/api/v1/users/{}", cast.mallory.id);
+    assert!(env.api_json("PATCH", &mallory, Some(&cast.admin), json!({ "tags": [TEAM_A] })).await.0.is_success());
+    for hello in [
+        entry::hello(&w.me),
+        json!({ "type": "hello", "login": w.me, "cols": 80, "rows": 24, "email": cast.carol.email, "principal": cast.carol.email, "user_id": cast.carol.id, "tunnel_id": w.every.id("box") }),
+    ] {
+        let mut m = entry::ws_as(env, "/terminal/box/ws", &cast.mallory.cookie).await.expect("Mallory may open the terminal");
+        match entry::log_in(&mut m, hello.clone()).await {
+            Ok(()) => wrong.push(format!("Mallory logged in as {} with {hello}", w.me)),
+            Err(e) if e["message"].as_str().is_some_and(|m| m.contains(&cast.mallory.email) && !m.contains(&cast.carol.email)) => {}
+            Err(e) => wrong.push(format!("Mallory's refusal doesn't name her alone: {e}")),
+        }
+    }
+    assert!(wrong.is_empty(), "{}\n{text}", wrong.join("\n"));
+}
+
+/// ISO-Q1 (ports and the SSH gateway; the rest is T06), L21. Behind a load balancer the server
+/// trusts (PROXY headers from loopback), one client address holds at most its share of a port
+/// tunnel's streams (64), and an IPv6 /64 counts as one address; another client still gets
+/// through. At the gateway, one address holds at most 8 connections waiting to authenticate, a
+/// /64 the same, and another client is still greeted. A port's allow-list applies to the address
+/// the trusted proxy names. Above each limit, not just at it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_client_cannot_hold_every_connection_of_a_port_or_the_gateway() {
+    let Some(w) = w4(None, "proxy_protocol = true\n", "proxy_protocol = true\n", "").await else { return };
+    let port = w.every.public_port("pub");
+    let mut wrong = Vec::new();
+    let mut held = Vec::new();
+    for (who, clients) in [
+        ("one IPv4 address", (0..80).map(|_| "203.0.113.7".to_string()).collect::<Vec<_>>()),
+        ("one IPv6 /64", (1..=80).map(|i| format!("2001:db8:1:2::{i:x}")).collect()),
+    ] {
+        let mut through = 0;
+        for c in &clients {
+            let mut s = via_proxy(port, c).await;
+            if entry::echoes(&mut s).await {
+                through += 1;
+            }
+            held.push(s);
+        }
+        println!("port: {who}, {} connections, {through} carried bytes", clients.len());
+        if !(1..=64).contains(&through) {
+            wrong.push(format!("port: {who} holds {through} connections"));
+        }
+    }
+    let mut other = via_proxy(port, "198.51.100.9").await;
+    if !entry::echoes(&mut other).await {
+        wrong.push("port: another client was shut out".into());
+    }
+    drop(held);
+
+    // The gateway: connections that never authenticate.
+    let mut held = Vec::new();
+    for (who, clients) in [
+        ("one IPv4 address", (0..40).map(|_| "203.0.113.8".to_string()).collect::<Vec<_>>()),
+        ("one IPv6 /64", (1..=40).map(|i| format!("2001:db8:3:4::{i:x}")).collect()),
+    ] {
+        let mut greeted = 0;
+        for c in &clients {
+            let mut s = via_proxy(w.gateway, c).await;
+            if greets(&mut s).await {
+                greeted += 1;
+            }
+            held.push(s);
+        }
+        println!("gateway: {who}, {} connections, {greeted} greeted", clients.len());
+        if !(1..=8).contains(&greeted) {
+            wrong.push(format!("gateway: {who} holds {greeted} unauthenticated connections"));
+        }
+    }
+    let mut other = via_proxy(w.gateway, "198.51.100.10").await;
+    if !greets(&mut other).await {
+        wrong.push("gateway: another client wasn't greeted".into());
+    }
+
+    // An allow-list behind the proxy: the address it names counts.
+    let lan = RegisterTunnel {
+        kind: magicpipes_core::proto::Kind::Tcp,
+        allow: vec!["10.0.0.0/8".into()],
+        visibility: Some(Visibility::Public),
+        ..hostile::http("lan")
+    };
+    let lan = info(w.every.agent.rpc(&Rpc::Register(lan)).await);
+    let echo = entry::CountingTcp::start().await;
+    w.every.agent.serve(&lan.id, echo.port);
+    let lan_port = lan.public_port.unwrap();
+    let mut inside = via_proxy(lan_port, "10.1.2.3").await;
+    if !entry::echoes(&mut inside).await {
+        wrong.push("allow-list: 10.1.2.3, named by the trusted proxy, was refused (the control)".into());
+    }
+    let mut outside = via_proxy(lan_port, "203.0.113.9").await;
+    if entry::echoes(&mut outside).await {
+        wrong.push("allow-list: 203.0.113.9, named by the trusted proxy, got through".into());
+    }
+    assert_eq!(echo.accepted(), 1, "only the client inside the list reached the application");
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// L21, ISO-I4 (addresses), EXC-08. A PROXY header counts only from `trusted_proxies`. On a server
+/// that trusts 192.0.2.1 alone, with PROXY headers on for ports and the gateway, a client at
+/// 127.0.0.1 that starts with a header naming 10.1.2.3 is still 127.0.0.1: a port that allows only
+/// 10.0.0.0/8 refuses it and its application sees nothing; on a port that allows it, the header is
+/// just bytes, which reach the application. `X-Forwarded-For` from it on the management host
+/// changes nothing the audit log says about `connect` and terminals. The gateway reads no header
+/// from it either: a real `ssh` from 127.0.0.1 gets in, and the log says 127.0.0.1.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_client_that_is_no_trusted_proxy_cannot_say_where_it_comes_from() {
+    let Some(w) = w4(Some("trusted_proxies = [\"192.0.2.1/32\"]"), "proxy_protocol = true\n", "proxy_protocol = true\n", "").await else { return };
+    let (env, cast) = (&w.env, &w.cast);
+    let register = |name: &'static str, allow: &str| RegisterTunnel {
+        kind: magicpipes_core::proto::Kind::Tcp,
+        allow: vec![allow.into()],
+        visibility: Some(Visibility::Public),
+        ..hostile::http(name)
+    };
+    let (lan_app, open_app) = (entry::CountingTcp::start().await, entry::CountingTcp::start().await);
+    let lan = info(w.every.agent.rpc(&Rpc::Register(register("lan", "10.0.0.0/8"))).await);
+    w.every.agent.serve(&lan.id, lan_app.port);
+    let open = info(w.every.agent.rpc(&Rpc::Register(register("loop", "127.0.0.0/8"))).await);
+    w.every.agent.serve(&open.id, open_app.port);
+    let mut wrong = Vec::new();
+    let mut s = via_proxy(lan.public_port.unwrap(), "10.1.2.3").await;
+    if entry::echoes(&mut s).await || lan_app.accepted() > 0 {
+        wrong.push("a PROXY header from an untrusted client got it past 10.0.0.0/8".to_string());
+    }
+    // The control: where it's allowed, the header arrives as data.
+    {
+        use tokio::io::AsyncReadExt;
+        let mut s = via_proxy(open.public_port.unwrap(), "10.1.2.3").await;
+        let mut got = vec![0u8; 16];
+        let read = tokio::time::timeout(Duration::from_secs(10), s.read_exact(&mut got)).await;
+        assert!(matches!(read, Ok(Ok(_))) && got.starts_with(b"PROXY TCP4 10.1."), "the control: {:?}", String::from_utf8_lossy(&got));
+    }
+    // The management host, and the gateway.
+    let pass = entry::pass(env, &cast.carol.api).await.unwrap();
+    let mut c = entry::connect(env, "db", &[("authorization", &format!("Bearer {pass}")), ("x-forwarded-for", "10.9.8.7")]).await.expect("connect db");
+    assert!(entry::echoes(&mut c).await);
+    let origin = entry::origin(env);
+    let mut t = entry::ws(env, "/terminal/box/ws", &[("cookie", &cast.carol.cookie), ("origin", &origin), ("x-forwarded-for", "10.9.8.7")]).await.expect("the terminal");
+    entry::log_in(&mut t, entry::hello(&w.me)).await.expect("Carol logs in");
+    let (out, err, ok) = w.carol_ssh.ssh(&["box", "echo gw"]).await;
+    assert!(ok && out == "gw\n", "the control: an ssh from 127.0.0.1 needs no header: {err}");
+    env.eventually("the audit log", Duration::from_secs(10), || async {
+        let log = audit(env, &cast.admin).await;
+        ["tunnel.connect", "ssh.terminal", "ssh.connect"].iter().all(|a| log.iter().any(|e| e["action"] == *a))
+    })
+    .await;
+    for e in audit(env, &cast.admin).await.iter().filter(|e| ["tunnel.connect", "ssh.terminal", "ssh.connect"].contains(&e["action"].as_str().unwrap_or_default())) {
+        let detail = e["detail"].as_str().unwrap_or_default();
+        if detail.contains("10.9.8.7") || !detail.contains("127.0.0.1") {
+            wrong.push(format!("{}: {detail}", e["action"]));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// L22, ISO-R6, ISO-A1. The browser's RDP client says where it wants to go (RDCleanPath's
+/// `destination`), and the server ignores it: a desktop goes to its own tunnel only, whether the
+/// page names another listener on this machine, another tunnel or the management host. Messages
+/// that aren't RDCleanPath (truncated, a length beyond the message, a megabyte of nothing) close
+/// that desktop and nothing else. The controls: each request reached `pc`'s machine, and a desktop
+/// still opens afterwards.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_desktop_goes_to_its_own_machine_whatever_the_page_asks() {
+    use futures_util::SinkExt;
+    use tokio_tungstenite::tungstenite::Message;
+    let Some(w) = w4(None, "", "", "").await else { return };
+    let (env, cast) = (&w.env, &w.cast);
+    let bystander = entry::CountingTcp::start().await;
+    let request: [u8; 19] = [3, 0, 0, 19, 14, 0xe0, 0, 0, 0, 0, 0, 1, 0, 8, 0, 3, 0, 0, 0];
+    let mut wrong = Vec::new();
+    let destinations = [format!("127.0.0.1:{}", bystander.port), format!("db.{BASE}:22"), format!("localhost:{}", env.mgmt_port), "box".into()];
+    for (i, destination) in destinations.iter().enumerate() {
+        let mut ws = entry::ws_as(env, "/desktop/pc/ws", &cast.carol.cookie).await.expect("the desktop opens");
+        let pdu = ironrdp_rdcleanpath::RDCleanPathPdu::new_request(request.to_vec(), destination.clone(), "token".into(), None).unwrap();
+        ws.send(Message::binary(pdu.to_der().unwrap())).await.unwrap();
+        env.eventually("the request reaches pc", Duration::from_secs(20), || async { w.every.opened("pc") > i }).await;
+    }
+    if bystander.accepted() > 0 || w.every.opened("db") > 0 || w.every.opened("box") > 0 {
+        wrong.push(format!("a destination the page named was reached: bystander {}, db {}, box {}", bystander.accepted(), w.every.opened("db"), w.every.opened("box")));
+    }
+    let valid = ironrdp_rdcleanpath::RDCleanPathPdu::new_request(request.to_vec(), "pc".into(), "token".into(), None).unwrap().to_der().unwrap();
+    for junk in [valid[..valid.len() / 2].to_vec(), vec![0x30, 0x84, 0x7f, 0xff, 0xff, 0xff, 0x02, 0x01], vec![0u8; 1024 * 1024]] {
+        let mut ws = entry::ws_as(env, "/desktop/pc/ws", &cast.carol.cookie).await.expect("the desktop opens");
+        let _ = ws.send(Message::binary(junk)).await;
+        if !entry::ws_ends(&mut ws, false).await {
+            wrong.push("a message that isn't RDCleanPath left the desktop open".into());
+        }
+    }
+    let mut d = entry::ws_as(env, "/desktop/pi/ws", &cast.carol.cookie).await.expect("the control: a desktop opens afterwards");
+    assert!(entry::desktop_echo(&mut d, b"", b"RFB 003.008\n").await.is_some());
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// L19, L20, ISO-I6. What a credential opens ends with it: a browser terminal and a desktop opened
+/// with a management session, and a `magicpipes connect` connection opened with a pass approved in
+/// that browser (which lasts as long as a session), close once the session and the pass expire
+/// (`session_max_age_secs` = 20 here), as the session's next request is refused. The controls: all
+/// three work while the session does, and the session is then refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "T04 candidate T04-1: an open terminal, desktop or connect connection outlives the session or pass that opened it"]
+async fn an_open_terminal_desktop_or_connection_ends_with_the_credential_that_opened_it() {
+    let top = "trusted_proxies = [\"127.0.0.1/32\"]\n[users]\nsession_max_age_secs = 20";
+    let Some(w) = w4(Some(top), "", "", "").await else { return };
+    let env = &w.env;
+    // A fresh session, with its whole life ahead of it.
+    let session = common::cast::sign_in_again(env, &w.cast.carol.email).await;
+    let mut t = entry::ws_as(env, "/terminal/box/ws", &session).await.expect("the terminal");
+    entry::log_in(&mut t, entry::hello(&w.me)).await.expect("the control: Carol logs in");
+    let mut d = entry::ws_as(env, "/desktop/pi/ws", &session).await.expect("the desktop");
+    assert!(entry::desktop_echo(&mut d, b"", b"RFB 003.008\n").await.is_some(), "the control");
+    // `magicpipes connect` on any computer, approved in Carol's browser.
+    let ca = env.ca_path.to_string_lossy().to_string();
+    let mut child = env.cli_spawn(&["connect", "db", "--no-browser", "--json", "--server", &env.server_url(), "--ca-cert", &ca]);
+    let link = {
+        use tokio::io::AsyncBufReadExt;
+        let mut lines = tokio::io::BufReader::new(child.stderr.take().unwrap()).lines();
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while let Ok(Some(line)) = lines.next_line().await {
+                if let Some(at) = line.find("/cli?code=") {
+                    return line[at..].trim().to_string();
+                }
+            }
+            panic!("no approval link");
+        })
+        .await
+        .unwrap()
+    };
+    let approval = env.ui(&link, Some(&session), None).await;
+    let code = link.split("code=").nth(1).unwrap().to_string();
+    let done = env.ui("/cli", Some(&session), Some(&[("csrf", &approval.csrf()), ("code", &code), ("answer", "approve")])).await;
+    assert!(done.html.contains("carries on by itself"), "the control: approved: {}", done.html);
+    let local = {
+        use tokio::io::AsyncBufReadExt;
+        let mut line = String::new();
+        let mut out = tokio::io::BufReader::new(child.stdout.as_mut().unwrap());
+        tokio::time::timeout(Duration::from_secs(60), out.read_line(&mut line)).await.expect("connect says where it listens").unwrap();
+        let v: Value = serde_json::from_str(&line).unwrap_or_else(|_| panic!("{line:?}"));
+        v["local"].as_str().unwrap().parse::<std::net::SocketAddr>().unwrap().port()
+    };
+    let mut c = tokio::net::TcpStream::connect(("127.0.0.1", local)).await.unwrap();
+    assert!(entry::echoes(&mut c).await, "the control: connect db");
+    env.eventually("the session to expire", Duration::from_secs(60), || async { env.ui("/account", Some(&session), None).await.status != StatusCode::OK }).await;
+    let mut wrong = Vec::new();
+    if !entry::ends(&mut c).await {
+        wrong.push("the connect connection outlived the pass that opened it");
+    }
+    if !entry::ws_ends(&mut t, true).await {
+        wrong.push("the terminal outlived the session that opened it");
+    }
+    if !entry::ws_ends(&mut d, false).await {
+        wrong.push("the desktop outlived the session that opened it");
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+// ---- T04: the open findings from T03 --------------------------------------------------------------
+
+/// SEC-027, ISO-R5, ISO-B5, S8, P10, L11. What Carol was given for a name's earlier tunnel is no use
+/// on the next tunnel that holds the name, even one she may use: Alice's private `app` (team:a)
+/// goes, Bob's private `app` (team:b, which Carol also holds) takes the name. Her tunnel cookie
+/// from Alice's `app` doesn't open Bob's, and a sign-in code issued for Alice's `app`, redeemed after
+/// the change (within its 60 s), gives no cookie; both would skip what a new sign-in does (SEC-012's
+/// measures). Nothing reaches Bob's app as Carol until she signs in to it. The controls: the cookie
+/// worked on Alice's `app`, and a sign-in of her own to Bob's lets her in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "SEC-027 (open): a tunnel cookie and a sign-in code are bound to the hostname, not the tunnel"]
+async fn a_cookie_or_code_from_a_names_earlier_tunnel_is_no_use_on_the_next() {
+    let env = server().await;
+    let cast = Cast::new(&env).await;
+    let (alice_app, bob_app) = (EvilApp::start(labelled("alice")).await, EvilApp::start(labelled("bob")).await);
+    let app = hostname(cast.add(&env, &cast.laptop_a, &[&alice_app.port.to_string(), "--name", "app", "--tag", TEAM_A]).await["public_url"].as_str().unwrap());
+    let cookie = tunnel_cookie(&env, &app, &cast.carol.cookie).await.unwrap();
+    assert_eq!(env.tunnel_get(&app, "/whoami", &cookie, false).await.body, format!("alice path=/whoami user={}", cast.carol.email), "the control");
+    // A sign-in to Alice's app, as far as the code: the browser holds it, not yet redeemed.
+    let first = env.tunnel_get(&app, "/", "", true).await;
+    let state = first.cookie_prefixed("__Host-mp_state_").expect("state cookie");
+    let mgmt = format!("https://{}:{}", env.mgmt_host, env.mgmt_port);
+    let at = first.location.unwrap().strip_prefix(&mgmt).expect("to the management host").to_string();
+    let auth = env.ui(&at, Some(&cast.carol.cookie), None).await;
+    let (_, fragment) = auth.location.as_deref().and_then(|l| l.split_once('#')).expect("a code").to_owned();
+    let fragment = fragment.to_string();
+
+    assert!(cast.cli(&env, &cast.laptop_a, &["remove", "app"]).await.status.success());
+    let bobs = cast.add(&env, &cast.laptop_b, &[&bob_app.port.to_string(), "--name", "app", "--tag", TEAM_B]).await;
+    assert_eq!(hostname(bobs["public_url"].as_str().unwrap()), app);
+    let mut wrong = Vec::new();
+    let r = env.tunnel_get(&app, "/whoami", &cookie, false).await;
+    if r.status.is_success() {
+        wrong.push(format!("Carol's cookie from Alice's app opened Bob's: {} {}", r.status, r.body));
+    }
+    let done = env.tunnel_post(&app, "/.magicpipes/callback", &state, &fragment).await;
+    if let Some(c) = done.cookie("__Host-mp_tunnel").filter(|c| c.len() > "__Host-mp_tunnel=".len()) {
+        let r = env.tunnel_get(&app, "/whoami", &c, false).await;
+        wrong.push(format!("a code issued for Alice's app gave a cookie for Bob's ({} {})", r.status, r.body));
+    }
+    let before = bob_app.seen().len();
+    let as_carol = bob_app.seen().iter().filter(|s| s.all("x-magicpipes-user").contains(&cast.carol.email.as_str())).count();
+    if as_carol > 0 {
+        wrong.push(format!("Bob's app got {as_carol} request(s) as Carol before she signed in to it"));
+    }
+    // The control: her own sign-in to Bob's app.
+    let fresh = tunnel_cookie(&env, &app, &cast.carol.cookie).await.unwrap();
+    assert_eq!(env.tunnel_get(&app, "/whoami", &fresh, false).await.body, format!("bob path=/whoami user={}", cast.carol.email), "the control");
+    assert_eq!(bob_app.seen().len(), before + 1);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// SEC-028, ISO-I4. A header name that differs from one the server strips or sets only by `_` for
+/// `-` is read as that header by application servers that map both to one variable
+/// (`HTTP_X_FORWARDED_PREFIX`). None reaches an application from a client: `X_Forwarded_Prefix`,
+/// `X_Forwarded_For`, `X_Forwarded_Host`, `X_Forwarded_Proto`, `X_Real_IP`, `X_Original_URL`,
+/// `X_MagicPipes_User` and `X_MagicPipes_User_Id`, on a request, a readiness probe and an upgrade,
+/// to a public and a private tunnel. The control: `X-Theirs` arrives everywhere.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "SEC-028 (open): underscore spellings of forwarding and identity headers reach applications"]
+async fn underscore_spellings_of_forwarding_and_identity_headers_never_reach_an_application() {
+    let env = server().await;
+    let cast = Cast::new(&env).await;
+    let app = EvilApp::start(with_upgrades("site")).await;
+    let site = hostname(cast.add(&env, &cast.laptop_a, &[&app.port.to_string(), "--name", "site", "--public"]).await["public_url"].as_str().unwrap());
+    let wiki = hostname(cast.add(&env, &cast.laptop_a, &[&app.port.to_string(), "--name", "wiki", "--tag", TEAM_A]).await["public_url"].as_str().unwrap());
+    let carol = tunnel_cookie(&env, &wiki, &cast.carol.cookie).await.unwrap();
+    let forged = [
+        ("X_Forwarded_Prefix", "/evil"),
+        ("X_Forwarded_For", "203.0.113.66"),
+        ("X_Forwarded_Host", "evil.example"),
+        ("X_Forwarded_Proto", "http"),
+        ("X_Real_IP", "203.0.113.66"),
+        ("X_Original_URL", "/admin"),
+        ("X_MagicPipes_User", "root@example.com"),
+        ("X_MagicPipes_User_Id", "us_root"),
+    ];
+    let lines: String = forged.iter().map(|(k, v)| format!("{k}: {v}\r\n")).chain(["X-Theirs: 1\r\n".to_string()]).collect();
+    let p = env.https_port;
+    for (host, cookie) in [(&site, String::new()), (&wiki, carol)] {
+        let cookie_line = if cookie.is_empty() { String::new() } else { format!("Cookie: {cookie}\r\n") };
+        raw(&env, host, p, format!("GET /pooled HTTP/1.1\r\nHost: {host}:{p}\r\n{cookie_line}{lines}Connection: close\r\n\r\n").as_bytes()).await;
+        raw(&env, host, p, format!("GET /probe HTTP/1.1\r\nHost: {host}:{p}\r\n{cookie_line}{lines}x-magicpipes-probe: nonce123\r\nConnection: close\r\n\r\n").as_bytes()).await;
+        let (_ws, head) = raw_head(&env, host, p, upgrade_request(host, p, "/ws", &cookie, &lines).as_bytes()).await;
+        assert!(head.starts_with("HTTP/1.1 101"), "{host}: {head}");
+    }
+    let seen: Vec<Seen> = app.seen().into_iter().filter(|s| s.path != "/").collect();
+    assert_eq!(seen.len(), 6, "{:?}", app.paths());
+    let mut wrong = Vec::new();
+    for s in &seen {
+        let host = s.all("host").first().copied().unwrap_or_default().to_string();
+        assert_eq!(s.all("x-theirs"), ["1"], "the control: {host}{}", s.path);
+        for (k, v) in forged {
+            if s.all(k).contains(&v) {
+                wrong.push(format!("{host}{}: {k}: {v} reached the app", s.path));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// SEC-030, ISO-I6, Z7. Removing a sign-in provider ends what it alone vouched for: Mallory signed
+/// in through it (linked by her address) and its tag rule gave her `team:b`; once Root removes the
+/// provider on the Settings page, the session it gave her no longer works, nor the tunnel cookie
+/// for Bob's `ci` she got with it, and the rule's tag no longer opens `ci` to her password session.
+/// The controls: all three worked before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "SEC-030 (open): removing a provider leaves its sessions, their cookies and its rules' tags"]
+async fn removing_a_provider_ends_what_it_alone_vouched_for() {
+    let env = server().await;
+    let cast = Cast::new(&env).await;
+    let idp = common::FakeOidc::start().await;
+    let app = CountingApp::start("bob-ci").await;
+    let ci = hostname(cast.add(&env, &cast.laptop_b, &[&app.port.to_string(), "--name", "ci", "--tag", TEAM_B]).await["public_url"].as_str().unwrap());
+    add_provider(&env, &cast.root.cookie, &idp, "idp", &["link_by_email"]).await;
+    let rule = json!({ "source": idp.issuer, "claim": "groups", "value": "eng", "tag": TEAM_B });
+    let (s, v) = env.api_json("POST", "/api/v1/tag-rules", Some(&cast.admin), rule).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let mut mallory = common::OidcPerson::new("mallory-sub", &cast.mallory.email);
+    mallory.claims = json!({ "groups": ["eng"] });
+    *idp.person.lock().unwrap() = mallory;
+    let r = oidc_sign_in(&env, "idp").await;
+    let session = r.cookie.clone().unwrap_or_else(|| panic!("Mallory signs in through the provider: {} {}", r.status, r.html));
+    let cookie = tunnel_cookie(&env, &ci, &session).await.unwrap_or_else(|r| panic!("the control: the rule's tag opens ci: {}", r.html));
+    assert_eq!(env.ui("/account", Some(&session), None).await.status, StatusCode::OK, "the control");
+    assert!(tunnel_cookie(&env, &ci, &cast.mallory.cookie).await.is_ok(), "the control: the tag is her account's");
+
+    let page = env.ui("/settings/providers/idp", Some(&cast.root.cookie), None).await;
+    let gone = env.ui("/settings/providers/idp/delete", Some(&cast.root.cookie), Some(&[("csrf", &page.csrf())])).await;
+    assert!(gone.status.is_redirection(), "{} {}", gone.status, gone.html);
+    assert!(audit(&env, &cast.admin).await.iter().any(|e| e["action"] == "settings.oidc.delete"), "the provider is gone");
+    let mut wrong = Vec::new();
+    if env.ui("/account", Some(&session), None).await.status == StatusCode::OK {
+        wrong.push("the session the provider gave still works".to_string());
+    }
+    let r = env.tunnel_get(&ci, "/", &cookie, false).await;
+    if r.status.is_success() {
+        wrong.push(format!("the tunnel cookie from that session still opens ci: {}", r.status));
+    }
+    if tunnel_cookie(&env, &ci, &cast.mallory.cookie).await.is_ok() {
+        wrong.push("the tag the provider's rule gave still opens ci to her password session".to_string());
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// SEC-026, `CLAUDE.md` ("after any change to users ... call `ControlPlane::refresh`"). An address
+/// confirmed with the emailed link counts at once: Dana's `dana@example.org`, once she follows the
+/// link, gets `team:b` from an email-domain rule and opens Bob's `ci` straight away. The control:
+/// after an unrelated change, which reloads the directory, the rule's tag is there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "SEC-026 (open): an address confirmed by the emailed link gets its email-domain tag only at the next change"]
+async fn an_address_confirmed_by_its_emailed_link_gets_its_domain_tag_at_once() {
+    let smtp = common::FakeSmtp::start().await;
+    let env = Env::with_settings(Tls::DevCa, "trusted_proxies = [\"127.0.0.1/32\"]", &smtp.config()).await;
+    let cast = Cast::new(&env).await;
+    let app = CountingApp::start("bob-ci").await;
+    let ci = hostname(cast.add(&env, &cast.laptop_b, &[&app.port.to_string(), "--name", "ci", "--tag", TEAM_B]).await["public_url"].as_str().unwrap());
+    let (s, v) = env.api_json("POST", "/api/v1/tag-rules", Some(&cast.admin), json!({ "source": "*", "claim": "", "value": "example.org", "tag": TEAM_B })).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    member(&env, &cast.admin, "dana@example.org", &[], true).await;
+    let dana = common::cast::sign_in_again(&env, "dana@example.org").await;
+    assert!(tunnel_cookie(&env, &ci, &dana).await.is_err(), "the control: an unconfirmed address gets nothing");
+    let sent = env.ui("/account/address", Some(&dana), Some(&[("csrf", &csrf(&env, &dana).await)])).await;
+    assert!(sent.status.is_redirection(), "{} {}", sent.status, sent.html);
+    let code = smtp.wait_for("dana@example.org", 1).await.code();
+    let form = env.ui("/account/address/confirm", Some(&dana), None).await;
+    let done = env.ui("/account/address/confirm", Some(&dana), Some(&[("csrf", &form.csrf()), ("code", &code)])).await;
+    assert!(done.location.as_deref().is_some_and(|l| l.contains("done=")), "confirmed: {} {:?} {}", done.status, done.location, done.html);
+    let at_once = tunnel_cookie(&env, &ci, &dana).await.is_ok();
+    env.api_json("POST", "/api/v1/tags", Some(&cast.admin), json!({ "name": "unrelated" })).await;
+    assert!(tunnel_cookie(&env, &ci, &dana).await.is_ok(), "the control: the email-domain rule gives team:b to a confirmed address");
+    assert!(at_once, "the address counted only after an unrelated change reloaded the directory");
+}
+
+/// SEC-009 (the SSH gateway's half), ISO-I7. An intruder who held Carol's API token for a while
+/// added an SSH key of their own. After an administrator resets her password (the way an account is
+/// taken back), the key no longer opens the gateway as Carol, and the session it had open ends.
+/// The controls: the key opened `box` as Carol before. Needs the owner's decision (SEC-009, "What
+/// it should do"); this is the strict reading.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "SEC-009 (open, owner to decide): a password reset leaves the SSH keys an intruder added"]
+async fn a_password_reset_ends_an_ssh_key_an_intruder_added() {
+    let Some(w) = w4(None, "", "", "").await else { return };
+    let (env, cast) = (&w.env, &w.cast);
+    let intruder = w.sshd.person("intruder", w.gateway, true).await;
+    let (s, v) = env.api_json("POST", "/api/v1/ssh-keys", Some(&cast.carol.api), json!({ "name": "laptop", "public_key": intruder.public })).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let mut held = ssh_held(&intruder, "box").await.expect("the control: the intruder's key opens box as Carol");
+    let (s, _) = env.api("POST", &format!("/api/v1/users/{}/password", cast.carol.id), Some(&cast.admin)).await;
+    assert_eq!(s, StatusCode::OK);
+    let mut wrong = Vec::new();
+    if !ssh_ends(&mut held).await {
+        wrong.push("the intruder's open session outlived the reset".to_string());
+    }
+    let (_, err, ok) = intruder.ssh(&["box", "true"]).await;
+    if ok {
+        wrong.push(format!("the intruder's key still opens box as Carol after the reset {err}"));
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+// ---- T04: browsers without Fetch Metadata (LR-19) -------------------------------------------------
+
+/// LR-19, ISO-B2, V4 (4.4, WebSockets). Without Fetch Metadata (Safari before 16.4), the browser
+/// terminal and desktop WebSockets still refuse a page that isn't on the management host: they go
+/// by `Origin`, which every browser sends with a WebSocket. A sibling tunnel's origin, `null` (a
+/// sandboxed frame) and no `Origin` at all get 403, with Carol's session cookie, and nothing reaches
+/// a machine. The control: the management host's own origin opens both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn without_fetch_metadata_terminals_and_desktops_still_refuse_other_origins() {
+    let Some(w) = w4(None, "", "", "").await else { return };
+    let (env, cast) = (&w.env, &w.cast);
+    let sibling = format!("https://web.{BASE}:{}", env.https_port);
+    let lookalike = format!("https://{}.{BASE}:{}", env.mgmt_host, env.mgmt_port);
+    let mut wrong = Vec::new();
+    for path in ["/terminal/box/ws", "/desktop/pi/ws"] {
+        for origin in [Some(sibling.as_str()), Some("null"), Some(lookalike.as_str()), None] {
+            let mut headers = vec![("cookie", cast.carol.cookie.as_str())];
+            if let Some(o) = origin {
+                headers.push(("origin", o));
+            }
+            match entry::ws(env, path, &headers).await {
+                Err(StatusCode::FORBIDDEN) => {}
+                other => wrong.push(format!("{path} with Origin {origin:?}: {:?}", other.map(|_| "opened"))),
+            }
+        }
+    }
+    for name in ["box", "pi"] {
+        if w.every.opened(name) > 0 {
+            wrong.push(format!("{name}'s machine was reached"));
+        }
+    }
+    assert!(entry::ws_as(env, "/terminal/box/ws", &cast.carol.cookie).await.is_ok(), "the control: the terminal");
+    assert!(entry::ws_as(env, "/desktop/pi/ws", &cast.carol.cookie).await.is_ok(), "the control: the desktop");
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// LR-19, SEC-021's edge, ISO-B3. In a browser without Fetch Metadata, a sibling tunnel's form that
+/// posts to `/.magicpipes/logout` sends `Origin: https://<sibling>` and no `Sec-Fetch-*`: the server
+/// takes it for a client that isn't a browser and signs Carol out. `Origin` says where it came
+/// from, so it shouldn't. The controls: her own page's POST (its own `Origin`, no `Sec-Fetch-*`), and
+/// a client that sends neither header, sign out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "T04 candidate T04-2: without Fetch Metadata, a sibling's form still signs a visitor out of a tunnel"]
+async fn without_fetch_metadata_a_siblings_post_does_not_sign_a_visitor_out() {
+    let env = server().await;
+    let cast = Cast::new(&env).await;
+    let app = EvilApp::start(labelled("wiki")).await;
+    let wiki = hostname(cast.add(&env, &cast.laptop_a, &[&app.port.to_string(), "--name", "wiki", "--tag", TEAM_A]).await["public_url"].as_str().unwrap());
+    let carol = tunnel_cookie(&env, &wiki, &cast.carol.cookie).await.unwrap();
+    let p = env.https_port;
+    let logout = |headers: String| {
+        let (env, wiki, carol) = (&env, wiki.clone(), carol.clone());
+        let request = format!("POST /.magicpipes/logout HTTP/1.1\r\nHost: {wiki}:{p}\r\nCookie: {carol}\r\n{headers}Content-Length: 0\r\nConnection: close\r\n\r\n");
+        async move {
+            let text = raw(env, &wiki, p, request.as_bytes()).await;
+            header_values(&text, "set-cookie").iter().any(|c| c.starts_with("__Host-mp_tunnel=;") && c.contains("Max-Age=0"))
+        }
+    };
+    assert!(logout(format!("Origin: https://{wiki}:{p}\r\n")).await, "the control: her own page's POST signs out");
+    assert!(logout(String::new()).await, "the control: a client that isn't a browser signs out");
+    let mut wrong = Vec::new();
+    for origin in [format!("https://evil.{BASE}"), format!("https://evil.{BASE}:{p}"), "https://evil.example".to_string()] {
+        if logout(format!("Origin: {origin}\r\nContent-Type: application/x-www-form-urlencoded\r\n")).await {
+            wrong.push(format!("a form from {origin} signed Carol out"));
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));

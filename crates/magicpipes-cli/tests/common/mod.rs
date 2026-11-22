@@ -4,6 +4,7 @@
 #![allow(dead_code)]
 
 pub mod cast;
+pub mod entry;
 pub mod hostile;
 pub mod routes;
 

@@ -198,6 +198,27 @@ mod tests {
         assert_eq!((refused.access_token, refused.error.as_deref()), (None, Some("bad_verification_code")));
     }
 
+    /// SEC-031, ASVS V10. GitHub frees an organization's name when it's renamed or deleted, and
+    /// anyone may then create one with that name; a team's name lives inside it. So a rule written
+    /// for `acme` must not match a different organization that took the name: two organizations
+    /// with one name (different ids, as GitHub reports them) give different claims, and so do their
+    /// teams of one name. (This pins one shape of fix, ids in the claims; a rule bound to the id it
+    /// first matched is another, which would replace this test with its own.) The control: one
+    /// organization's claims are the same each time.
+    #[test]
+    #[ignore = "SEC-031 (open): GitHub organization and team rules match by name"]
+    fn two_organizations_with_one_name_are_told_apart() {
+        let claims = |id: u64| {
+            let orgs: Vec<Org> = serde_json::from_str(&format!(r#"[{{"login":"acme","id":{id}}}]"#)).unwrap();
+            let teams: Vec<Team> = serde_json::from_str(&format!(r#"[{{"slug":"platform","id":7,"organization":{{"login":"acme","id":{id}}}}}]"#)).unwrap();
+            group_claims(Some(orgs), Some(teams))
+        };
+        assert_eq!(claims(1), claims(1), "the control");
+        let (first, second) = (claims(1), claims(2));
+        assert_ne!(first.get(ORG), second.get(ORG), "organizations: {first:?}");
+        assert_ne!(first.get(TEAM), second.get(TEAM), "teams: {first:?}");
+    }
+
     #[test]
     fn organizations_and_teams_are_claims_in_lowercase() {
         // From GitHub's documentation for `GET /user/orgs` and `GET /user/teams`, cut short.

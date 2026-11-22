@@ -4,16 +4,17 @@
 // `browser_a_names_previous_holder_gains_nothing_from_its_service_worker` (`isolation_in_a_browser`
 // in tests/trust.rs); plain HTTP clients apply neither cookie rules, CORS nor service workers.
 //
-//   node scripts/browser-isolation.mjs '{"chrome": "...", "phase": "sw" | "visit", "profile": "/tmp/…",
+//   node scripts/browser-isolation.mjs '{"chrome": "...", "phase": "first" | "sw" | "visit", "profile": "/tmp/…",
 //     "resolve": "MAP *.t.test 127.0.0.1", "hosts": ["https://…", …], "management": "https://…",
 //     "wiki": "https://…", "ci": "https://…", "app": "https://…", "email": "…", "password": "…"}'
 //
-// Phase "sw": opens `app` (a public tunnel whose application registers a service worker) and waits
+// Phase "first" (optional): signs in to the management host and opens `app`, then a private
+// tunnel, so the profile keeps its tunnel cookie. Phase "sw": opens `app` (a public tunnel whose application registers a service worker) and waits
 // until the worker is active, then closes Chrome, keeping the profile. Phase "visit", on the same
 // profile: signs in to the management host, opens `ci` and then `wiki` (both private), and from
 // wiki's page (the stored script injection of S1) tries what ISOLATION.md lists, including forms
 // it submits to the management host; then opens `app` again, which by then is someone else's
-// private tunnel.
+// private tunnel, and opens it a second time.
 //
 // Chrome trusts the test's certificates through --ignore-certificate-errors-spki-list (computed
 // here from what each host presents), not --ignore-certificate-errors: with certificate errors
@@ -77,15 +78,28 @@ try {
     if (m.method === "Network.responseReceived" && m.params.type === "Document") documents.push({ url: m.params.response.url, status: m.params.response.status });
     if (m.method === "Network.loadingFailed" && m.params.type === "Document") documents.push({ failed: m.params.errorText });
   });
+  // A call Chrome doesn't answer in 45 s (a navigation a service worker holds up) answers
+  // `{ timedOut }`, so one stuck page is a result rather than a run that never ends.
   const send = (method, params = {}, sessionId) =>
-    new Promise((r) => { const i = ++id; pending.set(i, r); ws.send(JSON.stringify({ id: i, method, params, sessionId })); });
-  const { result: { targetId } } = await send("Target.createTarget", { url: "about:blank" });
-  const { result: { sessionId } } = await send("Target.attachToTarget", { targetId, flatten: true });
+    new Promise((r) => {
+      const i = ++id;
+      pending.set(i, r);
+      ws.send(JSON.stringify({ id: i, method, params, sessionId }));
+      setTimeout(() => { if (pending.has(i)) { pending.delete(i); r({ timedOut: method }); } }, 45000);
+    });
+  let sessionId;
   const page = (method, params) => send(method, params, sessionId);
-  await page("Page.enable");
-  await page("Network.enable");
+  // A new tab, used from now on: also how a run goes on past a tab a service worker has wedged.
+  const openTab = async () => {
+    const { result: { targetId } } = await send("Target.createTarget", { url: "about:blank" });
+    sessionId = (await send("Target.attachToTarget", { targetId, flatten: true })).result.sessionId;
+    await page("Page.enable");
+    await page("Network.enable");
+  };
+  await openTab();
   const evaluate = async (expression, awaitPromise = false) => {
     const r = await page("Runtime.evaluate", { expression, returnByValue: true, awaitPromise });
+    if (r.timedOut) return "timed out";
     return r.result?.exceptionDetails ? `exception: ${r.result.exceptionDetails.exception?.description ?? r.result.exceptionDetails.text}` : r.result?.result?.value;
   };
   // Waits until the page is on `origin` (not on a sign-in path) with a complete document.
@@ -93,6 +107,7 @@ try {
     for (let i = 0; i < 150; i++) {
       await sleep(100);
       const [href, ready] = [await evaluate("location.href"), await evaluate("document.readyState")];
+      if (href === "timed out") return href;
       if (href?.startsWith(origin) && !href.includes(notPath) && ready === "complete") return href;
     }
     return await evaluate("location.href");
@@ -103,17 +118,7 @@ try {
     text: ((await evaluate("document.body?.innerText ?? ''")) ?? "").replace(/\s+/g, " ").trim().slice(0, 300),
   });
   const cookieNames = async (url) => ((await page("Network.getCookies", { urls: [url] })).result?.cookies ?? []).map((c) => c.name);
-
-  if (opts.phase === "sw") {
-    await page("Page.navigate", { url: `${opts.app}/` });
-    await settle(opts.app);
-    results.registered = await evaluate(
-      "Promise.race([navigator.serviceWorker.ready.then((r) => !!r.active), new Promise((r) => setTimeout(() => r('timed out'), 15000))])",
-      true,
-    );
-    results.page = await state();
-  } else {
-    // Carol signs in to the management host, then opens ci and wiki.
+  const signIn = async () => {
     await page("Page.navigate", { url: `${opts.management}/login` });
     await settle(opts.management);
     await evaluate(`(() => {
@@ -123,7 +128,27 @@ try {
       f.submit();
     })()`);
     await settle(opts.management, "/login");
-    results.signedIn = await state();
+    return await state();
+  };
+
+  if (opts.phase === "first") {
+    results.signedIn = await signIn();
+    await page("Page.navigate", { url: `${opts.app}/` });
+    await settle(opts.app);
+    await sleep(1000);
+    results.first = await state();
+    results.appCookies = await cookieNames(`${opts.app}/`);
+  } else if (opts.phase === "sw") {
+    await page("Page.navigate", { url: `${opts.app}/` });
+    await settle(opts.app);
+    results.registered = await evaluate(
+      "Promise.race([navigator.serviceWorker.ready.then((r) => !!r.active), new Promise((r) => setTimeout(() => r('timed out'), 15000))])",
+      true,
+    );
+    results.page = await state();
+  } else {
+    // Carol signs in to the management host, then opens ci and wiki.
+    results.signedIn = await signIn();
     await page("Page.navigate", { url: `${opts.ci}/` });
     await settle(opts.ci);
     results.ci = await state();
@@ -202,12 +227,38 @@ try {
     // B5, P10: `app` had a public application that registered a service worker; now it's a private
     // tunnel of someone else's, which Carol may use.
     documents.length = 0;
-    await page("Page.navigate", { url: `${opts.app}/` });
-    await settle(opts.app);
-    await sleep(3000);
+    const nav = await page("Page.navigate", { url: `${opts.app}/` });
+    results.appNavigate = nav.timedOut ? "timed out" : (nav.result?.errorText ?? "ok");
+    if (nav.timedOut) {
+      // The tab is stuck on a navigation that never ends: look at it from a new one.
+      await page("Page.stopLoading");
+      await openTab();
+      await page("Page.navigate", { url: `${opts.wiki}/` });
+      await settle(opts.wiki);
+    } else {
+      await settle(opts.app);
+      await sleep(3000);
+    }
     results.app = await state();
     results.appWorker = await evaluate("navigator.serviceWorker.getRegistrations().then((r) => r.map((x) => x.active?.scriptURL ?? 'none'))", true);
     results.appDocuments = [...documents];
+    // And again: what a worker that only denies the page does on a later visit.
+    documents.length = 0;
+    const nav2 = await page("Page.navigate", { url: `${opts.app}/` });
+    results.app2Navigate = nav2.timedOut ? "timed out" : (nav2.result?.errorText ?? "ok");
+    if (nav2.timedOut) {
+      // The tab is stuck on a navigation that never ends: look at it from a new one.
+      await page("Page.stopLoading");
+      await openTab();
+      await page("Page.navigate", { url: `${opts.wiki}/` });
+      await settle(opts.wiki);
+    } else {
+      await settle(opts.app);
+      await sleep(3000);
+    }
+    results.app2 = await state();
+    results.appWorker2 = await evaluate("navigator.serviceWorker.getRegistrations().then((r) => r.map((x) => x.active?.scriptURL ?? 'none'))", true);
+    results.app2Documents = [...documents];
 
     // B4: cookies that make every request to the management host too big for it.
     await page("Page.navigate", { url: `${opts.wiki}/` });

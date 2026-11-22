@@ -1302,3 +1302,46 @@ async fn the_management_hosts_label_is_not_a_tunnel_name() {
     let r = f.cp.register(&a, None, &http("mp"));
     assert!(matches!(&r, Err(e) if e.is(ErrorCode::InvalidName)), "a member's machine got {r:?}");
 }
+
+/// SEC-024's remainder, ISO-I8, ASVS V16. Accepting an invitation through a provider is in the audit
+/// log as done by the person it made, as the other steps of a sign-in through a provider are since
+/// T03 (`user.link`, `user.create`, `user.rule_tags`): not `anonymous`, which reads as a change
+/// nobody signed in to make. The control: the entry is written and names the provider.
+#[tokio::test]
+#[ignore = "SEC-024 (open remainder): invitation.accept through a provider names anonymous as the actor"]
+async fn an_invitation_accepted_through_a_provider_is_logged_as_its_person() {
+    use crate::authz::Role;
+    let dir = fixture().stop();
+    let secret_file = dir.join("idp-secret");
+    std::fs::write(&secret_file, "s\n").unwrap();
+    let provider = format!(
+        "[[oidc]]\nid = \"idp\"\nlabel = \"IdP\"\nissuer = \"https://idp.example.test\"\nclient_id = \"c\"\nclient_secret_file = \"{}\"\n",
+        secret_file.display()
+    );
+    let f = fixture_in(dir, &provider);
+    let code = "mpi_an-invitation-code-for-pat";
+    let new = crate::store::NewInvitation {
+        token_hash: &secret::sha256_hex(code),
+        email: "pat@example.com",
+        display_name: "Pat",
+        role: Role::Member,
+        tags: &[],
+        created_by: "admin-token",
+        ttl_secs: 3600,
+    };
+    f.cp.store.create_invitation(&new).unwrap();
+    let provider = f.cp.oidc_provider("idp").expect("the provider");
+    let source = super::oidc::Source::from(&*provider);
+    let person = crate::oidc::Person {
+        subject: "pat-sub".into(),
+        verified_email: Some("pat@example.com".into()),
+        vouched_for: true,
+        name: "Pat".into(),
+        claims: Default::default(),
+    };
+    let user = f.cp.accept_invitation_with(&secret::sha256_hex(code), &source, &person).expect("the invitation is accepted");
+    let audit = f.cp.audit_entries(&Principal::AdminToken, 50).unwrap();
+    let entry = audit.iter().find(|a| a.action == "invitation.accept").expect("the control: the entry is written");
+    assert!(entry.detail.contains("oidc:idp"), "the control: {entry:?}");
+    assert_eq!(entry.actor, user.id, "{entry:?}");
+}

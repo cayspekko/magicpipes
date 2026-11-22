@@ -159,6 +159,21 @@ pub fn qr_svg(text: &str) -> Option<String> {
 mod tests {
     use super::*;
 
+    /// SEC-029, ASVS 6.5.2, `CLAUDE.md` "Secrets". A recovery code is kept as an unsalted digest, so
+    /// a new one carries at least 112 bits of randomness (the finding's floor; `CLAUDE.md` asks 192
+    /// for digest-only secrets): at 5 bits a symbol, 23 symbols or more. (The finding allows another
+    /// fix instead, a salted slow hash; this test is for the first.) The control: codes people hold
+    /// now, of 16 symbols, still read as codes.
+    #[test]
+    #[ignore = "SEC-029 (open): recovery codes are 80-bit secrets stored as unsalted SHA-256"]
+    fn a_new_recovery_code_carries_at_least_112_bits() {
+        assert!(recovery_digest("abcd-efgh-jkmn-pqrs").is_some(), "the control: a code of 16 symbols people hold now");
+        for code in new_recovery_codes() {
+            let symbols = code.chars().filter(|c| *c != '-').count();
+            assert!(symbols * 5 >= 112, "{code}: {} bits", symbols * 5);
+        }
+    }
+
     #[test]
     fn codes_follow_rfc_6238() {
         // RFC 6238, appendix B, for SHA-1: its 8-digit codes end in these 6.

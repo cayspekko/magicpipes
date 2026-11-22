@@ -283,3 +283,86 @@ pub async fn mgmt_request(env: &Env, method: &str, path: &str, headers: &[(&str,
     let body = String::from_utf8_lossy(&super::body(resp, path).await).into_owned();
     (status, headers, body)
 }
+
+/// The cast's tunnels that aren't web pages (ISOLATION.md, "The cast": a private TCP and a private
+/// UDP tunnel, SSH, RDP, VNC, a public TCP port), and a private web tunnel beside them: all on
+/// Alice's `laptop-a`, served by a stand-in agent with its real token so that what reaches each
+/// tunnel is counted per tunnel ([`HostileAgent::opened`]). The private ones are shared with
+/// `team:a`, which Carol holds; `pub` is a public port anyone may reach.
+pub struct EveryKind {
+    pub agent: super::hostile::HostileAgent,
+    /// The local port each name's streams go to.
+    pub targets: std::collections::BTreeMap<&'static str, u16>,
+    /// Each name's tunnel id, as last registered.
+    pub ids: std::sync::Mutex<std::collections::BTreeMap<&'static str, String>>,
+    /// The public port of each public name, as its registration answered.
+    pub ports: std::sync::Mutex<std::collections::BTreeMap<&'static str, u16>>,
+}
+
+/// Every name [`EveryKind`] registers, with its kind.
+pub const EVERY_KIND: [(&str, magicpipes_core::proto::Kind); 7] = {
+    use magicpipes_core::proto::Kind;
+    [("web", Kind::Http), ("db", Kind::Tcp), ("dns", Kind::Udp), ("box", Kind::Ssh), ("pc", Kind::Rdp), ("pi", Kind::Vnc), ("pub", Kind::Tcp)]
+};
+
+impl EveryKind {
+    /// Connects a stand-in for laptop-a and registers every name, each served by `targets[name]`.
+    pub async fn start(env: &Env, cast: &Cast, targets: std::collections::BTreeMap<&'static str, u16>) -> EveryKind {
+        let agent = super::hostile::HostileAgent::connect(env, &cast.laptop_a.token, super::hostile::Hello::default()).await.expect("laptop-a connects");
+        let every = EveryKind { agent, targets, ids: Default::default(), ports: Default::default() };
+        for (name, _) in EVERY_KIND {
+            every.register(name).await;
+        }
+        every
+    }
+
+    /// Registers `name` (again: after a removal it gets a new id), serves it, and returns its id.
+    /// A name that isn't one of [`EVERY_KIND`] is a public TCP port like `pub`.
+    pub async fn register(&self, name: &'static str) -> String {
+        use magicpipes_core::proto::{Kind, RegisterTunnel, Request as Rpc, Response, Visibility};
+        let kind = EVERY_KIND.iter().find(|(n, _)| *n == name).map_or(Kind::Tcp, |(_, k)| *k);
+        let public = !EVERY_KIND.iter().any(|(n, _)| *n == name) || name == "pub";
+        let req = RegisterTunnel {
+            kind,
+            target: "tcp://127.0.0.1:1".into(),
+            visibility: Some(if public { Visibility::Public } else { Visibility::Private }),
+            tags: if public { Vec::new() } else { vec![TEAM_A.to_string()] },
+            allow: if public { vec!["0.0.0.0/0".into(), "::/0".into()] } else { Vec::new() },
+            ..super::hostile::http(name)
+        };
+        let t = match self.agent.rpc(&Rpc::Register(req)).await {
+            Response::Tunnel(t) => t,
+            other => panic!("{name}: {other:?}"),
+        };
+        if let Some(p) = t.public_port {
+            self.ports.lock().unwrap().insert(name, p);
+        }
+        let id = t.id;
+        let target = self.targets.get(name).or_else(|| self.targets.get("pub")).copied().unwrap_or_else(|| panic!("no target for {name}"));
+        self.agent.serve(&id, target);
+        self.ids.lock().unwrap().insert(name, id.clone());
+        id
+    }
+
+    /// `name`'s tunnel id.
+    pub fn id(&self, name: &str) -> String {
+        self.ids.lock().unwrap().get(name).cloned().unwrap_or_else(|| panic!("{name} isn't registered"))
+    }
+
+    /// Removes `name`, as the machine would.
+    pub async fn remove(&self, name: &str) {
+        use magicpipes_core::proto::Request as Rpc;
+        let r = self.agent.rpc(&Rpc::Unregister { id: self.id(name) }).await;
+        assert_eq!(super::hostile::outcome(&r), "ok", "{name}");
+    }
+
+    /// The public port a public name holds.
+    pub fn public_port(&self, name: &str) -> u16 {
+        self.ports.lock().unwrap().get(name).copied().unwrap_or_else(|| panic!("{name} has no public port"))
+    }
+
+    /// Streams the server opened to `name`'s current tunnel.
+    pub fn opened(&self, name: &str) -> usize {
+        self.agent.opened(&self.id(name))
+    }
+}
