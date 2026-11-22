@@ -9,7 +9,7 @@
 //! doesn't stop the server, and cached. Accounts are decided in `control::oidc`.
 
 use std::future::Future;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, anyhow, bail};
@@ -120,12 +120,12 @@ impl<T> Published<T> {
     /// `from` names the source in the log.
     async fn get(&self, refresh: bool, from: &str, fetch: impl Future<Output = anyhow::Result<T>>) -> anyhow::Result<Arc<T>> {
         let fresh = |c: &Cache<T>| c.latest.as_ref().filter(|(_, at)| !refresh && at.elapsed() < METADATA_MAX_AGE).map(|(v, _)| v.clone());
-        if let Some(v) = fresh(&self.cache.lock().unwrap()) {
+        if let Some(v) = fresh(&self.cache.lock().unwrap_or_else(PoisonError::into_inner)) {
             return Ok(v);
         }
         let _one_at_a_time = self.fetching.lock().await;
         let held = {
-            let mut cache = self.cache.lock().unwrap();
+            let mut cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
             // Someone else may have just fetched it.
             if let Some(v) = fresh(&cache) {
                 return Ok(v);
@@ -141,7 +141,7 @@ impl<T> Published<T> {
         match fetch.await {
             Ok(v) => {
                 let v = Arc::new(v);
-                self.cache.lock().unwrap().latest = Some((v.clone(), Instant::now()));
+                self.cache.lock().unwrap_or_else(PoisonError::into_inner).latest = Some((v.clone(), Instant::now()));
                 Ok(v)
             }
             Err(e) => match held {

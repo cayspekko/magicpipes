@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -138,7 +138,7 @@ pub(crate) struct ClientSlot(Arc<PerClient>, IpAddr);
 impl PerClient {
     pub(crate) fn acquire(self: &Arc<Self>, ip: IpAddr, max: usize) -> Option<ClientSlot> {
         let key = client_key(ip);
-        let mut map = self.0.lock().unwrap();
+        let mut map = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         let n = map.entry(key).or_insert(0);
         if *n >= max {
             return None;
@@ -150,7 +150,7 @@ impl PerClient {
 
 impl Drop for ClientSlot {
     fn drop(&mut self) {
-        let mut map = self.0.0.lock().unwrap();
+        let mut map = self.0.0.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(n) = map.get_mut(&self.1) {
             *n -= 1;
             if *n == 0 {

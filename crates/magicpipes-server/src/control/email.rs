@@ -17,7 +17,7 @@
 use std::collections::HashMap;
 use std::hash::Hash;
 use std::net::IpAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use magicpipes_core::error::ErrorCode;
@@ -73,7 +73,7 @@ impl<K: Eq + Hash + Clone> Allowance<K> {
     }
 
     fn allow(&self, key: K) -> bool {
-        let mut map = self.map.lock().unwrap();
+        let mut map = self.map.lock().unwrap_or_else(PoisonError::into_inner);
         if map.len() >= TRACKED && !map.contains_key(&key) {
             map.retain(|_, (_, since)| since.elapsed() < self.period);
             if map.len() >= TRACKED
@@ -403,7 +403,7 @@ impl ControlPlane {
 
     /// Answers the requests in the queue, one at a time, until the server stops.
     pub(super) fn start_mail_queue(self: &Arc<Self>, shutdown: CancellationToken) {
-        let Some(mut waiting) = self.mail.waiting.lock().unwrap().take() else { return };
+        let Some(mut waiting) = self.mail.waiting.lock().unwrap_or_else(PoisonError::into_inner).take() else { return };
         let me = self.clone();
         tokio::spawn(async move {
             loop {

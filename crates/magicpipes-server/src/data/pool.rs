@@ -20,7 +20,7 @@
 //! [`RETURN_WAIT`]) rather than being refused.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use hyper::client::conn::http1::SendRequest;
@@ -75,7 +75,7 @@ impl<B> Pool<B> {
     /// A ready connection to `tunnel` on any connection of the agent `session` is one of, if one
     /// is idle, and the session it's on. Stale ones met on the way are dropped, which closes them.
     pub fn take(&self, tunnel: &str, session: &MuxHandle, version: u64) -> Option<(SendRequest<B>, MuxHandle)> {
-        let mut idle = self.idle.lock().unwrap();
+        let mut idle = self.idle.lock().unwrap_or_else(PoisonError::into_inner);
         let list = idle.get_mut(tunnel)?;
         let found = loop {
             match list.pop() {
@@ -95,7 +95,7 @@ impl<B> Pool<B> {
         if self.closed.load(std::sync::atomic::Ordering::Relaxed) {
             return;
         }
-        let mut idle = self.idle.lock().unwrap();
+        let mut idle = self.idle.lock().unwrap_or_else(PoisonError::into_inner);
         let total: usize = idle.values().map(Vec::len).sum();
         let list = idle.entry(tunnel.to_string()).or_default();
         if total >= MAX_IDLE || list.len() >= MAX_IDLE_PER_TUNNEL {
@@ -107,7 +107,7 @@ impl<B> Pool<B> {
     /// Closes the oldest idle connection on `session`, to free its stream for another request.
     /// `false` if there was none.
     pub fn evict(&self, session: &MuxHandle) -> bool {
-        let mut idle = self.idle.lock().unwrap();
+        let mut idle = self.idle.lock().unwrap_or_else(PoisonError::into_inner);
         let oldest = idle
             .iter()
             .flat_map(|(tunnel, list)| list.iter().enumerate().map(move |(i, c)| (tunnel, i, c)))
@@ -128,12 +128,12 @@ impl<B> Pool<B> {
     /// when this server hands over to a new version.
     pub fn close(&self) {
         self.closed.store(true, std::sync::atomic::Ordering::Relaxed);
-        self.idle.lock().unwrap().clear();
+        self.idle.lock().unwrap_or_else(PoisonError::into_inner).clear();
     }
 
     /// Drops connections idle for longer than [`IDLE_TIMEOUT`], or no longer usable.
     pub fn sweep(&self) {
-        let mut idle = self.idle.lock().unwrap();
+        let mut idle = self.idle.lock().unwrap_or_else(PoisonError::into_inner);
         idle.retain(|_, list| {
             list.retain(|c| c.since.elapsed() < IDLE_TIMEOUT && !c.session.is_closed() && !c.sender.is_closed());
             !list.is_empty()
@@ -142,7 +142,7 @@ impl<B> Pool<B> {
 
     #[cfg(test)]
     pub fn len(&self) -> usize {
-        self.idle.lock().unwrap().values().map(Vec::len).sum()
+        self.idle.lock().unwrap_or_else(PoisonError::into_inner).values().map(Vec::len).sum()
     }
 }
 

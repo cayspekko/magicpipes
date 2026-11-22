@@ -18,7 +18,7 @@ pub(crate) mod dns;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, anyhow};
@@ -67,9 +67,9 @@ impl CertResolver {
     pub fn insert(&self, name: &str, key: Arc<CertifiedKey>) {
         let name = name.to_ascii_lowercase();
         if let Some(suffix) = name.strip_prefix("*.") {
-            self.wildcard.write().unwrap().insert(suffix.to_string(), key);
+            self.wildcard.write().unwrap_or_else(PoisonError::into_inner).insert(suffix.to_string(), key);
         } else {
-            self.exact.write().unwrap().insert(name, key);
+            self.exact.write().unwrap_or_else(PoisonError::into_inner).insert(name, key);
         }
     }
 
@@ -78,11 +78,11 @@ impl CertResolver {
         match name.strip_prefix("*.") {
             // A domain's wildcard certificate covers the domain itself too.
             Some(domain) => {
-                self.wildcard.write().unwrap().remove(domain);
-                self.exact.write().unwrap().remove(domain);
+                self.wildcard.write().unwrap_or_else(PoisonError::into_inner).remove(domain);
+                self.exact.write().unwrap_or_else(PoisonError::into_inner).remove(domain);
             }
             None => {
-                self.exact.write().unwrap().remove(&name);
+                self.exact.write().unwrap_or_else(PoisonError::into_inner).remove(&name);
             }
         }
     }
@@ -90,7 +90,7 @@ impl CertResolver {
     /// What the public listener serves.
     pub fn lookup(&self, host: &str) -> Option<Arc<CertifiedKey>> {
         let host = host.to_ascii_lowercase();
-        self.provided.read().unwrap().get(&host).or_else(|| self.issued(&host))
+        self.provided.read().unwrap_or_else(PoisonError::into_inner).get(&host).or_else(|| self.issued(&host))
     }
 
     /// Without what people brought, for the management listener.
@@ -99,11 +99,11 @@ impl CertResolver {
     }
 
     fn issued(&self, host: &str) -> Option<Arc<CertifiedKey>> {
-        if let Some(k) = self.exact.read().unwrap().get(host) {
+        if let Some(k) = self.exact.read().unwrap_or_else(PoisonError::into_inner).get(host) {
             return Some(k.clone());
         }
         let (_, parent) = host.split_once('.')?;
-        self.wildcard.read().unwrap().get(parent).cloned()
+        self.wildcard.read().unwrap_or_else(PoisonError::into_inner).get(parent).cloned()
     }
 }
 
@@ -435,7 +435,7 @@ impl CertManager {
             .zip(records)
             .map(|(d, (name, cname))| {
                 let key = format!("*.{d}");
-                let found = self.hosts.lock().unwrap().get(&key).map(|h| (h.status.borrow().clone(), h.not_after));
+                let found = self.hosts.lock().unwrap_or_else(PoisonError::into_inner).get(&key).map(|h| (h.status.borrow().clone(), h.not_after));
                 let not_after = found.as_ref().map_or(0, |f| f.1);
                 Dns01Domain { domain: d.clone(), challenge_name: name, cname, status: found.map(|f| f.0), not_after: (not_after > 0).then(|| magicpipes_core::rfc3339(not_after)) }
             })
@@ -496,7 +496,7 @@ impl CertManager {
         if let Some(domain) = host.strip_prefix("*.") {
             self.resolver.insert(domain, cert.key.clone());
         }
-        let mut hosts = self.hosts.lock().unwrap();
+        let mut hosts = self.hosts.lock().unwrap_or_else(PoisonError::into_inner);
         let entry = hosts.entry(host.to_string()).or_insert_with(HostCert::new);
         entry.not_before = cert.not_before;
         entry.not_after = cert.not_after;
@@ -512,7 +512,7 @@ impl CertManager {
         if self.kept_in_files(host) {
             return self.files_status(host);
         }
-        self.hosts.lock().unwrap().get(&self.key(host)).map(|h| h.status.borrow().clone()).unwrap_or(CertStatus::Pending)
+        self.hosts.lock().unwrap_or_else(PoisonError::into_inner).get(&self.key(host)).map(|h| h.status.borrow().clone()).unwrap_or(CertStatus::Pending)
     }
 
     /// Until when the certificate `host` gets is valid (Unix time), if it has one: the one
@@ -524,7 +524,7 @@ impl CertManager {
         if self.kept_in_files(host) {
             return None;
         }
-        self.hosts.lock().unwrap().get(&self.key(host)).map(|h| h.not_after).filter(|t| *t > 0)
+        self.hosts.lock().unwrap_or_else(PoisonError::into_inner).get(&self.key(host)).map(|h| h.not_after).filter(|t| *t > 0)
     }
 
     fn files_status(&self, host: &str) -> CertStatus {
@@ -544,7 +544,7 @@ impl CertManager {
         let covered = self.provided_covers(host);
         let host = self.key(host);
         let backoff = Duration::from_secs(self.cfg.failure_backoff_secs);
-        let mut hosts = self.hosts.lock().unwrap();
+        let mut hosts = self.hosts.lock().unwrap_or_else(PoisonError::into_inner);
         let entry = hosts.entry(host.clone()).or_insert_with(HostCert::new);
         if covered {
             return;
@@ -608,7 +608,7 @@ impl CertManager {
             Err(err) => {
                 let msg = format!("{err:#}");
                 tracing::warn!(%host, error = %msg, "certificate provisioning failed");
-                let mut hosts = self.hosts.lock().unwrap();
+                let mut hosts = self.hosts.lock().unwrap_or_else(PoisonError::into_inner);
                 if let Some(e) = hosts.get_mut(&host) {
                     e.issuing = false;
                     e.failed_at = Some(Instant::now());
@@ -630,7 +630,7 @@ impl CertManager {
             return self.files_status(host);
         }
         self.ensure(host);
-        let mut rx = match self.hosts.lock().unwrap().get(&self.key(host)) {
+        let mut rx = match self.hosts.lock().unwrap_or_else(PoisonError::into_inner).get(&self.key(host)) {
             Some(h) => h.status.subscribe(),
             None => return CertStatus::Pending,
         };
@@ -645,7 +645,7 @@ impl CertManager {
     /// called on every publish. Others are no longer renewed, and are forgotten after a while.
     pub fn set_wanted(&self, wanted: &HashSet<&str>) {
         let wanted: HashSet<String> = wanted.iter().map(|h| self.key(h)).collect();
-        for (host, h) in self.hosts.lock().unwrap().iter_mut() {
+        for (host, h) in self.hosts.lock().unwrap_or_else(PoisonError::into_inner).iter_mut() {
             if wanted.contains(host) {
                 h.unwanted_since = None;
             } else if h.unwanted_since.is_none() {
@@ -656,7 +656,7 @@ impl CertManager {
 
     /// Forgets hostnames unused for `forget_after`; returns the wanted ones due for renewal.
     fn maintain(&self, forget_after: Duration) -> Vec<String> {
-        let mut hosts = self.hosts.lock().unwrap();
+        let mut hosts = self.hosts.lock().unwrap_or_else(PoisonError::into_inner);
         let stale: Vec<String> = hosts
             .iter()
             .filter(|(_, h)| !h.issuing && h.unwanted_since.is_some_and(|t| t.elapsed() >= forget_after))
@@ -681,7 +681,7 @@ impl CertManager {
     /// by certificates people brought.
     fn ensure_pending(self: &Arc<Self>) {
         let pending: Vec<String> = {
-            let hosts = self.hosts.lock().unwrap();
+            let hosts = self.hosts.lock().unwrap_or_else(PoisonError::into_inner);
             hosts.iter().filter(|(_, h)| h.unwanted_since.is_none() && !h.issuing && matches!(*h.status.borrow(), CertStatus::Pending)).map(|(k, _)| k.clone()).collect()
         };
         for host in pending {

@@ -16,7 +16,7 @@ use std::io;
 use std::net::IpAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
@@ -135,7 +135,7 @@ fn acquire(streams: &Arc<AtomicUsize>, group: &Arc<Group>, stream: bool, client:
         slot.stream = Some(streams.clone());
     }
     if let Some(c) = client {
-        let mut clients = group.clients.lock().unwrap();
+        let mut clients = group.clients.lock().unwrap_or_else(PoisonError::into_inner);
         let n = clients.entry(c).or_insert(0);
         if *n >= MAX_DATA_STREAMS_PER_CLIENT {
             // Dropping `slot` gives back the stream, if it took one.
@@ -153,7 +153,7 @@ impl Drop for DataSlot {
             streams.fetch_sub(1, Ordering::SeqCst);
         }
         if let Some((group, c)) = &self.client {
-            let mut clients = group.clients.lock().unwrap();
+            let mut clients = group.clients.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(n) = clients.get_mut(c) {
                 *n -= 1;
                 if *n == 0 {

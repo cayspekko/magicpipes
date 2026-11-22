@@ -6,7 +6,7 @@
 //! `mgmt`, each account is throttled after repeated failures *before* its password is checked.
 
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use argon2::{Algorithm, Argon2, Params, PasswordHasher, PasswordVerifier, Version};
@@ -101,11 +101,11 @@ impl AccountLimiter {
     /// account isn't in the table shares that bucket's one attempt per spacing with the attacker:
     /// slowed down, as an account under attack is today, never locked out.
     pub(super) fn throttled(&self, email: &str) -> bool {
-        if let Some(e) = self.map.lock().unwrap().get(email) {
+        if let Some(e) = self.map.lock().unwrap_or_else(PoisonError::into_inner).get(email) {
             return self.slowed(e);
         }
         let bucket = self.bucket(email);
-        self.overflow.lock().unwrap().get(bucket).is_some_and(|e| self.slowed(e))
+        self.overflow.lock().unwrap_or_else(PoisonError::into_inner).get(bucket).is_some_and(|e| self.slowed(e))
     }
 
     fn count(&self, e: &mut (u32, Instant, Instant)) {
@@ -120,7 +120,7 @@ impl AccountLimiter {
     }
 
     pub(super) fn failed(&self, email: &str) {
-        let mut map = self.map.lock().unwrap();
+        let mut map = self.map.lock().unwrap_or_else(PoisonError::into_inner);
         if map.len() >= ACCOUNT_TRACKED && !map.contains_key(email) {
             map.retain(|_, (_, since, _)| since.elapsed() < self.window);
             if map.len() >= ACCOUNT_TRACKED {
@@ -135,7 +135,7 @@ impl AccountLimiter {
                     None => {
                         drop(map);
                         let bucket = self.bucket(email);
-                        if let Some(e) = self.overflow.lock().unwrap().get_mut(bucket) {
+                        if let Some(e) = self.overflow.lock().unwrap_or_else(PoisonError::into_inner).get_mut(bucket) {
                             self.count(e);
                         }
                         return;
@@ -149,7 +149,7 @@ impl AccountLimiter {
     }
 
     pub(super) fn succeeded(&self, email: &str) {
-        self.map.lock().unwrap().remove(email);
+        self.map.lock().unwrap_or_else(PoisonError::into_inner).remove(email);
     }
 }
 

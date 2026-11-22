@@ -41,7 +41,7 @@ use std::convert::Infallible;
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use axum::Router;
@@ -478,16 +478,16 @@ impl FailureLimiter {
     /// Is the client over the limit? Records nothing.
     fn over_limit(&self, ip: Option<IpAddr>) -> bool {
         let Some(ip) = ip.map(client_key) else { return false };
-        if let Some(e) = self.map.lock().unwrap().get(&ip) {
+        if let Some(e) = self.map.lock().unwrap_or_else(PoisonError::into_inner).get(&ip) {
             return blocked(e);
         }
-        self.overflow.lock().unwrap().get(&self.bucket(ip)).is_some_and(|b| b.refuses(self.digest(ip)))
+        self.overflow.lock().unwrap_or_else(PoisonError::into_inner).get(&self.bucket(ip)).is_some_and(|b| b.refuses(self.digest(ip)))
     }
 
     /// Records a failed attempt; `true` when the client was already over the limit.
     fn reject(&self, ip: Option<IpAddr>) -> bool {
         let Some(ip) = ip.map(client_key) else { return false };
-        let mut map = self.map.lock().unwrap();
+        let mut map = self.map.lock().unwrap_or_else(PoisonError::into_inner);
         if map.len() >= MAX_TRACKED && !map.contains_key(&ip) {
             map.retain(|_, (_, since)| since.elapsed() < FAILURE_WINDOW);
             if map.len() >= MAX_TRACKED {
@@ -498,7 +498,7 @@ impl FailureLimiter {
                     }
                     None => {
                         drop(map);
-                        let mut overflow = self.overflow.lock().unwrap();
+                        let mut overflow = self.overflow.lock().unwrap_or_else(PoisonError::into_inner);
                         return overflow.entry(self.bucket(ip)).or_insert_with(Bucket::new).count(self.digest(ip));
                     }
                 }
@@ -653,7 +653,6 @@ mod tests {
     /// in turn: otherwise one panic stops every password, token and code check until a restart.
     /// The control: the limiter answers before.
     #[test]
-    #[ignore = "SEC candidate T06-35: a panic under a std lock that is .lock().unwrap()ed makes every later caller panic"]
     fn a_panic_under_the_client_limiters_lock_does_not_stop_every_check() {
         let l = std::sync::Arc::new(FailureLimiter::default());
         let ip: IpAddr = "203.0.113.9".parse().unwrap();

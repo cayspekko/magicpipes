@@ -11,6 +11,7 @@
 
 use std::collections::HashMap;
 use std::net::IpAddr;
+use std::sync::PoisonError;
 use std::time::{Duration, Instant};
 
 use magicpipes_core::error::ErrorCode;
@@ -159,7 +160,7 @@ impl ControlPlane {
     /// Starts a sign-in from the CLI on the machine `agent_name`. Returns `(device code, user code)`.
     pub fn start_device_login(&self, agent_name: &str, client: IpAddr, purpose: Purpose) -> Result<(String, String), ErrorBody> {
         let agent_name: String = agent_name.chars().filter(|c| !c.is_control()).take(64).collect();
-        let mut map = self.devices.map.lock().unwrap();
+        let mut map = self.devices.map.lock().unwrap_or_else(PoisonError::into_inner);
         DeviceLogins::prune(&mut map);
         let from_client = map.values().filter(|p| client_key(p.client) == client_key(client)).count();
         if from_client >= MAX_PENDING_PER_CLIENT {
@@ -180,7 +181,7 @@ impl ControlPlane {
     /// The waiting request with this user code, for the approval page.
     pub fn device_request(&self, user_code: &str) -> Option<DeviceRequest> {
         let code = normalize_user_code(user_code);
-        let mut map = self.devices.map.lock().unwrap();
+        let mut map = self.devices.map.lock().unwrap_or_else(PoisonError::into_inner);
         DeviceLogins::prune(&mut map);
         map.values().find(|p| p.user_code == code && matches!(p.state, State::Waiting)).map(|p| DeviceRequest {
             user_code: p.user_code.clone(),
@@ -201,7 +202,7 @@ impl ControlPlane {
         let code = normalize_user_code(user_code);
         // Taken out of waiting while the answer is made, so that it is made once.
         let (agent_name, purpose) = {
-            let mut map = self.devices.map.lock().unwrap();
+            let mut map = self.devices.map.lock().unwrap_or_else(PoisonError::into_inner);
             DeviceLogins::prune(&mut map);
             let pending = map.values_mut().find(|p| p.user_code == code && matches!(p.state, State::Waiting));
             let p = pending.ok_or_else(|| err(ErrorCode::NotFound, "this login code is unknown or has expired"))?;
@@ -218,7 +219,7 @@ impl ControlPlane {
                 .connect_pass(who, self.cfg.users.session_max_age_secs as i64)
                 .map(|(secret, expires_at)| State::Approved(Granted { purpose, secret, expires_at: Some(expires_at) })),
         };
-        let mut map = self.devices.map.lock().unwrap();
+        let mut map = self.devices.map.lock().unwrap_or_else(PoisonError::into_inner);
         let p = map.values_mut().find(|p| p.user_code == code && matches!(p.state, State::Answering));
         let answered = match (p, answered) {
             (Some(p), Ok(state)) => {
@@ -246,7 +247,7 @@ impl ControlPlane {
 
     pub fn poll_device_login(&self, device_code: &str) -> DevicePoll {
         let key = secret::sha256_hex(device_code);
-        let mut map = self.devices.map.lock().unwrap();
+        let mut map = self.devices.map.lock().unwrap_or_else(PoisonError::into_inner);
         DeviceLogins::prune(&mut map);
         match map.get(&key).map(|p| &p.state) {
             None => DevicePoll::Gone,
@@ -377,7 +378,6 @@ mod tests {
     /// L34, ISO-Q6. A panic while the device logins' lock is held poisons it; later logins have to
     /// keep getting an answer, not panic in turn. The control: a login starts before.
     #[tokio::test]
-    #[ignore = "SEC candidate T06-35: a panic under a std lock that is .lock().unwrap()ed makes every later caller panic"]
     async fn a_panic_under_the_device_logins_lock_does_not_stop_every_login() {
         let f = crate::control::tests::fixture();
         let client = IpAddr::from([198, 51, 100, 7]);
