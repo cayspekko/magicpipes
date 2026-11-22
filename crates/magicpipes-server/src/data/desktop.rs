@@ -195,6 +195,9 @@ where
             match RDCleanPathPdu::detect(&buf) {
                 // Nothing may follow it: the page waits for the answer.
                 DetectionResult::Detected { total_length, .. } if total_length == buf.len() => return RDCleanPathPdu::from_der(&buf).ok()?.into_enum().ok(),
+                // The header says more is coming (SEC-063): read on, within `MAX_REQUEST` above
+                // and the timeout below.
+                DetectionResult::Detected { total_length, .. } if total_length > buf.len() => continue,
                 DetectionResult::NotEnoughBytes => continue,
                 _ => return None,
             }
@@ -780,7 +783,6 @@ mod mutation_tests {
     ///
     /// ISO-Q6, L33
     #[test]
-    #[ignore = "SEC candidate T06-50: a request split across WebSocket messages is refused once its header is in (desktop.rs read_request)"]
     fn a_request_split_anywhere_reads_as_the_whole_request() {
         let rt = runtime();
         let x224 = b"\x03\x00\x00\x13\x0e\xe0\x00\x00\x00\x00\x00\x01\x00\x08\x00\x0b\x00\x00\x00";
