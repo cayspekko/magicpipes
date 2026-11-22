@@ -771,7 +771,7 @@ const HTTPS_HANDSHAKE: Duration = Duration::from_secs(10);
 /// server sends for the probe must be for a domain that hostname is under.
 fn foreign_address(info: &TunnelInfo, custom: Option<&str>, base_domain: &str) -> Option<String> {
     let host = info.hostname.to_ascii_lowercase();
-    let own_name = match custom {
+    let own_name = a_domain_name(&host) && match custom {
         Some(c) => host == c.to_ascii_lowercase(),
         None => host
             .strip_suffix(&base_domain.to_ascii_lowercase())
@@ -796,6 +796,16 @@ fn foreign_address(info: &TunnelInfo, custom: Option<&str>, base_domain: &str) -
             info.public_url, info.hostname
         )
     })
+}
+
+/// True if `name` can only be a domain name, never an IP address in any form a resolver accepts
+/// (`127.0.0.1`, `0x7f.1`, `2130706433`): its last label isn't all digits or a hex number, and a
+/// top-level domain never is (SEC-049). Used for a server's base domain and a tunnel's hostname.
+pub(crate) fn a_domain_name(name: &str) -> bool {
+    let name = name.strip_suffix('.').unwrap_or(name);
+    let last = name.rsplit('.').next().unwrap_or_default().to_ascii_lowercase();
+    let hex = last.strip_prefix("0x").is_some_and(|h| h.bytes().all(|b| b.is_ascii_hexdigit()));
+    !last.is_empty() && !last.bytes().all(|b| b.is_ascii_digit()) && !hex && name.parse::<std::net::IpAddr>().is_err()
 }
 
 fn check_host(h: &str) -> Result<(), ErrorInfo> {
@@ -863,6 +873,16 @@ mod tests {
             (info("web.t.example.com", "https://web.t.example.com", Some("other.internal")), None),
             (info("web.t.example.com", "https://web.t.example.com", Some("eb.t.example.com")), None),
         ] {
+            assert!(!ours(&i, custom), "{} at {}", i.public_url, i.hostname);
+        }
+        // SEC-049: under a base domain like `0.0.1`, an address is one label under it.
+        for (host, base) in [("127.0.0.1", "0.0.1"), ("10.0.0.1", "0.1"), ("a.0x7f", "0x7f"), ("1", "")] {
+            assert!(foreign_address(&info(host, &format!("https://{host}"), None), None, base).is_some(), "{host} under {base}");
+        }
+        for (name, domain) in [("t.example.com", true), ("0.0.1", false), ("127.0.0.1", false), ("2130706433", false), ("x.0x7F", false), ("::1", false), ("a.example.0com", true), ("t.test.", true), ("", false)] {
+            assert_eq!(a_domain_name(name), domain, "{name}");
+        }
+        for (i, custom) in [(info("x.0x7f", "https://x.0x7f", None), Some("x.0x7f"))] {
             assert!(!ours(&i, custom), "{} at {}", i.public_url, i.hostname);
         }
     }

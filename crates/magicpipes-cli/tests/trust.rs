@@ -5567,7 +5567,6 @@ async fn a_hostile_server_cannot_choose_where_the_add_probe_connects() {
 /// choice here too; `the_add_probe_connects_only_at_the_servers_own_port` is that alone. The
 /// control: an honest answer under the real base domain is probed at its hostname.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "SEC-049: an all-digit base domain makes an IP address a tunnel hostname"]
 async fn a_hostile_server_cannot_make_an_ip_address_the_tunnels_hostname() {
     use magicpipes_core::proto::Response as RpcResponse;
     let dir = scratch("probe-ip");

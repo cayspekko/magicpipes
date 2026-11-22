@@ -35,6 +35,8 @@ mod udp;
 mod unix;
 mod upgrades;
 
+pub(crate) use ops::a_domain_name;
+
 use std::fs::File;
 use std::sync::Arc;
 

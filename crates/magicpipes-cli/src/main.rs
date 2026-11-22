@@ -800,7 +800,9 @@ async fn enroll(server: &str, token: &str, ca_pem: Option<String>, tls: &Arc<rus
     // Kept and shown later, so only what a server makes them of (SEC-041): an id such as
     // `ag_4f9Qx2LmT0aa`, a token such as `<id>.mpa_…`, and a domain name.
     let word = |s: &str, more: &[u8]| !s.is_empty() && s.len() <= 255 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || more.contains(&b));
-    if !word(&enrolled.agent_id, b"-") || !word(&enrolled.agent_token, b"-.") || !word(&enrolled.base_domain, b"-.") {
+    // A base domain such as `0.0.1` would make an IP address a tunnel's hostname under it (SEC-049).
+    let domain = word(&enrolled.base_domain, b"-.") && agent::a_domain_name(&enrolled.base_domain);
+    if !word(&enrolled.agent_id, b"-") || !word(&enrolled.agent_token, b"-.") || !domain {
         return Err(ErrorInfo::new(ErrorCode::Protocol, "the server's answer to the enrollment isn't one a MagicPipes server gives"));
     }
     let before = AgentConfig::load().ok().flatten();
