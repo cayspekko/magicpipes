@@ -1351,7 +1351,6 @@ async fn an_invitation_accepted_through_a_provider_is_logged_as_its_person() {
 /// second Remove ends what the provider vouched for. The control: the session worked before, and a
 /// provider removed in one go ends its sessions.
 #[tokio::test]
-#[ignore = "SEC-039 (open): once the provider's row is gone, removing it again ends nothing"]
 async fn removing_a_provider_again_ends_what_a_failed_removal_left() {
     use crate::authz::Role;
     use crate::config::ProviderKind;

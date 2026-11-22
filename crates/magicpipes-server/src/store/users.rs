@@ -427,34 +427,45 @@ impl Store {
 
     /// Creates a session for a user (or, with `None`, an admin token). Returns `(cookie, csrf)`.
     pub fn create_session(&self, user_id: Option<&str>, ttl_secs: u64) -> anyhow::Result<(String, String)> {
-        let cookie = secret::random_string(43);
-        let csrf = secret::random_string(32);
-        let now = unix_now();
+        Ok(self.with(|c| insert_session(c, user_id, ttl_secs))?)
+    }
+
+    /// A single sign-on's session (see [`Self::set_session_source`]), made only if a provider for
+    /// `issuer` is there in the same transaction: one in `fixed` (the configuration file's, the
+    /// authenticating proxy's) or one added in the UI. So a sign-in that was under way while its
+    /// provider was removed makes nothing (SEC-046). `None` when there's no such provider.
+    pub fn create_session_through(&self, user_id: &str, ttl_secs: u64, issuer: &str, tokens: Option<&[u8]>, rechecks: bool, fixed: &[String]) -> anyhow::Result<Option<(String, String)>> {
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction()?;
+        if !has_provider(&tx, issuer, fixed)? {
+            return Ok(None);
+        }
+        let (cookie, csrf) = insert_session(&tx, Some(user_id), ttl_secs)?;
+        tx.execute(
+            "UPDATE sessions SET source = ?2, tokens = ?3, checked_at = ?4 WHERE id_hash = ?1",
+            params![secret::sha256_hex(&cookie), issuer, tokens, rechecks.then(unix_now)],
+        )?;
+        tx.commit()?;
+        Ok(Some((cookie, csrf)))
+    }
+
+    /// Whether a sign-in through `issuer` has a provider now (see [`Self::create_session_through`]).
+    pub fn has_provider(&self, issuer: &str, fixed: &[String]) -> anyhow::Result<bool> {
+        self.with(|c| has_provider(c, issuer, fixed))
+    }
+
+    /// The sources that vouch for something now: of unexpired sessions, and of the rules people
+    /// match. What no provider stands behind any more is ended with
+    /// [`Self::end_sessions_through`] and [`Self::clear_rule_matches_of`].
+    pub fn sources_in_use(&self) -> anyhow::Result<Vec<String>> {
         self.with(|c| {
-            c.execute("DELETE FROM sessions WHERE expires_at < ?1", [now])?;
-            // A session started in the second the user's sessions ended counts from the next one
-            // (`tunnel_auth::issued_after`), so what it opens outlives that revocation.
-            let created = match user_id {
-                Some(u) => {
-                    let valid_after: Option<i64> = c.query_row("SELECT sessions_valid_after FROM users WHERE id = ?1", [u], |r| r.get(0)).optional()?;
-                    crate::tunnel_auth::issued_after(valid_after.unwrap_or(0))
-                }
-                None => now,
-            };
-            c.execute(
-                "INSERT INTO sessions (id_hash, user_id, org_id, csrf, created_at, expires_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![secret::sha256_hex(&cookie), user_id, DEFAULT_ORG, csrf, created, now + ttl_secs as i64],
+            let mut st = c.prepare(
+                "SELECT source FROM sessions WHERE source IS NOT NULL AND user_id IS NOT NULL AND expires_at >= ?1
+                 UNION SELECT r.issuer FROM user_rule_matches m JOIN tag_rules r ON r.id = m.rule_id WHERE r.issuer <> ?2
+                 ORDER BY 1",
             )?;
-            if let Some(u) = user_id {
-                c.execute(
-                    "DELETE FROM sessions WHERE user_id = ?1 AND id_hash NOT IN
-                     (SELECT id_hash FROM sessions WHERE user_id = ?1 ORDER BY created_at DESC, rowid DESC LIMIT ?2)",
-                    params![u, MAX_SESSIONS_PER_USER],
-                )?;
-            }
-            Ok(())
-        })?;
-        Ok((cookie, csrf))
+            st.query_map(params![unix_now(), super::ANY_SOURCE], |r| r.get(0))?.collect()
+        })
     }
 
     /// The unexpired session for a cookie.
@@ -476,6 +487,8 @@ impl Store {
 
     /// Marks a session as a single sign-on's: its source (the issuer), and the provider's tokens,
     /// encrypted by the caller. `rechecks`: they include a refresh token to check it with.
+    /// Sign-ins use [`Self::create_session_through`].
+    #[cfg(test)]
     pub fn set_session_source(&self, cookie: &str, issuer: &str, tokens: Option<&[u8]>, rechecks: bool) -> anyhow::Result<()> {
         let checked_at = rechecks.then(unix_now);
         self.with(|c| {
@@ -627,6 +640,45 @@ impl Store {
         })?;
         self.prune_email()
     }
+}
+
+
+/// A new session's row: `(cookie, csrf)`. Expired sessions go, and a user keeps at most
+/// `MAX_SESSIONS_PER_USER`.
+fn insert_session(c: &rusqlite::Connection, user_id: Option<&str>, ttl_secs: u64) -> rusqlite::Result<(String, String)> {
+    let cookie = secret::random_string(43);
+    let csrf = secret::random_string(32);
+    let now = unix_now();
+    c.execute("DELETE FROM sessions WHERE expires_at < ?1", [now])?;
+    // A session started in the second the user's sessions ended counts from the next one
+    // (`tunnel_auth::issued_after`), so what it opens outlives that revocation.
+    let created = match user_id {
+        Some(u) => {
+            let valid_after: Option<i64> = c.query_row("SELECT sessions_valid_after FROM users WHERE id = ?1", [u], |r| r.get(0)).optional()?;
+            crate::tunnel_auth::issued_after(valid_after.unwrap_or(0))
+        }
+        None => now,
+    };
+    c.execute(
+        "INSERT INTO sessions (id_hash, user_id, org_id, csrf, created_at, expires_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![secret::sha256_hex(&cookie), user_id, DEFAULT_ORG, csrf, created, now + ttl_secs as i64],
+    )?;
+    if let Some(u) = user_id {
+        c.execute(
+            "DELETE FROM sessions WHERE user_id = ?1 AND id_hash NOT IN
+             (SELECT id_hash FROM sessions WHERE user_id = ?1 ORDER BY created_at DESC, rowid DESC LIMIT ?2)",
+            params![u, MAX_SESSIONS_PER_USER],
+        )?;
+    }
+    Ok((cookie, csrf))
+}
+
+/// Whether `issuer` has a provider: one in `fixed`, or one added in the UI.
+pub(super) fn has_provider(c: &rusqlite::Connection, issuer: &str, fixed: &[String]) -> rusqlite::Result<bool> {
+    if fixed.iter().any(|f| f == issuer) {
+        return Ok(true);
+    }
+    c.query_row("SELECT EXISTS(SELECT 1 FROM oidc_providers WHERE org_id = ?1 AND issuer = ?2)", params![DEFAULT_ORG, issuer], |r| r.get(0))
 }
 
 #[cfg(test)]

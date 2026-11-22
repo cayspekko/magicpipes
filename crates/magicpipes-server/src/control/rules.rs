@@ -263,7 +263,7 @@ impl ControlPlane {
             matched.push(id);
             tags.push(tag);
         }
-        if self.store.set_rule_matches(user_id, issuer, &matched).or_log() == Some(true) {
+        if self.store.set_rule_matches_through(user_id, issuer, &matched, &self.fixed_issuers()).or_log() == Some(true) {
             tags.sort();
             tags.dedup();
             // Their own sign-in gave them (SEC-024); the source is in the detail.

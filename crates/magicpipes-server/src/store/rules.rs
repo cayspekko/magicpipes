@@ -118,8 +118,23 @@ impl Store {
     /// Replaces what `user_id` matched among the rules of `issuer` with `matched`, as of now.
     /// Matches of other sources stay. Returns whether the set of rules matched changed.
     pub fn set_rule_matches(&self, user_id: &str, issuer: &str, matched: &[String]) -> anyhow::Result<bool> {
+        self.set_rule_matches_if(user_id, issuer, matched, None)
+    }
+
+    /// As [`Self::set_rule_matches`] at a sign-on, in one transaction with the check that `issuer`
+    /// still has a provider (one in `fixed`, or one added in the UI): without one, the sign-on
+    /// matches nothing (SEC-046).
+    pub fn set_rule_matches_through(&self, user_id: &str, issuer: &str, matched: &[String], fixed: &[String]) -> anyhow::Result<bool> {
+        self.set_rule_matches_if(user_id, issuer, matched, Some(fixed))
+    }
+
+    fn set_rule_matches_if(&self, user_id: &str, issuer: &str, matched: &[String], provider_in: Option<&[String]>) -> anyhow::Result<bool> {
         let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let tx = conn.transaction()?;
+        let matched = match provider_in {
+            Some(fixed) if !super::users::has_provider(&tx, issuer, fixed)? => &[][..],
+            _ => matched,
+        };
         let before: BTreeSet<String> = {
             let mut st = tx.prepare("SELECT m.rule_id FROM user_rule_matches m JOIN tag_rules r ON r.id = m.rule_id WHERE m.user_id = ?1 AND r.issuer = ?2")?;
             st.query_map(params![user_id, issuer], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?

@@ -430,24 +430,43 @@ impl ControlPlane {
     /// (SEC-030): the sessions made through it, with every tunnel cookie and connect pass their
     /// people hold (which don't say which session they came from), while their other sessions stay;
     /// and what its rules matched no longer counts, so their tags go.
+    /// Removes a provider added here, and ends what no provider vouches for any more: its sessions
+    /// and its rules' matches, unless a provider from the configuration file has its issuer. That
+    /// step doesn't need the row, so a Remove that stopped half-way can be repeated (SEC-039).
     pub fn delete_oidc_provider(&self, who: &Principal, id: &str) -> Result<bool, ErrorBody> {
         self.settings_admin(who)?;
-        let issuer = self.store.oidc_provider_rows().map_err(internal)?.into_iter().find(|p| p.id == id).map(|p| p.issuer);
-        if !self.store.delete_oidc_provider(id).map_err(internal)? {
-            return Ok(false);
+        let removed = self.store.delete_oidc_provider(id).map_err(internal)?;
+        if removed {
+            if let Err(e) = std::fs::remove_file(secret_path(&self.cfg, id)) {
+                tracing::warn!(provider = %id, error = %e, "could not remove the provider's client secret");
+            }
+            self.audit(who, "settings.oidc.delete", id, "");
         }
-        if let Err(e) = std::fs::remove_file(secret_path(&self.cfg, id)) {
-            tracing::warn!(provider = %id, error = %e, "could not remove the provider's client secret");
+        let ended = self.end_what_no_provider_vouches_for(who);
+        self.refresh();
+        ended.map_err(internal)?;
+        if removed {
+            self.settings_changed().map_err(internal)?;
         }
-        self.audit(who, "settings.oidc.delete", id, "");
-        self.settings_changed().map_err(internal)?;
-        // A provider in the configuration file with the same issuer still vouches for its sessions.
-        if let Some(issuer) = issuer.filter(|i| !self.cfg.oidc.iter().any(|f| &f.issuer == i)) {
-            let ended = self.end_what_a_source_vouched_for(who, &issuer);
-            self.refresh();
-            ended.map_err(internal)?;
+        Ok(removed)
+    }
+
+    /// The issuers whose providers aren't in the database: the configuration file's, and the
+    /// authenticating proxy's.
+    pub(super) fn fixed_issuers(&self) -> Vec<String> {
+        self.cfg.oidc.iter().map(|p| p.issuer.clone()).chain(self.proxy_auth.as_ref().map(|p| p.issuer.clone())).collect()
+    }
+
+    /// Ends, for every source of sessions or rule matches that has no provider now, what it vouched
+    /// for. The caller refreshes.
+    fn end_what_no_provider_vouches_for(&self, who: &Principal) -> anyhow::Result<()> {
+        let fixed = self.fixed_issuers();
+        for issuer in self.store.sources_in_use()? {
+            if !self.store.has_provider(&issuer, &fixed)? {
+                self.end_what_a_source_vouched_for(who, &issuer)?;
+            }
         }
-        Ok(true)
+        Ok(())
     }
 
     /// Ends the sessions through `issuer` and what their people were issued, and forgets its rules'

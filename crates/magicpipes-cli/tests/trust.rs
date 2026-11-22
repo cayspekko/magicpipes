@@ -5415,7 +5415,6 @@ async fn a_request_trailer_never_names_who_is_asking() {
 /// once it finishes: no session, and the provider's tag rule gives no tag. The controls: the
 /// removal is logged, and the provider's sign-in and rule worked before.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "SEC candidate T05-7: a sign-in in flight when its provider is removed still makes a session and a rule's tag"]
 async fn a_sign_in_in_flight_when_its_provider_goes_gives_nothing() {
     use std::sync::atomic::Ordering::SeqCst;
     let env = server().await;

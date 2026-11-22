@@ -175,6 +175,12 @@ impl ControlPlane {
     /// `tokens`: what the provider gave, kept encrypted with the session for re-checks and signing
     /// out there.
     fn sso_session(&self, source: &Source, user: &UserRow, person: &Person, tokens: Option<&Tokens>) -> Result<Login, SignInError> {
+        // A sign-in that was under way while its provider was removed gives nothing: not even an
+        // account enabled again. The session's creation checks this once more, in its transaction.
+        if !self.store.has_provider(source.issuer, &self.fixed_issuers()).map_err(logged(SignInError::Internal))? {
+            tracing::info!(source = %source.name, "a sign-in finished after its provider was removed");
+            return Err(SignInError::Refused);
+        }
         if person.vouched_for && !user.email_verified && person.verified_email.as_deref().and_then(normalize_email).as_deref() == Some(user.email.as_str()) {
             self.store.mark_email_verified(&user.id).map_err(logged(SignInError::Internal))?;
             // An email-domain tag rule now counts for them (SEC-026).
@@ -185,12 +191,18 @@ impl ControlPlane {
             // Their machines serve again.
             self.refresh();
         }
-        self.match_tag_rules(source.issuer, &user.id, &person.claims);
-        let (cookie, _) = self.store.create_session(Some(&user.id), self.cfg.users.session_max_age_secs).map_err(logged(SignInError::Internal))?;
         let kept = tokens.filter(|t| !t.is_empty());
         let sealed = kept.and_then(|t| serde_json::to_vec(t).ok()).map(|plain| self.data.signer().encrypt(&plain));
         let rechecks = kept.is_some_and(|t| t.refresh.is_some()) && self.cfg.users.sso_recheck_secs > 0;
-        self.store.set_session_source(&cookie, source.issuer, sealed.as_deref(), rechecks).map_err(logged(SignInError::Internal))?;
+        let ttl = self.cfg.users.session_max_age_secs;
+        let made = self.store.create_session_through(&user.id, ttl, source.issuer, sealed.as_deref(), rechecks, &self.fixed_issuers());
+        let Some((cookie, _)) = made.map_err(logged(SignInError::Internal))? else {
+            tracing::info!(source = %source.name, "a sign-in finished after its provider was removed");
+            return Err(SignInError::Refused);
+        };
+        // After the session, so that a removal in between ends it and its matches; a match made
+        // after that counts for nothing (`Store::set_rule_matches_through`).
+        self.match_tag_rules(source.issuer, &user.id, &person.claims);
         let who = Principal::User { id: user.id.clone(), role: user.role, tags: Vec::new() };
         self.audit(&who, "session.login", &user.id, &source.name);
         // Finishing can have removed a temporary password, which was forcing a change.
