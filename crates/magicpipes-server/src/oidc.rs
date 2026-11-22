@@ -193,8 +193,9 @@ impl Attempt {
     pub fn new(provider: &str, next: Option<&str>) -> Self {
         Self {
             provider: provider.to_string(),
-            state: secret::random_string(32),
-            nonce: secret::random_string(32),
+            // 33 base62 characters: 196 bits, as `CLAUDE.md` asks of a secret (SEC-056's sibling).
+            state: secret::random_string(33),
+            nonce: secret::random_string(33),
             verifier: secret::random_string(64),
             next: next.map(str::to_string),
             invite: None,

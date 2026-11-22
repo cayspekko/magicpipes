@@ -244,13 +244,14 @@ impl Agent {
         if req.kind == Kind::Vnc && self.session.server_protocol().is_some_and(|v| v < 8) {
             return Err(ErrorInfo::new(ErrorCode::ServerOutdated, "the server does not support VNC tunnels; it needs a newer magicpipesd"));
         }
-        // A writable shell keeps its key across re-adds, so links already shared keep working.
+        // A writable shell keeps its key across re-adds, so links already shared keep working. A new
+        // one is 33 base62 characters, 196 bits (SEC-056: at least 192).
         if let Target::Shell { writable: true, key, .. } = &mut target {
             let old = existing.as_ref().and_then(|t| match &t.target {
                 Target::Shell { writable: true, key, .. } => key.clone(),
                 _ => None,
             });
-            *key = old.or_else(|| Some(magicpipes_core::secret::random_string(32)));
+            *key = old.or_else(|| Some(magicpipes_core::secret::random_string(33)));
         }
         // Re-running a command must not widen access: what a re-add doesn't mention stays as it was.
         if req.keep_list

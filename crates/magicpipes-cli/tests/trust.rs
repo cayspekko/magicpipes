@@ -6045,7 +6045,6 @@ async fn a_flooded_tunnel_leaves_its_sibling_on_the_same_agent_its_share() {
 /// `add` prints carries it, has at least 192 bits of randomness, and travels in the fragment, not
 /// the query. The control: the link has a key.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "SEC candidate T06-2: a writable terminal's key is 32 base62 characters, 190.5 bits"]
 async fn a_writable_terminals_key_has_at_least_192_bits() {
     let env = Env::new(Tls::DevCa).await;
     env.login().await;
