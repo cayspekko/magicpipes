@@ -5,7 +5,7 @@ first. If this file and anything else disagree, this file is wrong: fix it befor
 
 ## Now
 
-- **Turn**: T07 is closed (`turns/T07/VERDICT.md`). T01 to T07 are closed.
+- **Turn**: T08 in progress. Step 2: the trust test author (`turns/T08/ASSIGNMENT.md`). T01 to T07 are closed (`turns/T0N/VERDICT.md`).
 - **Next**: T08, workstream W8 (zero-trust parity and policy), with a fix pass that comes
   first: SEC-064 (High, **not fixed** in T07), SEC-077 (High, new), the two tests that make
   the workspace test gate fail, and the smaller remainders of T07.
