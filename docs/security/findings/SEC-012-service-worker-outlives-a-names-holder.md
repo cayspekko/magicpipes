@@ -1,0 +1,46 @@
+# SEC-012 A service worker left by a name's previous holder reads the next holder's private tunnel as its visitor
+
+- **Severity**: High (a member's account and one visit by the victim; then a private tunnel's
+  content and the victim's sign-in to it)
+- **Status**: open
+- **Found**: T02, by test (candidate T02-6)
+- **Breaks**: ISO-B5, ISO-R5, pair P10, scenario S8 · ASVS V3, V7 · CWE-664 / CWE-384
+- **Attacker**: T2 Mallory: a member who may publish a public tunnel (the default), a victim who
+  opens her page once, and a name that later belongs to a private tunnel the victim may use
+- **Where**: nothing ends an origin's browser state when its hostname changes hands or turns
+  private. `crates/magicpipes-server/src/data/gate.rs:186-202` (the callback is a navigation on
+  the tunnel's origin), `data/proxy.rs:83` (`/.magicpipes/` is reserved on private tunnels only)
+
+## What happens
+
+Mallory's public tunnel `app` serves a page that registers `/sw.js`; Carol's browser opens it
+once. Mallory removes `app`. Alice registers `app` as a private tunnel Carol may use. Carol opens
+`https://app.<base>/`: she is sent to sign in and back to `/.magicpipes/callback#code=...`, and
+Mallory's worker answers that navigation. Its page reads the code, redeems it (the browser adds
+Carol's state cookie), receives the tunnel cookie, fetches `/` and holds Alice's application's
+content, as Carol. The worker stays registered. Even without the code, a worker that controls
+the origin reads everything the signed-in visitor's browser can.
+
+## How to see it
+
+```bash
+cargo test --locked -p magicpipes-cli --test trust browser_keeps_tunnels_apart -- --ignored --nocapture
+```
+
+The line starting `ISO-B5 (T02-6)`. The same test also shows SEC-013 and SEC-014, so it stays
+ignored until all three are settled; the lines it prints say which still fail.
+
+## What it should do
+
+A name's next holder inherits nothing from the previous one in a visitor's browser. What closes
+this completely is probably a decision about names (a released name stays with its account, or
+is held back from other owners, or an administrator releases it), which is the owner's. What
+needs no decision should be done now and its limits stated: for example ending the origin's
+stored state (`Clear-Site-Data`) on the pages the server itself answers for a private tunnel,
+answering requests for a worker script (`Service-Worker: script`) on a private tunnel's reserved
+paths, and reserving `/.magicpipes/` on public tunnels too. The fixer says for each what it does
+and doesn't stop.
+
+## Fix
+
+## Verification

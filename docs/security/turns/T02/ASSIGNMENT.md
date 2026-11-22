@@ -53,7 +53,29 @@
 
 ## Fix list
 
-Added by the auditor after the tests are triaged.
+Added by the auditor on 2026-11-21 after reproducing every ignored test on `235c86b`. Each
+finding is described in `docs/security/findings/SEC-NNN-*.md`; read its "What it should do".
+`trust` is `crates/magicpipes-cli/tests/trust.rs`; `control` is
+`crates/magicpipes-server/src/control/tests.rs`.
 
 | Finding | Severity | Test | Notes |
 |---|---|---|---|
+| SEC-012 | High | `trust` `browser_keeps_tunnels_apart`, line `ISO-B5 (T02-6)` | Fix what needs no decision and say what it doesn't stop; propose the rest |
+| SEC-013 | High | same test, lines `ISO-B3 (T02-4)`; `trust` `a_sibling_can_sign_a_visitor_out_of_a_tunnel` pins the logout | The edge rule is the owner's: write the proposal. Fix what needs no decision |
+| SEC-014 | Medium | same test, lines `ISO-B4 (T02-5)` | Documentation for operators and application owners; anything more is a proposal |
+| SEC-015 | Medium | `trust` `a_cookie_from_the_second_of_a_sign_out_ends_with_it` | Same comparison in `data/connect.rs` and `data/desktop.rs` |
+| SEC-007 | Medium | `trust` `an_agents_removals_and_new_tunnels_are_in_the_audit_log`; `trust` `a_private_name_stays_private_through_remove_and_add` | The first needs no decision. The second is the owner's: leave it ignored unless it can pass without a product decision |
+| SEC-008 | Medium | `control` `a_registration_never_empties_a_ports_allow_list`; `trust` `a_registration_never_opens_a_ports_allow_list` | |
+| SEC-009 | Medium | `trust` `a_password_reset_ends_what_an_intruder_added` | What a reset removes is the owner's choice: do only what needs no decision, propose the rest |
+| SEC-006 | Low | `trust` `the_management_session_never_reaches_an_application` | Data path |
+| SEC-010 | Low | `control` `a_failed_directory_reload_keeps_no_revoked_access` | |
+| SEC-011 | Low | `control` `the_management_hosts_label_is_not_a_tunnel_name` | Existing tunnels keep working |
+| SEC-016 | Low | `trust` `pages_magicpipes_serves_on_tunnel_hosts_send_hsts` | Data path |
+| SEC-017 | Low | `trust` `an_applications_cookie_never_reaches_a_hostname_below_its_own` | Data path |
+
+`browser_keeps_tunnels_apart` covers SEC-012, SEC-013 and SEC-014 in one test, so its `#[ignore]`
+comes off only if all three pass. If it stays ignored, run it with `--ignored --nocapture` and
+report which of its lines still fail. It needs Chrome and Node 22 or later (both are here).
+
+Order: the Highs first. SEC-006, SEC-015, SEC-016 and SEC-017 change `data/gate.rs`: one
+benchmark, before and after, covers them together.
