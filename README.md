@@ -98,6 +98,15 @@ See [`magicpipesd.example.toml`](magicpipesd.example.toml) for every option (lis
 timeouts, limits). Logging: `MAGICPIPESD_LOG=info` (or `RUST_LOG`). Config path can also come
 from `MAGICPIPESD_CONFIG`.
 
+**Choosing the names.** To a browser, every tunnel under `base_domain` is the same site as every
+other, and as the management host when that shares their registrable domain (`example.com`
+above). A page on any tunnel, a member's public one included, can then set cookies that all of
+them receive; a few hundred push the management session and tunnel sign-ins out of the browser.
+Putting the management host under another registrable domain (`mp.example.net`, with tunnels
+under `t.example.com`) keeps it out of reach. Only a [Public Suffix List](https://publicsuffix.org/)
+entry for `base_domain` makes each tunnel a site of its own, which also keeps tunnels' cookies and
+requests apart from each other (see [Public and private](#public-and-private)).
+
 **TLS modes**
 
 | `tls.mode` | Use | Notes |
@@ -813,6 +822,17 @@ the machine's token can't either. Remove it (`magicpipes remove <name>`) and add
 
 A private tunnel of a service agent carries only the tags given with `--tag` (from the agent's
 own): without one, nobody can open it.
+
+**What an application behind a tunnel still does itself.** All tunnels under the base domain are
+one site to a browser. A page on any of them (a member's public tunnel, or a script injected into
+another application) can make a visitor's browser send requests to your private tunnel with the
+visitor's tunnel cookie, and your application receives them as that visitor
+(`X-MagicPipes-User`). The page can't read the answers, but it can change things, and it can read
+a WebSocket that doesn't check `Origin`. So, as on any website: protect requests that change
+something (a CSRF token, or refuse one whose `Origin` or `Sec-Fetch-Site` isn't your own), check
+`Origin` on WebSocket handshakes, and don't trust a cookie you didn't set, since any page under the
+base domain can set one for you. The same holds for `/.magicpipes/logout`, which a page elsewhere
+can use to sign a visitor out of your tunnel (they're signed in again on their next visit).
 
 ### Your own hostnames
 
