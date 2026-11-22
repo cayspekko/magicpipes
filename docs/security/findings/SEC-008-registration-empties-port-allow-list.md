@@ -2,7 +2,7 @@
 
 - **Severity**: Medium (the owner's own application answers the whole internet; needs a stolen
   agent token, or a re-registration that sends an empty list by mistake)
-- **Status**: open: not fixed for a list that names everyone (`0.0.0.0/0`, `::/0`); T03
+- **Status**: verified (T03); behaviour change for the owner
 - **Found**: T01, by review (candidate T01-R-2); no test yet
 - **Breaks**: ISO-C2 ("a reconnect can't change visibility, tags or checks": the allow-list is a
   port's equivalent), scenario S5, the edge of EXC-01 · ASVS V8, V2 (2.2.3) · CWE-285
@@ -40,6 +40,10 @@ change is listed for the owner as SEC-003's was.
 
 `c0e7be3`: an empty list no longer replaces a stored one (kept on a reconnect, refused with a visibility). **Not enough**: the reviewer showed that `allow: ["0.0.0.0/0", "::/0"]` still replaces the stored list in place (`turns/T02/REVIEW.md`, T02-R-2).
 
+T03: `941d265`: a public port's list is replaced only by one inside it (`cidr::narrows`); a wider one is kept as stored and audited `tunnel.allow_kept`; the CLI refuses a wider list with "remove it first". e2e `port_tunnels` changed.
+
 ## Verification
 
 Not verified. The two tests pass but send only the empty list.
+
+T03: T03: reviewer verified (`turns/T03/REVIEW.md`); the auditor reran the gates and this finding's test on `50b2ffd` (`turns/T03/VERDICT.md`).

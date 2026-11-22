@@ -44,7 +44,7 @@ really bounded as the documentation says, is the person told, and does a test ho
 | EXC-02 | The server ends TLS, so its operator can read tunnel traffic, a writable terminal's key included. Nothing is end to end except SSH through the gateway | T08 | candidate |
 | EXC-03 | A writable web terminal (`--shell --write`) is a shell as the agent's user for whoever holds the link | T05 | candidate |
 | EXC-04 | Read-only web terminals are anonymous: anyone with the link holds a session and can start up to 60 programs a minute | T05 | candidate |
-| EXC-05 | The admin token always works, takes no second factor and has no control in the UI | T03 | candidate |
+| EXC-05 | The admin token always works, takes no second factor and has no control in the UI | T03 | proposed (T03), below |
 | EXC-06 | That a private tunnel exists is visible: a sign-in redirect where an unknown name gets 404, and "no access" against "not found" once signed in | T01 | proposed (T01), below |
 | EXC-07 | With per-name ACME certificates, every tunnel hostname is in public certificate logs | T07 | candidate |
 | EXC-08 | A UDP allow-list is not authentication: a source address can be forged | T04 | candidate |
@@ -53,15 +53,16 @@ really bounded as the documentation says, is the person told, and does a test ho
 | EXC-11 | Windows: the IPC pipe's default ACL, state files under the profile's ACL, only the last path component protected against symlinks | T05 | candidate |
 | EXC-12 | Browser RDP and VNC sessions are readable by the server; VNC also through `magicpipes connect`, since most VNC servers don't encrypt | T04 | candidate |
 | EXC-13 | Tunnels and the management host share a registrable domain, so browsers treat them as one site, unless the base domain is on the Public Suffix List. `public.allow_cookie_domain` removes one of the mitigations | T02 | proposed (T02), below |
-| EXC-14 | Removal at the identity provider lags: up to `sso_recheck_secs` with a refresh token, up to `session_max_age_secs` without. No SCIM, no back-channel logout. API tokens and machines outlive it until the account is disabled | T03 | candidate |
+| EXC-14 | Removal at the identity provider lags: up to `sso_recheck_secs` with a refresh token, up to `session_max_age_secs` without. No SCIM, no back-channel logout. API tokens and machines outlive it until the account is disabled | T03 | proposed (T03), below |
 | EXC-15 | No device posture: access is who you are and your tags, plus the network for ports | T08 | candidate |
 | EXC-16 | Where a machine's user opted in (`--upgrade --allow-remote`), the server can have it install a genuine newer release | T05 | candidate |
 | EXC-17 | Visitors of one tunnel share pooled connections to its application, so an application must not tie identity to a connection | T02 | proposed (T02), below |
 | EXC-18 | Four client addresses can hold one agent connection's 224 data streams, and 14 all four connections' | T06 | candidate |
 | EXC-19 | Plain HTTP to this machine is allowed for providers and webhooks, and debug builds trust `MAGICPIPES_TEST_RELEASE_KEY`, both for tests | T07 | candidate |
-| EXC-20 | A second factor is each person's choice; an administrator can't require it | T03 | candidate |
+| EXC-20 | A second factor is each person's choice; an administrator can't require it | T03 | proposed (T03), below |
 | EXC-21 | The agent-to-application leg is plain TCP unless the application speaks TLS (`--local-https`), including to another host on the LAN with `--host` | T05 | candidate |
 | EXC-22 | Each agent connection may buffer up to 128 MiB on the server, 512 MiB at the default four | T06 | candidate |
+| EXC-24 | ASVS Level 2 requirements the product doesn't meet and no attack was traced for: no breached or common password check (6.2.4, 6.2.12), no inactivity timeout for sessions and tunnel cookies (7.3.1), unlimited concurrent sessions (7.1.2), no written key-management policy and no versioned algorithms (11.1, 11.2.2), no OCSP stapling or ECH (12.1.4, 12.1.5), no CSP reporting or COOP on the callback page (3.4.7, 3.4.8) (T02 and T03 reviews; lead LR-14) | T08 | candidate |
 | EXC-23 | Credentials are as wide as their user: an API token carries the whole role, a connect pass every tunnel its user may reach, an SSH key every SSH tunnel; none narrows to one tunnel or to read-only, and an API token can add an SSH key, a machine or another token (lead L02, T01) | T08 | candidate |
 
 ## Proposed and decided
@@ -158,3 +159,49 @@ really bounded as the documentation says, is the person told, and does a test ho
   application's owner would look: T03's fixer adds it
 - **Compensating controls**: `x-magicpipes-user` on every request names the visitor
 - **Look again**: T08
+
+### EXC-05 The admin token always works and takes no second factor
+- **Status**: proposed (T03)
+- **What isn't met**: ASVS 6.3.3 (a second factor for administrators), 8.4.2; parity row "Second
+  factor enforceable by administrators"
+- **Why**: break-glass: a way in when every account, provider and mail server is unavailable
+- **Who is exposed, to whom**: the whole server, to whoever reads the token (Z5's files, a
+  backup, an environment variable, a shell history)
+- **Edges**: it manages everything and connects to nothing by role (ISO-I8: the admin token is a
+  principal of the route matrix and reaches no private tunnel); every use is in the audit log as
+  the admin token; failed attempts count against the per-client limiter (SEC-022)
+- **Pinned by**: `trust` `every_route_answers_each_principal_as_the_matrix_says` (the admin token
+  row), `an_administrator_reaches_no_private_tunnel_by_his_role`. Not pinned: that a UI session
+  made with the token behaves as the bearer does (T01 "Could not test")
+- **Told where**: README (the admin token); nothing says it has no second factor and can't be
+  turned off in the UI
+- **Compensating controls**: file mode 0600; the token can be changed in the configuration
+- **Look again**: T08 (a setting to turn it off once an administrator account exists)
+
+### EXC-14 Removal at the identity provider lags
+- **Status**: proposed (T03). SEC-030 (removing the provider *here* leaves its sessions) is not
+  part of it and stays a finding
+- **What isn't met**: ISO-I6 for a person removed at the provider: up to `sso_recheck_secs` with
+  a refresh token, up to `session_max_age_secs` without; API tokens and machines until the
+  account is disabled. No SCIM, no back-channel logout
+- **Why**: the server learns of a removal only by asking the provider again
+- **Who is exposed, to whom**: private tunnels the person could reach, to that person, for the lag
+- **Edges**: a re-check that fails ends the session; idle accounts are disabled; an administrator
+  can disable the account at once, which ends everything (ISO-I6, T02)
+- **Pinned by**: e2e `sso_sessions_are_checked_again_and_sign_out_at_the_provider`
+- **Told where**: README, single sign-on section
+- **Compensating controls**: `sso_recheck_secs`, `session_max_age_secs`, idle disabling
+- **Look again**: T08 (SCIM or back-channel logout on the roadmap)
+
+### EXC-20 A second factor is each person's choice
+- **Status**: proposed (T03)
+- **What isn't met**: ASVS 6.3.3; parity row "Second factor enforceable by administrators"
+- **Why**: nothing was built to require it; with single sign-on the provider's own second factor applies
+- **Who is exposed, to whom**: accounts with a password only, to whoever learns the password
+- **Edges**: sign-in codes, once on, are required at every password sign-in and can't be skipped
+  by another route (pending sign-in notes are signed and single-purpose: ISO-I3); recovery codes
+  are single use; limiters apply to codes (SEC-022)
+- **Pinned by**: e2e `browser_signs_in_with_a_code`; `tunnel_auth.rs` `every_signed_kind_opens_only_as_itself`
+- **Told where**: README (sign-in codes); nothing says an administrator can't require them
+- **Compensating controls**: accounts for single sign-on only (no password to learn)
+- **Look again**: T08 proposal: a setting that requires sign-in codes for password accounts or for administrators

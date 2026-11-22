@@ -2,7 +2,7 @@
 
 - **Severity**: High (a member's account and one visit by the victim; then a private tunnel's
   content and the victim's sign-in to it)
-- **Status**: open (High): the T02 fix is bypassed; T03 for what needs no decision, the names rule is the owner's
+- **Status**: open (High until the rest is tried): in Chrome two workers now gain nothing (T03, reviewer verified with a concern). Still to settle: a worker that relays navigations (untested, T04), SEC-027, other browsers; the cached page showing once and the names rule are the owner's
 - **Found**: T02, by test (candidate T02-6)
 - **Breaks**: ISO-B5, ISO-R5, pair P10, scenario S8 · ASVS V3, V7 · CWE-664 / CWE-384
 - **Attacker**: T2 Mallory: a member who may publish a public tunnel (the default), a victim who
@@ -66,6 +66,10 @@ watch the sign-in" is not true today).
 
 `282462c`: `/.magicpipes/` reserved on public tunnels too; requests with `Service-Worker` under it get 404; the sign-in redirect sends `Clear-Site-Data: "cache", "storage"`. **Bypassed** (`turns/T02/REVIEW.md`, T02-R-1): a worker that serves `/` from Cache Storage never asks the server, so the header never arrives; its page sets a state cookie of its own (the exchange checks only that one exists) and starts the sign-in itself. Cost of the header: a private application loses its browser storage at each sign-in.
 
+T03: `225bb99`: the state cookie is an HMAC the exchange checks (SEC-019); the sign-in redirect answers only a `navigate`/`document` request; `Clear-Site-Data` only for a browser without a valid `__Host-mp_cleared` marker (HMAC of host and tunnel id); a `Service-Worker` script request to a private tunnel from such a browser gets a worker that unregisters itself. README corrected.
+
 ## Verification
 
 Not verified: reproduced as still open by the reviewer in Chrome.
+
+T03: `browser_a_names_previous_holder_gains_nothing_from_its_service_worker` (workers `Plain` and `Cached`) passes for the auditor in Chrome on `50b2ffd`. Reviewer: verified with a concern (SEC-027). Not settled: the `Relay` worker (the fixer saw the navigation hang), Firefox, Safari, browsers without Fetch Metadata.

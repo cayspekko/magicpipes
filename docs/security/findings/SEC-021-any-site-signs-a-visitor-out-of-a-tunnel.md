@@ -1,7 +1,7 @@
 # SEC-021 Any page signs a visitor out of a tunnel: `/.magicpipes/logout` answers any method from any origin
 
 - **Severity**: Low (a nuisance: within a live management session the next visit signs back in)
-- **Status**: open
+- **Status**: verified (T03); `needs-bench` on Linux
 - **Found**: T02, by test (lead L09; split from SEC-013 because it needs no decision by the owner)
 - **Breaks**: ISO-B3 · ASVS 3.5.1, 3.5.3 · CWE-352
 - **Attacker**: T3 or T2: any page the visitor opens
@@ -27,4 +27,8 @@ else gets a page with a sign-out button and changes nothing.
 
 ## Fix
 
+`225bb99`: only a `POST` with `Sec-Fetch-Site: same-origin`, or with no such header, signs out; anything else gets a page with a button. Reviewer's note: a browser without Fetch Metadata (Safari before 16.4) sends no such header, so there a sibling's form still signs the visitor out (lead LR-19).
+
 ## Verification
+
+T03: reviewer verified (`turns/T03/REVIEW.md`); the auditor reran the gates and this finding's test on `50b2ffd` (`turns/T03/VERDICT.md`).

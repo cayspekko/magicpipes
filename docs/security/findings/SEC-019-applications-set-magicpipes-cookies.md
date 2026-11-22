@@ -1,7 +1,7 @@
 # SEC-019 An application can set MagicPipes' own cookies on its tunnel host
 
 - **Severity**: Low by itself; a step of SEC-012
-- **Status**: open
+- **Status**: verified (T03); `needs-bench` on Linux
 - **Found**: T02, by review (candidate T02-R-3); no test yet
 - **Breaks**: ISO-I5, ISO-B4 · ASVS 3.3.3 · CWE-565
 - **Attacker**: T3: an application, or Mallory's public application on a name that will change hands
@@ -30,4 +30,8 @@ cookie's value is one only the server can make (bound to its nonce), which the e
 
 ## Fix
 
+`225bb99`: `Signer::state(host, nonce)` is the state cookie's value and the exchange compares it; `drop_our_set_cookies` drops applications' `Set-Cookie` for `__Host-mp_*` names on every proxied response.
+
 ## Verification
+
+T03: reviewer verified (`turns/T03/REVIEW.md`); the auditor reran the gates and this finding's test on `50b2ffd` (`turns/T03/VERDICT.md`).

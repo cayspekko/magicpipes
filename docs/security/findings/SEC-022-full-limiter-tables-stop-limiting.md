@@ -2,7 +2,7 @@
 
 - **Severity**: Medium (ISO-Q4 broken: the one defence against password guessing from many
   addresses can be switched off; a complete attack still needs a guessable password)
-- **Status**: open
+- **Status**: verified (T03); the lock-out it can now cause is lead LR-17 for T06
 - **Found**: T03, by test (candidates T03-1 and T03-2; lead L30)
 - **Breaks**: ISO-Q4 · ASVS V6 (6.3.1, anti-automation for credentials), V2 (2.4.1) · CWE-307
 - **Attacker**: T1 Eve with many addresses (an IPv6 /48 is 65,536 /64s)
@@ -38,4 +38,8 @@ out of signing in.
 
 ## Fix
 
+`6c0cb35`: both limiters forget only entries that aren't slowed or blocked; what doesn't fit is counted in 4,096 buckets chosen by a keyed hash. Cost while an attack keeps a table full is in `turns/T03/FIXES.md`.
+
 ## Verification
+
+T03: reviewer verified (`turns/T03/REVIEW.md`); the auditor reran the gates and this finding's test on `50b2ffd` (`turns/T03/VERDICT.md`).

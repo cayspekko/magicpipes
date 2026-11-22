@@ -1,7 +1,7 @@
 # SEC-024 Audit entries for what a sign-in through a provider changes name `anonymous` as the actor
 
 - **Severity**: Info (the reader of the log is misled; the source is in the detail)
-- **Status**: open
+- **Status**: verified (T03) for sign-on entries; `invitation.accept` through a provider, `session.ended` and the idle `user.disable` still say `anonymous` (T04, and the owner for the server's own actions)
 - **Found**: T03, by test (candidate T03-4; lead LR-01 from T01's review)
 - **Breaks**: ASVS V16 (log entries say who) · CWE-778
 - **Attacker**: none
@@ -26,4 +26,8 @@ without a schema change that isn't additive.
 
 ## Fix
 
+`abe1cda`: `user.rule_tags`, `user.link`, `user.create`, `user.enable` name the person.
+
 ## Verification
+
+T03: reviewer verified (`turns/T03/REVIEW.md`); the auditor reran the gates and this finding's test on `50b2ffd` (`turns/T03/VERDICT.md`).

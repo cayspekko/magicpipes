@@ -1,7 +1,7 @@
 # SEC-018 A second revocation in the same second spares what was issued after the first
 
 - **Severity**: Low (needs two revocations within one second and an attacker signing in between)
-- **Status**: open
+- **Status**: verified (T03)
 - **Found**: T02, by review (candidate T02-R-4; what SEC-015's fix left); no test yet
 - **Breaks**: ISO-I6 · ASVS 7.4.1, 7.4.3 · CWE-613
 - **Attacker**: someone who can sign in as the victim again at once (holds the password), when
@@ -27,4 +27,8 @@ Every revocation moves `sessions_valid_after` forward: `max(unix_now(), stored +
 
 ## Fix
 
+`4f7d6b5`: every revocation writes `MAX(now, sessions_valid_after + 1)`. Reviewer's note (Info, lead LR-18): many revocations in one second move the account's time ahead of the clock.
+
 ## Verification
+
+T03: reviewer verified (`turns/T03/REVIEW.md`); the auditor reran the gates and this finding's test on `50b2ffd` (`turns/T03/VERDICT.md`).
