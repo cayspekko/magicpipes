@@ -4892,7 +4892,6 @@ async fn a_proxy_header_without_a_client_address_matches_no_allow_list() {
 /// the origin could read (the browser half: `scripts/browser-isolation.mjs`'s `Reader` worker).
 /// The controls: the cookie opened Alice's app; Mallory's app gets no request as Carol.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "SEC-038 (open): the 403 to an earlier tunnel's cookie names the visitor"]
 async fn a_cookie_from_a_names_earlier_tunnel_names_nobody_on_the_next() {
     let env = server().await;
     let cast = Cast::new(&env).await;

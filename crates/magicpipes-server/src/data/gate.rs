@@ -213,10 +213,13 @@ pub(super) fn check(dp: &DataPlane, req: &Request<Incoming>, host: &str, route: 
         if this_tunnel && may_connect(route, user) {
             return Ok(Admitted { user: user.clone(), user_id: claims.user_id, issued_at: claims.issued_at, expires_at: claims.expires_at });
         }
-        let msg = format!(
-            "You're signed in as {}, but you don't have access to {host}. Ask its owner or an administrator.",
-            user.email
-        );
+        // A cookie from the name's earlier tunnel names nobody here: whatever the name's new holder
+        // left on the origin (a service worker) could read the page (SEC-038).
+        let msg = if this_tunnel {
+            format!("You're signed in as {}, but you don't have access to {host}. Ask its owner or an administrator.", user.email)
+        } else {
+            format!("You don't have access to {host}. Ask its owner or an administrator.")
+        };
         let mut resp = error_page(ErrorCode::Forbidden, &msg);
         // A way to sign in as someone else.
         set_cookie(&mut resp, TUNNEL_COOKIE, "", 0);

@@ -609,7 +609,9 @@ the management host, so it is the same page whether they started at the UI or at
 - **Signed in but not allowed: an "access denied" page**, returned with status 403:
   "You're signed in as alice@example.com, but you don't have access to
   dev-api.mp.example.com. Ask its owner or an administrator." It offers "Switch account" and
-  "Sign out". It doesn't reveal the owner or the tags.
+  "Sign out". It doesn't reveal the owner or the tags. A cookie from the name's earlier tunnel
+  gets the same page without the address, since what that name's new holder left on the origin
+  could read it.
 - **A first password change, an invitation or a linking choice** is shown as one extra step
   on this page, and the redirect back happens afterwards.
 - **Non-browser clients never get HTML.** API calls, `curl`, and requests that don't accept
