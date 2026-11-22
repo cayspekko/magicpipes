@@ -96,9 +96,14 @@ async fn proxy(dp: &Arc<DataPlane>, conn: &ConnInfo, mut req: Request<Incoming>)
         return Err(gate::reserved(dp, req, &host).await);
     }
     // Public tunnels admit anyone; private ones a signed-in user who may connect.
-    let mut admitted = match route.access.admits(&Principal::Anonymous, client_ip) {
-        true => None,
-        false => Some(gate::check(dp, &req, &host, &route)?),
+    let (mut admitted, changes) = match route.access.admits(&Principal::Anonymous, client_ip) {
+        true => (None, None),
+        // Subscribed before the admission, so that the response's first frame sees a publish made
+        // between the admission and the response head (SEC-048).
+        false => {
+            let changes = dp.generation.subscribe();
+            (Some(gate::check(dp, &req, &host, &route)?), Some(changes))
+        }
     };
 
     let (route, agent) = match route.agent.clone().filter(|a| a.is_online()) {
@@ -222,9 +227,8 @@ async fn proxy(dp: &Arc<DataPlane>, conn: &ConnInfo, mut req: Request<Incoming>)
     // A private tunnel's response ends with its visitor's access, as an upgraded connection does
     // (SEC-035, and above for a 101); a public tunnel's goes on, even if the tunnel turns private
     // meanwhile.
-    Ok(match admitted {
-        Some(who) => {
-            let changes = dp.generation.subscribe();
+    Ok(match admitted.zip(changes) {
+        Some((who, changes)) => {
             resp.map(|inner| Admitting { inner, dp: dp.clone(), host, route, who, client: client_ip, changes }.boxed())
         }
         None => resp.map(|inner| inner.map_err(BodyError::from).boxed()),

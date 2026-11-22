@@ -5482,7 +5482,6 @@ async fn read_head(tls: &mut tokio_rustls::client::TlsStream<tokio::net::TcpStre
 /// Root takes team:a from her meanwhile; the stream, if it starts at all, stops within 20 s. The
 /// controls: the same request flowed before; her next request is refused.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "SEC-048 (open): a revocation published before the response head is missed"]
 async fn a_revocation_while_a_private_tunnels_answer_is_on_its_way_ends_it() {
     use tokio::io::AsyncWriteExt;
     let env = server().await;
