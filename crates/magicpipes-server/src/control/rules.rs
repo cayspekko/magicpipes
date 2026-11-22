@@ -218,7 +218,8 @@ impl ControlPlane {
         if self.store.set_rule_matches(user_id, issuer, &matched).or_log() == Some(true) {
             tags.sort();
             tags.dedup();
-            self.audit(&Principal::Anonymous, "user.rule_tags", user_id, &format!("{issuer}: {}", tags.join(" ")));
+            // Their own sign-in gave them (SEC-024); the source is in the detail.
+            self.audit_as(user_id, "user.rule_tags", user_id, &format!("{issuer}: {}", tags.join(" ")));
             self.refresh();
         }
     }

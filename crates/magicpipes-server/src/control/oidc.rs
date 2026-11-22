@@ -177,9 +177,11 @@ impl ControlPlane {
     fn sso_session(&self, source: &Source, user: &UserRow, person: &Person, tokens: Option<&Tokens>) -> Result<Login, SignInError> {
         if person.vouched_for && !user.email_verified && person.verified_email.as_deref().and_then(normalize_email).as_deref() == Some(user.email.as_str()) {
             self.store.mark_email_verified(&user.id).map_err(logged(SignInError::Internal))?;
+            // An email-domain tag rule now counts for them (SEC-026).
+            self.refresh();
         }
         if self.store.finish_sso_login(&user.id, source.issuer).map_err(logged(SignInError::Internal))? {
-            self.audit(&Principal::Anonymous, "user.enable", &user.id, &format!("signed in again through {}", source.name));
+            self.audit_as(&user.id, "user.enable", &user.id, &format!("signed in again through {}", source.name));
             // Their machines serve again.
             self.refresh();
         }
@@ -218,7 +220,7 @@ impl ControlPlane {
             if !self.store.link_identity(&user.id, source.issuer, &person.subject).map_err(logged(SignInError::Internal))? {
                 return Err(refused());
             }
-            self.audit(&Principal::Anonymous, "user.link", &user.id, &format!("{}{unverified}", source.name));
+            self.audit_as(&user.id, "user.link", &user.id, &format!("{}{unverified}", source.name));
             self.refresh();
             return Ok(user);
         }
@@ -237,7 +239,7 @@ impl ControlPlane {
         };
         let name = clean_name(&person.name, 100);
         let id = self.store.create_sso_user(address, &name, role, source.issuer, &person.subject).map_err(logged(SignInError::Internal))?.ok_or_else(refused)?;
-        self.audit(&Principal::Anonymous, "user.create", &id, &format!("{} {}{unverified}", source.name, role.as_str()));
+        self.audit_as(&id, "user.create", &id, &format!("{} {}{unverified}", source.name, role.as_str()));
         self.refresh();
         self.store.user(&id).map_err(logged(SignInError::Internal))?.ok_or(SignInError::Internal)
     }

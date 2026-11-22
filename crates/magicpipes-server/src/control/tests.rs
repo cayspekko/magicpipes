@@ -1072,7 +1072,6 @@ async fn tags_a_sign_in_gets_through_rules_are_in_the_audit_log() {
 /// a change nobody signed in to make. (The source is in the detail today; the actor is what the
 /// audit page and the API filter on.) The control: the entry is written.
 #[tokio::test]
-#[ignore = "SEC candidate T03-4: tags a rule gives are in the audit log as done by `anonymous`"]
 async fn tags_a_rule_gives_are_logged_with_their_source_as_the_actor() {
     use crate::authz::Role;
     let dir = fixture().stop();
@@ -1164,7 +1163,6 @@ async fn a_registration_never_empties_a_ports_allow_list() {
 /// in and the stored one doesn't. The control: a narrower list is taken, and the stored list
 /// applies before.
 #[tokio::test]
-#[ignore = "SEC-008 (open): a registration replaces a port's allow-list with a wider one in place"]
 async fn a_registration_never_widens_a_ports_allow_list() {
     use magicpipes_core::proto::{Kind, Visibility};
     let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();

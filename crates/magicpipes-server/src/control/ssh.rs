@@ -200,7 +200,9 @@ impl ControlPlane {
         true
     }
 
-    fn audit_as(&self, user_id: &str, action: &str, resource: &str, detail: &str) {
+    /// An audit entry whose actor is `user_id`: what that person's own sign-in (or SSH login) did,
+    /// when there is no principal to name yet.
+    pub(super) fn audit_as(&self, user_id: &str, action: &str, resource: &str, detail: &str) {
         if let Err(e) = self.store.audit(user_id, action, resource, detail) {
             tracing::error!(error = %format!("{e:#}"), "could not write the audit log");
         }
