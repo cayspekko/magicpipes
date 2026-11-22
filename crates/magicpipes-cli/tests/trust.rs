@@ -4423,7 +4423,6 @@ impl Drop for Hostile {
 /// belongs to, and terminal escape sequences don't reach the file as they are. The control: the
 /// agent logs the peer of an ordinary stream (at debug level, as the harness runs it).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "SEC candidate T05-1: a server-sent peer writes forged lines and escape sequences into the agent's log"]
 async fn a_hostile_server_cannot_write_lines_into_the_agents_log() {
     let h = hostile_server(false, None, &[]).await;
     let db = h.ids["db"].clone();

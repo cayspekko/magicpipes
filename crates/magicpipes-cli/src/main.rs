@@ -604,7 +604,20 @@ fn parse_local(s: &str) -> Result<std::net::SocketAddr, String> {
 }
 
 fn run_agent(detached: bool) -> ExitCode {
+    use tracing_subscriber::field::MakeExt;
+    // Every field's value, and the message, written with its control characters escaped: what a
+    // server sent (a peer address, an error's text, a tunnel's name) can't start a line of its own
+    // in the log or reach a terminal reading it as escape sequences (SEC-040).
+    let fields = tracing_subscriber::fmt::format::debug_fn(|w, field, value| {
+        let text = format!("{value:?}");
+        match field.name() {
+            "message" => write!(w, "{}", shown(&text)),
+            name => write!(w, "{name}={}", shown(&text)),
+        }
+    })
+    .delimited(" ");
     tracing_subscriber::fmt()
+        .fmt_fields(fields)
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_env("MAGICPIPES_LOG").unwrap_or_else(|_| "info".into()),
         )
