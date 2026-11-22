@@ -879,7 +879,8 @@ magicpipes agent logs [-f]
 
 Some names are reserved (`invalid_name`): the server's own (`admin`, `manage`, `www`, `api`, ...)
 and ones a page could use to pass for its sign-in (`login`, `auth`, `sign-in`, `sso`, `account`,
-`id`, `oauth` and a few like them). A tunnel that held one of the latter before they were reserved keeps it.
+`id`, `oauth` and a few like them). A tunnel that held one of the latter before they were reserved
+keeps it.
 
 All tunnels on a machine share **one agent process** (per user). The first `add` starts it;
 later commands reuse it. The agent restores all tunnels when it starts and reconnects with
