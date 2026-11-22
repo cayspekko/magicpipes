@@ -1,7 +1,7 @@
 # SEC-056 A writable terminal's key has 190.5 bits
 
 - **Severity**: Info (no attack; `CLAUDE.md` asks at least 192 bits of every secret)
-- **Status**: open
+- **Status**: verified (T06)
 - **Found**: T06, by test (candidate T06-2; lead LR-33 from T05's review)
 - **Breaks**: `CLAUDE.md` "Secrets: ≥192 bits of randomness" · ASVS 11.5.1
 - **Attacker**: none in practice
@@ -23,4 +23,8 @@ New keys have at least 192 bits (33 characters give 196.5). Links already made k
 
 ## Fix
 
+`80cc79f`: new keys are 33 characters (196 bits); the OpenID Connect state and nonce too. Existing links keep working.
+
 ## Verification
+
+T06: reviewer verified (`turns/T06/REVIEW.md`); the auditor reran the gates and this finding's test on `3bd4470` (`turns/T06/VERDICT.md`).

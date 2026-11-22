@@ -1,7 +1,7 @@
 # SEC-053 A writable web terminal still reads the agent's tokens from the agent's own environment
 
 - **Severity**: Info (EXC-03 already gives a key holder the agent's user; SEC-042's remainder)
-- **Status**: open (T06 fix list)
+- **Status**: fixed (T06) for agents the CLI starts; reviewer verified by reading. **Its test runs on Linux only and was not run.** `agent run` in the foreground keeps its environment: the README now says so
 - **Found**: T05, by the reviewer (candidate T05-R-6, on SEC-042's fix)
 - **Breaks**: ISO-A3 · the README's statement since SEC-042 that the program runs without the agent's tokens · CWE-526
 - **Attacker**: whoever holds a `--write` link, on Linux
@@ -25,4 +25,8 @@ The agent removes its secret variables from its own environment once it has read
 
 ## Fix
 
+`2334ed7`: an agent the CLI starts (detached, or by take-over) has the secret variables removed from its own environment.
+
 ## Verification
+
+T06: by reading only (`turns/T06/REVIEW.md`). The test returns at once on macOS.

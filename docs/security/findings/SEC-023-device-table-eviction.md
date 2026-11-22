@@ -1,7 +1,7 @@
 # SEC-023 A client with more addresses than the device table has places pushes out someone's waiting login
 
 - **Severity**: Low (a failed `magicpipes login` or `connect` approval, which can be retried)
-- **Status**: open (T06, with lead L30; may end as an exception: the alternative lets 1,000
+- **Status**: verified (T06); its documented edge (about a thousand networks holding one login each) has no test
   addresses keep everyone out)
 - **Found**: T03, by test (candidate T03-3; lead L16)
 - **Breaks**: ISO-Q4 · ASVS V2 (2.4.1) · CWE-770
@@ -28,4 +28,8 @@ time without letting a thousand addresses shut everyone out, or an exception tha
 
 ## Fix
 
+T06, `7c51bb3`: a full device-login table makes room from the network that holds the most, so a waiting login outlasts a flood from few networks.
+
 ## Verification
+
+T06: reviewer verified (`turns/T06/REVIEW.md`); the auditor reran the gates and this finding's test on `3bd4470` (`turns/T06/VERDICT.md`).

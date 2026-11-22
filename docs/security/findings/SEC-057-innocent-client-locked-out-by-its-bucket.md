@@ -1,7 +1,7 @@
 # SEC-057 With the client limiter's table kept full, a client that never failed is locked out of sign-in
 
 - **Severity**: Low (an attacker with about 10,000 addresses keeps other networks from signing in with a password, a code or a provider for as long as the flood lasts)
-- **Status**: open
+- **Status**: verified (T06) for a client arriving when the bucket lets one through; an attacker can keep that one attempt spent: SEC-067
 - **Found**: T06, by test (candidate T06-30; lead LR-17 from T03's review, on SEC-022's fix)
 - **Breaks**: ISO-Q4 · ASVS 2.4.1, 6.3.1 (a limiter must not become a lock-out) · CWE-645
 - **Attacker**: T1 Eve, keeping 10,000 client entries blocked (an invalid bearer token counts as a failure and costs the server no password hash), then ten failures in a victim's bucket; IPv6 /48s and IPv4 /24s share 4,096 buckets
@@ -23,4 +23,8 @@ A client judged by a shared bucket is slowed down, not refused: as the account l
 
 ## Fix
 
+`712f314`: a blocked overflow bucket lets one client that never failed through every 30 seconds instead of refusing them all.
+
 ## Verification
+
+T06: reviewer verified (`turns/T06/REVIEW.md`); the auditor reran the gates and this finding's test on `3bd4470` (`turns/T06/VERDICT.md`).

@@ -1,0 +1,24 @@
+# SEC-068 The sign-in links' own share of the mail is used up by thirty addresses
+
+- **Severity**: Low (nobody gets an emailed sign-in link for up to an hour; where emailed links are the only way in, that is a lock-out. SEC-058's fix made invitations safe and this easier)
+- **Status**: open (no test yet; T07's test author writes it)
+- **Found**: T06, by the reviewer (a concern on SEC-058's fix)
+- **Breaks**: ISO-Q4 · ASVS 2.4.1 · CWE-770
+- **Attacker**: T1 Eve with 30 addresses and the addresses of 25 real accounts
+- **Where**: `crates/magicpipes-server/src/control/email.rs:48` and the new link share (300 an hour): 10 requests per client address, 12 per account an hour
+
+## What happens
+
+Thirty addresses asking ten times each, for 25 accounts, use the hour's 300 sign-in links; before SEC-058's fix it took about 50 addresses to use up all mail. A link's allowance is also spent when the message is then refused by the total.
+
+## How to see it
+
+No test yet. A unit test in `control/email.rs`: after 30 addresses used the links' share, an account that had no link this hour asks from a new address and must get one.
+
+## What it should do
+
+An account that has had no link in the hour still gets one when the shared share is used up, within the server's total; and an allowance is spent only for a message that is sent.
+
+## Fix
+
+## Verification

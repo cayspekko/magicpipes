@@ -57,11 +57,11 @@ really bounded as the documentation says, is the person told, and does a test ho
 | EXC-15 | No device posture: access is who you are and your tags, plus the network for ports | T08 | candidate |
 | EXC-16 | Where a machine's user opted in (`--upgrade --allow-remote`), the server can have it install a genuine newer release | T05 | proposed (T05), below; SEC-054 is its open edge |
 | EXC-17 | Visitors of one tunnel share pooled connections to its application, so an application must not tie identity to a connection | T02 | proposed (T02), below |
-| EXC-18 | Four client addresses can hold one agent connection's 224 data streams, and 14 all four connections' | T06 | candidate |
+| EXC-18 | Four client addresses can hold one agent connection's 224 data streams, and 14 all four connections' | T06 | proposed (T06), below; covers SEC-055 |
 | EXC-19 | Plain HTTP to this machine is allowed for providers and webhooks, and debug builds trust `MAGICPIPES_TEST_RELEASE_KEY`, both for tests | T07 | candidate |
 | EXC-20 | A second factor is each person's choice; an administrator can't require it | T03 | proposed (T03), below |
 | EXC-21 | The agent-to-application leg is plain TCP unless the application speaks TLS (`--local-https`), including to another host on the LAN with `--host` | T05 | proposed (T05), below |
-| EXC-22 | Each agent connection may buffer up to 128 MiB on the server, 512 MiB at the default four | T06 | candidate |
+| EXC-22 | Each agent connection may buffer up to 128 MiB on the server, 512 MiB at the default four | T06 | proposed (T06), below; whether the memory can really be made to fill is lead LR-40 (T07) |
 | EXC-24 | ASVS Level 2 requirements the product doesn't meet and no attack was traced for: no breached or common password check (6.2.4, 6.2.12), no inactivity timeout for sessions and tunnel cookies (7.3.1), unlimited concurrent sessions (7.1.2), no written key-management policy and no versioned algorithms (11.1, 11.2.2), no OCSP stapling or ECH (12.1.4, 12.1.5), no CSP reporting or COOP on the callback page (3.4.7, 3.4.8) (T02 and T03 reviews; lead LR-14) | T08 | candidate |
 | EXC-23 | Credentials are as wide as their user: an API token carries the whole role, a connect pass every tunnel its user may reach, an SSH key every SSH tunnel; none narrows to one tunnel or to read-only, and an API token can add an SSH key, a machine or another token (lead L02, T01) | T08 | candidate |
 | EXC-25 | What a name's previous holder left in a browser shows once: its cached page at the tunnel's address, one tab that never loads, the visitor's address in a refusal (SEC-012's remainder, SEC-038) | T04 | proposed (T04), below; the alternative is a rule about names |
@@ -398,3 +398,47 @@ really bounded as the documentation says, is the person told, and does a test ho
 - **Pinned by**: `trust` `a_hostile_server_reaches_only_the_targets_its_user_configured`
 - **Told where**: README, `--local-https` as the alternative
 - **Look again**: T08
+
+### EXC-18 A few client addresses can hold an agent connection's data streams
+- **Status**: proposed (T06). Covers SEC-055. The alternative is a share per tunnel (a design
+  change with numbers of its own)
+- **What isn't met**: ISO-Q2 between sibling tunnels of one agent: a flood of one tunnel can
+  take every data stream of the agent's connections
+- **Why**: an agent's tunnels share its few connections to the server, and each connection
+  carries 224 data streams; a client address may hold 64
+- **Who is exposed, to whom**: the visitors of every tunnel of one agent, to anyone who can
+  hold requests open on one of its tunnels from four addresses (or one IPv6 /62) per agent
+  connection: 14 addresses at the default four connections. On a public tunnel that is anyone;
+  on a private one, someone admitted to it
+- **Edges**: one address never holds more than 64 streams; control traffic (pings, RPCs,
+  registrations) has streams of its own and gets through; other agents are not affected; the
+  flood ends when the requests do (the application's or the server's timeouts)
+- **Pinned by**: `trust` `an_agents_control_traffic_gets_through_when_its_data_streams_are_all_held`
+  (64, 64, 64, 32 and 224 in all). `a_flooded_tunnel_leaves_its_sibling_on_the_same_agent_its_share`
+  stays ignored as the record of the cost. Archive downloads have the same shape since SEC-052
+  (three addresses hold one tunnel's six)
+- **Told where**: README, "Connections to the server" and the `agent_busy` error (224 and 64).
+  **Not said**: that a sibling tunnel on the same agent is shut out
+- **Compensating controls**: more agent connections (up to 8); a private tunnel; a separate
+  machine for a tunnel that must stay up
+- **Look again**: T08 (the README sentence; a share per tunnel on the roadmap)
+
+### EXC-22 Each agent connection may buffer up to 128 MiB on the server
+- **Status**: proposed (T06); not measured (lead LR-40)
+- **What isn't met**: ISO-Q3 for memory: what one member can make the server hold is bounded
+  only by a large product
+- **Why**: large receive windows are most of an agent connection's throughput
+- **Who is exposed, to whom**: the server and every tenant on it, to a member with machines of
+  their own: 128 MiB per connection, 512 MiB per machine at the default four connections (1 GiB
+  at eight), times `max_agents_per_user` machines (25 by default): **about 12.8 GiB for one
+  member**, if every window fills
+- **Edges**: the window fills only while the agent sends and the reader on the other side
+  doesn't read; the per-machine and per-member counts are configuration
+  (`agents.max_connections`, `max_agents_per_user`). No test makes the server hold the memory
+- **Pinned by**: nothing yet (T07: a `HostileAgent` with one connection whose reader never
+  reads, and the server's memory)
+- **Told where**: README and `magicpipesd.example.toml` give 128 MiB per connection. **Not
+  said**: the product per machine and per member
+- **Compensating controls**: lower `max_agents_per_user` and `agents.max_connections`; a memory
+  limit on the server's container
+- **Look again**: T07 (measure), T08

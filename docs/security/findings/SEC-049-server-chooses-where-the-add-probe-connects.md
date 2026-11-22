@@ -1,7 +1,7 @@
 # SEC-049 A hostile server chooses where the agent's `add` probe connects
 
 - **Severity**: Low (a TCP connection, a TLS hello and, to an HTTPS host, one GET with the user's probe path, to any host and port the agent's machine reaches; no token is sent)
-- **Status**: open (T06 fix list)
+- **Status**: open: partly fixed (T06). The probe's host is now the tunnel's own hostname; the port is still the server's choice (an additive wire change: the owner's), and `login` accepts an all-digit base domain, which makes an IP address a valid hostname under it (T07's fix list)
 - **Found**: T05, by the reviewer (candidate T05-R-2); the auditor read the path
 - **Breaks**: ISO-A1 and `CLAUDE.md` "The server names a tunnel, never an address" · API Security API7, API10 · ASVS 13.2.4 · CWE-918
 - **Attacker**: T5, a hostile or compromised server, when a user runs `magicpipes add` for a public HTTP tunnel
@@ -25,4 +25,8 @@ The agent probes only an address whose host is the hostname it was given under t
 
 ## Fix
 
+`7fd536d`: the `add` probe connects only to the hostname the agent was given under the server's base domain, or one it asked for.
+
 ## Verification
+
+T06: reviewer: partly fixed (`turns/T06/REVIEW.md`). The test passes (it uses another host); nothing tests a foreign port.

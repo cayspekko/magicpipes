@@ -1,7 +1,7 @@
 # SEC-063 An RDP page's request split across WebSocket messages is refused
 
 - **Severity**: Info (correctness; no panic, nothing read)
-- **Status**: open
+- **Status**: verified (T06)
 - **Found**: T06, by test (candidate T06-50; from the mutation tests, L33)
 - **Breaks**: the function's own contract (`data/desktop.rs:179`: one message, possibly over several WebSocket messages)
 - **Attacker**: none
@@ -23,4 +23,8 @@ A request is read until its detected length has arrived, within `MAX_REQUEST` an
 
 ## Fix
 
+`16aca5b`: a request is read until its stated length has arrived, within the size limit and the timeout.
+
 ## Verification
+
+T06: reviewer verified (`turns/T06/REVIEW.md`); the auditor reran the gates and this finding's test on `3bd4470` (`turns/T06/VERDICT.md`).

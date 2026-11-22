@@ -1,7 +1,7 @@
 # SEC-051 The CLI trusts whoever answers on the agent's pipe or socket
 
 - **Severity**: Medium on Windows with more than one user, by reading only; Low on Unix (only where the user set `MAGICPIPES_SOCKET` to a path in a shared directory)
-- **Status**: open for the Unix half (no test yet; T06); the Windows half is deferred: it can't be reproduced or its fix tested without a Windows machine; for the owner
+- **Status**: Unix half verified (T06), without a second user to test the peer check; the Windows half is deferred: it can't be reproduced or its fix tested without a Windows machine; for the owner
 - **Found**: T05, by the reviewer (candidate T05-R-4); the auditor read the lines
 - **Breaks**: ISO-A4 · ASVS 13.2.1 · CWE-283, CWE-668
 - **Attacker**: another local user on the agent's machine
@@ -26,4 +26,8 @@ Before sending anything the CLI checks that the peer is its own user (Unix: `pee
 
 ## Fix
 
+`7f058c7` (Unix): the CLI reads at most 4 MiB of an answer, checks the socket file's owner and the peer's user before sending anything, and `--upgrade` writes only over its own binary. The README says `MAGICPIPES_SOCKET`'s directory must be the user's own.
+
 ## Verification
+
+T06: reviewer verified (`turns/T06/REVIEW.md`); the auditor reran the gates and this finding's test on `3bd4470` (`turns/T06/VERDICT.md`). The peer check was read, not tested (one user on this machine).

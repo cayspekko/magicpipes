@@ -1,7 +1,7 @@
 # SEC-052 One visitor holds every archive download of an agent
 
 - **Severity**: Low (availability of one feature, for every served folder of that agent)
-- **Status**: open (T06 fix list)
+- **Status**: verified (T06); three addresses still hold one tunnel's six downloads and four the agent's eight (the shape of EXC-18); behind a trusted proxy the share per client can be evaded. `needs-bench` on Linux
 - **Found**: T05, by the reviewer (candidate T05-R-5); the auditor read the lines
 - **Breaks**: `CLAUDE.md` "One public client must not be able to use up a resource shared with other tunnels" · ISO-Q1 · ASVS 15.2.2 · CWE-400
 - **Attacker**: T1 Eve, on any public `--serve` tunnel
@@ -25,4 +25,8 @@ A client address and a tunnel each get a share of the slots, so one of either ca
 
 ## Fix
 
+`ca2e52d`: archive downloads have a share per client address and per tunnel, in a fixed-size table.
+
 ## Verification
+
+T06: reviewer verified (`turns/T06/REVIEW.md`); the auditor reran the gates and this finding's test on `3bd4470` (`turns/T06/VERDICT.md`).

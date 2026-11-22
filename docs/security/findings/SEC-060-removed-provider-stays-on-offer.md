@@ -1,7 +1,7 @@
 # SEC-060 A provider removed while the settings reload fails stays on offer
 
 - **Severity**: Low (needs the reload to fail; then the removed provider is offered until the next settings change or a restart, though it gives no session since SEC-046)
-- **Status**: open
+- **Status**: verified (T06)
 - **Found**: T06, by test (candidate T06-33; lead LR-23 from T03's review)
 - **Breaks**: `CLAUDE.md` "Fail closed" · ISO-I6 · CWE-460
 - **Attacker**: whoever signs in through the removed provider
@@ -23,4 +23,8 @@ A Remove always reloads what is on offer, whether or not it found a row, and a f
 
 ## Fix
 
+`f11d8cf`: a removed provider (or mail server) is withdrawn from what is on offer under the same lock as the reload, whether or not the reload succeeds.
+
 ## Verification
+
+T06: reviewer verified (`turns/T06/REVIEW.md`); the auditor reran the gates and this finding's test on `3bd4470` (`turns/T06/VERDICT.md`).
