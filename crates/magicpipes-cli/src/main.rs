@@ -798,9 +798,9 @@ async fn enroll(server: &str, token: &str, ca_pem: Option<String>, tls: &Arc<rus
     let enrolled: magicpipes_core::proto::EnrollResponse =
         serde_json::from_value(resp).map_err(|e| ErrorInfo::new(ErrorCode::Protocol, e.to_string()))?;
     // Kept and shown later, so only what a server makes them of (SEC-041): an id such as
-    // `ag_4f9Qx2LmT0aa`, a token of the same characters, and a domain name.
+    // `ag_4f9Qx2LmT0aa`, a token such as `<id>.mpa_…`, and a domain name.
     let word = |s: &str, more: &[u8]| !s.is_empty() && s.len() <= 255 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || more.contains(&b));
-    if !word(&enrolled.agent_id, b"-") || !word(&enrolled.agent_token, b"-") || !word(&enrolled.base_domain, b"-.") {
+    if !word(&enrolled.agent_id, b"-") || !word(&enrolled.agent_token, b"-.") || !word(&enrolled.base_domain, b"-.") {
         return Err(ErrorInfo::new(ErrorCode::Protocol, "the server's answer to the enrollment isn't one a MagicPipes server gives"));
     }
     let before = AgentConfig::load().ok().flatten();
