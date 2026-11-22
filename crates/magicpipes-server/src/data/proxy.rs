@@ -700,6 +700,19 @@ mod tests {
         }
     }
 
+    /// LR-27, SEC-028's other half. An authenticating proxy's identity header configured with `_`
+    /// in its name (`user_header = "X_Auth_User"`, which `HeaderName` keeps as `x_auth_user`) is
+    /// the server's alone in its `-` spelling too: an application that maps both to one variable
+    /// (`HTTP_X_AUTH_USER`) would read a client's `X-Auth-User` as the proxy's. The control: the
+    /// configured spelling itself is dropped.
+    #[test]
+    #[ignore = "SEC candidate T05-6: an identity header configured with `_` lets its `-` spelling through"]
+    fn an_identity_header_with_underscores_is_dropped_in_every_spelling() {
+        let identity = [http::HeaderName::from_bytes(b"X_Auth_User").unwrap()];
+        assert!(only_the_servers("x_auth_user", &identity), "the control");
+        assert!(only_the_servers("x-auth-user", &identity), "x-auth-user reaches the application");
+    }
+
     /// SEC-025. The error page escapes its message, whatever a caller puts in it (an address, a
     /// host); the control: plain text reads as it was.
     #[tokio::test]

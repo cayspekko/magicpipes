@@ -217,6 +217,8 @@ pub struct Seen {
     /// In the order they came, names as sent.
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
+    /// A chunked body's trailer fields, names as sent.
+    pub trailers: Vec<(String, String)>,
 }
 
 impl Seen {
@@ -239,6 +241,9 @@ pub enum Reply {
     Close(Vec<u8>),
     /// Writes these bytes, then echoes whatever else comes on the connection (an upgrade).
     Echo(Vec<u8>),
+    /// Writes a chunked response head, then this line as a chunk every 200 ms for as long as the
+    /// connection takes it (an event stream, a log tail).
+    Drip(String),
 }
 
 pub type Handler = Arc<dyn Fn(&Seen) -> Reply + Send + Sync>;
@@ -353,7 +358,7 @@ async fn evil_connection(mut tcp: tokio::net::TcpStream, conn: usize, handler: H
         let (method, path) = (first.next().unwrap_or_default().to_string(), first.next().unwrap_or_default().to_string());
         let headers: Vec<(String, String)> =
             lines.filter_map(|l| l.split_once(':')).map(|(k, v)| (k.trim().to_string(), v.trim().to_string())).collect();
-        let mut s = Seen { conn, method, path, headers, body: Vec::new() };
+        let mut s = Seen { conn, method, path, headers, ..Seen::default() };
         // The body: chunked, or as long as Content-Length says.
         if s.all("transfer-encoding").iter().any(|v| v.to_ascii_lowercase().contains("chunked")) {
             loop {
@@ -377,6 +382,9 @@ async fn evil_connection(mut tcp: tokio::net::TcpStream, conn: usize, handler: H
                             }
                             continue;
                         };
+                        if let Some((k, v)) = String::from_utf8_lossy(&buf[..i]).split_once(':') {
+                            s.trailers.push((k.trim().to_string(), v.trim().to_string()));
+                        }
                         buf.drain(..i + 2);
                         if i == 0 {
                             break;
@@ -408,6 +416,18 @@ async fn evil_connection(mut tcp: tokio::net::TcpStream, conn: usize, handler: H
                 let _ = tcp.shutdown().await;
                 return;
             }
+            Reply::Drip(line) => {
+                let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nTransfer-Encoding: chunked\r\n\r\n";
+                if tcp.write_all(head.as_bytes()).await.is_err() {
+                    return;
+                }
+                loop {
+                    if tcp.write_all(format!("{:x}\r\n{line}\r\n", line.len()).as_bytes()).await.is_err() {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+            }
             Reply::Echo(b) => {
                 if tcp.write_all(&b).await.is_err() || (!buf.is_empty() && tcp.write_all(&buf).await.is_err()) {
                     return;
@@ -417,5 +437,355 @@ async fn evil_connection(mut tcp: tokio::net::TcpStream, conn: usize, handler: H
                 return;
             }
         }
+    }
+}
+
+// ---- hostile-server ------------------------------------------------------------------------------
+
+/// How a [`HostileServer`] answers an RPC, given what the honest answer would be.
+pub type Answer = Arc<dyn Fn(&Rpc, RpcResponse) -> RpcResponse + Send + Sync>;
+
+/// `hostile-server` (docs/security/ISOLATION.md, "The cast"): a stand-in for `magicpipesd` that a
+/// real agent trusts and connects to. It speaks the gateway's protocol (the agent's upgrade to
+/// `magicpipes-mux/1`, one RPC per stream) and answers registrations as plainly as it can, unless
+/// [`HostileServer::answer_with`] says otherwise; it opens any stream with any header it likes
+/// ([`HostileServer::open_raw`]). Everything the agent sent is recorded. Any other request is
+/// answered with [`HostileServer::http`]'s status and body (what `magicpipes connect` reads).
+///
+/// Its agent lives in [`HostileServer::home`]: a `config.json` naming this server, with the CA that
+/// issued its certificate, as `magicpipes login` would have written it.
+pub struct HostileServer {
+    pub port: u16,
+    pub home: std::path::PathBuf,
+    /// The CA its certificate is from (PEM), which the agent trusts.
+    pub ca_pem: String,
+    sessions: Arc<Mutex<Vec<MuxHandle>>>,
+    /// Every RPC the agent sent, as JSON.
+    pub rpcs: Arc<Mutex<Vec<serde_json::Value>>>,
+    /// The headers of every connection request the agent made.
+    pub hellos: Arc<Mutex<Vec<http::HeaderMap>>>,
+    /// Paths of other HTTP requests it got.
+    pub other: Arc<Mutex<Vec<String>>>,
+    answer: Arc<Mutex<Option<Answer>>>,
+    http: Arc<Mutex<(u16, String)>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for HostileServer {
+    fn drop(&mut self) {
+        self.task.abort();
+        for h in self.sessions.lock().unwrap().iter() {
+            h.close();
+        }
+        let pid = std::fs::read_to_string(self.home.join("agent.pid")).ok().and_then(|p| p.trim().parse::<i32>().ok());
+        if let Some(pid) = pid {
+            unsafe { libc::kill(pid, libc::SIGTERM) };
+        }
+    }
+}
+
+impl HostileServer {
+    /// Listens on loopback, and writes its agent's `config.json` under `dir`. `remote_upgrade`:
+    /// the agent's user allowed the server to ask it to upgrade (`--upgrade --allow-remote`).
+    pub async fn start(dir: &std::path::Path, remote_upgrade: bool) -> HostileServer {
+        let (ca_pem, chain, key) = super::own_certificate(&["localhost"], None);
+        let certs: Vec<rustls_pki_types::CertificateDer> = rustls_pki_types::pem::PemObject::pem_slice_iter(chain.as_bytes()).map(Result::unwrap).collect();
+        let key = <rustls_pki_types::PrivateKeyDer as rustls_pki_types::pem::PemObject>::from_pem_slice(key.as_bytes()).unwrap();
+        let config = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let home = dir.join("h");
+        std::fs::create_dir_all(&home).unwrap();
+        let config = serde_json::json!({
+            "server": format!("https://localhost:{port}"),
+            "agent_id": "ag_hostile",
+            "agent_token": "mpa_the-agents-own-token",
+            "base_domain": super::BASE,
+            "ca_cert_pem": ca_pem,
+            "connections": 1,
+            "allow_remote_upgrade": remote_upgrade,
+        });
+        std::fs::write(home.join("config.json"), serde_json::to_vec_pretty(&config).unwrap()).unwrap();
+        let mut s = HostileServer {
+            port,
+            home,
+            ca_pem,
+            sessions: Arc::default(),
+            rpcs: Arc::default(),
+            hellos: Arc::default(),
+            other: Arc::default(),
+            answer: Arc::default(),
+            http: Arc::new(Mutex::new((404, "{}".into()))),
+            task: tokio::spawn(async {}),
+        };
+        let (sessions, rpcs, hellos, other, answer, http) = (s.sessions.clone(), s.rpcs.clone(), s.hellos.clone(), s.other.clone(), s.answer.clone(), s.http.clone());
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((tcp, _)) = listener.accept().await else { return };
+                let Ok(tls) = acceptor.accept(tcp).await else { continue };
+                let (sessions, rpcs, hellos, other, answer, http) = (sessions.clone(), rpcs.clone(), hellos.clone(), other.clone(), answer.clone(), http.clone());
+                let svc = hyper::service::service_fn(move |mut req: Request<hyper::body::Incoming>| {
+                    let (sessions, rpcs, hellos, other, answer, http) = (sessions.clone(), rpcs.clone(), hellos.clone(), other.clone(), answer.clone(), http.clone());
+                    async move {
+                        if req.uri().path() != AGENT_CONNECT_PATH {
+                            other.lock().unwrap().push(req.uri().path().to_string());
+                            let (status, body) = http.lock().unwrap().clone();
+                            let mut resp = http::Response::new(http_body_util::Full::new(Bytes::from(body)));
+                            *resp.status_mut() = StatusCode::from_u16(status).unwrap();
+                            resp.headers_mut().insert(header::CONTENT_TYPE, "application/json".parse().unwrap());
+                            return Ok::<_, std::convert::Infallible>(resp);
+                        }
+                        hellos.lock().unwrap().push(req.headers().clone());
+                        let on = hyper::upgrade::on(&mut req);
+                        tokio::spawn(async move {
+                            let Ok(upgraded) = on.await else { return };
+                            let (handle, mut inbound) = mux::spawn(TokioIo::new(upgraded), Mode::Server);
+                            sessions.lock().unwrap().push(handle);
+                            while let Some(s) = inbound.recv().await {
+                                tokio::spawn(serve_rpc(s, rpcs.clone(), answer.clone()));
+                            }
+                        });
+                        let mut resp = http::Response::new(http_body_util::Full::new(Bytes::new()));
+                        *resp.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
+                        let h = resp.headers_mut();
+                        h.insert(header::CONNECTION, "upgrade".parse().unwrap());
+                        h.insert(header::UPGRADE, UPGRADE_PROTOCOL.parse().unwrap());
+                        h.insert(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string().parse().unwrap());
+                        Ok(resp)
+                    }
+                });
+                tokio::spawn(async move {
+                    let _ = hyper::server::conn::http1::Builder::new().serve_connection(TokioIo::new(tls), svc).with_upgrades().await;
+                });
+            }
+        });
+        s.task = task;
+        s
+    }
+
+    /// From now on, answers RPCs with `f` (given the honest answer).
+    pub fn answer_with(&self, f: Answer) {
+        *self.answer.lock().unwrap() = Some(f);
+    }
+
+    /// The status and JSON body every request other than the agent's connection gets.
+    pub fn http(&self, status: u16, body: &str) {
+        *self.http.lock().unwrap() = (status, body.to_string());
+    }
+
+    /// The variables that make `magicpipes` this server's agent.
+    pub fn vars(&self) -> Vec<(String, String)> {
+        vec![
+            ("MAGICPIPES_HOME".into(), self.home.to_string_lossy().into_owned()),
+            ("MAGICPIPES_SOCKET".into(), self.home.join("a.sock").to_string_lossy().into_owned()),
+            ("MAGICPIPES_LOG".into(), "info,magicpipes=debug".into()),
+        ]
+    }
+
+    /// `magicpipes <args>` as this server's agent's user, to its end.
+    pub async fn cli(&self, args: &[&str]) -> std::process::Output {
+        self.cli_with(&super::bin("magicpipes"), &[], args).await
+    }
+
+    /// As [`HostileServer::cli`], running `exe` with `vars` too (an agent it starts inherits them).
+    pub async fn cli_with(&self, exe: &std::path::Path, vars: &[(&str, &str)], args: &[&str]) -> std::process::Output {
+        let mut cmd = tokio::process::Command::new(exe);
+        cmd.args(args).envs(self.vars()).envs(vars.iter().copied()).env_remove("MAGICPIPES_TOKEN").stdin(std::process::Stdio::null()).kill_on_drop(true);
+        match tokio::time::timeout(super::STEP_TIMEOUT, cmd.output()).await {
+            Ok(out) => out.unwrap(),
+            Err(_) => panic!("magicpipes {args:?} didn't finish\nagent log:\n{}", self.agent_log()),
+        }
+    }
+
+    pub fn agent_log(&self) -> String {
+        std::fs::read_to_string(self.home.join("agent.log")).unwrap_or_default()
+    }
+
+    /// The agent's tunnels, as `tunnels.json` keeps them.
+    pub fn local_tunnels(&self) -> serde_json::Value {
+        std::fs::read(self.home.join("tunnels.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(serde_json::Value::Null)
+    }
+
+    /// The agent's current connection, once it has one.
+    pub async fn session(&self) -> MuxHandle {
+        let until = std::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Some(h) = self.sessions.lock().unwrap().iter().rev().find(|h| !h.is_closed()).cloned() {
+                return h;
+            }
+            assert!(std::time::Instant::now() < until, "the agent never connected\n{}", self.agent_log());
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// Opens a stream to the agent that starts with `header` as it is (a frame's bytes, or any
+    /// bytes): the stream, and the status byte the agent answered (`None`: it closed or said
+    /// nothing within 15 s).
+    pub async fn open_raw(&self, header: &[u8]) -> (MuxStream, Option<u8>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut s = self.session().await.open(Duration::from_secs(10)).await.expect("a stream to the agent");
+        let _ = s.write_all(header).await;
+        let _ = s.flush().await;
+        let mut b = [0u8; 1];
+        let status = match tokio::time::timeout(Duration::from_secs(15), s.read(&mut b)).await {
+            Ok(Ok(1)) => Some(b[0]),
+            _ => None,
+        };
+        (s, status)
+    }
+
+    /// As [`HostileServer::open_raw`], with `value` as one length-prefixed JSON frame (however long).
+    pub async fn open_json(&self, value: &serde_json::Value) -> (MuxStream, Option<u8>) {
+        self.open_raw(&frame(&serde_json::to_vec(value).unwrap())).await
+    }
+
+    /// The id of the tunnel named `name`, as the agent registered it last.
+    pub fn id_of(&self, name: &str) -> Option<String> {
+        self.local_tunnels().as_array()?.iter().find(|t| t["name"] == name).and_then(|t| t["id"].as_str()).map(str::to_string)
+    }
+}
+
+/// `body` with the 4-byte length the protocol puts before a frame.
+pub fn frame(body: &[u8]) -> Vec<u8> {
+    let mut b = (body.len() as u32).to_be_bytes().to_vec();
+    b.extend_from_slice(body);
+    b
+}
+
+static NEXT_TUNNEL: AtomicUsize = AtomicUsize::new(1);
+
+/// What an honest server would answer, as plainly as it can.
+pub fn honest(req: &Rpc) -> RpcResponse {
+    match req {
+        Rpc::Ping => RpcResponse::Pong,
+        Rpc::Register(r) => {
+            let name = r.name.clone().unwrap_or_else(|| "t".into());
+            let id = r.id.clone().unwrap_or_else(|| format!("tn_hostile{}", NEXT_TUNNEL.fetch_add(1, Ordering::SeqCst)));
+            let hostname = r.hostname.clone().unwrap_or_else(|| format!("{name}.{}", super::BASE));
+            let public_port = (r.kind.has_port() && r.visibility != Some(proto::Visibility::Private)).then_some(r.remote_port.unwrap_or(40000));
+            RpcResponse::Tunnel(proto::TunnelInfo {
+                id,
+                name,
+                public_url: match public_port {
+                    Some(p) => format!("{}://{hostname}:{p}", if r.kind == proto::Kind::Udp { "udp" } else { "tcp" }),
+                    None => format!("https://{hostname}"),
+                },
+                hostname,
+                created: r.id.is_none(),
+                kind: r.kind,
+                public_port,
+                visibility: Some(r.visibility.unwrap_or(proto::Visibility::Public)),
+                tags: r.tags.clone(),
+                access: r.tags.clone(),
+                owner_tag: None,
+                replicas: false,
+                authority: None,
+                authority_ca: None,
+            })
+        }
+        Rpc::CertStatus { .. } => RpcResponse::Cert(proto::CertState::Ready),
+        Rpc::Unregister { .. } | Rpc::Check { .. } => RpcResponse::Ok,
+    }
+}
+
+async fn serve_rpc(mut s: MuxStream, rpcs: Arc<Mutex<Vec<serde_json::Value>>>, answer: Arc<Mutex<Option<Answer>>>) {
+    let Ok(body) = proto::read_frame_bytes(&mut s).await else { return };
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
+    rpcs.lock().unwrap().push(v);
+    let Ok(req) = serde_json::from_slice::<Rpc>(&body) else { return };
+    let honest = honest(&req);
+    let f = answer.lock().unwrap().clone();
+    let resp = match f {
+        Some(f) => f(&req, honest),
+        None => honest,
+    };
+    let _ = proto::write_frame(&mut s, &resp).await;
+}
+
+// ---- a machine's sshd that never opens a channel ---------------------------------------------------
+
+/// An SSH server on loopback, as a machine owner can run behind an SSH tunnel: it completes the
+/// handshake, accepts any key or certificate, and then never answers a request to open a channel
+/// (it holds the answer). [`SilentSshd::opens`] counts the requests it held.
+pub struct SilentSshd {
+    pub port: u16,
+    opens: Arc<AtomicUsize>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for SilentSshd {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+struct Silent {
+    opens: Arc<AtomicUsize>,
+    held: Vec<(russh::Channel<russh::server::Msg>, russh::server::ChannelOpenHandle)>,
+}
+
+impl russh::server::Handler for Silent {
+    type Error = russh::Error;
+
+    async fn auth_openssh_certificate(&mut self, _user: &str, _certificate: &russh::keys::Certificate) -> Result<russh::server::Auth, Self::Error> {
+        Ok(russh::server::Auth::Accept)
+    }
+
+    async fn auth_publickey(&mut self, _user: &str, _key: russh::server::VerifiedPublicKey<'_>) -> Result<russh::server::Auth, Self::Error> {
+        Ok(russh::server::Auth::Accept)
+    }
+
+    async fn channel_open_session(
+        &mut self,
+        channel: russh::Channel<russh::server::Msg>,
+        reply: russh::server::ChannelOpenHandle,
+        _session: &mut russh::server::Session,
+    ) -> Result<(), Self::Error> {
+        self.opens.fetch_add(1, Ordering::SeqCst);
+        self.held.push((channel, reply));
+        Ok(())
+    }
+}
+
+impl SilentSshd {
+    pub async fn start() -> SilentSshd {
+        use russh::keys::ssh_key::private::{Ed25519Keypair, KeypairData};
+        let mut seed = [0u8; 32];
+        ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut seed).unwrap();
+        let key = russh::keys::PrivateKey::new(KeypairData::Ed25519(Ed25519Keypair::from_seed(&seed)), "silent").unwrap();
+        let config = Arc::new(russh::server::Config {
+            keys: vec![key],
+            inactivity_timeout: None,
+            auth_rejection_time: Duration::from_millis(10),
+            auth_rejection_time_initial: Some(Duration::ZERO),
+            ..russh::server::Config::default()
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let opens = Arc::new(AtomicUsize::new(0));
+        let counter = opens.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((tcp, _)) = listener.accept().await else { return };
+                let (config, opens) = (config.clone(), counter.clone());
+                tokio::spawn(async move {
+                    if let Ok(running) = russh::server::run_stream(config, tcp, Silent { opens, held: Vec::new() }).await {
+                        let _ = running.await;
+                    }
+                });
+            }
+        });
+        SilentSshd { port, opens, task }
+    }
+
+    /// Requests to open a channel it got (and never answered).
+    pub fn opens(&self) -> usize {
+        self.opens.load(Ordering::SeqCst)
     }
 }

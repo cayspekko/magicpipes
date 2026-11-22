@@ -1651,6 +1651,7 @@ dependencies = [
  "rcgen",
  "ring",
  "rusqlite",
+ "russh",
  "rustls",
  "rustls-pki-types",
  "serde",

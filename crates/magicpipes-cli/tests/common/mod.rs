@@ -1014,6 +1014,9 @@ pub struct OidcPerson {
     pub teams: Vec<String>,
     /// Refuse refresh tokens (`invalid_grant`), as for someone removed at the provider.
     pub refresh_refused: bool,
+    /// The token endpoint waits for a permit from this before it answers (a sign-in in flight);
+    /// while a request waits, [`FakeOidc::token_requests`] counts 1000 more.
+    pub hold_token: Option<Arc<tokio::sync::Semaphore>>,
 }
 
 impl OidcPerson {
@@ -1031,6 +1034,7 @@ impl OidcPerson {
             orgs: Vec::new(),
             teams: Vec::new(),
             refresh_refused: false,
+            hold_token: None,
         }
     }
 }
@@ -1100,6 +1104,12 @@ impl FakeOidc {
                             let auth = req.headers().get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).map(str::to_string);
                             let has_agent = req.headers().contains_key(header::USER_AGENT);
                             let body = String::from_utf8_lossy(&req.into_body().collect().await.unwrap().to_bytes()).into_owned();
+                            let hold = who.lock().unwrap().hold_token.clone().filter(|_| path == "/token");
+                            if let Some(hold) = hold {
+                                requests.fetch_add(1000, std::sync::atomic::Ordering::SeqCst);
+                                drop(hold.acquire().await);
+                                requests.fetch_sub(1000, std::sync::atomic::Ordering::SeqCst);
+                            }
                             let json = |status: StatusCode, v: Value| Response::builder().status(status).header(header::CONTENT_TYPE, "application/json").body(Full::new(Bytes::from(v.to_string()))).unwrap();
                             let refuse = || json(StatusCode::BAD_REQUEST, serde_json::json!({ "error": "invalid_grant" }));
                             let resp = match path.as_str() {

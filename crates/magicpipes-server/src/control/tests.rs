@@ -1344,3 +1344,87 @@ async fn an_invitation_accepted_through_a_provider_is_logged_as_its_person() {
     assert!(entry.detail.contains("oidc:idp"), "the control: {entry:?}");
     assert_eq!(entry.actor, user.id, "{entry:?}");
 }
+
+/// SEC-039, ISO-I6, `CLAUDE.md` "Fail closed". Removing a provider ends the sessions it gave, and
+/// a Remove that failed half-way can be repeated: here the first Remove got as far as the row (as
+/// it does before ending the sessions) and stopped, and the administrator removes it again. The
+/// second Remove ends what the provider vouched for. The control: the session worked before, and a
+/// provider removed in one go ends its sessions.
+#[tokio::test]
+#[ignore = "SEC-039 (open): once the provider's row is gone, removing it again ends nothing"]
+async fn removing_a_provider_again_ends_what_a_failed_removal_left() {
+    use crate::authz::Role;
+    use crate::config::ProviderKind;
+    use crate::store::OidcProviderRow;
+    let f = fixture();
+    let admin = Principal::AdminToken;
+    let mut ended_in_one_go = None;
+    for (id, issuer, half_way) in [("one", "https://one.example.test", false), ("idp", "https://idp.example.test", true)] {
+        let row = OidcProviderRow {
+            id: id.into(),
+            kind: ProviderKind::Oidc,
+            label: id.into(),
+            issuer: issuer.into(),
+            client_id: "c".into(),
+            link_by_email: false,
+            trust_email: false,
+            allow_unverified_admin: false,
+            scopes: Vec::new(),
+            auto_redirect: false,
+            sign_out: false,
+        };
+        assert!(f.cp.store.create_oidc_provider(&row).unwrap());
+        let (pat, _) = f.cp.create_user(&admin, &format!("pat-{id}@example.com"), "", Role::Member, Some("correct horse battery")).await.unwrap();
+        let (cookie, _) = f.cp.store.create_session(Some(&pat.id), 3600).unwrap();
+        f.cp.store.set_session_source(&cookie, issuer, None, false).unwrap();
+        assert!(f.cp.store.session(&cookie).unwrap().is_some(), "the control: the session through {id} works");
+        if half_way {
+            // The first Remove: the row went, then the step that ends the sessions failed.
+            assert!(f.cp.store.delete_oidc_provider(id).unwrap());
+        }
+        let answer = f.cp.delete_oidc_provider(&admin, id);
+        let left = f.cp.store.session(&cookie).unwrap().is_some();
+        if half_way {
+            assert!(!left, "the second Remove ({answer:?}) left the session the removed provider gave");
+        } else {
+            assert_eq!(answer, Ok(true));
+            ended_in_one_go = Some(!left);
+        }
+    }
+    assert_eq!(ended_in_one_go, Some(true), "the control: a Remove in one go ends the provider's sessions");
+}
+
+/// SEC-037, ISO-C3, `CLAUDE.md` "One access rule". A GitHub rule made before any sign-in binds to
+/// whichever organization of that name signs in first (SEC-031's fix). When that is the wrong one
+/// (`acme` with id 2, a name its rightful owner gave up), the rightful organization (id 1) no
+/// longer matches, and an administrator has to be able to see why: what the rules list (the Tags
+/// page and `GET /api/v1/tag-rules` show this view) says of the rule names the ids it is bound to.
+/// The controls: the binding happened as SEC-031 documents (id 2 got the tag, id 1 didn't).
+/// Unbinding isn't tested: there is no call for it yet (the fix adds one).
+#[tokio::test]
+#[ignore = "SEC-037 (open): the rules list doesn't say which organization a GitHub rule is bound to"]
+async fn the_rules_list_says_which_organization_a_github_rule_is_bound_to() {
+    use crate::authz::Role;
+    let dir = fixture().stop();
+    let secret_file = dir.join("gh-secret");
+    std::fs::write(&secret_file, "s\n").unwrap();
+    let provider = format!(
+        "[[oidc]]\nid = \"github\"\nkind = \"github\"\nlabel = \"GitHub\"\nissuer = \"https://github.com\"\nclient_id = \"g\"\nclient_secret_file = \"{}\"\n",
+        secret_file.display()
+    );
+    let f = fixture_in(dir, &provider);
+    let admin = Principal::AdminToken;
+    f.cp.create_tag(&admin, "eng", "", true).unwrap();
+    let rule = f.cp.create_tag_rule(&admin, "https://github.com", crate::github::ORG, "acme", "eng").expect("a rule for acme");
+    let claims = |org: &str| -> crate::oidc::Claims { [(crate::github::ORG.to_string(), vec![org.to_string()])].into_iter().collect() };
+    let (thief, _) = f.cp.create_user(&admin, "thief@example.com", "", Role::Member, Some("correct horse battery")).await.unwrap();
+    let (member, _) = f.cp.create_user(&admin, "member@example.com", "", Role::Member, Some("correct horse battery")).await.unwrap();
+    f.cp.match_tag_rules("https://github.com", &thief.id, &claims("acme#2"));
+    f.cp.match_tag_rules("https://github.com", &member.id, &claims("acme#1"));
+    let views = f.cp.tag_rules(&admin).unwrap();
+    let view = views.iter().find(|v| v.id == rule.id).expect("the rule");
+    assert_eq!((view.holders, view.only_through), (1, 1), "the control: the first organization to sign in got the tag, the second didn't: {view:?}");
+    let shown = serde_json::to_value(view).unwrap();
+    let bound: Vec<String> = shown.as_object().unwrap().iter().filter(|(k, _)| k.contains("bound") || k.contains("binding")).map(|(k, v)| format!("{k}={v}")).collect();
+    assert!(bound.iter().any(|b| b.contains('2')), "the rules list says nothing of what the rule is bound to: {shown}");
+}
