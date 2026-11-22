@@ -1311,7 +1311,8 @@ minutes, doubling after each further failure up to a day (`agent/upgrades.rs`, S
   own role or status. The audit log (bounded: 90 days by default, at most 100,000 rows) records
   sign-ins, failed sign-ins, account changes, tunnel deletions, agent revocations and
   enrollment tokens. Past 100,000 rows the hourly prune takes from whoever wrote the most: each
-  actor (a machine, a person, anonymous failed sign-ins together) keeps its newest rows up to the
+  actor (a machine, a person, anonymous failed sign-ins together, the server's own notes such as
+  `audit.dropped`) keeps its newest rows up to the
   largest equal share that fits, so a machine registering tunnels in a loop pushes out only its
   own rows (SEC-066). Between prunes the table grows with what is written.
 * The management UI, API and agent endpoint answer only for `management.hostname`: its TLS

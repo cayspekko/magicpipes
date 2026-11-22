@@ -1646,7 +1646,6 @@ async fn one_machines_registrations_cannot_push_an_administrators_entry_out_of_t
 /// from many addresses would write them over minutes), then the hourly `prune`. Controls: the entry
 /// is there before the prune, and the prune did trim the failed sign-ins.
 #[tokio::test]
-#[ignore = "SEC-070: audit.dropped is written as anonymous, the actor failed sign-ins inflate, so prune drops it first"]
 async fn the_record_of_lost_reports_outlasts_a_flood_of_failed_sign_ins() {
     let dir = std::env::temp_dir().join(format!("mp-control-{}", secret::random_string(8)));
     std::fs::create_dir_all(&dir).unwrap();
