@@ -118,6 +118,14 @@ requests apart from each other (see [Public and private](#public-and-private)).
 The management listener uses the same certificate source for `management.hostname`, or
 `management.cert_file` / `management.key_file` if set.
 
+**Names in public logs.** A publicly trusted authority (in `acme` mode, Let's Encrypt) publishes
+every certificate it issues in Certificate Transparency logs, which anyone can search. With one
+certificate per tunnel, every tunnel's hostname is published there as it is registered, private
+tunnels' too, along with the management hostname. To keep tunnel names out of them, use one
+wildcard certificate for `*.<base_domain>`: from DNS-01 (`[tls.dns01]`), your own (`files`, or one
+added under **Certificates**), or a private authority (`dev-ca`, `[[tls.authorities]]`), whose
+certificates aren't logged. Only the wildcard's name is published then.
+
 **Your own certificates** work alongside any mode, for a name the usual source can't serve: an
 internal name, one without port 80, a certificate from a company CA, or a wildcard you already have.
 A name one covers uses it and is never ordered. Add one in either of two ways:
@@ -200,7 +208,8 @@ _acme-challenge.example.org.     CNAME  example.org.acme.example.com.
   and every tunnel when the base domain is one of them, and names under a registered wildcard
   (`*.example.org`) when its domain is. Deeper names keep a certificate each, from HTTP-01.
 * The responder answers only those challenge names, with values only while an order is waiting
-  (TTL 1); anything else gets `REFUSED`. It isn't a resolver. Answers are rate-limited and stay under
+  (TTL 1); anything else gets `REFUSED`. It isn't a resolver. Answers are rate-limited, with a share
+  per source address and a part kept for queries about a challenge that is waiting, and stay under
   512 bytes.
 * **Settings → Wildcard certificates** lists the records each domain needs and how its certificate
   is doing, with the reason when an order failed. Orders retry after `failure_backoff_secs`.
