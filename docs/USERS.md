@@ -199,7 +199,9 @@ An email typed in by an admin is not verified.
   GitHub rule holds to the numeric ids of the organization (and team) it first matches
   (`bound_ids`): GitHub frees a renamed or deleted organization's name for anyone to create, and
   the organization that takes it doesn't match. To follow a rename, or an organization deleted
-  and made again, make the rule again. The
+  and made again, make the rule again. The Tags page and the API show the ids, and an
+  administrator can unbind a rule (`tag_rule.unbind` in the audit log): those who matched it
+  lose its tag, and the next matching sign-in binds it again (SEC-037). The
   email-domain rule (issuer `*`) compares the part after `@` of the account's own address, when
   it's confirmed, with no subdomain wildcard; it applies to every such account at once, not at a
   login.

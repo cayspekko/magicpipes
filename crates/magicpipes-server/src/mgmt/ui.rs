@@ -76,6 +76,7 @@ done_messages! {
     RuleAdded "rule-added" "Rule added. People get its tag at their next sign-in through it.",
     RuleAddedNow "rule-added-now" "Rule added. Everyone with a confirmed address there holds its tag now.",
     RuleRemoved "rule-removed" "Rule removed. Whoever held its tag only through it lost it.",
+    RuleUnbound "rule-unbound" "Rule unbound. The next sign-in from an organization or team of its name binds it again.",
     AccessOn "access-on" "That tag grants access now.",
     AccessOff "access-off" "That tag no longer grants access.",
     HostnameRegistered "hostname-registered" "Hostname registered. Its certificate is being ordered.",

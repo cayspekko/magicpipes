@@ -1401,7 +1401,6 @@ async fn removing_a_provider_again_ends_what_a_failed_removal_left() {
 /// The controls: the binding happened as SEC-031 documents (id 2 got the tag, id 1 didn't).
 /// Unbinding isn't tested: there is no call for it yet (the fix adds one).
 #[tokio::test]
-#[ignore = "SEC-037 (open): the rules list doesn't say which organization a GitHub rule is bound to"]
 async fn the_rules_list_says_which_organization_a_github_rule_is_bound_to() {
     use crate::authz::Role;
     let dir = fixture().stop();
@@ -1426,4 +1425,46 @@ async fn the_rules_list_says_which_organization_a_github_rule_is_bound_to() {
     let shown = serde_json::to_value(view).unwrap();
     let bound: Vec<String> = shown.as_object().unwrap().iter().filter(|(k, _)| k.contains("bound") || k.contains("binding")).map(|(k, v)| format!("{k}={v}")).collect();
     assert!(bound.iter().any(|b| b.contains('2')), "the rules list says nothing of what the rule is bound to: {shown}");
+}
+
+/// SEC-037. An administrator undoes a GitHub rule's binding to the wrong organization: whoever
+/// matched it as bound loses its tag at once, the unbinding is in the audit log, and the next
+/// sign-in binds it again, to the rightful organization here, after which the other doesn't match.
+/// A member can't unbind, and an unknown rule is "not found".
+#[tokio::test]
+async fn unbinding_a_github_rule_lets_the_next_sign_in_bind_it() {
+    use crate::authz::Role;
+    let dir = fixture().stop();
+    let secret_file = dir.join("gh-secret");
+    std::fs::write(&secret_file, "s\n").unwrap();
+    let provider = format!(
+        "[[oidc]]\nid = \"github\"\nkind = \"github\"\nlabel = \"GitHub\"\nissuer = \"https://github.com\"\nclient_id = \"g\"\nclient_secret_file = \"{}\"\n",
+        secret_file.display()
+    );
+    let f = fixture_in(dir, &provider);
+    let admin = Principal::AdminToken;
+    f.cp.create_tag(&admin, "eng", "", true).unwrap();
+    let rule = f.cp.create_tag_rule(&admin, "https://github.com", crate::github::ORG, "acme", "eng").expect("a rule for acme");
+    let claims = |org: &str| -> crate::oidc::Claims { [(crate::github::ORG.to_string(), vec![org.to_string()])].into_iter().collect() };
+    let (thief, _) = f.cp.create_user(&admin, "thief@example.com", "", Role::Member, Some("correct horse battery")).await.unwrap();
+    let (member, _) = f.cp.create_user(&admin, "member@example.com", "", Role::Member, Some("correct horse battery")).await.unwrap();
+    let view = |f: &Fixture| f.cp.tag_rules(&admin).unwrap().into_iter().find(|v| v.id == rule.id).expect("the rule");
+    f.cp.match_tag_rules("https://github.com", &thief.id, &claims("acme#2"));
+    assert_eq!((view(&f).bound_ids.as_deref(), view(&f).holders), (Some("2"), 1), "the control: the thief's organization bound it");
+
+    let them = Principal::User { id: member.id.clone(), role: Role::Member, tags: vec![] };
+    assert!(f.cp.unbind_tag_rule(&them, &rule.id).is_err(), "a member can't unbind a rule");
+    assert_eq!(f.cp.unbind_tag_rule(&admin, "tr_nothing"), Ok(false), "an unknown rule");
+    assert_eq!(f.cp.unbind_tag_rule(&admin, &rule.id), Ok(true));
+    let after = view(&f);
+    assert_eq!((after.bound_ids.as_deref(), after.holders), (None, 0), "unbound, and the thief no longer holds eng through it");
+    let audit = f.cp.audit_entries(&admin, 50).unwrap();
+    assert!(audit.iter().any(|a| a.action == "tag_rule.unbind" && a.resource == rule.id && a.detail.contains('2')), "{audit:?}");
+    assert_eq!(f.cp.unbind_tag_rule(&admin, &rule.id), Ok(true), "unbinding again changes nothing");
+    assert_eq!(f.cp.audit_entries(&admin, 50).unwrap().iter().filter(|a| a.action == "tag_rule.unbind").count(), 1);
+
+    f.cp.match_tag_rules("https://github.com", &member.id, &claims("acme#1"));
+    f.cp.match_tag_rules("https://github.com", &thief.id, &claims("acme#2"));
+    let rebound = view(&f);
+    assert_eq!((rebound.bound_ids.as_deref(), rebound.holders), (Some("1"), 1), "the rightful organization bound it, and the other no longer matches");
 }

@@ -776,7 +776,12 @@ fn rule_says(r: &TagRuleView) -> String {
     if r.source == ANY_SOURCE {
         return format!(r#"A confirmed address at <code>{}</code>"#, esc(&r.value));
     }
-    format!(r#"<code>{}</code> has <code>{}</code><span class="sub wrap">from {}</span>"#, esc(&r.claim), esc(&r.value), esc(&r.source_name))
+    let bound = match r.bound_ids.as_deref().map(|ids| ids.split_once('/')) {
+        None => String::new(),
+        Some(Some((org, team))) => format!(", team id {} of organization id {}", esc(team), esc(org)),
+        Some(None) => format!(", organization id {}", esc(r.bound_ids.as_deref().unwrap_or_default())),
+    };
+    format!(r#"<code>{}</code> has <code>{}</code><span class="sub wrap">from {}{bound}</span>"#, esc(&r.claim), esc(&r.value), esc(&r.source_name))
 }
 
 /// The Tags page's rules: the list, and the form for another.
@@ -791,8 +796,20 @@ fn rules_section(user: &UiUser, app: &AppState, tags: &[TagView], attempt: Optio
                 0 => format!("Nobody holds {} only through it.", r.tag),
                 n => format!("{} {} only through it, and lose it.", count(n, "person holds", "people hold"), r.tag),
             };
+            // A GitHub rule that the wrong organization or team bound first can be bound again.
+            let unbind = match &r.bound_ids {
+                Some(_) => format!(
+                    r#"<form class="inline" method="post" action="/tags/rules/{id}/unbind" data-confirm="Unbind this rule? {effect} The next sign-in from {value} binds it again.">{csrf}<button class="btn small ghost" aria-label="Unbind the rule giving {tag_text}">Unbind</button></form> "#,
+                    id = esc(&r.id),
+                    effect = esc(&effect),
+                    value = esc(&r.value),
+                    csrf = user.csrf_field(),
+                    tag_text = esc(&r.tag),
+                ),
+                None => String::new(),
+            };
             format!(
-                r#"<tr><td class="tagcol">{tag}</td><td class="wrap">{says}</td><td class="num">{holders}</td><td class="num"><form method="post" action="/tags/rules/{id}/delete" data-confirm="Remove this rule? {effect}">{csrf}<button class="btn danger small" aria-label="Remove the rule giving {tag_text}">Remove</button></form></td></tr>"#,
+                r#"<tr><td class="tagcol">{tag}</td><td class="wrap">{says}</td><td class="num">{holders}</td><td class="num">{unbind}<form class="inline" method="post" action="/tags/rules/{id}/delete" data-confirm="Remove this rule? {effect}">{csrf}<button class="btn danger small" aria-label="Remove the rule giving {tag_text}">Remove</button></form></td></tr>"#,
                 tag = chips(std::slice::from_ref(&r.tag)),
                 tag_text = esc(&r.tag),
                 says = rule_says(r),
@@ -944,6 +961,10 @@ pub async fn create_tag_rule(State(app): State<AppState>, Posted(user, f): Poste
 
 pub async fn delete_tag_rule(State(app): State<AppState>, Path(id): Path<String>, Posted(user, _): Posted<NoFields>) -> Response {
     outcome(&user, app.control.delete_tag_rule(&user.who, &id), "/tags", "Tags", Done::RuleRemoved, "That rule is already gone.")
+}
+
+pub async fn unbind_tag_rule(State(app): State<AppState>, Path(id): Path<String>, Posted(user, _): Posted<NoFields>) -> Response {
+    outcome(&user, app.control.unbind_tag_rule(&user.who, &id), "/tags", "Tags", Done::RuleUnbound, "That rule is already gone.")
 }
 
 pub async fn delete_tag(State(app): State<AppState>, Posted(user, f): Posted<TagForm>) -> Response {

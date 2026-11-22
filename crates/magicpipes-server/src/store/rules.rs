@@ -110,6 +110,23 @@ impl Store {
         Ok(bound.flatten())
     }
 
+    /// Lets a rule bind again at its next matching sign-in, and forgets who matched it as bound:
+    /// the ids it held to, `None` if it held to none, or `Err(())` if the rule is gone.
+    pub fn unbind_tag_rule(&self, id: &str) -> anyhow::Result<Result<Option<String>, ()>> {
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction()?;
+        let bound: Option<Option<String>> = tx
+            .query_row("SELECT bound_ids FROM tag_rules WHERE org_id = ?1 AND id = ?2", params![DEFAULT_ORG, id], |r| r.get(0))
+            .optional()?;
+        let Some(bound) = bound else { return Ok(Err(())) };
+        if bound.is_some() {
+            tx.execute("UPDATE tag_rules SET bound_ids = NULL WHERE org_id = ?1 AND id = ?2", params![DEFAULT_ORG, id])?;
+            tx.execute("DELETE FROM user_rule_matches WHERE rule_id = ?1", [id])?;
+        }
+        tx.commit()?;
+        Ok(Ok(bound))
+    }
+
     /// `false` if it was already gone. Its matches go with it.
     pub fn delete_tag_rule(&self, id: &str) -> anyhow::Result<bool> {
         Ok(self.with(|c| c.execute("DELETE FROM tag_rules WHERE org_id = ?1 AND id = ?2", params![DEFAULT_ORG, id]))? == 1)

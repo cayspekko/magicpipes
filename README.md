@@ -346,7 +346,8 @@ gives them one again.
   * **GitHub's organizations and teams**: the claims `github:org` (`acme`) and `github:team`
     (`acme/platform`), compared without case. A rule holds to the organization it first matches,
     by GitHub's id, so one that takes the name after a rename or deletion doesn't match; to follow
-    a rename, make the rule again. Sign-ins ask GitHub to read organizations (`read:org`) only
+    a rename, make the rule again. The Tags page shows the id a rule holds to; if the wrong
+    organization signed in first, **Unbind** it, and the next matching sign-in binds it again. Sign-ins ask GitHub to read organizations (`read:org`) only
     once such a rule exists, and an organization that restricts OAuth apps has to allow yours.
   * **A confirmed address's domain**, from any sign-in: everyone whose address is shown to be theirs
     at `example.com` gets the tag at once.
@@ -1580,9 +1581,10 @@ answer `403 forbidden` to members.
 | GET | `/api/v1/tags` | `{"tags": [{"name", "description", "access", "created_at"}]}` (administrators; personal tags not listed) |
 | POST | `/api/v1/tags` | 201; body `{"name", "description"?, "access"?}` (`access` defaults to true; `user:` names are reserved) |
 | PATCH | `/api/v1/tags/{name}` | `{"access": bool}`: whether it grants access |
-| GET | `/api/v1/tag-rules` | `{"rules": [{"id", "source", "source_name", "claim", "value", "tag", "holders", "only_through", "created_at"}], "sources": [{"issuer", "name", "kind"}]}` (administrators) |
+| GET | `/api/v1/tag-rules` | `{"rules": [{"id", "source", "source_name", "claim", "value", "tag", "holders", "only_through", "created_at", "bound_ids"}], "sources": [{"issuer", "name", "kind"}]}` (administrators). `bound_ids`: the GitHub organization id (`"2"`) or organization and team ids (`"2/7"`) a GitHub rule holds to since its first matching sign-in, `null` before |
 | POST | `/api/v1/tag-rules` | 201 `{"rule"}`; body `{"source", "claim"?, "value", "tag"}`: `source` is a source's `issuer`, or `*` with a domain as `value` for an address's domain. At most 500 |
 | DELETE | `/api/v1/tag-rules/{id}` | 204; whoever held its tag only through it loses it |
+| DELETE | `/api/v1/tag-rules/{id}/binding` | 204; a GitHub rule holds to no ids again, and whoever held its tag only through it loses it; the next matching sign-in binds it |
 | DELETE | `/api/v1/tags/{name}` | 204; removes it from every user, agent and tunnel |
 | GET | `/api/v1/hostnames` | `{"hostnames": [{"hostname", "owner_user_id"?, "owner_email"?, "agent_id"?, "agent_name"?, "tunnel"?, "tunnels"?, "tls", "authority"?, "created_at"}]}` (administrators: all; others: those assigned to them). A wildcard (`*.example.com`) lists the tunnels under it in `tunnels`, and `tls` is the worst of theirs; `authority` is the `[[tls.authorities]]` domain whose CA issues its certificates |
 | POST | `/api/v1/hostnames` | 201; body `{"hostname", "owner_user_id"? \| "agent_id"?}` (exactly one; administrators). `hostname` is an exact name or a wildcard `*.domain` |

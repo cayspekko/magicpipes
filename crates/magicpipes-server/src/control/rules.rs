@@ -69,6 +69,9 @@ pub struct TagRuleView {
     /// Of those, people who hold the tag only through it.
     pub only_through: usize,
     pub created_at: String,
+    /// A GitHub rule's binding: the organization's id (`2`), or the organization's and the team's
+    /// (`2/7`), once a sign-in bound it; `null` before (SEC-037).
+    pub bound_ids: Option<String>,
 }
 
 /// How a sign-in's claims meet a rule.
@@ -163,6 +166,7 @@ impl ControlPlane {
             holders,
             only_through,
             created_at: rfc3339(r.created_at),
+            bound_ids: r.bound_ids.clone(),
         }
     }
 
@@ -213,6 +217,24 @@ impl ControlPlane {
         self.audit(who, "tag_rule.delete", id, "");
         self.refresh();
         Ok(true)
+    }
+
+    /// Undoes a GitHub rule's binding, when the wrong organization or team bound it: those who
+    /// matched it lose what it gave them now, and the next sign-in it matches binds it again
+    /// (SEC-037). `false` if the rule is gone; unbinding a rule bound to nothing changes nothing.
+    pub fn unbind_tag_rule(&self, who: &Principal, id: &str) -> Result<bool, ErrorBody> {
+        if !authz::authorize(who, Action::Manage, Resource::Org) {
+            return Err(denied(who));
+        }
+        match self.store.unbind_tag_rule(id).map_err(internal)? {
+            Err(()) => Ok(false),
+            Ok(None) => Ok(true),
+            Ok(Some(ids)) => {
+                self.audit(who, "tag_rule.unbind", id, &format!("was ids {ids}"));
+                self.refresh();
+                Ok(true)
+            }
+        }
     }
 
     /// The claims the rules for a source look at, so a sign-in asks for them.
