@@ -5,7 +5,7 @@ first. If this file and anything else disagree, this file is wrong: fix it befor
 
 ## Now
 
-- **Turn**: T06 is closed (`turns/T06/VERDICT.md`). T01 to T06 are closed.
+- **Turn**: T07 in progress (W7 and the rest of W6). Step 2: the trust test author (`turns/T07/ASSIGNMENT.md`). T01 to T06 are closed (`turns/T0N/VERDICT.md`).
 - **Next**: T07 takes **W7 (platform, configuration, supply chain) and the rest of W6
   together**: T06's test author did not reach all of W6 ("Not done"), W7 is independent of the
   others, and ISO-Q1, Q3 and Q5 can't be left `unknown`. With them, the tests and fixes T06's
