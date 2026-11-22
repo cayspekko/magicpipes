@@ -41,7 +41,17 @@
 
 ## Fix list
 
-Added by the auditor after the tests are triaged.
+Added by the auditor on 2026-11-21 after reproducing each failing test on `07d6eae`. Each finding
+is described in `docs/security/findings/SEC-NNN-*.md`.
 
 | Finding | Severity | Test | Notes |
 |---|---|---|---|
+| SEC-001 | Medium | `cargo deny check` | `lettre` 0.11.23 → 0.11.24 or later (`cargo update -p lettre`). No new crate, license or source without the owner |
+| SEC-002 | Medium | `trust` `a_taken_port_is_refused_without_naming_whose_it_is` | |
+| SEC-003 | Medium | `trust` `a_machines_token_cannot_turn_a_private_tunnel_public` | Changes what `magicpipes add --public` over a private tunnel does; read the finding's "What it should do". If it needs the owner, say so and leave it open |
+| SEC-004 | Medium | `trust` `an_invitations_tags_are_in_the_audit_log` | |
+| SEC-005 | Medium | `trust` `a_member_cannot_publish_names_that_pass_for_the_product` | Existing tunnels with such names must keep working |
+
+Not on this turn's list: SEC-006 (`trust` `the_management_session_never_reaches_an_application`)
+is a data-path change in `data/gate.rs` and goes to T02 with that workstream's benchmark. Leave
+its test ignored.
