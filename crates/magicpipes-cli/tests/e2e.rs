@@ -2496,7 +2496,7 @@ async fn private_tunnels() {
 /// redirect ends what the origin holds in the browser (`Clear-Site-Data`), service workers included.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sign_in_paths_belong_to_magicpipes_on_every_tunnel_host() {
-    let mut env = Env::new(Tls::DevCa).await;
+    let env = Env::new(Tls::DevCa).await;
     env.login().await;
     let app = common::http_app(Arc::new(tokio::sync::Notify::new())).await;
     let port = app.port.to_string();
