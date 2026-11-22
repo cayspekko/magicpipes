@@ -482,6 +482,24 @@ mod tests {
         assert!(stale.is_empty(), "rows for routes the router doesn't declare: {stale:?}");
     }
 
+    /// ISO-Q4. A client blocked for failed credentials stays blocked for its window, however many
+    /// other addresses fail meanwhile: filling the table must not make room by forgetting it. The
+    /// control: it is blocked before.
+    #[test]
+    #[ignore = "SEC candidate T03-2: failures from 10,000 other addresses unblock a blocked client"]
+    fn a_flood_of_other_addresses_does_not_unblock_a_client() {
+        let l = FailureLimiter::default();
+        let blocked: IpAddr = "203.0.113.9".parse().unwrap();
+        for _ in 0..=MAX_FAILURES {
+            l.reject(Some(blocked));
+        }
+        assert!(l.over_limit(Some(blocked)), "the control");
+        for i in 0..MAX_TRACKED as u32 {
+            l.reject(Some(IpAddr::from((0x0a00_0000 + i).to_be_bytes())));
+        }
+        assert!(l.over_limit(Some(blocked)), "{MAX_TRACKED} other addresses failing once each unblocked it");
+    }
+
     #[test]
     fn limiter_memory_is_bounded() {
         let l = FailureLimiter::default();

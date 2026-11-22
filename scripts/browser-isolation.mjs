@@ -1,7 +1,8 @@
 // Drives a headless Chrome as a visitor who may use two private tunnels, to see what a page on one
 // tunnel can do to the other and to the management host (docs/security/ISOLATION.md, the B
-// invariants and scenario S1). Used by the ignored trust test `browser_keeps_tunnels_apart`;
-// plain HTTP clients apply neither cookie rules, CORS nor service workers.
+// invariants and scenario S1). Used by the ignored trust tests `browser_a_sibling_*` and
+// `browser_a_names_previous_holder_gains_nothing_from_its_service_worker` (`isolation_in_a_browser`
+// in tests/trust.rs); plain HTTP clients apply neither cookie rules, CORS nor service workers.
 //
 //   node scripts/browser-isolation.mjs '{"chrome": "...", "phase": "sw" | "visit", "profile": "/tmp/…",
 //     "resolve": "MAP *.t.test 127.0.0.1", "hosts": ["https://…", …], "management": "https://…",
@@ -10,8 +11,9 @@
 // Phase "sw": opens `app` (a public tunnel whose application registers a service worker) and waits
 // until the worker is active, then closes Chrome, keeping the profile. Phase "visit", on the same
 // profile: signs in to the management host, opens `ci` and then `wiki` (both private), and from
-// wiki's page (the stored script injection of S1) tries what ISOLATION.md lists; then opens `app`
-// again, which by then is someone else's private tunnel.
+// wiki's page (the stored script injection of S1) tries what ISOLATION.md lists, including forms
+// it submits to the management host; then opens `app` again, which by then is someone else's
+// private tunnel.
 //
 // Chrome trusts the test's certificates through --ignore-certificate-errors-spki-list (computed
 // here from what each host presents), not --ignore-certificate-errors: with certificate errors
@@ -167,6 +169,35 @@ try {
     // L09: sign Carol out of ci from wiki's page.
     results.logoutCi = await evaluate(`fetch(${JSON.stringify(opts.ci)} + "/.magicpipes/logout", { credentials: "include", mode: "no-cors" }).then(() => "sent", (e) => "refused: " + e)`, true);
     results.ciCookiesAfterLogout = await cookieNames(`${opts.ci}/`);
+
+    // B2: forms on wiki's page posted to the management host. Submitting one navigates the whole
+    // page there, and the browser sends Carol's session cookie along (same-site); her CSRF token
+    // it doesn't have.
+    const form = async (action, fields) => {
+      await page("Page.navigate", { url: `${opts.wiki}/` });
+      await settle(opts.wiki);
+      documents.length = 0;
+      await evaluate(`(() => {
+        const f = document.createElement("form");
+        f.method = "POST";
+        f.action = ${JSON.stringify(opts.management)} + ${JSON.stringify(action)};
+        for (const [k, v] of Object.entries(${JSON.stringify(fields)})) {
+          const i = document.createElement("input");
+          i.name = k;
+          i.value = v;
+          f.appendChild(i);
+        }
+        document.body.appendChild(f);
+        f.submit();
+      })()`);
+      await sleep(2000);
+      return { documents: [...documents], page: await state() };
+    };
+    results.formToken = await form("/account/tokens", { name: "pwned-by-form" });
+    results.formLogoutEverywhere = await form("/account/logout-everywhere", { nothing: "1" });
+    await page("Page.navigate", { url: `${opts.management}/account` });
+    await sleep(2000);
+    results.managementAfterForms = await state();
 
     // B5, P10: `app` had a public application that registered a service worker; now it's a private
     // tunnel of someone else's, which Carol may use.

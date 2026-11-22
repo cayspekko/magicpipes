@@ -697,4 +697,88 @@ mod tests {
         assert!(l.map.lock().unwrap().len() <= ACCOUNT_TRACKED);
         assert!(l.throttled("a@b.c"), "made-up emails don't push a throttled account out");
     }
+
+    /// LR-06, SEC-001 (RUSTSEC-2026-0563 and -0561 in lettre 0.11.23, which 0.2.0 shipped). Mail
+    /// goes only to addresses `normalize_email` kept, and a kept address is the one lettre sends to:
+    /// it refuses quotes and white space, so no quoted local part (`"d "@example.com`, which lettre
+    /// read as `d@example.com`) is ever kept. Seeded, so every run tries the same 200,000 strings
+    /// over an alphabet of the characters RFC 5322 treats specially. And no text a person, a
+    /// machine or an application chooses puts a line of its own into a message: names have their
+    /// control characters taken out before they are kept (`clean_name`, `enroll`, `printable`), so
+    /// a message's lines are the template's, and none is a lone `.`. The controls: plain addresses
+    /// are kept and parse as themselves.
+    #[test]
+    fn mail_goes_only_to_the_address_kept_and_its_lines_are_the_templates() {
+        use lettre::message::Mailbox;
+        for quoted in ["\"d \"@example.com", "\"d\"@example.com", "\"a@b\"@example.com", "d\\ @example.com", "a\r\nRCPT TO:<x@evil.example>@example.com", "a b@example.com"] {
+            assert!(normalize_email(quoted).is_none(), "{quoted:?} is kept");
+        }
+        let alphabet: Vec<char> = "abzAZ09.-_+!#$%&'*/=?^`{|}~\"(),:;<>@[\\] é\u{0}\t\r\n\u{85}\u{2028}".chars().collect();
+        let mut seed: u64 = 0x5eed_1234_abcd_0001;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as usize
+        };
+        let (mut kept, mut parsed, mut wrong) = (0, 0, Vec::new());
+        for _ in 0..200_000 {
+            let len = 1 + next() % 12;
+            let local: String = (0..len).map(|_| alphabet[next() % alphabet.len()]).collect();
+            let domain = ["example.com", "ex\"ample.com", "[127.0.0.1]", "example.com.", "e x.com"][next() % 5];
+            let raw = format!("{local}@{domain}");
+            let Some(address) = normalize_email(&raw) else { continue };
+            kept += 1;
+            if let Ok(mailbox) = address.parse::<Mailbox>() {
+                parsed += 1;
+                if mailbox.email.to_string() != address || mailbox.name.is_some() {
+                    wrong.push(format!("{address:?} is sent to {:?}", mailbox.to_string()));
+                }
+            }
+        }
+        assert!(kept > 1000 && parsed > 100, "the control: {kept} kept, {parsed} parsed");
+        for plain in ["ann@example.com", "a.b+c@sub.example.com", "o'neil@example.com"] {
+            if let Some(a) = normalize_email(plain) {
+                assert_eq!(a.parse::<Mailbox>().map(|m| m.email.to_string()).ok().as_deref(), Some(a.as_str()), "the control: {plain}");
+            }
+        }
+        assert!(wrong.is_empty(), "{} addresses go elsewhere:\n{}", wrong.len(), wrong.iter().take(20).cloned().collect::<Vec<_>>().join("\n"));
+
+        // Text people choose, as each path keeps it.
+        let hostile = ["x\n.\nMAIL FROM:<evil@evil.example>", "x\r\n.\r\nQUIT", ".", "\n.", "x\u{85}.\u{2028}y"];
+        let server = "https://mp.example.com";
+        for h in hostile {
+            let name = clean_name(h, 100);
+            let machine: String = h.chars().filter(|c| !c.is_control()).take(64).collect();
+            let said = crate::control::checks::printable(h.as_bytes());
+            let line = crate::mail::AlertLine { word: "Opened", at: "14:05 UTC".into(), title: "Offline", name: machine.trim().to_string(), detail: format!("The last 2 checks failed: {said}"), link: None };
+            for mail in [crate::mail::invitation(server, &name, "mpi_code", 7), crate::mail::alert_digest(server, &[line], 0)] {
+                let lines: Vec<&str> = mail.body.split('\n').collect();
+                assert!(!mail.body.contains('\r') && !lines.contains(&".") && !mail.subject.contains(['\r', '\n']), "{h:?} made {mail:?}");
+            }
+        }
+    }
+
+    /// ISO-Q4. Filling the table with accounts that are all being slowed down (made-up or real
+    /// addresses, each failed ten times) must not stop the limiter counting a new account's
+    /// failures: otherwise the victim's password can then be guessed without the account ever
+    /// being slowed down. The control: the victim is slowed down in a table with room.
+    #[test]
+    #[ignore = "SEC candidate T03-1: a table full of throttled accounts stops counting anyone else's failures"]
+    fn a_full_table_of_throttled_accounts_still_slows_down_the_next() {
+        let l = AccountLimiter::default();
+        for _ in 0..ACCOUNT_FAILURES {
+            l.failed("victim@b.c");
+        }
+        assert!(l.throttled("victim@b.c"), "the control");
+        let l = AccountLimiter::default();
+        for i in 0..ACCOUNT_TRACKED {
+            for _ in 0..ACCOUNT_FAILURES {
+                l.failed(&format!("{i}@made-up.example"));
+            }
+        }
+        for _ in 0..ACCOUNT_FAILURES * 3 {
+            l.failed("victim@b.c");
+        }
+        assert!(l.map.lock().unwrap().len() <= ACCOUNT_TRACKED);
+        assert!(l.throttled("victim@b.c"), "{} failures for the victim were never counted", ACCOUNT_FAILURES * 3);
+    }
 }

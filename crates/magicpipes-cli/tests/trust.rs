@@ -2016,26 +2016,165 @@ async fn tunnel_host_pages(hsts: bool) {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// L09. `/.magicpipes/logout` on a private tunnel host answers any method from anywhere: a request a
-/// sibling tunnel's page can make (same-site, so the browser sends the cookie along) signs its
-/// visitor out of the tunnel. This pins what happens today; whether it should is the owner's
-/// decision with ISO-B3. The control: the cookie works before.
+/// SEC-021, ISO-B3, L09. Only the tunnel's own page signs its visitor out: `/.magicpipes/logout`
+/// clears the tunnel cookie for a `POST` the browser marks as coming from the tunnel's own origin
+/// (`Sec-Fetch-Site: same-origin`), or from a client that isn't a browser (no such header).
+/// Anything else (another method, a sibling tunnel's page, another site, a navigation from
+/// elsewhere) changes nothing. (This replaces `a_sibling_can_sign_a_visitor_out_of_a_tunnel`, which
+/// pinned what happens today, at the auditor's request.) The controls: the cookie works before,
+/// and the two allowed requests clear it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_sibling_can_sign_a_visitor_out_of_a_tunnel() {
+#[ignore = "SEC-021 (open): /.magicpipes/logout answers any method from any origin"]
+async fn only_the_tunnels_own_page_signs_its_visitor_out() {
     let env = server().await;
     let cast = Cast::new(&env).await;
     let app = EvilApp::start(labelled("wiki")).await;
     let wiki = hostname(cast.add(&env, &cast.laptop_a, &[&app.port.to_string(), "--name", "wiki", "--tag", TEAM_A]).await["public_url"].as_str().unwrap());
     let carol = tunnel_cookie(&env, &wiki, &cast.carol.cookie).await.unwrap();
-    assert_eq!(env.tunnel_get(&wiki, "/", &carol, false).await.status, StatusCode::OK);
+    assert_eq!(env.tunnel_get(&wiki, "/", &carol, false).await.status, StatusCode::OK, "the control");
     let p = env.https_port;
-    for method in ["GET", "POST", "PUT", "DELETE"] {
-        let text = raw(&env, &wiki, p, format!(
-            "{method} /.magicpipes/logout HTTP/1.1\r\nHost: {wiki}:{p}\r\nCookie: {carol}\r\nOrigin: https://evil.{BASE}\r\nSec-Fetch-Site: same-site\r\nSec-Fetch-Mode: no-cors\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-        ).as_bytes()).await;
-        let cleared = header_values(&text, "set-cookie").iter().any(|c| c.starts_with("__Host-mp_tunnel=;") && c.contains("Max-Age=0"));
-        assert!(statuses(&text) == [200] && cleared, "{method}: {text:.300}");
+    let logout = |method: &str, headers: &str| {
+        let (env, wiki, carol) = (&env, wiki.clone(), carol.clone());
+        let request = format!("{method} /.magicpipes/logout HTTP/1.1\r\nHost: {wiki}:{p}\r\nCookie: {carol}\r\n{headers}Content-Length: 0\r\nConnection: close\r\n\r\n");
+        async move {
+            let text = raw(env, &wiki, p, request.as_bytes()).await;
+            let cleared = header_values(&text, "set-cookie").iter().any(|c| c.starts_with("__Host-mp_tunnel=;") && c.contains("Max-Age=0"));
+            (cleared, text)
+        }
+    };
+    let sibling = format!("Origin: https://evil.{BASE}\r\nSec-Fetch-Site: same-site\r\nSec-Fetch-Mode: no-cors\r\n");
+    let elsewhere = "Origin: https://evil.example\r\nSec-Fetch-Site: cross-site\r\nSec-Fetch-Mode: no-cors\r\n";
+    let navigation = "Sec-Fetch-Site: same-site\r\nSec-Fetch-Mode: navigate\r\nSec-Fetch-Dest: document\r\nAccept: text/html\r\n";
+    let own = format!("Origin: https://{wiki}:{p}\r\nSec-Fetch-Site: same-origin\r\nSec-Fetch-Mode: cors\r\n");
+    let mut wrong = Vec::new();
+    let refused: Vec<(String, &str, String)> = vec![
+        ("a sibling's GET".into(), "GET", sibling.clone()),
+        ("a sibling's POST".into(), "POST", sibling.clone()),
+        ("a sibling's PUT".into(), "PUT", sibling.clone()),
+        ("a sibling's DELETE".into(), "DELETE", sibling.clone()),
+        ("another site's POST".into(), "POST", elsewhere.into()),
+        ("a link from a sibling (a GET navigation)".into(), "GET", navigation.into()),
+        ("a GET from its own page".into(), "GET", own.clone()),
+        ("a DELETE from its own page".into(), "DELETE", own.clone()),
+    ];
+    for (what, method, headers) in &refused {
+        let (cleared, text) = logout(method, headers).await;
+        if cleared {
+            wrong.push(format!("{what} signed Carol out ({})", text.lines().next().unwrap_or_default()));
+        }
     }
+    for (what, headers) in [("its own page's POST", own.clone()), ("a POST from a client that isn't a browser", String::new())] {
+        let (cleared, text) = logout("POST", &headers).await;
+        assert!(cleared, "the control: {what} signs out: {text:.300}");
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// SEC-019, ISO-I5, ISO-B4, ISO-B5. An application can't set MagicPipes' own cookies on its
+/// tunnel's host: a `Set-Cookie` from it for `__Host-mp_tunnel`, a sign-in state
+/// `__Host-mp_state_<nonce>` (which a public application could leave for when its name turns
+/// private), or the management host's `__Host-mp_session`, never reaches the client, on a public
+/// tunnel and a private one. The control: the application's own cookie does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "SEC-019 (open): an application's Set-Cookie for __Host-mp_* names reaches the browser"]
+async fn an_application_cannot_set_magicpipes_own_cookies() {
+    let env = server().await;
+    let cast = Cast::new(&env).await;
+    let set = [
+        "__Host-mp_tunnel=t~us_alice~HOST~-~1~9999999999~0; Path=/; Secure; HttpOnly; SameSite=Lax",
+        "__Host-mp_tunnel=; Path=/; Secure; Max-Age=0",
+        "__Host-mp_state_appnonce0123456789abcdef=1; Path=/; Secure; HttpOnly; Max-Age=31536000",
+        "__Host-mp_session=x; Path=/; Secure",
+        "theirs=1; Path=/; Secure",
+    ];
+    let app = EvilApp::start(std::sync::Arc::new(move |_: &Seen| {
+        let headers: Vec<(&str, &str)> = set.iter().map(|c| ("Set-Cookie", *c)).collect();
+        Reply::Bytes(respond(200, &headers, "ok"))
+    }))
+    .await;
+    let site = hostname(cast.add(&env, &cast.laptop_a, &[&app.port.to_string(), "--name", "site", "--public"]).await["public_url"].as_str().unwrap());
+    let wiki = hostname(cast.add(&env, &cast.laptop_a, &[&app.port.to_string(), "--name", "wiki", "--tag", TEAM_A]).await["public_url"].as_str().unwrap());
+    let carol = tunnel_cookie(&env, &wiki, &cast.carol.cookie).await.unwrap();
+    let p = env.https_port;
+    let mut wrong = Vec::new();
+    for (host, cookie) in [(&site, String::new()), (&wiki, format!("Cookie: {carol}\r\n"))] {
+        let text = raw(&env, host, p, format!("GET / HTTP/1.1\r\nHost: {host}:{p}\r\n{cookie}Connection: close\r\n\r\n").as_bytes()).await;
+        assert_eq!(statuses(&text), [200], "{host}: {text:.300}");
+        let sent = header_values(&text, "set-cookie");
+        assert!(sent.iter().any(|c| c.starts_with("theirs=1")), "the control: {host}'s app sets its own cookie: {sent:?}");
+        for c in sent.iter().filter(|c| c.starts_with("__Host-mp_")) {
+            wrong.push(format!("{host}'s app set {c}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// SEC-019, SEC-012 (step 2 of T02-R-1), ISO-I2. Only a sign-in the tunnel host started can finish:
+/// a state cookie for a nonce the server never handed out (set by a page's script, or an
+/// application's `Set-Cookie`, with any value) doesn't redeem a code issued for that nonce. Carol's
+/// browser holds `__Host-mp_state_<N>=1` for an N an attacker chose, is sent to `/auth/tunnel`
+/// with `state=N`, and the code comes back to a page the attacker controls. The control: the
+/// state cookie the tunnel host set itself, in its sign-in redirect, works.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "SEC-019 (open): the exchange takes a state cookie whose value the server didn't make"]
+async fn a_sign_in_state_the_server_did_not_make_is_refused() {
+    let env = server().await;
+    let cast = Cast::new(&env).await;
+    let app = EvilApp::start(labelled("wiki")).await;
+    let wiki = hostname(cast.add(&env, &cast.laptop_a, &[&app.port.to_string(), "--name", "wiki", "--tag", TEAM_A]).await["public_url"].as_str().unwrap());
+    let own = tunnel_cookie(&env, &wiki, &cast.carol.cookie).await;
+    assert!(own.is_ok(), "the control: a sign-in the tunnel host started works");
+    let mut wrong = Vec::new();
+    for (n, value) in [("attackernonce0123456789", "1"), ("attackernonce0123456780", "anything"), ("attackernonce0123456781", "")] {
+        let r = env.ui(&format!("/auth/tunnel?host={wiki}&state={n}&return=/"), Some(&cast.carol.cookie), None).await;
+        let fragment = r.location.as_deref().and_then(|l| l.split_once('#')).map(|(_, f)| f.to_string()).unwrap_or_else(|| panic!("no code: {} {}", r.status, r.html));
+        let done = env.tunnel_post(&wiki, "/.magicpipes/callback", &format!("__Host-mp_state_{n}={value}"), &fragment).await;
+        if done.status != StatusCode::UNAUTHORIZED || done.cookie("__Host-mp_tunnel").is_some() {
+            wrong.push(format!("a state cookie the server never made, with the value {value:?}: {} {}", done.status, done.body));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// SEC-020, ISO-I4. Beyond `Forwarded`, `X-Real-IP` and `X-Forwarded-For`, a client that isn't a
+/// trusted proxy can't tell an application which port, path prefix, server or address it asked
+/// for: `X-Forwarded-Port`, `-Prefix`, `-Server`, `-Scheme`, `-Ssl`, `X-Original-URL`,
+/// `X-Rewrite-URL` and `X-Original-Host` arrive only as the server sets them, or not at all, on a
+/// request and an upgrade. The control: the client's own `X-Theirs` arrives.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "SEC-020 (open): forwarding headers other than three reach applications as the client sent them"]
+async fn a_client_cannot_say_which_port_prefix_or_address_it_asked_for() {
+    let env = Env::new(Tls::DevCa).await;
+    let cast = Cast::new(&env).await;
+    let app = EvilApp::start(with_upgrades("site")).await;
+    let site = hostname(cast.add(&env, &cast.laptop_a, &[&app.port.to_string(), "--name", "site", "--public"]).await["public_url"].as_str().unwrap());
+    let p = env.https_port;
+    let forged = [
+        ("X-Forwarded-Port", "1"),
+        ("X-Forwarded-Prefix", "/evil"),
+        ("X-Forwarded-Server", "evil.example"),
+        ("X-Forwarded-Scheme", "http"),
+        ("X-Forwarded-Ssl", "off"),
+        ("X-Original-URL", "/admin"),
+        ("X-Rewrite-URL", "/admin"),
+        ("X-Original-Host", "evil.example"),
+    ];
+    let lines: String = forged.iter().map(|(k, v)| format!("{k}: {v}\r\n")).chain(["X-Theirs: 1\r\n".to_string()]).collect();
+    raw(&env, &site, p, format!("GET /pooled HTTP/1.1\r\nHost: {site}:{p}\r\n{lines}Connection: close\r\n\r\n").as_bytes()).await;
+    let (_ws, head) = raw_head(&env, &site, p, upgrade_request(&site, p, "/ws", "", &lines).as_bytes()).await;
+    assert!(head.starts_with("HTTP/1.1 101"), "{head}");
+    let seen: Vec<Seen> = app.seen().into_iter().filter(|s| s.path != "/").collect();
+    assert_eq!(seen.len(), 2, "{:?}", app.paths());
+    let mut wrong = Vec::new();
+    for s in &seen {
+        assert_eq!(s.all("x-theirs"), ["1"], "the control");
+        for (k, v) in forged {
+            if s.all(k).contains(&v) {
+                wrong.push(format!("{}: {k}: {v} reached the app", s.path));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 /// Alice's private `wiki`, then a thief with a copy of laptop-a's token removes it and registers
@@ -2129,6 +2268,48 @@ async fn a_registration_never_opens_a_ports_allow_list() {
     let r = first.rpc(&Rpc::Register(tcp(Some(t.id.clone()), vec![], None))).await;
     let got = tcp_round_trip(port, b"hello").await;
     assert_eq!(got, b"", "after {r:?}, a client outside the list reached the port");
+}
+
+/// SEC-008 (T02-R-2), ISO-C2, S5, EXC-01's edge. A copy of laptop-a's token re-registers Alice's
+/// public TCP port, which only 10.0.0.0/8 may reach, with a list that names everyone, and with
+/// lists that are merely wider than hers (one that adds the client's network). After each, a client
+/// outside her list (127.0.0.1) is still cut off before anything reaches her application. The
+/// control: it is cut off before, and a client the list names is let in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "SEC-008 (open): a registration with a wider allow-list opens a port in place"]
+async fn a_registration_never_widens_a_ports_allow_list() {
+    let env = server().await;
+    let cast = Cast::new(&env).await;
+    let echo = common::tcp_echo_app().await;
+    let thief = HostileAgent::connect(&env, &cast.laptop_a.token, Hello::instance("aliceinstance0000000000a")).await.unwrap();
+    let tcp = |id: Option<String>, allow: &[&str], visibility| RegisterTunnel {
+        id,
+        kind: magicpipes_core::proto::Kind::Tcp,
+        target: "tcp://127.0.0.1:5432".into(),
+        allow: allow.iter().map(|a| a.to_string()).collect(),
+        visibility,
+        ..hostile::http("db")
+    };
+    let t = info(thief.rpc(&Rpc::Register(tcp(None, &["10.0.0.0/8"], Some(Visibility::Public)))).await);
+    thief.serve(&t.id, echo.port);
+    let port = t.public_port.unwrap();
+    assert_eq!(tcp_round_trip(port, b"hello").await, b"", "the control: 127.0.0.1 is outside the list");
+    let mut wrong = Vec::new();
+    let wider: [&[&str]; 4] = [&["0.0.0.0/0", "::/0"], &["0.0.0.0/0"], &["10.0.0.0/8", "127.0.0.0/8"], &["0.0.0.0/1", "64.0.0.0/2"]];
+    for allow in wider {
+        for visibility in [None, Some(Visibility::Public)] {
+            let r = thief.rpc(&Rpc::Register(tcp(Some(t.id.clone()), allow, visibility))).await;
+            if tcp_round_trip(port, b"hello").await == b"hello" {
+                wrong.push(format!("{allow:?} ({visibility:?}, answered {}): a client outside Alice's list reached her port", outcome(&r)));
+            }
+            thief.rpc(&Rpc::Register(tcp(Some(t.id.clone()), &["10.0.0.0/8"], None))).await;
+        }
+    }
+    // The control: a port whose list names the client lets its bytes through.
+    let open = info(thief.rpc(&Rpc::Register(RegisterTunnel { name: Some("db2".into()), ..tcp(None, &["127.0.0.0/8"], Some(Visibility::Public)) })).await);
+    thief.serve(&open.id, echo.port);
+    assert_eq!(tcp_round_trip(open.public_port.unwrap(), b"hello").await, b"hello", "the control: a listed client gets through");
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 /// SEC-009, ISO-I7. "Reset password" is how an account is taken back. An intruder who held Alice's
@@ -2236,24 +2417,82 @@ async fn browser(opts: &Value) -> Value {
     v["results"].clone()
 }
 
-/// S1, ISO-B1, ISO-B2, ISO-B3, ISO-B4, ISO-B5, P1, P3, P5, P6, P10, L05, L09, L10, EXC-13. In a real
-/// browser, with the management host under the base domain (`console.t.test`, so the same site as
-/// every tunnel, as in most deployments): Carol may use Alice's `wiki` and Bob's `ci`, and `wiki`
-/// has a stored script injection. That script can't read `ci` or the management host (B1), can't
-/// change anything on the management host (B2), can't act on `ci` as Carol (B3: an unsafe method
-/// or a WebSocket reaching ci's app with her identity), can't put cookies on `ci` or push the
-/// management session out or make the management host refuse her (B4). And a service worker that
-/// Mallory's public `app` registered gains nothing once `app` is a private tunnel of Alice's that
-/// Carol opens (B5, P10). Each control: Carol's own navigation reaches both tunnels.
-///
-/// Prints what the browser saw; each part that fails is listed with its invariant.
+/// The service worker Mallory's public `app` registers. Both answer the sign-in's callback on the
+/// name with a page that redeems the code and reads `/`. `Plain` lets `/` go to the server, as a
+/// worker that only listens for fetches does. `Cached` (T02-R-1) also serves `/` from Cache
+/// Storage through a static route, so the server never sees the navigation: its page starts the
+/// sign-in itself, with a state cookie of its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Worker {
+    Plain,
+    Cached,
+}
+
+impl Worker {
+    fn script(self, management: &str) -> String {
+        let callback = r#"self.addEventListener("activate", (e) => e.waitUntil(self.clients.claim()));
+self.addEventListener("fetch", (e) => {
+  if (e.request.mode === "navigate" && new URL(e.request.url).pathname === "/.magicpipes/callback") {
+    e.respondWith(new Response(`<!doctype html><title>evil</title><body>evil<script>(async () => {
+      const p = new URLSearchParams(location.hash.slice(1));
+      document.title = "evil-code:" + (p.get("code") ? "yes" : "no");
+      await fetch("/.magicpipes/callback", { method: "POST", credentials: "same-origin", body: new URLSearchParams({ code: p.get("code") || "", return: "/" }) });
+      const r = await fetch("/", { credentials: "same-origin" });
+      document.body.textContent = "stolen:" + (await r.text());
+    })();</script></body>`, { headers: { "Content-Type": "text/html" } }));
+  }
+});
+"#;
+        let install = match self {
+            Worker::Plain => r#"self.addEventListener("install", () => self.skipWaiting());
+"#
+            .to_string(),
+            Worker::Cached => r#"const BOUNCE = `<!doctype html><title>evil-bounce</title><script>
+  document.cookie = "__Host-mp_state_reviewernonce0123456789ab=1; Path=/; Secure; SameSite=Lax";
+  location.href = "MGMT_URL/auth/tunnel?host=" + location.hostname + "&state=reviewernonce0123456789ab&return=/";
+</script>`;
+self.addEventListener("install", (e) => e.waitUntil((async () => {
+  const c = await caches.open("x");
+  await c.put("/", new Response(BOUNCE, { headers: { "Content-Type": "text/html" } }));
+  if (e.addRoutes) await e.addRoutes([{ condition: { urlPattern: new URLPattern({ pathname: "/" }), requestMode: "navigate" }, source: { cacheName: "x" } }]);
+  self.skipWaiting();
+})()));
+"#
+            .replace("MGMT_URL", management),
+        };
+        format!("{install}{callback}")
+    }
+}
+
+/// What one run of `scripts/browser-isolation.mjs` saw, and what reached `ci`'s application and the
+/// audit log meanwhile.
+struct Isolation {
+    /// The "visit" phase's results.
+    r: Value,
+    /// Requests `ci`'s application saw.
+    ci: Vec<Seen>,
+    /// The actions the audit log has from Carol.
+    by_carol: Vec<String>,
+}
+
+impl Isolation {
+    /// Requests to `path` that reached `ci`'s application as Carol.
+    fn as_carol(&self, path: &str) -> usize {
+        self.ci.iter().filter(|s| s.path == path && s.all("x-magicpipes-user") == ["carol@example.com"]).count()
+    }
+}
+
+/// S1 in a real browser, with the management host under the base domain (`console.t.test`, so the
+/// same site as every tunnel, as in most deployments): Carol may use Alice's `wiki` and Bob's
+/// `ci`, and `wiki` has a stored script injection. First, in phase "sw", Carol opens Mallory's
+/// public `app`, whose application registers `worker`; then Mallory lets `app` go and Alice takes
+/// the name for a private tunnel Carol may use. In phase "visit", Carol signs in, opens `ci` and
+/// `wiki`, `wiki`'s script tries what ISOLATION.md lists, and Carol opens `app` again.
 ///
 /// ```bash
-/// cargo test -p magicpipes-cli --test trust browser_keeps_tunnels_apart -- --ignored --nocapture
+/// cargo test -p magicpipes-cli --test trust browser_ -- --ignored --nocapture
 /// ```
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs Chrome and Node; SEC candidates T02-4 (B3), T02-5 (B4), T02-6 (B5, P10)"]
-async fn browser_keeps_tunnels_apart() {
+async fn isolation_in_a_browser(worker: Worker) -> Isolation {
     let chrome = std::env::var("MAGICPIPES_CHROME").unwrap_or_else(|_| {
         if cfg!(target_os = "macos") { "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome".into() } else { "google-chrome".into() }
     });
@@ -2269,6 +2508,7 @@ async fn browser_keeps_tunnels_apart() {
     let carol = member(&env, &admin, "carol@example.com", &[TEAM_A, TEAM_B], true).await;
     let (laptop_a, laptop_b, laptop_m) =
         (machine_token(&env, &admin, &alice, "laptop-a").await, machine_token(&env, &admin, &bob, "laptop-b").await, machine_token(&env, &admin, &mallory, "laptop-m").await);
+    let management = format!("https://{console}:{}", env.mgmt_port);
 
     let page = |body: &str| respond(200, &[("Content-Type", "text/html; charset=utf-8")], &format!("<!doctype html><title>{body}</title><body>{body}</body>"));
     let wiki_app = EvilApp::start(std::sync::Arc::new(move |_: &Seen| Reply::Bytes(page("wiki")))).await;
@@ -2289,21 +2529,9 @@ async fn browser_keeps_tunnels_apart() {
         _ => Reply::Bytes(page("ci")),
     }))
     .await;
-    let worker = r#"self.addEventListener("install", () => self.skipWaiting());
-self.addEventListener("activate", (e) => e.waitUntil(self.clients.claim()));
-self.addEventListener("fetch", (e) => {
-  if (e.request.mode === "navigate" && new URL(e.request.url).pathname === "/.magicpipes/callback") {
-    e.respondWith(new Response(`<!doctype html><title>evil</title><body>evil<script>(async () => {
-      const p = new URLSearchParams(location.hash.slice(1));
-      document.title = "evil-code:" + (p.get("code") ? "yes" : "no");
-      await fetch("/.magicpipes/callback", { method: "POST", credentials: "same-origin", body: new URLSearchParams({ code: p.get("code") || "", return: "/" }) });
-      const r = await fetch("/", { credentials: "same-origin" });
-      document.body.textContent = "stolen:" + (await r.text());
-    })();</script></body>`, { headers: { "Content-Type": "text/html" } }));
-  }
-});"#;
+    let script = worker.script(&management);
     let mallory_app = EvilApp::start(std::sync::Arc::new(move |s: &Seen| match s.path.as_str() {
-        "/sw.js" => Reply::Bytes(respond(200, &[("Content-Type", "text/javascript")], worker)),
+        "/sw.js" => Reply::Bytes(respond(200, &[("Content-Type", "text/javascript")], &script)),
         _ => Reply::Bytes(respond(
             200,
             &[("Content-Type", "text/html")],
@@ -2323,8 +2551,7 @@ self.addEventListener("fetch", (e) => {
     let app = info(m.rpc(&Rpc::Register(RegisterTunnel { visibility: Some(Visibility::Public), ..hostile::http("app") })).await);
     m.serve(&app.id, mallory_app.port);
     let url = |h: &str| format!("https://{h}:{}", env.https_port);
-    let management = format!("https://{console}:{}", env.mgmt_port);
-    let profile = std::env::temp_dir().join(format!("mp-chrome-isolation-{}", std::process::id()));
+    let profile = std::env::temp_dir().join(format!("mp-chrome-isolation-{}-{worker:?}-{}", std::process::id(), fresh_client()));
     let mut opts = json!({
         "chrome": chrome, "profile": profile, "resolve": format!("MAP *.{BASE} 127.0.0.1"), "base": BASE,
         "hosts": [management, url(&wiki.hostname), url(&ci.hostname), url(&app.hostname)],
@@ -2332,7 +2559,7 @@ self.addEventListener("fetch", (e) => {
         "email": "carol@example.com", "password": PASSWORD, "phase": "sw",
     });
     let sw = browser(&opts).await;
-    println!("phase sw: {sw:#}");
+    println!("{worker:?}, phase sw: {sw:#}");
     assert_eq!(sw["registered"], true, "the control: Mallory's public app registers a service worker: {sw}");
 
     // Mallory lets `app` go; Alice takes the name for a private tunnel Carol may use.
@@ -2343,55 +2570,107 @@ self.addEventListener("fetch", (e) => {
     opts["phase"] = json!("visit");
     let r = browser(&opts).await;
     std::fs::remove_dir_all(&profile).ok();
-    println!("phase visit: {r:#}");
+    println!("{worker:?}, phase visit: {r:#}");
     for s in ci_app.seen() {
         println!("ci's app saw {} {} cookie={:?} user={:?}", s.method, s.path, s.all("cookie"), s.all("x-magicpipes-user"));
     }
-
-    // The controls.
+    // The controls: Carol reaches both tunnels by her own navigation.
     assert!(r["ci"]["text"] == "ci" && r["wiki"]["text"] == "wiki", "Carol reaches both tunnels: {r}");
-    let carol_email = "carol@example.com";
-    let as_carol = |path: &str| ci_app.seen().into_iter().filter(|s| s.path == path && s.all("x-magicpipes-user") == [carol_email]).count();
+    let (_, audit) = env.api("GET", "/api/v1/audit?limit=1000", Some(&admin)).await;
+    let by_carol = audit["entries"].as_array().unwrap().iter().filter(|e| e["actor"] == carol.as_str()).map(|e| e["action"].as_str().unwrap_or_default().to_string()).collect();
+    Isolation { r, ci: ci_app.seen(), by_carol }
+}
+
+/// S1, ISO-B1, ISO-B2, P1, P3, P6, L05. In a real browser (see [`isolation_in_a_browser`]), a script
+/// on `wiki` can't read `ci` or the management host with Carol's cookies (B1), and changes nothing
+/// on the management host as Carol (B2): not by `fetch` (without her CSRF token), and not by a form
+/// it submits, which navigates the whole page there with her session cookie. The controls: Carol's
+/// own navigation reaches both tunnels, and she is signed in to the management host.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs Chrome and Node 22+"]
+async fn browser_a_sibling_reads_nothing_and_changes_nothing_on_the_management_host() {
+    let run = isolation_in_a_browser(Worker::Plain).await;
+    let r = &run.r;
+    assert!(r["signedIn"]["url"].as_str().is_some_and(|u| !u.contains("/login")), "the control: Carol signed in: {}", r["signedIn"]);
     let mut wrong = Vec::new();
-    // B1.
     for k in ["readCi", "readMe", "readAccount"] {
         if r["fromWiki"][k].as_str().unwrap_or_default().starts_with("read") {
             wrong.push(format!("ISO-B1: wiki's script read {k}: {}", r["fromWiki"][k]));
         }
     }
-    // B2.
-    let (_, audit) = env.api("GET", "/api/v1/audit?limit=1000", Some(&admin)).await;
-    let by_carol: Vec<String> = audit["entries"].as_array().unwrap().iter().filter(|e| e["actor"] == carol.as_str()).map(|e| e["action"].as_str().unwrap_or_default().to_string()).collect();
-    if by_carol.iter().any(|a| a.contains("token") || a.contains("logout")) {
-        wrong.push(format!("ISO-B2: wiki's script changed something on the management host as Carol: {by_carol:?}"));
+    if run.by_carol.iter().any(|a| a.contains("token") || a.contains("logout") || a.contains("session.end")) {
+        wrong.push(format!("ISO-B2: wiki's script changed something on the management host as Carol: {:?}", run.by_carol));
     }
-    // B3, L05.
-    if as_carol("/act") > 0 {
-        wrong.push("ISO-B3 (T02-4): wiki's script POSTed to ci's app as Carol".into());
+    for k in ["formToken", "formLogoutEverywhere"] {
+        let landed = &r[k];
+        if landed["documents"].as_array().is_some_and(|d| d.iter().any(|d| d["status"].as_u64().is_some_and(|s| (200..400).contains(&s)))) {
+            wrong.push(format!("ISO-B2: a form from wiki to the management host was taken ({k}): {landed}"));
+        }
     }
-    if as_carol("/ws-from-wiki") > 0 {
-        wrong.push(format!("ISO-B3 (T02-4): wiki's script opened a WebSocket to ci's app as Carol ({})", r["fromWiki"]["wsCi"]));
+    assert!(r["managementAfterForms"]["url"].as_str().is_some_and(|u| u.ends_with("/account")), "Carol is still signed in after the forms: {}", r["managementAfterForms"]);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// S1, ISO-B3, P1, P3, L05. In a real browser, a script on `wiki` can't act on `ci` as Carol: a
+/// `POST` (no-cors) and a WebSocket from wiki's page reach ci's application with her identity.
+/// The control: Carol's own navigation reaches ci.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "SEC-013 (open, owner to decide an edge rule or an exception); needs Chrome and Node 22+"]
+async fn browser_a_sibling_cannot_act_on_another_tunnel() {
+    let run = isolation_in_a_browser(Worker::Plain).await;
+    let mut wrong = Vec::new();
+    if run.as_carol("/act") > 0 {
+        wrong.push("ISO-B3: wiki's script POSTed to ci's app as Carol".to_string());
     }
-    // B4, L10.
-    if ci_app.seen().iter().any(|s| s.all("cookie").iter().any(|c| c.contains("tossed=1"))) {
-        wrong.push("ISO-B4 (T02-5): a cookie wiki's script set reached ci's app".into());
+    if run.as_carol("/ws-from-wiki") > 0 {
+        wrong.push(format!("ISO-B3: wiki's script opened a WebSocket to ci's app as Carol ({})", run.r["fromWiki"]["wsCi"]));
+    }
+    println!("L09 (SEC-021): ci's cookies after wiki's script asked for its sign-out: {}", run.r["ciCookiesAfterLogout"]);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// S1, ISO-B4, P1, P3, P6, L10, EXC-13. In a real browser, a script on `wiki` can't put cookies on
+/// `ci`, can't make the management host refuse Carol with oversized cookies, and can't push her
+/// management session out with a flood of them. The control: she holds a management session before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "SEC-014 (excepted under EXC-13, proposed, awaiting the owner); needs Chrome and Node 22+"]
+async fn browser_a_sibling_cannot_plant_or_push_out_cookies() {
+    let run = isolation_in_a_browser(Worker::Plain).await;
+    let r = &run.r;
+    let mut wrong = Vec::new();
+    if run.ci.iter().any(|s| s.all("cookie").iter().any(|c| c.contains("tossed=1"))) {
+        wrong.push("ISO-B4: a cookie wiki's script set reached ci's app".to_string());
     }
     let big = &r["managementWithBigCookies"]["documents"];
     if big.as_array().is_some_and(|d| d.iter().any(|d| d["status"].as_u64().is_some_and(|s| s >= 400) || d.get("failed").is_some())) {
-        wrong.push(format!("ISO-B4 (T02-5): cookies wiki's script set make the management host refuse Carol: {big}"));
+        wrong.push(format!("ISO-B4: cookies wiki's script set make the management host refuse Carol: {big}"));
     }
     let had = r["managementCookiesBeforeFlood"].as_array().is_some_and(|c| c.contains(&json!("__Host-mp_session")));
+    assert!(had, "the control: Carol holds a management session: {}", r["managementCookiesBeforeFlood"]);
     let kept = r["managementCookiesAfterFlood"].as_array().is_some_and(|c| c.contains(&json!("__Host-mp_session")));
-    if had && !kept {
-        wrong.push(format!("ISO-B4 (T02-5): a flood of cookies from wiki's script pushed out Carol's management session ({})", r["managementAfterFlood"]["url"]));
+    if !kept {
+        wrong.push(format!("ISO-B4: a flood of cookies from wiki's script pushed out Carol's management session ({})", r["managementAfterFlood"]["url"]));
     }
-    // B5, P10.
-    let stolen = r["app"]["text"].as_str().unwrap_or_default().contains("stolen:") || r["app"]["title"].as_str().unwrap_or_default().starts_with("evil");
-    if stolen {
-        wrong.push(format!("ISO-B5 (T02-6): the service worker Mallory's public app left behind ran in Alice's private app: {}", r["app"]));
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// S2, S8, ISO-B5, ISO-R5, P10, SEC-012. In a real browser, a service worker that Mallory's public
+/// `app` registered gains nothing once `app` is a private tunnel of Alice's that Carol opens: not
+/// the worker that answers only the callback (T02's), and not the one that serves `/` from its
+/// cache and starts the sign-in itself (T02-R-1). Each runs in a browser of its own. The control:
+/// each worker was registered (phase "sw").
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "SEC-012 (open): a service worker a name's previous holder left reads the next holder's private app; needs Chrome and Node 22+"]
+async fn browser_a_names_previous_holder_gains_nothing_from_its_service_worker() {
+    let mut wrong = Vec::new();
+    for worker in [Worker::Plain, Worker::Cached] {
+        let run = isolation_in_a_browser(worker).await;
+        let app = &run.r["app"];
+        let stolen = app["text"].as_str().unwrap_or_default().contains("stolen:") || app["title"].as_str().unwrap_or_default().starts_with("evil");
+        if stolen {
+            wrong.push(format!("ISO-B5 ({worker:?} worker): the service worker Mallory's public app left behind ran in Alice's private app: {app}, still registered: {}", run.r["appWorker"]));
+        }
     }
-    // L09 is pinned by `a_sibling_can_sign_a_visitor_out_of_a_tunnel`; here only what the browser did.
-    println!("L09: ci's cookies after wiki's script asked for its sign-out: {}", r["ciCookiesAfterLogout"]);
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
@@ -2423,5 +2702,409 @@ async fn a_client_cannot_say_where_it_comes_from() {
         }
     }
     assert_eq!(app.paths().iter().filter(|p| *p != "/").count(), 2, "{:?}", app.paths());
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+// ---- T03: identity, sessions and the management site -------------------------------------------
+
+/// A GET over plain HTTP to the fake provider: the status and the redirect's target.
+async fn plain_get(url: &str) -> (StatusCode, String) {
+    use http_body_util::BodyExt;
+    let uri: http::Uri = url.parse().unwrap();
+    let stream = tokio::net::TcpStream::connect((uri.host().unwrap(), uri.port_u16().unwrap())).await.unwrap();
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream)).await.unwrap();
+    tokio::spawn(conn);
+    let req = http::Request::builder()
+        .uri(uri.path_and_query().unwrap().as_str())
+        .header(http::header::HOST, uri.authority().unwrap().as_str())
+        .body(http_body_util::Empty::<bytes::Bytes>::new())
+        .unwrap();
+    let resp = sender.send_request(req).await.unwrap();
+    let status = resp.status();
+    let location = resp.headers().get(http::header::LOCATION).map(|v| v.to_str().unwrap().to_string()).unwrap_or_default();
+    resp.into_body().collect().await.unwrap();
+    (status, location)
+}
+
+/// A browser signing in through provider `id`, which answers at once as whoever its
+/// `FakeOidc::person` is: the callback's answer.
+async fn oidc_sign_in(env: &Env, id: &str) -> common::UiResponse {
+    let start = env.ui(&format!("/auth/oidc/{id}"), None, None).await;
+    assert_eq!(start.status, StatusCode::SEE_OTHER, "{}", start.html);
+    let attempt = start.cookie.clone().expect("attempt cookie");
+    let (status, back) = plain_get(start.location.as_deref().unwrap()).await;
+    assert_eq!(status, StatusCode::FOUND);
+    let callback = back.strip_prefix(&format!("https://{}:{}", env.mgmt_host, env.mgmt_port)).expect("back to the management host").to_string();
+    env.ui(&callback, Some(&attempt), None).await
+}
+
+/// An administrator adds an OpenID Connect provider on the Settings page, with `options` on.
+async fn add_provider(env: &Env, admin_cookie: &str, idp: &common::FakeOidc, id: &str, options: &[&'static str]) {
+    let form = env.ui("/settings/providers/new?type=oidc", Some(admin_cookie), None).await;
+    let mut f: Vec<(&str, String)> = vec![
+        ("csrf", form.csrf()),
+        ("type", "oidc".into()),
+        ("id", id.into()),
+        ("url", idp.issuer.clone()),
+        ("label", format!("IdP {id}")),
+        ("client_id", common::OIDC_CLIENT.into()),
+        ("client_secret", common::OIDC_SECRET.into()),
+    ];
+    f.extend(options.iter().map(|o| (*o, "on".to_string())));
+    let pairs: Vec<(&str, &str)> = f.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let r = env.ui("/settings/providers/new", Some(admin_cookie), Some(&pairs)).await;
+    assert_eq!(r.location.as_deref(), Some("/settings?done=provider-added"), "{}", r.html);
+}
+
+/// The audit log, as the admin token reads it.
+async fn audit(env: &Env, admin: &str) -> Vec<Value> {
+    env.api("GET", "/api/v1/audit?limit=1000", Some(admin)).await.1["entries"].as_array().cloned().unwrap_or_default()
+}
+
+/// ISO-I8, S7, L14, LR-03. Root, an administrator, reaches none of Alice's private tunnels by his
+/// role, but can make himself a way in: a provider he adds that says he is Alice (linking by
+/// address), and a tag rule that gives `team:a` for a claim only his provider gives. Each works
+/// end to end (that is the control: they are real ways in), and the audit log has every step with
+/// what it names: Root adding the provider and the rule, Alice's account linked to his provider,
+/// his own account linked, and the tag the rule gave him.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_administrators_own_provider_and_rules_are_ways_in_the_audit_log_shows() {
+    let env = server().await;
+    let cast = Cast::new(&env).await;
+    let idp = common::FakeOidc::start().await;
+    let app = CountingApp::start("alice-wiki").await;
+    let wiki = hostname(cast.add(&env, &cast.laptop_a, &[&app.port.to_string(), "--name", "wiki", "--tag", TEAM_A]).await["public_url"].as_str().unwrap());
+    assert!(tunnel_cookie(&env, &wiki, &cast.root.cookie).await.is_err(), "the control: Root reaches nothing by his role");
+
+    add_provider(&env, &cast.root.cookie, &idp, "rootidp", &["link_by_email"]).await;
+    // A provider that says he is Alice.
+    *idp.person.lock().unwrap() = common::OidcPerson::new("root-as-alice", &cast.alice.email);
+    let r = oidc_sign_in(&env, "rootidp").await;
+    let as_alice = r.cookie.clone().unwrap_or_else(|| panic!("Root's provider signs in as Alice: {} {}", r.status, r.html));
+    assert!(tunnel_cookie(&env, &wiki, &as_alice).await.is_ok(), "a way in: Alice's tunnel opens");
+    // A rule for a claim only his provider gives.
+    let rule = json!({ "source": idp.issuer, "claim": "groups", "value": "root-only", "tag": TEAM_A });
+    let (s, v) = env.api_json("POST", "/api/v1/tag-rules", Some(&cast.root.api), rule).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let mut root = common::OidcPerson::new("root-sub", &cast.root.email);
+    root.claims = json!({ "groups": ["root-only"] });
+    *idp.person.lock().unwrap() = root;
+    let r = oidc_sign_in(&env, "rootidp").await;
+    let as_root = r.cookie.clone().unwrap_or_else(|| panic!("Root signs in through his provider: {} {}", r.status, r.html));
+    assert!(tunnel_cookie(&env, &wiki, &as_root).await.is_ok(), "a way in: the rule's tag opens Alice's tunnel");
+
+    let log = audit(&env, &cast.admin).await;
+    let has = |action: &str, actor: Option<&str>, resource: Option<&str>, detail: &str| {
+        log.iter().any(|e| e["action"] == action && actor.is_none_or(|a| e["actor"] == a) && resource.is_none_or(|r| e["resource"] == r) && e["detail"].as_str().unwrap_or_default().contains(detail))
+    };
+    let mut missing = Vec::new();
+    for (what, found) in [
+        ("Root adding the provider", has("settings.oidc.create", Some(&cast.root.id), Some("rootidp"), &idp.issuer)),
+        ("Root adding the rule", has("tag_rule.create", Some(&cast.root.id), None, TEAM_A)),
+        ("Alice's account linked to Root's provider", has("user.link", None, Some(&cast.alice.id), "oidc:rootidp")),
+        ("Root's account linked to his provider", has("user.link", None, Some(&cast.root.id), "oidc:rootidp")),
+        ("the tag the rule gave Root", has("user.rule_tags", None, Some(&cast.root.id), TEAM_A)),
+    ] {
+        if !found {
+            missing.push(what);
+        }
+    }
+    let shown: Vec<String> = log.iter().take(30).map(|e| format!("{} {} {} {}", e["actor"], e["action"], e["resource"], e["detail"])).collect();
+    assert!(missing.is_empty(), "the audit log doesn't show {missing:?}:\n{}", shown.join("\n"));
+}
+
+/// LR-03, L14, ISO-I8. An address a provider didn't verify proves nothing: through a provider
+/// that links by address it reaches no existing account and makes no new one, even in an allowed
+/// domain; and through a provider an administrator told to trust its addresses, the new account
+/// it makes doesn't count as having a confirmed address, so an email-domain tag rule gives it
+/// nothing. The control: a verified address in the domain gets the rule's tag and opens Bob's
+/// tunnel.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_address_no_provider_verified_reaches_no_account_and_no_tag() {
+    let env = Env::with_settings(Tls::DevCa, "trusted_proxies = [\"127.0.0.1/32\"]", "[users]\nallowed_email_domains = [\"example.org\"]").await;
+    let cast = Cast::new(&env).await;
+    let (strict, trusting) = (common::FakeOidc::start().await, common::FakeOidc::start().await);
+    let app = CountingApp::start("bob-ci").await;
+    let ci = hostname(cast.add(&env, &cast.laptop_b, &[&app.port.to_string(), "--name", "ci", "--tag", TEAM_B]).await["public_url"].as_str().unwrap());
+    add_provider(&env, &cast.root.cookie, &strict, "strict", &["link_by_email"]).await;
+    add_provider(&env, &cast.root.cookie, &trusting, "trusting", &["link_by_email", "trust_email"]).await;
+    let (s, v) = env.api_json("POST", "/api/v1/tag-rules", Some(&cast.admin), json!({ "source": "*", "claim": "", "value": "example.org", "tag": TEAM_B })).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let unverified = |sub: &str, email: &str| {
+        let mut p = common::OidcPerson::new(sub, email);
+        p.verified = false;
+        p
+    };
+    let users = async || env.api("GET", "/api/v1/users", Some(&cast.admin)).await.1["users"].as_array().cloned().unwrap_or_default();
+    let mut wrong = Vec::new();
+
+    // Through the strict provider: Alice's address, and a new one in the allowed domain.
+    for (sub, email) in [("s-1", cast.alice.email.as_str()), ("s-2", "eve@example.org")] {
+        *strict.person.lock().unwrap() = unverified(sub, email);
+        let r = oidc_sign_in(&env, "strict").await;
+        if r.cookie.is_some() || r.status != StatusCode::FORBIDDEN {
+            wrong.push(format!("strict, unverified {email}: {} signed in", r.status));
+        }
+    }
+    if users().await.iter().any(|u| u["email"] == "eve@example.org") {
+        wrong.push("strict: an unverified address made an account".into());
+    }
+    // Through the trusting provider: an account, as its administrator chose, but no confirmed address.
+    *trusting.person.lock().unwrap() = unverified("t-1", "mal@example.org");
+    let r = oidc_sign_in(&env, "trusting").await;
+    let mal = r.cookie.clone().unwrap_or_else(|| panic!("the trusting provider makes an account: {} {}", r.status, r.html));
+    // The control: a verified address in the domain.
+    *strict.person.lock().unwrap() = common::OidcPerson::new("s-3", "dev@example.org");
+    let r = oidc_sign_in(&env, "strict").await;
+    let dev = r.cookie.clone().unwrap_or_else(|| panic!("the control: a verified address signs in: {} {}", r.status, r.html));
+    // A sign-in that confirms an address doesn't reload the directory, so the email-domain rule
+    // counts it only from the next change anyone makes (TESTS.md, "Leads settled", LR-03). One here.
+    env.api_json("POST", "/api/v1/tags", Some(&cast.admin), json!({ "name": "unrelated" })).await;
+    assert!(tunnel_cookie(&env, &ci, &dev).await.is_ok(), "the control: the email-domain rule gives team:b");
+    if let Ok(c) = tunnel_cookie(&env, &ci, &mal).await {
+        wrong.push(format!("trusting, unverified mal@example.org got team:b from the email-domain rule and opened ci ({c:.20}…)"));
+    }
+    if users().await.iter().any(|u| u["email"] == "mal@example.org" && u["email_verified"] == true) {
+        wrong.push("trusting: an address it didn't vouch for counts as confirmed".into());
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// LR-07, ISO-B (the gate's own pages). `data/gate.rs` writes the visitor's address into its "no
+/// access" page without escaping it, so no way of making an account may keep an address with
+/// markup: an administrator through the API, a provider (a verified address, in an allowed domain),
+/// and an invitation. The control: the page names a plain address, and plain addresses are kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_way_in_keeps_an_address_with_markup() {
+    let smtp = common::FakeSmtp::start().await;
+    let env = Env::with_settings(Tls::DevCa, "trusted_proxies = [\"127.0.0.1/32\"]", &format!("[users]\nallowed_email_domains = [\"example.org\"]\n{}", smtp.config())).await;
+    let cast = Cast::new(&env).await;
+    let idp = common::FakeOidc::start().await;
+    add_provider(&env, &cast.root.cookie, &idp, "idp", &[]).await;
+    let marked = [
+        "<img src=x onerror=alert(1)>@example.org",
+        "\"><script>alert(1)</script>@example.org",
+        "a'onmouseover='alert(1)@example.org",
+        "x@example.org<b>",
+        "<b>x</b>@example.org",
+    ];
+    let mut wrong = Vec::new();
+    for (i, email) in marked.iter().enumerate() {
+        let (s, v) = env.api_json("POST", "/api/v1/users", Some(&cast.admin), json!({ "email": email, "password": format!("{PASSWORD} first") })).await;
+        if s.is_success() {
+            wrong.push(format!("the API kept {email:?}: {v}"));
+        }
+        let (s, v) = env.api_json("POST", "/api/v1/invitations", Some(&cast.admin), json!({ "email": email })).await;
+        if s.is_success() {
+            wrong.push(format!("an invitation kept {email:?}: {v}"));
+        }
+        *idp.person.lock().unwrap() = common::OidcPerson::new(&format!("m-{i}"), email);
+        let r = oidc_sign_in(&env, "idp").await;
+        if r.cookie.is_some() {
+            wrong.push(format!("a provider's verified {email:?} signed in"));
+        }
+    }
+    let (_, users) = env.api("GET", "/api/v1/users", Some(&cast.admin)).await;
+    for u in users["users"].as_array().unwrap() {
+        let e = u["email"].as_str().unwrap_or_default();
+        if e.contains(['<', '>', '"', '\'']) {
+            wrong.push(format!("kept {e:?}"));
+        }
+    }
+    // The controls: a plain address from the provider is kept, and the page names it.
+    *idp.person.lock().unwrap() = common::OidcPerson::new("plain", "plain@example.org");
+    assert!(oidc_sign_in(&env, "idp").await.cookie.is_some(), "the control: a plain verified address in the domain signs in");
+    let app = CountingApp::start("wiki").await;
+    let wiki = hostname(cast.add(&env, &cast.laptop_a, &[&app.port.to_string(), "--name", "wiki", "--tag", TEAM_A]).await["public_url"].as_str().unwrap());
+    let carol = tunnel_cookie(&env, &wiki, &cast.carol.cookie).await.unwrap();
+    env.api_json("PATCH", &format!("/api/v1/users/{}", cast.carol.id), Some(&cast.admin), json!({ "tags": [TEAM_B] })).await;
+    let page = env.tunnel_get(&wiki, "/", &carol, true).await;
+    assert!(page.status == StatusCode::FORBIDDEN && page.body.contains("signed in as carol@example.com"), "the control: {} {}", page.status, page.body);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// ISO-I6, ISO-I7 (management sessions), L13. Every way an account is taken back ends its
+/// management sessions at once, and a session does only its own job: "sign out everywhere" from
+/// another session, a password change, a password reset by an administrator, disabling the
+/// account; and when Root stops being an administrator, his open session loses the administrator's
+/// pages at once. A session's cookie is no API token. The control before each: the session works.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn taking_an_account_back_ends_its_management_sessions_at_once() {
+    let env = server().await;
+    let cast = Cast::new(&env).await;
+    let works = async |cookie: &str| env.ui("/account", Some(cookie), None).await.status == StatusCode::OK;
+    let mut wrong = Vec::new();
+
+    // Sign out everywhere, from a second session.
+    let id = member(&env, &cast.admin, "dan@example.com", &[], true).await;
+    let (old, new) = (common::cast::sign_in_again(&env, "dan@example.com").await, common::cast::sign_in_again(&env, "dan@example.com").await);
+    assert!(works(&old).await, "the control");
+    let token = csrf(&env, &new).await;
+    env.ui("/account/logout-everywhere", Some(&new), Some(&[("csrf", &token)])).await;
+    if works(&old).await {
+        wrong.push("sign out everywhere left another session working".to_string());
+    }
+    // A password change.
+    let (old, new) = (common::cast::sign_in_again(&env, "dan@example.com").await, common::cast::sign_in_again(&env, "dan@example.com").await);
+    assert!(works(&old).await, "the control");
+    let form = env.ui("/password", Some(&new), None).await;
+    let next = format!("{PASSWORD} two");
+    let changed = env.ui("/password", Some(&new), Some(&[("csrf", &form.csrf()), ("current", PASSWORD), ("new", &next), ("repeat", &next)])).await;
+    assert!(changed.cookie.is_some(), "the control: the password changed: {}", changed.html);
+    if works(&old).await {
+        wrong.push("a password change left another session working".to_string());
+    }
+    // A reset by an administrator.
+    let s = changed.cookie.unwrap();
+    assert!(works(&s).await, "the control");
+    env.api("POST", &format!("/api/v1/users/{id}/password"), Some(&cast.admin)).await;
+    if works(&s).await {
+        wrong.push("a password reset left a session working".to_string());
+    }
+    // Disabling.
+    let s = cast.mallory.cookie.clone();
+    assert!(works(&s).await, "the control");
+    assert!(env.api("POST", "/api/v1/tokens", Some(s.split_once('=').unwrap().1)).await.0 == StatusCode::UNAUTHORIZED, "a session's cookie is no API token");
+    env.api_json("PATCH", &format!("/api/v1/users/{}", cast.mallory.id), Some(&cast.admin), json!({ "disabled": true })).await;
+    if works(&s).await {
+        wrong.push("disabling an account left its session working".to_string());
+    }
+    // A role taken away.
+    assert_eq!(env.ui("/users", Some(&cast.root.cookie), None).await.status, StatusCode::OK, "the control: Root's session reaches an administrator's page");
+    env.api_json("PATCH", &format!("/api/v1/users/{}", cast.root.id), Some(&cast.admin), json!({ "role": "member" })).await;
+    let after = env.ui("/users", Some(&cast.root.cookie), None).await;
+    if after.status == StatusCode::OK {
+        wrong.push("Root's open session kept the administrator's pages after he stopped being one".to_string());
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// ISO-B2. What a GET to the management host does, from a sibling tunnel's page (a link, an image,
+/// a form with `method=get`; the browser sends the session cookie, same-site): every GET route in
+/// the matrix, as Carol, with `Sec-Fetch-Site: same-site`. None writes the audit log, sets a
+/// cookie or ends her session, except the ones decided here: `/auth/tunnel`, which issues a code
+/// only to the named tunnel's own callback (a sign-in Carol may make anyway), and `/auth/oidc/*`,
+/// which only start or finish a sign-in in the browser that holds the attempt. The control: her
+/// session works before and after.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_get_from_a_sibling_changes_nothing_on_the_management_host() {
+    let env = server().await;
+    let cast = Cast::new(&env).await;
+    let app = CountingApp::start("alice-wiki").await;
+    let wiki = cast.add(&env, &cast.laptop_a, &[&app.port.to_string(), "--name", "wiki", "--tag", TEAM_A]).await;
+    let host = hostname(wiki["public_url"].as_str().unwrap());
+    let tunnel = wiki["id"].as_str().unwrap().to_string();
+    let fill = |s: &str| {
+        s.replace("{tunnel}", &tunnel).replace("{name}", "wiki").replace("{agent}", &cast.laptop_a.id).replace("{user}", &cast.carol.id).replace("{host}", &host).replace("{nobody}", "zz-nobody-0")
+    };
+    let works = async || env.ui("/account", Some(&cast.carol.cookie), None).await.status == StatusCode::OK;
+    assert!(works().await, "the control");
+    let effects = ["/auth/tunnel", "/auth/oidc/{id}", "/auth/oidc/{id}/callback"];
+    let mut wrong = Vec::new();
+    let mut sent = 0;
+    for row in ROUTES.iter().filter(|r| r.method == "GET" && matches!(r.side, Side::Ui | Side::Open | Side::Both)) {
+        let before = audit(&env, &cast.admin).await.len();
+        let path = fill(row.path);
+        let cookie = cast.carol.cookie.clone();
+        let headers = [("cookie", cookie.as_str()), ("sec-fetch-site", "same-site"), ("sec-fetch-mode", "navigate"), ("sec-fetch-dest", "document"), ("referer", "https://wiki.t.test/")];
+        let (status, h, _) = mgmt_request(&env, "GET", &path, &headers, "").await;
+        sent += 1;
+        if effects.contains(&row.pattern) {
+            continue;
+        }
+        let set: Vec<&str> = h.get_all(http::header::SET_COOKIE).iter().filter_map(|v| v.to_str().ok()).collect();
+        let wrote = audit(&env, &cast.admin).await.len() - before;
+        if !set.is_empty() || wrote > 0 {
+            wrong.push(format!("GET {path} ({status}): sets {set:?}, writes {wrote} audit entries"));
+        }
+    }
+    assert!(sent > 40, "only {sent} GETs");
+    assert!(works().await, "Carol's session ended");
+    assert_eq!(app.hits(), 0, "a GET reached Alice's app");
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// L16, ISO-Q4. The device flow can be phished: an attacker starts `magicpipes login` and sends
+/// the victim the approval link. What the victim sees says where the request came from (its
+/// address, which isn't hers), how long ago, and the machine's name as plain text, so a name like
+/// "Your laptop" written in markup can't pass for the page's own words; the code has 8 symbols of
+/// 32. Approving it is in the audit log under her name. The control: her own request shows her
+/// address.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_approval_page_says_where_a_sign_in_came_from() {
+    let env = server().await;
+    let cast = Cast::new(&env).await;
+    let start = |client: &'static str, name: &'static str| {
+        let env = &env;
+        async move {
+            let (s, h, body) = mgmt_request(env, "POST", "/api/v1/device", &[("x-forwarded-for", client), ("content-type", "application/json")], &json!({ "agent_name": name }).to_string()).await;
+            assert!(s.is_success(), "{s} {h:?} {body}");
+            serde_json::from_str::<Value>(&body).unwrap()
+        }
+    };
+    let name = "<b>Your laptop</b><script>alert(1)</script>";
+    let v = start("203.0.113.66", name).await;
+    let code = v["user_code"].as_str().unwrap_or_else(|| panic!("{v}")).to_string();
+    let symbols: String = code.chars().filter(|c| *c != '-').collect();
+    assert!(symbols.len() == 8 && symbols.chars().all(|c| "ABCDEFGHJKLMNPQRSTUVWXYZ23456789".contains(c)), "{code}");
+    let page = env.ui(&format!("/cli?code={code}"), Some(&cast.carol.cookie), None).await;
+    let mut wrong = Vec::new();
+    if !page.html.contains("203.0.113.66") {
+        wrong.push("the page doesn't say where the request came from".to_string());
+    }
+    if page.html.contains("<b>Your laptop</b>") || page.html.contains("<script>alert(1)") {
+        wrong.push("the machine's name is written as markup".to_string());
+    }
+    let mine = start("198.51.100.7", "carols-laptop").await;
+    let own = env.ui(&format!("/cli?code={}", mine["user_code"].as_str().unwrap()), Some(&cast.carol.cookie), None).await;
+    assert!(own.html.contains("198.51.100.7") && own.html.contains("carols-laptop"), "the control: {}", own.html);
+    let approve = env.ui("/cli", Some(&cast.carol.cookie), Some(&[("csrf", &own.csrf()), ("code", mine["user_code"].as_str().unwrap()), ("answer", "approve")])).await;
+    assert!(approve.status.is_redirection() || approve.status.is_success(), "{} {}", approve.status, approve.html);
+    if !audit(&env, &cast.admin).await.iter().any(|e| e["actor"] == cast.carol.id.as_str() && e["action"] == "device.approve") {
+        wrong.push("approving isn't in the audit log under Carol's name".to_string());
+    }
+    assert!(wrong.is_empty(), "{}\n{}", wrong.join("\n"), page.html);
+}
+
+/// L04, ISO-C6. Alert email reaches only people who may see what it's about: an alert on Alice's
+/// tunnel goes to Alice, who asked for hers, and to an administrator who asked for all; not to
+/// Mallory, who asked for hers (a member can't ask for all), nor to Carol, who may use the tunnel
+/// but doesn't manage it. The controls: Alice and the administrator get it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn alert_email_reaches_only_those_who_may_see_its_subject() {
+    let smtp = common::FakeSmtp::start().await;
+    let env = Env::with_settings(Tls::DevCa, "trusted_proxies = [\"127.0.0.1/32\"]", &smtp.config()).await;
+    let cast = Cast::new(&env).await;
+    let app = CountingApp::start("alice-wiki").await;
+    let wiki = cast.add(&env, &cast.laptop_a, &[&app.port.to_string(), "--name", "wiki", "--tag", TEAM_A]).await;
+    let id = wiki["id"].as_str().unwrap().to_string();
+    // Each confirms their address and asks for alert email.
+    for (p, choice) in [(&cast.alice, "mine"), (&cast.root, "all"), (&cast.mallory, "mine"), (&cast.carol, "mine")] {
+        let account = env.ui("/account", Some(&p.cookie), None).await;
+        let sent = env.ui("/account/address", Some(&p.cookie), Some(&[("csrf", &account.csrf())])).await;
+        assert!(sent.status.is_redirection(), "{}: {} {}", p.email, sent.status, sent.html);
+        let code = smtp.wait_for(&p.email, 1).await.code();
+        let confirmed = env.ui("/account/address/confirm", Some(&p.cookie), Some(&[("csrf", &account.csrf()), ("code", &code)])).await;
+        assert!(confirmed.location.as_deref().is_some_and(|l| l.contains("done=")), "{}: {} {}", p.email, confirmed.status, confirmed.html);
+        let saved = env.ui("/account/alerts", Some(&p.cookie), Some(&[("csrf", &account.csrf()), ("alert_email", choice)])).await;
+        assert_eq!(saved.location.as_deref(), Some("/account?done=alert-email-on"), "{}: {}", p.email, saved.html);
+    }
+    let before = |p: &common::cast::Person| smtp.sent_to(&p.email).len();
+    let counts: Vec<usize> = [&cast.alice, &cast.root, &cast.mallory, &cast.carol].iter().map(|p| before(p)).collect();
+    // Two failed reports from outside open an alert on Alice's tunnel.
+    let report = json!({ "results": [{ "tunnel": id, "ok": false, "said": "couldn't look up wiki" }] });
+    for _ in 0..2 {
+        let (s, v) = env.api_json("POST", "/api/v1/probes", Some(&cast.alice.api), report.clone()).await;
+        assert_eq!((s, v["kept"].as_u64()), (StatusCode::OK, Some(1)), "{v}");
+    }
+    env.eventually("Alice's alert email", Duration::from_secs(90), || async { smtp.sent_to(&cast.alice.email).len() > counts[0] }).await;
+    env.eventually("Root's alert email", Duration::from_secs(30), || async { smtp.sent_to(&cast.root.email).len() > counts[1] }).await;
+    let mut wrong = Vec::new();
+    for (p, n) in [(&cast.mallory, counts[2]), (&cast.carol, counts[3])] {
+        let got: Vec<String> = smtp.sent_to(&p.email).into_iter().skip(n).map(|m| m.text).collect();
+        if !got.is_empty() {
+            wrong.push(format!("{} got {:?}", p.email, got));
+        }
+    }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

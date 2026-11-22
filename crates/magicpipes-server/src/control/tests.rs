@@ -1067,6 +1067,31 @@ async fn tags_a_sign_in_gets_through_rules_are_in_the_audit_log() {
     assert_eq!(entries(), 2, "losing them is in the log too");
 }
 
+/// LR-01, ISO-I8. The audit entry for tags a sign-in's claims gave through a rule says where they
+/// came from in its actor, as every other change says who made it: not `anonymous`, which reads as
+/// a change nobody signed in to make. (The source is in the detail today; the actor is what the
+/// audit page and the API filter on.) The control: the entry is written.
+#[tokio::test]
+#[ignore = "SEC candidate T03-4: tags a rule gives are in the audit log as done by `anonymous`"]
+async fn tags_a_rule_gives_are_logged_with_their_source_as_the_actor() {
+    use crate::authz::Role;
+    let dir = fixture().stop();
+    let secret = dir.join("idp-secret");
+    std::fs::write(&secret, "s\n").unwrap();
+    let issuer = "https://idp.example.test";
+    let provider = format!("[[oidc]]\nid = \"idp\"\nlabel = \"IdP\"\nissuer = \"{issuer}\"\nclient_id = \"c\"\nclient_secret_file = \"{}\"\n", secret.display());
+    let f = fixture_in(dir, &provider);
+    let admin = Principal::AdminToken;
+    f.cp.create_tag(&admin, "team:eng", "", true).unwrap();
+    f.cp.create_tag_rule(&admin, issuer, "groups", "eng", "team:eng").unwrap();
+    let (pat, _) = f.cp.create_user(&admin, "pat@example.com", "", Role::Member, Some("correct horse battery")).await.unwrap();
+    let claims: crate::oidc::Claims = [("groups".to_string(), vec!["eng".to_string()])].into_iter().collect();
+    f.cp.match_tag_rules(issuer, &pat.id, &claims);
+    let audit = f.cp.audit_entries(&admin, 50).unwrap();
+    let entry = audit.iter().find(|a| a.action == "user.rule_tags" && a.resource == pat.id).expect("the control: the entry is written");
+    assert_ne!(entry.actor, "anonymous", "{entry:?}");
+}
+
 /// Names that pass for the product's sign-in are refused to new tunnels (SEC-005); a tunnel that
 /// held one before the upgrade keeps it, through a reconnect and a re-add by name.
 #[tokio::test]
@@ -1133,6 +1158,47 @@ async fn a_registration_never_empties_a_ports_allow_list() {
     assert!(opened.is_empty(), "a registration with an empty allow-list opened port {port} to everyone: {opened:?}");
 }
 
+/// SEC-008 (T02-R-2), ISO-C2, S5. A registration of an existing public port never widens who may
+/// connect in place: not with a list that names everyone (`0.0.0.0/0` and `::/0`, or two halves),
+/// nor with any list wider than the stored one. Each case names an address the new list would let
+/// in and the stored one doesn't. The control: a narrower list is taken, and the stored list
+/// applies before.
+#[tokio::test]
+#[ignore = "SEC-008 (open): a registration replaces a port's allow-list with a wider one in place"]
+async fn a_registration_never_widens_a_ports_allow_list() {
+    use magicpipes_core::proto::{Kind, Visibility};
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let f = fixture_in(fixture().stop(), &format!("[ports]\nrange = \"{port}-{port}\"\nbind = \"127.0.0.1\""));
+    let a = f.agent("db");
+    let listed = RegisterTunnel { allow: vec!["10.0.0.0/8".into()], ..public_port("db") };
+    let t = f.cp.register(&a, None, &listed).unwrap();
+    let allows = |ip: &str| f.data.lookup_port(Kind::Tcp, port).unwrap().access.allows_network(ip.parse().unwrap());
+    assert!(!allows("203.0.113.9") && allows("10.1.2.3"), "the control: the list applies");
+    let narrower = f.cp.register(&a, None, &RegisterTunnel { id: Some(t.id.clone()), allow: vec!["10.1.0.0/16".into()], ..public_port("db") });
+    assert!(narrower.is_ok() && !allows("10.2.0.1") && allows("10.1.2.3"), "the control: a narrower list is taken: {narrower:?}");
+    f.cp.register(&a, None, &RegisterTunnel { id: Some(t.id.clone()), ..listed.clone() }).unwrap();
+    let cases: [(&[&str], &str); 5] = [
+        (&["0.0.0.0/0", "::/0"], "203.0.113.9"),
+        (&["0.0.0.0/0"], "203.0.113.9"),
+        (&["0.0.0.0/1", "128.0.0.0/1"], "203.0.113.9"),
+        (&["10.0.0.0/7"], "11.0.0.1"),
+        (&["10.0.0.0/8", "203.0.113.0/24"], "203.0.113.9"),
+    ];
+    let mut opened = Vec::new();
+    for (allow, probe) in cases {
+        for visibility in [None, Some(Visibility::Public)] {
+            let again = RegisterTunnel { id: Some(t.id.clone()), allow: allow.iter().map(|s| s.to_string()).collect(), visibility, ..public_port("db") };
+            let r = f.cp.register(&a, None, &again);
+            if allows(probe) {
+                opened.push(format!("{allow:?} ({visibility:?}) lets {probe} in: {:?}", r.map(|t| t.id)));
+            }
+            f.cp.register(&a, None, &RegisterTunnel { id: Some(t.id.clone()), ..listed.clone() }).unwrap();
+            assert!(!allows("203.0.113.9") && !allows("11.0.0.1"), "back to the stored list");
+        }
+    }
+    assert!(opened.is_empty(), "a registration widened port {port}'s allow-list in place:\n{}", opened.join("\n"));
+}
+
 /// SEC-010, `CLAUDE.md` "Fail closed". When the directory can't be reloaded after a change to
 /// someone's tags, the change either reports the failure or takes effect anyway: never "saved"
 /// while the server goes on admitting the person with the tag that was taken away. The control: the
@@ -1163,6 +1229,66 @@ async fn a_failed_directory_reload_keeps_no_revoked_access() {
         removed.is_err() || !now.contains(&"dev".to_string()),
         "taking dev from Ann answered {removed:?}, and her session still holds {now:?}"
     );
+}
+
+/// LR-10, SEC-010's edge, ISO-Q6. Since SEC-010 a failed reload of the directory denies every
+/// private tunnel, so no value a member, a machine or a provider chooses may make
+/// `Directory::load` fail: display names and subjects with markup, quotes, separators, NUL and
+/// right-to-left marks, the longest names, a machine name of control characters, claim values that
+/// match a rule. After each, the directory reloads and Ann still holds her tag. The control: she
+/// holds it before.
+#[tokio::test]
+async fn no_value_a_member_or_provider_chooses_stops_the_directory_loading() {
+    use crate::authz::Role;
+    let dir = fixture().stop();
+    let secret_file = dir.join("idp-secret");
+    std::fs::write(&secret_file, "s\n").unwrap();
+    let issuer = "https://idp.example.test";
+    let provider = format!("[[oidc]]\nid = \"idp\"\nlabel = \"IdP\"\nissuer = \"{issuer}\"\nclient_id = \"c\"\nclient_secret_file = \"{}\"\n", secret_file.display());
+    let f = fixture_in(dir, &provider);
+    let admin = Principal::AdminToken;
+    f.cp.create_tag(&admin, "dev", "", true).unwrap();
+    f.cp.create_tag(&admin, "team:eng", "", true).unwrap();
+    let (ann, _) = f.cp.create_user(&admin, "ann@example.com", "", Role::Member, Some("correct horse battery")).await.unwrap();
+    f.cp.set_user_tags(&admin, &ann.id, &["dev".to_string()]).unwrap();
+    let holds = |f: &Fixture| {
+        let st = f.cp.state.lock().unwrap();
+        !st.dir.stale() && st.dir.user_tags(&ann.id).contains(&"dev".to_string())
+    };
+    assert!(holds(&f), "the control: Ann holds dev");
+    let hostile = [
+        "<script>alert(1)</script>".to_string(),
+        "a~b~c;d=e\"f'g\\h".to_string(),
+        "nul\0inside".to_string(),
+        "\u{202e}gnp.exe\u{200b}\u{feff}".to_string(),
+        "x".repeat(10_000),
+        "é".repeat(5_000),
+        String::new(),
+    ];
+    let mut wrong = Vec::new();
+    for (i, v) in hostile.iter().enumerate() {
+        // A display name an administrator types, or a provider gives (`name`), and a provider's subject.
+        let r = f.cp.create_user(&admin, &format!("p{i}@example.com"), v, Role::Member, Some("correct horse battery")).await;
+        let s = f.cp.store.create_sso_user(&format!("s{i}@example.com"), v, Role::Member, issuer, &format!("{v}{i}"));
+        // A machine's name, as `magicpipes login --name` sends it.
+        let token = f.cp.create_enrollment(&admin, Default::default()).unwrap();
+        let e = f.cp.enroll(&EnrollRequest { enrollment_token: token, agent_name: v.clone() });
+        f.cp.refresh();
+        if !holds(&f) {
+            wrong.push(format!("{:?}: user {:?}, sso {:?}, machine {:?}", v.chars().take(40).collect::<String>(), r.map(|u| u.0.id), s.map(|u| u.is_some()), e.map(|e| e.agent_id)));
+        }
+    }
+    // Claims a provider sends, matched by a rule.
+    f.cp.create_tag_rule(&admin, issuer, "groups", "eng", "team:eng").unwrap();
+    let claims: crate::oidc::Claims = [("groups".to_string(), hostile.iter().cloned().chain(["eng".to_string()]).collect())].into_iter().collect();
+    f.cp.match_tag_rules(issuer, &ann.id, &claims);
+    f.cp.refresh();
+    let st = f.cp.state.lock().unwrap();
+    if st.dir.stale() || !st.dir.rule_tags(&ann.id).contains(&"team:eng".to_string()) {
+        wrong.push("claims matched by a rule".into());
+    }
+    drop(st);
+    assert!(wrong.is_empty(), "the directory stopped loading after:\n{}", wrong.join("\n"));
 }
 
 /// SEC-011, S2. The management host's first label is no tunnel's name: with the management host at

@@ -738,4 +738,34 @@ mod tests {
         assert!(s.audit_entries(10).unwrap().is_empty());
         std::fs::remove_dir_all(dir).ok();
     }
+
+    /// SEC-018, ISO-I6. Two revocations in one second ("sign out everywhere", then a password
+    /// change): whatever was issued between them, as `issued_after` dates it from the first, ends
+    /// with the second. The control: it outlives the first, as a sign-in right after one must.
+    /// The test repeats until both revocations fall in one second (they almost always do at once).
+    #[test]
+    #[ignore = "SEC-018 (open): a second revocation in the same second spares what the first let through"]
+    fn a_second_revocation_in_one_second_ends_what_was_issued_after_the_first() {
+        use crate::tunnel_auth::{issued_after, outlives};
+        let (s, dir) = store();
+        let id = s.create_user("ann@example.com", "", Role::Member, "hash").unwrap().unwrap();
+        let valid_after = |s: &Store| s.user(&id).unwrap().unwrap().sessions_valid_after;
+        for _ in 0..50 {
+            let second = unix_now();
+            s.end_sessions(&id).unwrap();
+            let first = valid_after(&s);
+            // A cookie, pass or code the intruder gets at once, signing in again.
+            let issued = issued_after(first);
+            assert!(outlives(issued, first), "the control: what comes after the first revocation outlives it");
+            s.end_sessions(&id).unwrap();
+            let again = valid_after(&s);
+            if unix_now() != second {
+                continue;
+            }
+            std::fs::remove_dir_all(&dir).ok();
+            assert!(!outlives(issued, again), "issued at {issued} after a revocation at {first}, it outlives a second revocation at {again}");
+            return;
+        }
+        panic!("never revoked twice in one second");
+    }
 }

@@ -184,6 +184,35 @@ mod tests {
         assert_eq!(who(headers(&[("x-forwarded-email", "ann@example.com"), ("x-proxy-secret", SECRET), ("x-proxy-secret", SECRET)]), from_proxy).await, None);
     }
 
+    /// L15. A client's copy of the identity header, in any spelling of its name, sits beside the
+    /// proxy's and makes it count as nobody; so does one with the secret's name spelt otherwise.
+    /// Folded lines never get this far (hyper refuses them). The control: the proxy's own pair.
+    #[tokio::test]
+    async fn a_clients_copy_in_any_spelling_counts_as_a_second_header() {
+        let p = proxy(true);
+        let from_proxy = Some("10.0.0.1".parse().unwrap());
+        let raw = |pairs: &[(&str, &str)]| {
+            let mut h = HeaderMap::new();
+            for (k, v) in pairs {
+                h.append(HeaderName::from_bytes(k.as_bytes()).unwrap(), v.parse().unwrap());
+            }
+            h
+        };
+        let who = |h: HeaderMap| {
+            let p = &p;
+            async move { p.person(&h, from_proxy).await.unwrap().map(|person| person.subject) }
+        };
+        assert_eq!(who(raw(&[("X-Forwarded-Email", "ann@example.com"), ("X-Proxy-Secret", SECRET)])).await.as_deref(), Some("ann@example.com"), "the control");
+        for copy in ["x-forwarded-email", "X-FORWARDED-EMAIL", "x-Forwarded-eMail"] {
+            let h = raw(&[(copy, "root@example.com"), ("X-Forwarded-Email", "ann@example.com"), ("X-Proxy-Secret", SECRET)]);
+            assert_eq!(who(h).await, None, "{copy}");
+        }
+        let h = raw(&[("X-Forwarded-Email", "ann@example.com"), ("x-proxy-secret", SECRET), ("X-PROXY-SECRET", SECRET)]);
+        assert_eq!(who(h).await, None, "two secrets");
+        let h = raw(&[("X-Forwarded-Email", "ann@example.com, root@example.com"), ("X-Proxy-Secret", SECRET)]);
+        assert_ne!(who(h).await.as_deref(), Some("root@example.com"), "a list is no second person");
+    }
+
     #[tokio::test]
     async fn groups_come_only_with_a_person_the_proxy_named() {
         let p = proxy(true);

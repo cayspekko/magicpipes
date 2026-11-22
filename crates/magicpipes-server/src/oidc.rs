@@ -1151,6 +1151,31 @@ mod tests {
         assert!(Attempt::open(&signer, &signer.seal(&format!("o~{}~google~s~n~v~~a~b", unix_now() + 60))).is_none());
     }
 
+    /// ISO-I3, L13. No field a person, a browser or an administrator chooses can carry the
+    /// separator into what `session-key` signs, or move another field: `next` (any path a browser
+    /// asks for, separators and a whole forged attempt included) opens as exactly itself and leaves
+    /// the provider, state and invitation as they were; a provider id an administrator types with a
+    /// separator, or anything but its letters, is refused before it can be signed; the invitation
+    /// is a digest. The controls: an ordinary id and destination are accepted.
+    #[test]
+    fn no_chosen_field_can_split_a_signed_attempt() {
+        let signer = Signer::for_tests();
+        let forged = format!("o~{}~evil~s~n~v~~", unix_now() + 600);
+        for next in ["/a~b", &format!("/x~{forged}"), "/~~~~~~~~", "/%7E~%7e", "/?next=~o~1", "/é~\u{202e}"] {
+            let mut a = Attempt::new("google", Some(next));
+            a.invite = Some(magicpipes_core::secret::sha256_hex("invitation"));
+            let opened = Attempt::open(&signer, &a.seal(&signer)).unwrap_or_else(|| panic!("{next:?} doesn't open"));
+            assert_eq!(opened, a, "{next:?}");
+        }
+        let provider = |id: &str| -> crate::config::OidcConfig {
+            toml::from_str(&format!("id = {id:?}\nlabel = \"L\"\nissuer = \"https://login.example.com\"\nclient_id = \"c\"\nclient_secret_file = \"/nonexistent\"\n")).unwrap()
+        };
+        assert!(provider("google-2").check().is_ok(), "the control");
+        for id in ["a~b", "evil~s~n", "A", "a b", "a;b", "a=b", "a/b", "a.b", "", &"a".repeat(41)] {
+            assert!(provider(id).check().is_err(), "{id:?} is accepted as a provider id");
+        }
+    }
+
     #[test]
     fn the_longest_destination_fits_a_browsers_cookie_limit() {
         let signer = Signer::for_tests();

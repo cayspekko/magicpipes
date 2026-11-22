@@ -261,4 +261,53 @@ mod tests {
         assert_eq!(map.len(), MAX_PENDING);
         assert_eq!(map.values().filter(|p| p.agent_name == "laptop").count(), 20);
     }
+
+    /// ISO-Q4, L16. Someone's waiting login outlasts a client that keeps the table full: 200 /64s
+    /// holding five each, retrying from each of them and from 300 more addresses holding one each,
+    /// only ever push out their own. The control: the table is full. (With more addresses than
+    /// that, see the next test.)
+    #[tokio::test]
+    async fn a_waiting_login_outlasts_clients_that_keep_the_table_full() {
+        let f = crate::control::tests::fixture();
+        let flood = |i: usize| -> IpAddr { format!("2001:db8:0:{i:x}::1").parse().unwrap() };
+        for i in 0..MAX_PENDING / MAX_PENDING_PER_CLIENT {
+            for _ in 0..MAX_PENDING_PER_CLIENT {
+                f.cp.start_device_login("x", flood(i), Purpose::Enroll).unwrap();
+            }
+        }
+        let (device, _) = f.cp.start_device_login("laptop", IpAddr::from([198, 51, 100, 7]), Purpose::Enroll).unwrap();
+        assert_eq!(f.cp.devices.map.lock().unwrap().len(), MAX_PENDING, "the control: the table is full");
+        for round in 0..3 {
+            for i in 0..MAX_PENDING / MAX_PENDING_PER_CLIENT {
+                let _ = f.cp.start_device_login("x", flood(i), Purpose::Enroll);
+            }
+            for i in 0..100u32 {
+                let _ = f.cp.start_device_login("x", IpAddr::from((0x0a00_0000 + round * 1000 + i).to_be_bytes()), Purpose::Enroll);
+            }
+        }
+        assert!(matches!(f.cp.poll_device_login(&device), DevicePoll::Pending), "the waiting login was pushed out");
+    }
+
+    /// ISO-Q4, L16, the edge of the one above. With more addresses than the table has places, each
+    /// holding one login, a client pushes out whichever waiting login it likes least: once every
+    /// client holds one, a new one takes a place from any of them, someone else's included. This
+    /// asserts the strict reading (someone's waiting login is never pushed out by others); the
+    /// alternative is that the table refuses new logins, which keeps everyone out instead.
+    #[tokio::test]
+    #[ignore = "SEC candidate T03-3: 10,000 addresses push someone's waiting device login out of the table"]
+    async fn a_waiting_login_outlasts_clients_with_many_addresses() {
+        let f = crate::control::tests::fixture();
+        for i in 0..(MAX_PENDING - 1) as u32 {
+            f.cp.start_device_login("x", IpAddr::from((0x0a00_0000 + i).to_be_bytes()), Purpose::Enroll).unwrap();
+        }
+        let (device, _) = f.cp.start_device_login("laptop", IpAddr::from([198, 51, 100, 7]), Purpose::Enroll).unwrap();
+        assert!(matches!(f.cp.poll_device_login(&device), DevicePoll::Pending), "the control");
+        let mut refused = 0;
+        for i in 0..10_000u32 {
+            if f.cp.start_device_login("x", IpAddr::from((0x0b00_0000 + i).to_be_bytes()), Purpose::Enroll).is_err() {
+                refused += 1;
+            }
+        }
+        assert!(matches!(f.cp.poll_device_login(&device), DevicePoll::Pending), "the waiting login was pushed out ({refused} of the flood refused)");
+    }
 }
