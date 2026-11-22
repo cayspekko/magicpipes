@@ -5,7 +5,7 @@ first. If this file and anything else disagree, this file is wrong: fix it befor
 
 ## Now
 
-- **Turn**: T05 is closed (`turns/T05/VERDICT.md`). T01 to T05 are closed.
+- **Turn**: T06 in progress (W6). Step 2: the trust test author (`turns/T06/ASSIGNMENT.md`). T01 to T05 are closed (`turns/T0N/VERDICT.md`).
 - **Next**: T06, workstream W6 (shared resources and failure), with the tests and fixes T05's
   review left: SEC-048, SEC-049, SEC-051's Unix half, SEC-052, SEC-053, SEC-054, the last string
   of SEC-041, SEC-023, and leads LR-31 to LR-36.
