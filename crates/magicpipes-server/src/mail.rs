@@ -47,6 +47,9 @@ impl Mailer {
     pub fn new(cfg: &SmtpConfig, password: Option<String>, hostname: &str) -> anyhow::Result<Self> {
         cfg.check().map_err(|m| anyhow!(m))?;
         let host = cfg.host.trim();
+        if cfg.in_clear_elsewhere() {
+            tracing::warn!(host, "mail goes to this mail server without encryption: sign-in links and invitations can be read on the way");
+        }
         let tls = match cfg.tls_mode() {
             SmtpTls::Starttls => Tls::Required(tls_parameters(cfg)?),
             SmtpTls::Implicit => Tls::Wrapper(tls_parameters(cfg)?),
@@ -251,6 +254,20 @@ mod tests {
         assert_eq!(modes("tls = \"implicit\"\n"), (SmtpTls::Implicit, 465));
         assert_eq!(modes("tls = \"none\"\n"), (SmtpTls::None, 25));
         assert_eq!(modes("tls = \"starttls\"\nport = 465\n"), (SmtpTls::Starttls, 465));
+    }
+
+    /// SEC-073: mail in clear to another host is allowed, and said; to this machine it needs no word.
+    #[test]
+    fn mail_in_clear_to_another_host_is_said() {
+        let with = |host: &str, tls: &str| config(&format!("host = \"{host}\"\nfrom = \"a@example.com\"\n{tls}")).in_clear_elsewhere();
+        for host in ["m.example.com", "10.0.0.5", "relay.internal", "127.example.com"] {
+            assert!(with(host, "tls = \"none\"\n"), "{host}");
+            assert!(!with(host, "") && !with(host, "tls = \"implicit\"\n"), "{host} with TLS");
+        }
+        for host in ["localhost", "LOCALHOST.", "127.0.0.1", "127.0.0.2", "::1", "[::1]", "mail.localhost"] {
+            assert!(!with(host, "tls = \"none\"\n"), "{host}");
+        }
+        assert_eq!(config("host = \"m.example.com\"\nfrom = \"a@example.com\"\ntls = \"none\"\n").check(), Ok(()), "said, not refused");
     }
 
     #[test]

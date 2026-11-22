@@ -413,7 +413,11 @@ pub(super) fn section(user: &UiUser, app: &AppState) -> String {
     };
     let c = &view.config;
     let summary = format!("<code>{}:{}</code> · {} · from <code>{}</code>", esc(c.host.trim()), c.port_number(), security_label(c.tls_mode()), esc(&c.from));
-    let trouble = if view.available { "" } else { r#"<p><span class="status bad">Its password can't be read</span></p>"# };
+    let trouble = match (view.available, c.in_clear_elsewhere()) {
+        (false, _) => r#"<p><span class="status bad">Its password can't be read</span></p>"#,
+        (true, true) => r#"<p><span class="status warn">Not encrypted</span> Sign-in links and invitations can be read on their way to this mail server.</p>"#,
+        (true, false) => "",
+    };
     let actions = if view.from_file {
         r#"<span class="sub">in the configuration file</span>"#.to_string()
     } else {
@@ -481,7 +485,7 @@ fn email_page(user: &UiUser, typed: &EmailForm, saved: bool, error: Option<&str>
 <p class="note">{password_note}</p>
 <label for="mf">Send from</label><input id="mf" name="from" placeholder="MagicPipes &lt;magicpipes@example.com&gt;" value="{from}" maxlength="320" spellcheck="false"{bad_from} required>
 <button class="btn primary">Check and save</button></form>
-<p class="note">Saving connects and signs in first, so a wrong address or password shows up now. Only a test message shows whether mail arrives. Without encryption, nothing can sign in.</p></div>"#,
+<p class="note">Saving connects and signs in first, so a wrong address or password shows up now. Only a test message shows whether mail arrives. Without encryption, nothing can sign in, and sign-in links can be read on their way to any mail server but this machine's.</p></div>"#,
         back = back("/settings", "Settings"),
         err = form_alert(error),
         csrf = user.csrf_field(),

@@ -252,6 +252,14 @@ impl SmtpConfig {
         self.port.unwrap_or(self.tls_mode().usual_port())
     }
 
+    /// True when mail goes unencrypted to a server that isn't this machine: sign-in links and
+    /// invitations then cross the network in clear (SEC-073). Allowed, and said.
+    pub fn in_clear_elsewhere(&self) -> bool {
+        let host = self.host.trim().trim_start_matches('[').trim_end_matches(']').trim_end_matches('.').to_ascii_lowercase();
+        let here = host == "localhost" || host.ends_with(".localhost") || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback());
+        self.tls_mode() == SmtpTls::None && !here
+    }
+
     /// The checks every mail server passes, from the configuration file or the Settings page.
     pub fn check(&self) -> Result<(), String> {
         let host = self.host.trim();

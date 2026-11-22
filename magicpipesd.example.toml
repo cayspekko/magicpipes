@@ -164,7 +164,7 @@ acme_directory = "letsencrypt"
 # password_file = "/etc/magicpipes/smtp-password"
 # from = "MagicPipes <magicpipes@example.com>"
 # port = 587                           # the usual one: 587 with STARTTLS, 465 with TLS, 25 with none
-# tls = "starttls"                     # or "implicit" (the default on port 465), or "none" for a relay on a network you trust, with no password
+# tls = "starttls"                     # or "implicit" (the default on port 465), or "none" for a relay on a network you trust, with no password (warned about unless the host is this machine)
 # ca_file = "/etc/magicpipes/smtp-ca.pem"  # a private CA, as well as the public ones
 
 # Sign-in through an authenticating proxy that terminates TLS in front of the management host, such

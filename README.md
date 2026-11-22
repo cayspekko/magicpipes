@@ -411,7 +411,7 @@ The defaults are the safe ones. These turn something on, or tighten it further, 
 | `[proxy_auth] trust_email` | off | Accepts addresses nothing says were verified |
 | `[proxy_auth] allow_unverified_admin` | off | Lets those addresses reach administrators' accounts |
 | `[proxy_auth] auto_create` | off | Gives anyone new with an accepted address a member account |
-| `[smtp] tls = "none"` | off | Sends mail unencrypted, for a relay on this machine or a network you trust. A password is never sent this way |
+| `[smtp] tls = "none"` | off | Sends mail unencrypted, for a relay on this machine or a network you trust. A password is never sent this way; to any host but this machine the server warns at start-up and the Settings page says "Not encrypted" |
 | `[smtp] ca_file` | none | Trusts a private CA for the mail server, as well as the public ones |
 | `[public] body_idle_timeout_secs` | off | Closes a connection after this long with no byte moving; breaks long polling and server-sent events if set below their quiet periods |
 | `[ports] tcp_idle_timeout_secs` | off | The same for raw TCP ports |
