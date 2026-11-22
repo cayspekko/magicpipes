@@ -1226,8 +1226,9 @@ psql -h example.com -p 65507 -U me mydb
   or `--allow-any` for the whole internet, with only your service's own authentication in front of
   it. With neither, `add` makes the tunnel private on a machine whose tunnels are private by
   default (see below), and refuses elsewhere (`invalid_request`). Other clients are disconnected at
-  once. Re-adding without either keeps the list; a new `--allow-cidr` replaces it, and
-  `--allow-any` removes it.
+  once. Re-adding without either keeps the list, and a new `--allow-cidr` replaces it. A port that
+  has a list is never opened to everyone in place (`invalid_request`): remove the tunnel and add it
+  again with `--allow-any`, so that a copy of the machine's token can't do it quietly.
 * **UDP allow-lists aren't authentication.** A datagram's source address can be forged, so a
   forged packet can reach your service past `--allow-cidr` (the reply goes to the forged address).
 * **Readiness:** the server opens a connection to your service through the agent (so a service

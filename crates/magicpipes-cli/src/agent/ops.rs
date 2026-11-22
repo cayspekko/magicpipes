@@ -307,8 +307,9 @@ impl Agent {
         let (visibility, tags) = match req.visibility {
             Some(v) => (Some(v), req.tags.clone()),
             // An allow-list is for a public port. Saying so tells a newer server `--allow-any` (an
-            // empty list) from no list at all, which makes the tunnel private where this machine's are.
-            None if existing.is_none() && req.kind.has_port() && allow_list && private_ports => (Some(Visibility::Public), Vec::new()),
+            // empty list) from no list at all, which makes a new tunnel private where this machine's
+            // are, and keeps an existing port's list.
+            None if req.kind.has_port() && allow_list && private_ports => (Some(Visibility::Public), Vec::new()),
             None => (None, Vec::new()),
         };
         let expect_private = match (req.visibility, &existing) {

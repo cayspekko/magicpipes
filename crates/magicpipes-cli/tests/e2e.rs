@@ -1588,12 +1588,22 @@ async fn port_tunnels() {
         let read = tokio::time::timeout(Duration::from_secs(5), open.read(&mut got)).await;
         assert!(matches!(read, Ok(Ok(0)) | Ok(Err(_))), "the open connection was closed: {read:?}");
     }
-    // Running the command again without the flag doesn't open it up; saying so does.
+    // Running the command again without the flag doesn't open it up, and neither does --allow-any
+    // in place (SEC-008): that takes a remove and an add.
     let t = add_json(&env, &[&echo.port.to_string(), "--tcp"]).await;
     assert_eq!(t["allow"], serde_json::json!(["10.0.0.0/8"]), "re-adding keeps the list");
     assert!(tcp_roundtrip(port, b"blocked").await.is_empty());
-    let t = add_json(&env, &[&echo.port.to_string(), "--tcp", "--allow-any"]).await;
+    let out = env.cli(&["add", &echo.port.to_string(), "--tcp", "--allow-any", "--json"]).await;
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["error"]["code"], "invalid_request", "{v}");
+    assert!(v["error"]["message"].as_str().unwrap().contains("remove it first"), "{v}");
+    assert!(tcp_roundtrip(port, b"blocked").await.is_empty(), "the list still applies");
+    let name = t["name"].as_str().unwrap().to_string();
+    env.cli_ok(&["remove", &name]).await;
+    let t = add_json(&env, &[&echo.port.to_string(), "--tcp", "--allow-any", "--name", &name]).await;
     assert_eq!(t["allow"], serde_json::json!([]));
+    let port = t["public_port"].as_u64().unwrap() as u16;
+    assert_eq!(tcp_roundtrip(port, b"open").await, b"open");
 
     // --- the local service stops, the agent goes away, the server restarts ---------------------
     echo2.stop();

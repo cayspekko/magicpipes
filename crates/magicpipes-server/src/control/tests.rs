@@ -1109,7 +1109,6 @@ async fn sign_in_names_are_refused_to_new_tunnels_only() {
 /// stored one, as a new port refuses to open to everyone without `--allow-any`. The control: the
 /// list applies before.
 #[tokio::test]
-#[ignore = "SEC-008: a registration empties a public port's allow-list in place"]
 async fn a_registration_never_empties_a_ports_allow_list() {
     use magicpipes_core::proto::{Kind, Visibility};
     let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();

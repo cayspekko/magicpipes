@@ -2113,7 +2113,6 @@ async fn a_private_name_stays_private_through_remove_and_add() {
 /// outside the list. The control: it refused one before. (The unit test
 /// `a_registration_never_empties_a_ports_allow_list` is the same at the control plane.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "SEC-008 (open): a registration empties a public port's allow-list in place"]
 async fn a_registration_never_opens_a_ports_allow_list() {
     let env = server().await;
     let cast = Cast::new(&env).await;

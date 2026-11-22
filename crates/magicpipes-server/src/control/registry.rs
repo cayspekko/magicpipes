@@ -229,7 +229,25 @@ impl ControlPlane {
                 self.store.forget_ssh_host_key(&id).map_err(internal)?;
             }
             row.target = target;
-            row.allow = allow;
+            // A public port's allow-list is never emptied by a registration, since empty means
+            // anyone: a reconnect that sends none keeps it, and opening the port to everyone takes
+            // a new registration with --allow-any, as it does for a new port.
+            let opens_a_list = row.kind.has_port() && row.visibility == Visibility::Public && allow.is_empty() && !row.allow.is_empty();
+            if opens_a_list && req.visibility.is_some() {
+                return Err(err(
+                    ErrorCode::InvalidRequest,
+                    format!(
+                        "{} port tunnel '{}' admits only {}; to open it to anyone, remove it first (`magicpipes remove {}`) and add it again with --allow-any",
+                        row.kind,
+                        row.name,
+                        row.allow.join(", "),
+                        row.name
+                    ),
+                ));
+            }
+            if !opens_a_list {
+                row.allow = allow;
+            }
             row.checks = req.checks.unwrap_or(row.checks);
             row.check_path = check_path.unwrap_or(row.check_path);
             if row.kind.has_port() {
