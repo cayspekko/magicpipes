@@ -204,16 +204,21 @@ impl ControlPlane {
 
     /// At a single sign-on through `issuer`: what the person matched among its rules replaces what
     /// they matched before.
+    /// A change is in the audit log (`user.rule_tags`), with the tags the source's rules give the
+    /// person from now on, as a direct assignment's `user.tags` is.
     pub(super) fn match_tag_rules(&self, issuer: &str, user_id: &str, claims: &Claims) {
-        let matched: Vec<String> = {
+        let (matched, mut tags): (Vec<String>, Vec<String>) = {
             let st = self.state.lock().unwrap();
             let rules: Vec<&TagRuleRow> = st.dir.rules().iter().filter(|r| r.issuer == issuer).collect();
             if rules.is_empty() {
                 return;
             }
-            rules.into_iter().filter(|r| meets(r, claims)).map(|r| r.id.clone()).collect()
+            rules.into_iter().filter(|r| meets(r, claims)).map(|r| (r.id.clone(), r.tag.clone())).unzip()
         };
         if self.store.set_rule_matches(user_id, issuer, &matched).or_log() == Some(true) {
+            tags.sort();
+            tags.dedup();
+            self.audit(&Principal::Anonymous, "user.rule_tags", user_id, &format!("{issuer}: {}", tags.join(" ")));
             self.refresh();
         }
     }

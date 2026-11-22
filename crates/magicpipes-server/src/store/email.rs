@@ -65,8 +65,9 @@ pub enum Invited {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Accepted {
-    /// The new account's id. The invitation is gone.
-    Account(String),
+    /// The new account's id, and the invitation it came from with the tags it gave. The
+    /// invitation is gone.
+    Account(String, Box<InvitationRow>),
     /// Unknown, expired or already used.
     Gone,
     /// The address has an account by now. The invitation is gone.
@@ -186,7 +187,7 @@ impl Store {
         let found = tx
             .query_row(&format!("SELECT {INVITATION_COLUMNS} FROM invitations WHERE token_hash = ?1 AND expires_at >= ?2"), params![token_hash, now], invitation_row)
             .optional()?;
-        let Some(invitation) = found else { return Ok(Accepted::Gone) };
+        let Some(mut invitation) = found else { return Ok(Accepted::Gone) };
         if email_taken(&tx, &invitation.email)? {
             tx.execute("DELETE FROM invitations WHERE id = ?1", [&invitation.id])?;
             tx.commit()?;
@@ -202,7 +203,7 @@ impl Store {
                 return Ok(Accepted::IdentityTaken);
             }
         }
-        let tags = tags_of(&tx, &invitation.id)?;
+        invitation.tags = tags_of(&tx, &invitation.id)?;
         let name = if display_name.is_empty() { invitation.display_name.as_str() } else { display_name };
         // This also ends the invitation, as any new account for an address does.
         let id = insert_user(&tx, &invitation.email, name, invitation.role)?;
@@ -215,12 +216,12 @@ impl Store {
                 tx.execute("INSERT INTO identities (issuer, subject, user_id) VALUES (?1, ?2, ?3)", params![issuer, subject, id])?;
             }
         }
-        for tag in &tags {
+        for tag in &invitation.tags {
             tx.execute("INSERT OR IGNORE INTO user_tags (org_id, user_id, tag, created_at) VALUES (?1, ?2, ?3, ?4)", params![DEFAULT_ORG, id, tag, now])?;
         }
         tx.execute("UPDATE users SET email_verified_at = ?1 WHERE id = ?2", params![now, id])?;
         tx.commit()?;
-        Ok(Accepted::Account(id))
+        Ok(Accepted::Account(id, Box::new(invitation)))
     }
 
     // ---- emailed links ----------------------------------------------------------------------
@@ -382,7 +383,7 @@ mod tests {
         assert!(s.renew_invitation(&id, "h3", 60).unwrap());
         assert!(s.invitation_by_token("h2").unwrap().is_none());
 
-        let Accepted::Account(user) = s.accept_invitation("h3", "Ann", AcceptWith::Password("hash")).unwrap() else { panic!() };
+        let Accepted::Account(user, _) = s.accept_invitation("h3", "Ann", AcceptWith::Password("hash")).unwrap() else { panic!() };
         let u = s.user(&user).unwrap().unwrap();
         assert_eq!((u.email.as_str(), u.display_name.as_str(), u.role, u.email_verified, u.must_change_password, u.has_password), ("ann@example.com", "Ann", Role::Member, true, false, true));
         assert_eq!(s.password_login("ann@example.com").unwrap().unwrap().1, "hash");
@@ -418,7 +419,7 @@ mod tests {
         created(s.create_invitation(&invite("h", "ann@example.com", &[], "admin-token")).unwrap());
         assert_eq!(s.accept_invitation("h", "", AcceptWith::Identity(iss, "taken")).unwrap(), Accepted::IdentityTaken);
         assert!(s.invitation_by_token("h").unwrap().is_some(), "another way in still works");
-        let Accepted::Account(id) = s.accept_invitation("h", "", AcceptWith::Identity(iss, "new")).unwrap() else { panic!() };
+        let Accepted::Account(id, _) = s.accept_invitation("h", "", AcceptWith::Identity(iss, "new")).unwrap() else { panic!() };
         let u = s.identity_user(iss, "new").unwrap().unwrap();
         assert_eq!((u.id.as_str(), u.email.as_str(), u.display_name.as_str(), u.has_password, u.email_verified), (id.as_str(), "ann@example.com", "Named", false, true));
         std::fs::remove_dir_all(dir).ok();

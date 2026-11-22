@@ -1034,3 +1034,30 @@ async fn accounts_for_single_sign_on_only() {
     assert!(audit.iter().any(|a| a.action == "user.password_remove" && a.resource == pat.id));
     assert!(audit.iter().any(|a| a.action == "user.create" && a.detail.ends_with("single sign-on")));
 }
+
+/// The tags a sign-in's claims give through tag rules are in the audit log when they change, as a
+/// direct assignment's are (SEC-004).
+#[tokio::test]
+async fn tags_a_sign_in_gets_through_rules_are_in_the_audit_log() {
+    use crate::authz::Role;
+    let dir = fixture().stop();
+    let secret = dir.join("idp-secret");
+    std::fs::write(&secret, "s\n").unwrap();
+    let issuer = "https://idp.example.test";
+    let provider = format!("[[oidc]]\nid = \"idp\"\nlabel = \"IdP\"\nissuer = \"{issuer}\"\nclient_id = \"c\"\nclient_secret_file = \"{}\"\n", secret.display());
+    let f = fixture_in(dir, &provider);
+    let admin = Principal::AdminToken;
+    f.cp.create_tag(&admin, "team:eng", "", true).unwrap();
+    f.cp.create_tag_rule(&admin, issuer, "groups", "eng", "team:eng").unwrap();
+    let (pat, _) = f.cp.create_user(&admin, "pat@example.com", "", Role::Member, Some("correct horse battery")).await.unwrap();
+    let claims: crate::oidc::Claims = [("groups".to_string(), vec!["eng".to_string()])].into_iter().collect();
+    let entries = || f.cp.audit_entries(&admin, 50).unwrap().into_iter().filter(|a| a.action == "user.rule_tags" && a.resource == pat.id).count();
+    f.cp.match_tag_rules(issuer, &pat.id, &claims);
+    let audit = f.cp.audit_entries(&admin, 50).unwrap();
+    assert!(audit.iter().any(|a| a.action == "user.rule_tags" && a.resource == pat.id && a.detail == format!("{issuer}: team:eng")), "{audit:?}");
+    // The same match again changes nothing, and says nothing.
+    f.cp.match_tag_rules(issuer, &pat.id, &claims);
+    assert_eq!(entries(), 1);
+    f.cp.match_tag_rules(issuer, &pat.id, &crate::oidc::Claims::default());
+    assert_eq!(entries(), 2, "losing them is in the log too");
+}

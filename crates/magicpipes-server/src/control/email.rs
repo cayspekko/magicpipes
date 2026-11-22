@@ -268,7 +268,8 @@ impl ControlPlane {
             Invited::EmailTaken => return Err(err(ErrorCode::EmailTaken, format!("an account for {email} already exists"))),
             Invited::TooMany => return Err(err(ErrorCode::LimitReached, "too many invitations are waiting; revoke some first")),
         };
-        self.audit(who, "invitation.create", &id, &format!("{email} {}", role.as_str()));
+        let given = if tags.is_empty() { String::new() } else { format!(", tags {}", tags.join(" ")) };
+        self.audit(who, "invitation.create", &id, &format!("{email} {}{given}", role.as_str()));
         let row = self.store.invitation(&id).map_err(internal)?.ok_or_else(|| err(ErrorCode::Internal, "the new invitation disappeared"))?;
         Ok(row.into())
     }
@@ -317,7 +318,10 @@ impl ControlPlane {
         let password_hash = self.hash_password(password.to_string()).await.map_err(|_| AcceptError::Internal)?;
         let accepted = self.store.accept_invitation(&hash, &clean_name(display_name, 100), AcceptWith::Password(&password_hash)).map_err(logged(AcceptError::Internal))?;
         let id = match accepted {
-            Accepted::Account(id) => id,
+            Accepted::Account(id, invitation) => {
+                self.audit_invited_tags(&id, &invitation);
+                id
+            }
             Accepted::Gone => return Err(AcceptError::Gone),
             Accepted::EmailTaken => return Err(AcceptError::AccountExists),
             Accepted::Full => return Err(AcceptError::Full),
@@ -337,7 +341,10 @@ impl ControlPlane {
     pub(super) fn accept_invitation_with(&self, token_hash: &str, source: &Source<'_>, person: &Person) -> Result<UserRow, SignInError> {
         let accepted = self.store.accept_invitation(token_hash, &clean_name(&person.name, 100), AcceptWith::Identity(source.issuer, &person.subject)).map_err(logged(SignInError::Internal))?;
         let id = match accepted {
-            Accepted::Account(id) => id,
+            Accepted::Account(id, invitation) => {
+                self.audit_invited_tags(&id, &invitation);
+                id
+            }
             Accepted::Gone => return Err(SignInError::InvitationGone),
             Accepted::EmailTaken => return Err(SignInError::AccountExists),
             Accepted::IdentityTaken => return Err(SignInError::IdentityTaken),
@@ -346,6 +353,17 @@ impl ControlPlane {
         self.audit(&Principal::Anonymous, "invitation.accept", &id, &source.name);
         self.refresh();
         self.store.user(&id).map_err(logged(SignInError::Internal))?.ok_or(SignInError::Internal)
+    }
+
+    /// The tags an accepted invitation gave its new account, as a direct assignment records them:
+    /// `user.tags` on the account, by whoever sent the invitation.
+    fn audit_invited_tags(&self, user_id: &str, invitation: &InvitationRow) {
+        if invitation.tags.is_empty() {
+            return;
+        }
+        if let Err(e) = self.store.audit(&invitation.created_by, "user.tags", user_id, &invitation.tags.join(" ")) {
+            tracing::error!(error = %format!("{e:#}"), action = "user.tags", "could not write the audit log");
+        }
     }
 
     /// The digest of an invitation's code, if it can still be accepted, to carry to a provider.

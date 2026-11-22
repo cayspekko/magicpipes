@@ -895,7 +895,6 @@ async fn an_administrator_reaches_no_private_tunnel_by_his_role() {
 /// ISO-I8, S7. An invitation is a way an administrator gives access: the tags it carries become the
 /// new account's. The audit log names those tags, as it does when he assigns them directly.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "SEC candidate T01-3: the audit log doesn't say which tags an invitation gave"]
 async fn an_invitations_tags_are_in_the_audit_log() {
     let smtp = common::FakeSmtp::start().await;
     let env = Env::with_settings(Tls::DevCa, "trusted_proxies = [\"127.0.0.1/32\"]", &smtp.config()).await;
