@@ -81,7 +81,7 @@ async fn proxy(dp: &Arc<DataPlane>, conn: &ConnInfo, mut req: Request<Incoming>)
     if conn.sni.as_deref().is_some_and(|sni| sni != host) {
         return Err(error_page(ErrorCode::MisdirectedRequest, "Host does not match the TLS server name."));
     }
-    let route = dp
+    let mut route = dp
         .lookup(&host)
         .ok_or_else(|| error_page(ErrorCode::TunnelNotFound, "There is no tunnel at this address."))?;
     let client_ip = dp.settings.trusted_proxies.client_ip(conn.peer.ip(), req.headers());
@@ -98,11 +98,19 @@ async fn proxy(dp: &Arc<DataPlane>, conn: &ConnInfo, mut req: Request<Incoming>)
     // Public tunnels admit anyone; private ones a signed-in user who may connect.
     let (mut admitted, changes) = match route.access.admits(&Principal::Anonymous, client_ip) {
         true => (None, None),
-        // Subscribed before the admission, so that the response's first frame sees a publish made
-        // between the admission and the response head (SEC-048).
+        // Subscribed, then the route looked up again and that one admitted: a publish since is
+        // either in the route checked or seen by the response's first frame, never missed between
+        // the lookup and the response head (SEC-048). Only private tunnels pay for it.
         false => {
             let changes = dp.generation.subscribe();
-            (Some(gate::check(dp, &req, &host, &route)?), Some(changes))
+            route = dp
+                .lookup(&host)
+                .filter(|r| r.access.allows_network(client_ip))
+                .ok_or_else(|| error_page(ErrorCode::TunnelNotFound, "There is no tunnel at this address."))?;
+            match route.access.admits(&Principal::Anonymous, client_ip) {
+                true => (None, None),
+                false => (Some(gate::check(dp, &req, &host, &route)?), Some(changes)),
+            }
         }
     };
 
