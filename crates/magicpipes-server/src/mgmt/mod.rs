@@ -278,7 +278,7 @@ async fn security_headers(mut resp: axum::response::Response) -> axum::response:
     h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     h.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
     h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
-    h.insert(header::STRICT_TRANSPORT_SECURITY, HeaderValue::from_static("max-age=31536000"));
+    h.insert(header::STRICT_TRANSPORT_SECURITY, HeaderValue::from_static(crate::data::proxy::HSTS));
     h.entry(header::CACHE_CONTROL).or_insert(HeaderValue::from_static("no-store"));
     // The terminal page sets its own, which also allows its WebSocket, fonts and stylesheet.
     h.entry(header::CONTENT_SECURITY_POLICY).or_insert(HeaderValue::from_static(

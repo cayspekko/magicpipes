@@ -1960,7 +1960,6 @@ async fn pages_magicpipes_serves_keep_to_https() {
 /// every page MagicPipes itself serves on a tunnel host, so that a visitor who once reached a
 /// tunnel over HTTPS isn't later served it, or its sign-in, over plain HTTP by someone on the path.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "SEC candidate T02-2: pages MagicPipes serves on tunnel hosts send no Strict-Transport-Security"]
 async fn pages_magicpipes_serves_on_tunnel_hosts_send_hsts() {
     tunnel_host_pages(true).await;
 }

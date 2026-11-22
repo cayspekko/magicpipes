@@ -37,6 +37,9 @@ use crate::listen::ConnInfo;
 
 pub type ProxyBody = BoxBody<Bytes, hyper::Error>;
 
+/// `Strict-Transport-Security` on the pages MagicPipes serves, on tunnel hosts and the management host.
+pub const HSTS: &str = "max-age=31536000";
+
 /// How long a removed tunnel's WebSockets may stay open for the agent to end them.
 const REMOVAL_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 
@@ -57,7 +60,12 @@ pub async fn handle(
 ) -> Result<Response<ProxyBody>, Infallible> {
     Ok(match proxy(&dp, &conn, req).await {
         Ok(resp) => resp,
-        Err(resp) => resp,
+        // What MagicPipes answers itself on a tunnel host keeps browsers to HTTPS there, as the
+        // management host does. An application's own responses say what their owner chose.
+        Err(mut resp) => {
+            resp.headers_mut().insert(header::STRICT_TRANSPORT_SECURITY, HeaderValue::from_static(HSTS));
+            resp
+        }
     })
 }
 

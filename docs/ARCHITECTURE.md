@@ -1369,6 +1369,9 @@ compromised server can do is have an opted-in machine install a genuine newer re
   tunnel could otherwise log visitors in to another as someone else, or lock them out of the
   management UI with oversized headers. A Public Suffix List entry for a shared base domain makes
   browsers enforce the same thing.
+* Every response MagicPipes writes itself carries `Strict-Transport-Security: max-age=31536000`:
+  on the management host, and on tunnel hosts the sign-in redirect, the `/.magicpipes/` pages and
+  the error pages (`proxy::handle`). An application's own responses carry what it sends.
 * `tls.mode = "dev-ca"` creates a CA name-constrained to `base_domain` and the management
   hostname, so trusting it cannot vouch for other sites (CAs created before this was added are
   unconstrained; delete `data_dir/dev-ca` to replace one).

@@ -18,7 +18,7 @@ pub mod ingress;
 mod io;
 mod pool;
 mod ports;
-mod proxy;
+pub(crate) mod proxy;
 pub mod ssh;
 pub mod terminal;
 
