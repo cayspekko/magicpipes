@@ -41,6 +41,27 @@ answering requests for a worker script (`Service-Worker: script`) on a private t
 paths, and reserving `/.magicpipes/` on public tunnels too. The fixer says for each what it does
 and doesn't stop.
 
+### T03: what to try next (auditor, after T02's review)
+
+T02's measures were bypassed by a worker that never asks the server for `/` (it serves it from
+Cache Storage), makes its own state cookie and starts the sign-in itself
+(`turns/T02/REVIEW.md`, T02-R-1; now the `Cached` case of
+`browser_a_names_previous_holder_gains_nothing_from_its_service_worker`). Without a decision on
+names, a sign-in should be startable only by the server's own redirect to a real navigation:
+
+- the state cookie's value is one only the server can make, and the exchange checks it (SEC-019);
+- applications can't set `__Host-mp_*` cookies (SEC-019);
+- the server's redirect, which carries the state cookie and `Clear-Site-Data`, is given only to
+  a request the browser marks as a top-level navigation (`Sec-Fetch-Mode: navigate`,
+  `Sec-Fetch-Dest: document`), which a script's `fetch` can't claim; whether a worker relaying
+  such a navigation still escapes `Clear-Site-Data` is to be tried in Chrome and said;
+- `Clear-Site-Data` costs a private application its browser storage at every sign-in: bound that
+  (for example to the first sign-in of a browser to this tunnel, told by something a previous
+  holder can't know, such as the tunnel's id), or take the header out and say why.
+
+The README must not claim more than holds ("nothing a previous holder of the name left there can
+watch the sign-in" is not true today).
+
 ## Fix
 
 `282462c`: `/.magicpipes/` reserved on public tunnels too; requests with `Service-Worker` under it get 404; the sign-in redirect sends `Clear-Site-Data: "cache", "storage"`. **Bypassed** (`turns/T02/REVIEW.md`, T02-R-1): a worker that serves `/` from Cache Storage never asks the server, so the header never arrives; its page sets a state cookie of its own (the exchange checks only that one exists) and starts the sign-in itself. Cost of the header: a private application loses its browser storage at each sign-in.

@@ -67,7 +67,35 @@
 
 ## Fix list
 
-Added by the auditor after the tests are triaged.
+Added by the auditor on 2026-11-21 after reproducing every ignored test on `500861b`. Each
+finding is described in `docs/security/findings/SEC-NNN-*.md`; read its "What it should do".
+`trust` is `crates/magicpipes-cli/tests/trust.rs`; unit tests are under
+`crates/magicpipes-server/src/`.
 
 | Finding | Severity | Test | Notes |
 |---|---|---|---|
+| SEC-012 | High | `trust` `browser_a_names_previous_holder_gains_nothing_from_its_service_worker` (two workers) | Read the finding's "T03: what to try next". The names rule is the owner's; do what needs no decision, try it in Chrome, and say exactly what still gets through |
+| SEC-019 | Low, a step of SEC-012 | `trust` `an_application_cannot_set_magicpipes_own_cookies`, `a_sign_in_state_the_server_did_not_make_is_refused` | **Leave given**: `trust` `a_sign_in_code_works_once_for_its_host_and_its_browser` uses a state cookie it made itself as its control; you may change that control to take the state cookie from the tunnel host's own redirect (as the helper `tunnel_cookie` does). What it asserts is refused must not change |
+| SEC-008 | Medium | `trust` and `control/tests.rs` `a_registration_never_widens_a_ports_allow_list` | Changes what `magicpipes add --allow-cidr` over an existing port does: list it for the owner |
+| SEC-022 | Medium | `control/users.rs` `a_full_table_of_throttled_accounts_still_slows_down_the_next`; `mgmt/mod.rs` `a_flood_of_other_addresses_does_not_unblock_a_client` | Say what honest people see while the table is full |
+| SEC-018 | Low | `store/users.rs` `a_second_revocation_in_one_second_ends_what_was_issued_after_the_first` | |
+| SEC-020 | Low | `trust` `a_client_cannot_say_which_port_prefix_or_address_it_asked_for` | Data path |
+| SEC-021 | Low | `trust` `only_the_tunnels_own_page_signs_its_visitor_out` | Data path |
+| SEC-025 | Low | none: add a unit test | Data path (error pages only) |
+| SEC-024 | Info | `control/tests.rs` `tags_a_rule_gives_are_logged_with_their_source_as_the_actor` | |
+| SEC-026 | Info | none: add a test | |
+
+Documentation, no finding: the README says what `session-key` signs, what a leak costs and how to
+make a new one (lead L13, TESTS.md); the README tells application owners that visitors of one
+tunnel share connections to the application (EXC-17), and that `x-magicpipes-user` can be
+trusted only if the application is reachable through the agent alone (lead L07).
+
+Not on this turn's list (leave their tests ignored): SEC-007's name half
+(`a_private_name_stays_private_through_remove_and_add`), SEC-009
+(`a_password_reset_ends_what_an_intruder_added`), SEC-013
+(`browser_a_sibling_cannot_act_on_another_tunnel`): the owner's decisions. SEC-014
+(`browser_a_sibling_cannot_plant_or_push_out_cookies`): excepted under EXC-13, proposed. SEC-023
+(`control/device.rs` `a_waiting_login_outlasts_clients_with_many_addresses`): T06.
+
+Order: SEC-012 with SEC-019 first. One benchmark, before and after, covers the data-path changes
+together (`data/gate.rs`, `data/proxy.rs`, `forwarded.rs`).
