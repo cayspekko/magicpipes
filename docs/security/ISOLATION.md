@@ -1,0 +1,169 @@
+# Tunnel isolation
+
+The centre of the audit. A zero-trust access product is judged on one thing above the rest: what
+someone can reach *besides* what they were given. So isolation here is checked between tunnels in
+every relationship they can have, at every layer where it could leak, and **also for people who are
+authorized**: access to one tunnel must never become access to another, to its machine, or to the
+management host.
+
+Each invariant below has an id. Trust tests cite the ids they cover in a doc comment
+(`/// ISO-B3`), findings cite the ids they break, and the auditor fills the Status column as turns
+close: `unknown` → `holds` (a passing test names it) | `fixed` (SEC id) | `excepted` (EXC id) |
+`deferred` (why, for the owner).
+
+## The cast
+
+Every trust test uses the same people and machines, so tests read alike and combine.
+
+| Name | Who |
+|---|---|
+| **Eve** | No account. A client somewhere on the internet |
+| **Alice**, **Bob** | Members with nothing in common unless a test says so. Each owns a machine: `laptop-a`, `laptop-b` |
+| **Carol** | A member authorized for tunnels of both Alice and Bob (shared tags). The *authorized* visitor |
+| **Mallory** | A member in good standing with her own machine `laptop-m`. The attacker inside the organization |
+| **Root** | An administrator account. The admin token is a separate principal and is tested separately |
+| `svc-1` | A service agent (nobody owns it) holding `team:svc` |
+| `evil-app` | An upstream application under the attacker's control: returns any status, headers, body or script, speaks broken HTTP, stalls |
+| `hostile-server` | A stand-in for `magicpipesd` that speaks the wire protocol to a real agent and misbehaves |
+| `hostile-agent` | A stand-in for the agent with a valid agent token that misbehaves toward a real server |
+
+Tunnels in the standard fixture: a public and a private HTTP tunnel per owner, one shared by tag,
+a public TCP port with an allow-list, a private TCP and a private UDP tunnel, SSH, RDP, VNC, a
+static folder, a read-only and a writable web terminal, a custom hostname and a name under a
+wildcard.
+
+## Layers
+
+| | Layer | The question |
+|---|---|---|
+| **R** | Routing | Do bytes for tunnel T reach T's target and nothing else, and do answers go back to the request that asked? |
+| **I** | Identity | Is every credential bound to the one user, host and purpose it was issued for, and does revocation reach it at once? |
+| **B** | Browser | Can a page served by one tunnel read, drive or poison another origin in the visitor's browser? |
+| **Q** | Resources | Can one client, tunnel, user or agent use up what others share? |
+| **C** | Control | Can a principal change or see what belongs to another? |
+| **A** | Agent host | Can anything but the local user decide what the agent touches? |
+
+## Invariants
+
+### R: routing
+
+| Id | Invariant | Where it is enforced | How to test | Status |
+|---|---|---|---|---|
+| ISO-R1 | A request reaches the tunnel its TLS SNI and `Host` name, and they must agree: 421 otherwise, absolute-form URIs must match `Host`, `CONNECT` is refused | `data/proxy.rs`, `listen.rs` | Raw TLS client: every SNI/`Host` pair across two tunnels, a custom hostname, a wildcard name and the management host, on separate ports and on the shared port | unknown |
+| ISO-R2 | A pooled upstream connection is reused only for the same tunnel, session group and tunnel version | `data/pool.rs`, `Route::version` | Two tunnels on one agent to distinguishable apps, pool warmed on one, then requests to the other; settings change; reconnect | unknown |
+| ISO-R3 | On a shared upstream connection, one visitor's request or response is never spliced into another's | hyper on both legs, `data/proxy.rs`, `agent/forward.rs`, `agent/serve/` | Raw bytes from two clients: conflicting or duplicate `Content-Length`, `Transfer-Encoding` variants, bare LF, obs-fold, oversized headers, `Expect`, early responses, a failed upgrade, bodies on HEAD/204/304; and `evil-app` answering twice or short | unknown |
+| ISO-R4 | A server-opened stream names a tunnel id and nothing else; the agent maps it to its own table | `proto.rs` `ServerOpen`, `agent/forward.rs` | `hostile-server`: unknown ids, removed ids, another agent's ids, oversized and malformed frames, unknown variants, extra fields | unknown |
+| ISO-R5 | A public port or hostname belongs to one tunnel at a time, and a released one does not hand its next holder the previous holder's visitors, sessions or certificate | `control/registry.rs`, `control/hostnames.rs`, `data/ports.rs`, `store/` | Remove Alice's tunnel, register the same name or port as Mallory; replay Carol's cookie, pass and open connections | unknown |
+| ISO-R6 | Each entry point reaches only its own kinds: the SSH gateway only SSH tunnels, `/terminal` only SSH, `/desktop` only RDP and VNC, `connect` only the tunnels listed for it, a public port only its own tunnel | `data/ssh.rs` (`by_ssh`), `data/terminal.rs`, `data/desktop.rs`, `data/connect.rs` (`by_connect`) | Ask every entry point for every kind of tunnel by name, as a user allowed on all of them | unknown |
+| ISO-R7 | The management host is never served under a tunnel's name, nor a tunnel under the management host's, and a certificate people brought never applies to the server's own names | `listen.rs` (`serve_with_site`), `certs/` (`SingleHost`, `WithManagement`), `mgmt/` (`require_host`) | SNI/`Host` crossings on the shared port; a provided certificate that names the management host | unknown |
+
+### I: identity
+
+| Id | Invariant | Where it is enforced | How to test | Status |
+|---|---|---|---|---|
+| ISO-I1 | A tunnel cookie works for exactly one hostname and one user | `tunnel_auth.rs` `verify`, `data/gate.rs` | Replay on a sibling, a custom hostname of the same tunnel, case and trailing-dot variants, the management host | unknown |
+| ISO-I2 | A sign-in code is single use, lasts 60 s, and is bound to its host and to the browser that began the sign-in; tunnel A cannot obtain or redeem a code for tunnel B | `mgmt/accounts.rs` `auth_tunnel`, `control` `tunnel_sign_in`, `data/gate.rs` `exchange` | Wrong host, no or wrong state cookie, second use, late use; `host` values that aren't registered private tunnels; hostile `return` values | unknown |
+| ISO-I3 | Everything signed with `session-key` is accepted only as the kind it was signed as (code, cookie, pass, OpenID Connect attempt, sign-in-code note, TOTP setup), and no user-controlled field can carry the separator | `tunnel_auth.rs` (`issue`, `seal`, `open`, `verify`), `oidc.rs`, `control/totp.rs` | Present each kind as each other kind; craft payloads through every user-controlled field (provider id, state, `next`, invitation, user id, host) | unknown |
+| ISO-I4 | Identity headers an application receives are written by the server alone: client-sent `x-magicpipes-*` never arrive, on pooled, upgraded and probe paths, public and private; an application's `x-magicpipes-*` response headers never reach a client | `data/proxy.rs` | Send forged headers on each path; `evil-app` returns forged `x-magicpipes-probe-ack` and `x-magicpipes-error` | unknown |
+| ISO-I5 | MagicPipes' cookies never reach an application, and an application's `Set-Cookie` never reaches siblings or the management host | `data/gate.rs` (`strip_cookies`, `keep_cookies_to_the_tunnel`) | Odd encodings, split `Cookie` headers, lookalike names, `Domain` variants (case, dots, the base domain, a parent of it) | unknown |
+| ISO-I6 | Revocation is immediate on every path: a tag removed, a user disabled, sign-out everywhere, a role change, a tunnel made private or removed, an agent revoked, an SSH key or API token deleted | `ControlPlane::refresh`, `DataPlane::publish`, `data/gate.rs` `still_admitted`, `data/ssh.rs`, `data/connect.rs` | The matrix: each revocation against each open thing (next HTTP request, WebSocket, `connect` TCP and UDP, public port connection, SSH channel, browser terminal, desktop) | unknown |
+| ISO-I7 | A credential does only its own job. Agent token: its own tunnels. User API token: its user's current role, and it ends with the account. Connect pass: connect, never manage. SSH key: the gateway only. Tunnel cookie: never accepted by the management host or API. Management session: never sent to or accepted by a tunnel. Enrollment token: once | `mgmt/extract.rs`, `gateway.rs`, `mgmt/api.rs`, `data/` | Present every credential at every entry point | unknown |
+| ISO-I8 | Managing is not connecting: an administrator's role admits them to no private tunnel, and every step by which an administrator could give themself access is in the audit log | `authz.rs`, `control/tags.rs`, `control/rules.rs`, `control/hostnames.rs`, the audit log | Root tries every entry point; then grants himself access each possible way, and the log is read back | unknown |
+| ISO-I9 | A browser terminal or desktop session belongs to one user and one tunnel. The SSH certificate's principal cannot be steered to another person's identity, and the certificate is no use outside its session | `data/terminal.rs`, `control/ssh.rs`, `oidc.rs`, `control/users.rs` | Two accounts, two providers, colliding and unverified addresses, an address changed mid-session; the certificate's validity, extensions and key lifetime | unknown |
+
+### B: browser
+
+Tunnels share a registrable domain with each other and with the management host unless the base
+domain is on the Public Suffix List. So to a browser they are **same-site**: `SameSite` cookies
+separate nothing between them. These need a real browser (headless Chrome through a
+`scripts/browser-*.mjs` script and an `#[ignore]`d test, as `browser_signs_in_to_private_tunnels`
+does); the plain HTTP client in the other tests applies neither cookie rules nor CORS.
+
+| Id | Invariant | Where it is enforced | How to test | Status |
+|---|---|---|---|---|
+| ISO-B1 | A script from tunnel A cannot read a response from tunnel B or the management host | No permissive CORS on anything the server generates: `mgmt/`, `data/gate.rs`, error pages | `evil-app` page fetches B and management with credentials; reads must fail | unknown |
+| ISO-B2 | A script from tunnel A cannot change anything on the management host as its visitor | `mgmt/extract.rs` (`Posted`, `AdminPosted`), `mgmt/ui.rs` (`Sec-Fetch-Site`: same-site counts as foreign), CSP `form-action` | Every state-changing route from a sibling origin, by form and by fetch; list every GET with a side effect (`/auth/tunnel`, `/auth/oidc/*`, `/signed-out`) and decide each | unknown |
+| ISO-B3 | A script from tunnel A cannot drive tunnel B with the visitor's B session unless B allows it | **Nothing today**, as far as planning could tell. Needs a decision: an edge rule for private tunnels (refuse cross-origin unsafe methods and WebSocket handshakes unless the tunnel opts in) or an exception | Carol signed in to `wiki` and `ci`; `wiki` serves a page that posts to `ci` and opens a WebSocket to it | unknown |
+| ISO-B4 | A tunnel cannot set, shadow, evict or flood the cookies of a sibling or of the management host | `__Host-` cookies, `keep_cookies_to_the_tunnel`; script-set parent-domain cookies are **not** covered by header rewriting | In Chrome: `document.cookie` with `Domain=<base>`, a cookie flood to evict the management session, oversized cookies against management's header limit | unknown |
+| ISO-B5 | A sign-in can't be stolen or framed: the callback page runs only its own script, sends no referrer, isn't cached, clears the code, and can't be embedded; an application's service worker or cached page gains nothing by intercepting it | `data/gate.rs` (`own_page` CSP, `RESERVED_PREFIX`), management CSP | `evil-app` registers a service worker and caches `/.magicpipes/callback` while the tunnel is public, then the tunnel turns private; framing attempts | unknown |
+| ISO-B6 | A file in a served folder cannot script against the visitor's session unless the tunnel has `--site`; listings escape names | `agent/serve/mod.rs` (CSP `sandbox`), `agent/serve/listing.rs` | HTML, SVG and XML files with scripts; file names with markup; `served_pages_run_scripts_only_with_site` extended to a private tunnel | unknown |
+| ISO-B7 | Transport can't be downgraded for the management host or for the pages MagicPipes serves on tunnel hosts | HSTS (management only today), `Secure` and `__Host-` cookies, the port-80 redirect | Header presence on management, callback and error pages; what port 80 answers for each kind of name | unknown |
+
+### Q: resources
+
+| Id | Invariant | Where it is enforced | How to test | Status |
+|---|---|---|---|---|
+| ISO-Q1 | One client address cannot hold every connection or stream of a listener, a tunnel or an agent, and the management host's places are counted apart from the tunnels' | `listen.rs`, `mux.rs` (`open_data`, 64 per client across an agent's connections) | Above each limit, not just below; IPv6 by /64; behind a trusted proxy and not | unknown |
+| ISO-Q2 | A tunnel's traffic cannot keep control traffic or a sibling tunnel's share from getting through beyond the documented budget | `MuxHandle::open` against `open_data`, `data/pool.rs` | Saturate one tunnel's streams; RPCs, pings, checks and a sibling tunnel on the same agent still answer | unknown |
+| ISO-Q3 | One agent cannot use up what agents share: tunnels, ports, certificates, ACME orders, RPC and publish rate, receive-window memory, connections | `control/registry.rs`, `certs/`, `control/sessions.rs`, yamux configuration | `hostile-agent`: registration churn, RPC floods, slow reads, the most connections with the largest windows | unknown |
+| ISO-Q4 | One user or client cannot use up shared sign-in resources or reset others' limits by filling a limiter's table | `control/device.rs`, `control/email.rs`, limiters (10,000 keys), `data` `use_code` | Fill each bounded table from many keys; check what eviction does to a throttled attacker and to an innocent user | unknown |
+| ISO-Q5 | A slow or silent peer holds only its own place: client, agent, application, database, provider, mail server, webhook receiver, DNS client | Timeouts on every read and write | A stalled peer of each kind, with everything else measured meanwhile | unknown |
+| ISO-Q6 | Input from the network never panics, and what one panic would take down is known and bounded (a poisoned lock must not stop every tenant) | No `unwrap`, `expect`, slicing or unchecked arithmetic on remote data | Fuzz or mutate every parser of remote bytes; a deliberate panic under each shared lock in a test build | unknown |
+
+### C: control
+
+| Id | Invariant | Where it is enforced | How to test | Status |
+|---|---|---|---|---|
+| ISO-C1 | An agent registers, changes, checks and removes only its own tunnels; another's name, hostname or port reads as "not found"; it can't reopen as public what the server holds private | `control/registry.rs`, `authz.rs` Manage, `agent/ops.rs` (withdraws what the server didn't keep private) | `hostile-agent` against every RPC with another agent's ids and names | unknown |
+| ISO-C2 | A tunnel carries only ordinary tags its publisher holds, plus personal tags; this is checked on every registration that names tags, and a reconnect can't change visibility, tags or checks | `control/registry.rs`, `control/tags.rs` | Register with tags the publisher lacks, with a tag removed since, with another user's personal tag, and through a reconnect | unknown |
+| ISO-C3 | Only administrators assign tags, roles, rules and hostnames; no field of any form or JSON body lets a member change their own role, status, tags, ownership or limits | `mgmt/api.rs`, `mgmt/accounts.rs`, `control/users.rs` | Every writable route with extra and unexpected fields, as a member | unknown |
+| ISO-C4 | Every management and API route gives each principal the expected answer, and a refusal about someone else's object is indistinguishable from "not found" | `mgmt/extract.rs`, `authz.rs` | The route × principal matrix (below), with a check that fails when a route is added without a row | unknown |
+| ISO-C5 | A connection joins only its own agent's runs: instance and `Replaces` headers can't displace or share another agent's traffic, and replicas need the machine's opt-in | `gateway.rs`, `control/sessions.rs` | `hostile-agent` with another agent's instance ids; a second run with replicas off | unknown |
+| ISO-C6 | A tunnel's name, target, owner, traffic and failures are shown only to those who may discover or manage it: pages, API, `/metrics`, history, alerts, email, webhooks, audit, logs, error pages, and the `Unreachable` detail | `control/views.rs`, `control/alerts.rs` (`may_see`), `control/notify.rs`, `data/proxy.rs` | As Mallory and as Eve, collect everything visible and search it for Alice's names and targets | unknown |
+
+### A: agent host
+
+| Id | Invariant | Where it is enforced | How to test | Status |
+|---|---|---|---|---|
+| ISO-A1 | The agent dials only what its local user configured. No message from the server sets a host, port, path, argument, environment or flag. An upgrade request is honoured only where the user opted in, and installs only a signed, newer release | `proto.rs`, `agent/forward.rs`, `agent/session.rs`, `core/upgrade.rs`, `core/release.rs` | `hostile-server`: every message with hostile contents; an unsigned, older or wrong-platform release | unknown |
+| ISO-A2 | Nothing outside a served folder's canonical root can be read: traversal, encodings, symlinks, races, archives, hidden names | `agent/serve/mod.rs`, `platform.rs` (`open_beneath`), `agent/serve/archive.rs` | Path corpus; a symlink swapped mid-request; archive selections naming things outside | unknown |
+| ISO-A3 | A web terminal discards input when read-only, refuses a writable session without the key before starting anything, requires `Origin` to equal `Host`, bounds what it starts, and gives the program no secret of the agent's | `agent/shell/` | Sessions without and with a wrong key; cross-origin handshakes; the program's environment printed and searched | unknown |
+| ISO-A4 | Only the same local user drives the agent: IPC, state files, the lock, take-over | `ipc.rs`, `platform.rs`, `agent/takeover.rs`, `state.rs` | Another uid against the socket (where the test can have one); file modes after every write; inherited descriptors | unknown |
+| ISO-A5 | In Kubernetes, an Ingress publishes only Services of its own namespace, to names and tags the gateway may use; nothing in an object can point the agent at an arbitrary address | `agent/ingress.rs`, `agent/kube.rs`, `declared.rs` | Fake API server: cross-namespace backends, `ExternalName` Services, hostile annotations, a namespace outside the watched one | unknown |
+| ISO-A6 | The agent authenticates the server and bounds what it accepts from it, and withdraws a tunnel the server registered differently from what was asked | `client.rs`, `https.rs`, `agent/session.rs`, `agent/ops.rs` | A server with the wrong certificate; `hostile-server` answering registrations with other visibility, kind or hostname | unknown |
+
+## Combinations
+
+Isolation is tested between tunnels in each relationship, not once. For each pair, the invariants
+that matter most:
+
+| Pair | Relationship | Must hold |
+|---|---|---|
+| P1 | Two tunnels, one machine, one owner | R1 R2 R3 R4, B1 B3 B4, Q2 |
+| P2 | Two machines, one owner | R4, I1, C5, Q3 |
+| P3 | Tunnels of different members | all of R, I, B, C; Q1 to Q3 |
+| P4 | A member's tunnel and a service agent's | C1 C2 C3, I7, I8 |
+| P5 | A public tunnel and a private one | B1 to B5, I4 I5, R1 |
+| P6 | Any tunnel and the management host | R7, B1 B2 B4 B7, I7, Q1 |
+| P7 | Runs of one machine: replicas, a take-over, a reconnect | C5, R2, I6 |
+| P8 | Across kinds and targets: HTTP, TCP, UDP, SSH, RDP, VNC over a port, a socket, an HTTPS app, a folder, a terminal | R6, I6, I7, A1 to A3 |
+| P9 | Namespaces sharing a Kubernetes gateway agent | A5, C1 C2 |
+| P10 | A name or port over time: its old holder and its new one | R5, I1, B5 |
+
+## Authorized, and still contained
+
+The scenarios the product must survive when the person is *allowed in*. Each becomes at least one
+end-to-end trust test named after it.
+
+| | Scenario | What must not follow |
+|---|---|---|
+| S1 | Carol may use Alice's `wiki` and Bob's `ci`. `wiki` has a stored script injection | Acting on `ci` as Carol (B3), reading `ci` (B1), changing anything on the management host (B2), planting or evicting cookies (B4) |
+| S2 | Mallory is a member with a public tunnel serving `evil-app` | Learning other people's tunnel names or targets (C6), taking names that pass for the product (`login`, `auth`, the management label, lookalikes) (C1), harvesting or framing sign-ins (I2, B5) |
+| S3 | Bob may reach Alice's private `db` with `magicpipes connect` | Reaching another tunnel on Alice's machine (R4, R6), keeping the connection after his tag goes (I6), using the pass to manage anything (I7) |
+| S4 | Carol may SSH to `build` through the gateway and the browser terminal | Reaching another machine through the same session (R6), a key or certificate that works elsewhere or later (I9) |
+| S5 | Alice's agent token is stolen from her laptop | Reading other agents' traffic (C1), widening who gets in (C2), taking a quiet share of her traffic rather than visibly replacing her agent (C5), reaching her account (I7) |
+| S6 | The server is hostile, seen from Alice's machine | Reaching a target she didn't configure (A1), a file outside a served root (A2), a command (A3), an unsigned binary (A1) |
+| S7 | Root administers the server | Reading a private tunnel without a trace (I8) |
+| S8 | Alice removes `app`; Mallory registers `app` | Carol's session, pass or open connection landing on Mallory's application (R5), a certificate or host key carried over |
+| S9 | Two teams share one cluster's gateway agent | One team publishing the other's Services or names (A5) |
+| S10 | Carol, authorized, floods `wiki` | Other visitors of `wiki` shut out beyond the documented limit, or any effect on `ci`, on other machines or on the management host (Q1 to Q3) |
+
+## The route × principal matrix (ISO-C4)
+
+One table-driven test over every route in `mgmt/mod.rs` (about 120) and every principal: Eve,
+Alice, Mallory, Root, the admin token, Alice's API token, Alice's agent token, Mallory's agent
+token, a connect pass, a tunnel cookie, a disabled user's session, an expired API token. Each row
+names the object's owner (Alice's, Mallory's, nobody's) and the expected status. Rows about
+another member's object must match the row for an id that doesn't exist, byte for byte where the
+body is JSON. A unit test beside the router compares the matrix's route list with the routes
+declared, so a new route without a row fails the build.
