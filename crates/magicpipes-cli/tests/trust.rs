@@ -4860,7 +4860,6 @@ async fn through_proxy(port: u16, header: &[u8]) -> bool {
 /// may count as the proxy; a header naming 127.0.0.5 gets in and one naming 203.0.113.9 doesn't; a
 /// port open to everyone takes every one of them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "SEC-036 (open): a PROXY header without a client address counts as the proxy for allow-lists"]
 async fn a_proxy_header_without_a_client_address_matches_no_allow_list() {
     let env = Env::with_settings(Tls::DevCa, "trusted_proxies = [\"127.0.0.1/32\"]", "proxy_protocol = true\n").await;
     let cast = Cast::new(&env).await;

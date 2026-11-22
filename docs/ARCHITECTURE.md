@@ -1320,11 +1320,16 @@ compromised server can do is have an opted-in machine install a genuine newer re
   hostname, not the socket.
 * Client addresses come from the TCP peer unless it is in `trusted_proxies`; then from its
   PROXY header (listeners with `proxy_protocol = true`) or the right-most untrusted
-  X-Forwarded-For entry. Tunnels receive `X-Forwarded-For` rewritten accordingly; from untrusted
+  X-Forwarded-For entry. A PROXY header that relays a connection without naming its client (v1
+  `UNKNOWN`, v2 with an unspecified family or Unix addresses) gives it `[::]:0`
+  (`proxy_header::UNKNOWN_CLIENT`): it matches only an allow-list open to everyone, its
+  `X-Forwarded-For` isn't believed, and all such connections share one client's limits. Only v2
+  `LOCAL`, the proxy's own health check, keeps the proxy's address (SEC-036). Tunnels receive `X-Forwarded-For` rewritten accordingly; from untrusted
   peers `Forwarded`, `X-Real-IP` and the other headers that say how a request came (port, prefix,
   server, scheme, original URL or host: `forwarded::FORWARDING`) are dropped. From every peer,
   a name with `_` that reads as one of those, an `x-forwarded-*`, an `x-magicpipes-*` or an
-  identity header once `_` is `-` is dropped (`proxy::only_the_servers`, SEC-028), as servers
+  identity header once `_` is `-` on both sides is dropped (`proxy::only_the_servers`, SEC-028,
+  SEC-045), as servers
   such as Puma before 6.4.3 and CGI map both spellings to one variable.
 * Data streams need no separate credential: the server opens them only on the authenticated
   session of the agent that owns the tunnel, and the agent only dials targets from its own table.

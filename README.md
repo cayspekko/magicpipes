@@ -263,7 +263,9 @@ proxy_protocol = true
 ```
 
 List only the proxy itself, not its whole network: anything at a listed address can name any
-client, and skips the per-client limits. In Docker, give the proxy a fixed address on its network.
+client, and skips the per-client limits. A PROXY header that names no client (`UNKNOWN`, or v2
+with no IP addresses) counts as an unknown client, `[::]:0`, which only a port open to everyone
+admits; v2 `LOCAL`, the proxy's own health check, counts as the proxy. In Docker, give the proxy a fixed address on its network.
 Connections from addresses outside `trusted_proxies` still work, with the peer as the client
 and its own forwarding headers dropped. Without `trusted_proxies`, every client behind the
 proxy shares one address, so ten failed logins from anyone would rate-limit everyone's failed

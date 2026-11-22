@@ -22,7 +22,7 @@ pub async fn client_addr<R: AsyncRead + Unpin>(r: &mut R, peer: SocketAddr, trus
         return Ok(peer);
     }
     match tokio::time::timeout(TIMEOUT, read(r)).await {
-        Ok(Ok(client)) => Ok(client.unwrap_or(peer)), // no address: the proxy's own health check
+        Ok(Ok(client)) => Ok(client.unwrap_or(peer)), // LOCAL: the proxy's own health check
         Ok(Err(e)) => Err(e),
         Err(_) => Err(io::Error::new(io::ErrorKind::TimedOut, "no PROXY header from a trusted proxy")),
     }
@@ -32,8 +32,14 @@ const V2_SIGNATURE: [u8; 12] = *b"\r\n\r\n\0\r\nQUIT\n";
 /// Longest v1 line, including CRLF (from the specification).
 const V1_MAX: usize = 107;
 
-/// The client address from a PROXY header; `None` for a header that carries no address (the
-/// proxy's own health checks: v1 `UNKNOWN`, v2 `LOCAL` or a non-IP family).
+/// The address given to a connection the proxy relayed without saying from whom (v1 `UNKNOWN`, v2
+/// `PROXY` with an unspecified or Unix address): `[::]:0`, which no allow-list but "anyone" (or
+/// one naming `::` itself) matches, and which isn't the proxy, so these connections share one
+/// client's limits instead of the proxy's (SEC-036).
+pub const UNKNOWN_CLIENT: SocketAddr = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0);
+
+/// The client address from a PROXY header: `None` for v2 `LOCAL`, the proxy's own connection (a
+/// health check), and [`UNKNOWN_CLIENT`] for a relayed connection that names no address.
 pub async fn read<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<Option<SocketAddr>> {
     // Both versions are at least 12 bytes long ("PROXY UNKNOWN\r\n" is 15).
     let mut head = [0u8; 12];
@@ -58,7 +64,7 @@ fn parse_v1(line: &[u8]) -> io::Result<Option<SocketAddr>> {
     let line = std::str::from_utf8(line).map_err(|_| invalid("PROXY v1 header is not text"))?;
     let parts: Vec<&str> = line.split(' ').collect();
     match parts.as_slice() {
-        ["PROXY", "UNKNOWN", ..] => Ok(None),
+        ["PROXY", "UNKNOWN", ..] => Ok(Some(UNKNOWN_CLIENT)),
         ["PROXY", "TCP4" | "TCP6", src, _dst, sport, _dport] => {
             let ip: IpAddr = src.parse().map_err(|_| invalid("bad PROXY v1 source address"))?;
             let port: u16 = sport.parse().map_err(|_| invalid("bad PROXY v1 source port"))?;
@@ -89,7 +95,7 @@ async fn read_v2<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<Option<SocketAdd
             let ip = Ipv6Addr::from(<[u8; 16]>::try_from(&body[..16]).expect("16 bytes"));
             Some(SocketAddr::new(ip.into(), u16::from_be_bytes([body[32], body[33]])))
         }
-        0 | 3 => None, // UNSPEC or a Unix socket
+        0 | 3 => Some(UNKNOWN_CLIENT), // UNSPEC or a Unix socket
         _ => return Err(invalid("short PROXY v2 address block")),
     };
     Ok(addr)
@@ -116,7 +122,7 @@ mod tests {
         assert_eq!(rest, b"SSH-2.0", "bytes after the header are left alone");
         let (res, _) = parse(b"PROXY TCP6 2001:db8::5 2001:db8::1 4000 65500\r\n").await;
         assert_eq!(res.unwrap(), Some("[2001:db8::5]:4000".parse().unwrap()));
-        assert_eq!(parse(b"PROXY UNKNOWN\r\n").await.0.unwrap(), None);
+        assert_eq!(parse(b"PROXY UNKNOWN\r\n").await.0.unwrap(), Some(UNKNOWN_CLIENT));
         assert!(parse(b"GET / HTTP/1.1\r\n").await.0.is_err());
         assert!(parse(&[b"PROXY TCP4 ".as_slice(), &[b'1'; 120]].concat()).await.0.is_err());
     }
@@ -133,5 +139,14 @@ mod tests {
         let mut local = V2_SIGNATURE.to_vec();
         local.extend([0x20, 0x00, 0, 0]);
         assert_eq!(parse(&local).await.0.unwrap(), None);
+
+        // Relayed, from nobody named: an unspecified family, or a Unix socket's addresses.
+        let mut unspec = V2_SIGNATURE.to_vec();
+        unspec.extend([0x21, 0x00, 0, 0]);
+        assert_eq!(parse(&unspec).await.0.unwrap(), Some(UNKNOWN_CLIENT));
+        let mut unix = V2_SIGNATURE.to_vec();
+        unix.extend([0x21, 0x31, 0, 216]);
+        unix.extend([0u8; 216]);
+        assert_eq!(parse(&unix).await.0.unwrap(), Some(UNKNOWN_CLIENT));
     }
 }
