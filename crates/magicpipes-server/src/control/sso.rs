@@ -153,13 +153,16 @@ impl ControlPlane {
         });
     }
 
-    /// Ends a session its provider stopped vouching for, and what its rules gave from there.
+    /// Ends a session its provider stopped vouching for, with the tunnel cookies and connect passes
+    /// issued while it lasted (SEC-030's sibling; the person's other sessions stay), and what its
+    /// rules gave from there.
     fn end_sso_session(&self, row: &RecheckRow, why: &str) {
-        if self.store.end_session(&row.id_hash).or_log() == Some(true) {
+        let ended = self.store.end_session_and_what_it_issued(&row.user_id, &row.id_hash).or_log() == Some(true);
+        if ended {
             tracing::info!(user = %row.user_id, %why, "ended a session");
             self.audit(&Principal::Anonymous, "session.ended", &row.user_id, why);
         }
-        if self.store.set_rule_matches(&row.user_id, &row.issuer, &[]).or_log() == Some(true) {
+        if self.store.set_rule_matches(&row.user_id, &row.issuer, &[]).or_log() == Some(true) || ended {
             self.refresh();
         }
     }

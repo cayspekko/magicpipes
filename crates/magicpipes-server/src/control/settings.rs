@@ -426,9 +426,13 @@ impl ControlPlane {
     }
 
     /// Removes a provider from the Settings page. Its people keep their accounts, and adding the
-    /// same issuer again gives them back this way in.
+    /// same issuer again gives them back this way in. What it alone vouched for ends at once
+    /// (SEC-030): the sessions made through it, with every tunnel cookie and connect pass their
+    /// people hold (which don't say which session they came from), while their other sessions stay;
+    /// and what its rules matched no longer counts, so their tags go.
     pub fn delete_oidc_provider(&self, who: &Principal, id: &str) -> Result<bool, ErrorBody> {
         self.settings_admin(who)?;
+        let issuer = self.store.oidc_provider_rows().map_err(internal)?.into_iter().find(|p| p.id == id).map(|p| p.issuer);
         if !self.store.delete_oidc_provider(id).map_err(internal)? {
             return Ok(false);
         }
@@ -437,7 +441,24 @@ impl ControlPlane {
         }
         self.audit(who, "settings.oidc.delete", id, "");
         self.settings_changed().map_err(internal)?;
+        // A provider in the configuration file with the same issuer still vouches for its sessions.
+        if let Some(issuer) = issuer.filter(|i| !self.cfg.oidc.iter().any(|f| &f.issuer == i)) {
+            let ended = self.end_what_a_source_vouched_for(who, &issuer);
+            self.refresh();
+            ended.map_err(internal)?;
+        }
         Ok(true)
+    }
+
+    /// Ends the sessions through `issuer` and what their people were issued, and forgets its rules'
+    /// matches, as `who` did. The caller refreshes.
+    fn end_what_a_source_vouched_for(&self, who: &Principal, issuer: &str) -> anyhow::Result<()> {
+        self.store.clear_rule_matches_of(issuer)?;
+        for user in self.store.users_signed_in_through(issuer)? {
+            self.store.end_sessions_through(&user, issuer)?;
+            self.audit(who, "session.ended", &user, &format!("{issuer}: the provider was removed"));
+        }
+        Ok(())
     }
 
     /// The mail server in effect, if there is one.

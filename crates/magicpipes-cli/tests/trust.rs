@@ -4125,7 +4125,6 @@ async fn underscore_spellings_of_forwarding_and_identity_headers_never_reach_an_
 /// for Bob's `ci` she got with it, and the rule's tag no longer opens `ci` to her password session.
 /// The controls: all three worked before.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "SEC-030 (open): removing a provider leaves its sessions, their cookies and its rules' tags"]
 async fn removing_a_provider_ends_what_it_alone_vouched_for() {
     let env = server().await;
     let cast = Cast::new(&env).await;

@@ -153,9 +153,9 @@ fn settings_page(user: &UiUser, app: &AppState, error: Option<&str>, typed: Opti
             r#"<span class="sub">in the configuration file</span>"#.to_string()
         } else {
             let question = match p.only_way_in {
-                0 => format!("Remove {}? Its button leaves the sign-in page. Accounts stay.", p.label),
-                1 => format!("Remove {}? One person can only sign in with it, and would lose access until they get a password.", p.label),
-                n => format!("Remove {}? {n} people can only sign in with it, and would lose access until they get passwords.", p.label),
+                0 => format!("Remove {}? Its button leaves the sign-in page, and whoever signed in with it is signed out. Accounts stay.", p.label),
+                1 => format!("Remove {}? Whoever signed in with it is signed out. One person can only sign in with it, and would lose access until they get a password.", p.label),
+                n => format!("Remove {}? Whoever signed in with it is signed out. {n} people can only sign in with it, and would lose access until they get passwords.", p.label),
             };
             format!(
                 r#"<a class="btn small" href="/settings/providers/{id}">Edit</a> <form class="inline" method="post" action="/settings/providers/{id}/delete" data-confirm="{question}">{csrf}<button class="btn danger small">Remove</button></form>"#,

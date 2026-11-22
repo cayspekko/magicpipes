@@ -152,6 +152,11 @@ impl Store {
         })
     }
 
+    /// Forgets everyone's matches of the rules of `issuer`, and says how many.
+    pub fn clear_rule_matches_of(&self, issuer: &str) -> anyhow::Result<usize> {
+        self.with(|c| c.execute("DELETE FROM user_rule_matches WHERE rule_id IN (SELECT id FROM tag_rules WHERE issuer = ?1)", [issuer]))
+    }
+
     /// Forgets matches from before `before`, and says how many.
     pub fn prune_rule_matches(&self, before: i64) -> anyhow::Result<usize> {
         self.with(|c| c.execute("DELETE FROM user_rule_matches WHERE matched_at < ?1", [before]))

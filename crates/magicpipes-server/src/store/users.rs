@@ -390,6 +390,38 @@ impl Store {
         Ok(())
     }
 
+    /// Ends a user's sessions through `issuer` and everything issued while they lasted (tunnel
+    /// cookies, sign-in codes and connect passes don't say which session they came from), and
+    /// keeps the user's other sessions: they count from after the revocation, as if started then,
+    /// and get new tunnel cookies and passes as they need them.
+    pub fn end_sessions_through(&self, user_id: &str, issuer: &str) -> anyhow::Result<()> {
+        self.end_some_sessions(user_id, "source = ?2", issuer).map(|_| ())
+    }
+
+    /// As [`Self::end_sessions_through`], for one session (by its id's digest). `false` if it was gone.
+    pub fn end_session_and_what_it_issued(&self, user_id: &str, id_hash: &str) -> anyhow::Result<bool> {
+        Ok(self.end_some_sessions(user_id, "id_hash = ?2", id_hash)? > 0)
+    }
+
+    /// Ends `user_id`'s sessions that meet `which` (with `?2` bound to `arg`) and what was issued
+    /// while they lasted, keeping the others. How many ended.
+    fn end_some_sessions(&self, user_id: &str, which: &str, arg: &str) -> anyhow::Result<usize> {
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction()?;
+        let ended = tx.execute(&format!("DELETE FROM sessions WHERE user_id = ?1 AND {which}"), params![user_id, arg])?;
+        if ended == 0 {
+            return Ok(0);
+        }
+        tx.execute(&format!("UPDATE users SET sessions_valid_after = {REVOKED} WHERE id = ?2"), params![unix_now(), user_id])?;
+        tx.execute(
+            "UPDATE sessions SET created_at = (SELECT sessions_valid_after + 1 FROM users WHERE id = ?1)
+             WHERE user_id = ?1 AND created_at <= (SELECT sessions_valid_after FROM users WHERE id = ?1)",
+            [user_id],
+        )?;
+        tx.commit()?;
+        Ok(ended)
+    }
+
     // ---- UI sessions ----------------------------------------------------------------------
 
     /// Creates a session for a user (or, with `None`, an admin token). Returns `(cookie, csrf)`.
@@ -451,6 +483,14 @@ impl Store {
         Ok(())
     }
 
+    /// The people with an unexpired session through `issuer` (a single sign-on's source).
+    pub fn users_signed_in_through(&self, issuer: &str) -> anyhow::Result<Vec<String>> {
+        self.with(|c| {
+            let mut st = c.prepare("SELECT DISTINCT user_id FROM sessions WHERE source = ?1 AND user_id IS NOT NULL AND expires_at >= ?2 ORDER BY user_id")?;
+            st.query_map(params![issuer, unix_now()], |r| r.get(0))?.collect()
+        })
+    }
+
     /// A session's source and its tokens, still encrypted.
     pub fn session_source(&self, cookie: &str) -> anyhow::Result<Option<(String, Option<Vec<u8>>)>> {
         self.with(|c| {
@@ -486,11 +526,6 @@ impl Store {
             c.execute("UPDATE sessions SET tokens = ?2, checked_at = ?3 WHERE id_hash = ?1", params![id_hash, tokens, now])
         })?;
         Ok(())
-    }
-
-    /// Ends a session the provider stopped vouching for. `false` if it was gone.
-    pub fn end_session(&self, id_hash: &str) -> anyhow::Result<bool> {
-        Ok(self.with(|c| c.execute("DELETE FROM sessions WHERE id_hash = ?1", [id_hash]))? == 1)
     }
 
     /// Who a user is at an issuer.
@@ -741,6 +776,33 @@ mod tests {
         assert_eq!(s.audit_entries(10).unwrap()[0].action, "user.create");
         s.prune(unix_now() + 1).unwrap();
         assert!(s.audit_entries(10).unwrap().is_empty());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// SEC-030. Ending the sessions through a provider ends them and what was issued before (as
+    /// `issued_after` dated it), and keeps the person's other sessions; ending one session the same.
+    #[test]
+    fn ending_a_sources_sessions_keeps_the_others() {
+        use crate::tunnel_auth::{issued_after, outlives};
+        let (s, dir) = store();
+        let id = s.create_user("ann@example.com", "", Role::Member, "hash").unwrap().unwrap();
+        let (password, _) = s.create_session(Some(&id), 3600).unwrap();
+        let (through, _) = s.create_session(Some(&id), 3600).unwrap();
+        s.set_session_source(&through, "https://idp", None, false).unwrap();
+        let issued = issued_after(s.user(&id).unwrap().unwrap().sessions_valid_after);
+        assert_eq!(s.users_signed_in_through("https://idp").unwrap(), vec![id.clone()]);
+        s.end_sessions_through(&id, "https://idp").unwrap();
+        let valid_after = s.user(&id).unwrap().unwrap().sessions_valid_after;
+        assert!(!outlives(issued, valid_after), "a cookie or pass issued before ends");
+        assert!(s.session(&through).unwrap().is_none(), "the provider's session ends");
+        let kept = s.session(&password).unwrap().expect("the other session stays");
+        assert!(outlives(kept.created_at, valid_after), "and counts from after the revocation");
+        assert!(s.users_signed_in_through("https://idp").unwrap().is_empty());
+
+        let digest = secret::sha256_hex(&password);
+        assert!(s.end_session_and_what_it_issued(&id, &digest).unwrap());
+        assert!(s.session(&password).unwrap().is_none());
+        assert!(!s.end_session_and_what_it_issued(&id, &digest).unwrap(), "gone already");
         std::fs::remove_dir_all(dir).ok();
     }
 

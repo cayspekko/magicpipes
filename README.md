@@ -432,7 +432,10 @@ the first sign-in, so try it from a private window.
 
 The issuer can't be edited, because accounts are tied to it. To change it, remove the provider and
 add it again. Removing a provider keeps its people's accounts; the page warns if any of them would
-lose their only way in.
+lose their only way in. It ends at once what the provider vouched for: sessions made through it,
+the tunnel cookies and connect passes of the people who held one (they sign in to tunnels again
+and approve `magicpipes connect` again; their other sessions stay), and the tags its rules gave.
+The same happens to one session when a re-check finds its provider no longer vouches for it.
 
 **Who gets in.** Having an account at the provider isn't enough. Someone who has signed in here
 before is recognized by the provider's subject id, so changing their address there changes
