@@ -73,7 +73,29 @@
 
 ## Fix list
 
-Added by the auditor after the tests are triaged.
+Added by the auditor on 2026-11-22 after reproducing every ignored test on `768cdb3`. Each
+finding is described in `docs/security/findings/SEC-NNN-*.md`; read its "What it should do".
+`trust` is `crates/magicpipes-cli/tests/trust.rs`; unit tests are under
+`crates/magicpipes-server/src/`.
 
 | Finding | Severity | Test | Notes |
 |---|---|---|---|
+| SEC-027 | Medium | `trust` `a_cookie_or_code_from_a_names_earlier_tunnel_is_no_use_on_the_next`, `browser_a_cookie_from_the_names_earlier_tunnel_gives_a_worker_nothing` (Chrome) | Data path. Cookies and codes issued before the change may stop working once |
+| SEC-030 | Low | `trust` `removing_a_provider_ends_what_it_alone_vouched_for` | |
+| SEC-031 | Low | `github.rs` `two_organizations_with_one_name_are_told_apart` | A schema change must be additive (a new entry at the end of `MIGRATIONS`, with a test that migrates an old database) |
+| SEC-032 | Low | `trust` `an_open_terminal_desktop_or_connection_ends_with_the_credential_that_opened_it` | Data path |
+| SEC-028 | Low | `trust` `underscore_spellings_of_forwarding_and_identity_headers_never_reach_an_application` | Data path |
+| SEC-026 | Info | `trust` `an_address_confirmed_by_its_emailed_link_gets_its_domain_tag_at_once` | |
+| SEC-029 | Info | `totp.rs` `a_new_recovery_code_carries_at_least_112_bits` | Codes people already hold keep working |
+| SEC-024 | Info | `control/tests.rs` `an_invitation_accepted_through_a_provider_is_logged_as_its_person` | |
+| SEC-033 | Info | `trust` `without_fetch_metadata_a_siblings_post_does_not_sign_a_visitor_out` | Data path |
+
+Not on this turn's list (leave their tests ignored): SEC-009
+(`a_password_reset_ends_what_an_intruder_added`, `a_password_reset_ends_an_ssh_key_an_intruder_added`),
+SEC-007's name half (`a_private_name_stays_private_through_remove_and_add`), SEC-013
+(`browser_a_sibling_cannot_act_on_another_tunnel`): the owner's decisions. SEC-014
+(`browser_a_sibling_cannot_plant_or_push_out_cookies`): excepted under EXC-13, proposed. SEC-023
+(`control/device.rs` `a_waiting_login_outlasts_clients_with_many_addresses`): T06.
+
+One benchmark, before and after, covers the data-path changes together. If a result looks worse,
+run the comparison again before calling it noise.
