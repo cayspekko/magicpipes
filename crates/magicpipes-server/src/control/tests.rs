@@ -1514,7 +1514,6 @@ pub(crate) fn with_saved_providers(providers: &[(&str, &str)], extra: &str) -> F
 /// Remove finds no row, so it reloads nothing). The controls: both providers are on offer at
 /// first, a Remove with a working reload takes one off at once, and the failed one says so.
 #[tokio::test]
-#[ignore = "SEC candidate T06-33: a provider removed while the settings reload fails stays on offer until the next settings change"]
 async fn a_removed_provider_is_not_left_on_offer_when_the_settings_reload_fails() {
     let f = with_saved_providers(&[("one", "https://one.example.test"), ("idp", "https://idp.example.test")], "");
     let admin = Principal::AdminToken;
