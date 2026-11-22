@@ -2490,6 +2490,46 @@ async fn private_tunnels() {
     env.cli_ok(&["agent", "stop"]).await;
 }
 
+/// SEC-012. `/.magicpipes/` belongs to MagicPipes on every tunnel host, public ones too, so nothing a
+/// public application served there (a cached page, a service worker's script) is there when the
+/// name is private; no path there is a service worker's script; and a private tunnel's sign-in
+/// redirect ends what the origin holds in the browser (`Clear-Site-Data`), service workers included.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sign_in_paths_belong_to_magicpipes_on_every_tunnel_host() {
+    let mut env = Env::new(Tls::DevCa).await;
+    env.login().await;
+    let app = common::http_app(Arc::new(tokio::sync::Notify::new())).await;
+    let port = app.port.to_string();
+    let site = hostname(add_json(&env, &[&port, "--name", "site", "--public"]).await["public_url"].as_str().unwrap());
+    let wiki = hostname(add_json(&env, &[&port, "--name", "wiki", "--private"]).await["public_url"].as_str().unwrap());
+    let send = |host: String, path: &'static str, headers: &'static [(&'static str, &'static str)]| {
+        let env = &env;
+        async move {
+            let mut b = Request::builder().uri(path).header(header::HOST, format!("{host}:{}", env.https_port));
+            for (k, v) in headers {
+                b = b.header(*k, *v);
+            }
+            env.send(&host, env.https_port, b.body(Full::new(Bytes::new())).unwrap()).await
+        }
+    };
+    let ours = |r: &http::Response<hyper::body::Incoming>| r.headers().contains_key("x-magicpipes-error") || r.headers().contains_key(header::CONTENT_SECURITY_POLICY);
+    // The control: the public application answers its other paths.
+    let r = send(site.clone(), "/whoami", &[]).await;
+    assert!(r.status().is_success() && !ours(&r), "{r:?}");
+    for host in [&site, &wiki] {
+        let r = send(host.clone(), "/.magicpipes/sw.js", &[]).await;
+        assert_eq!(r.status(), StatusCode::NOT_FOUND, "{host}: {r:?}");
+        assert!(ours(&r), "{host}: the application answered {r:?}");
+        let r = send(host.clone(), "/.magicpipes/callback.js", &[]).await;
+        assert!(r.status().is_success() && ours(&r), "{host}: MagicPipes' own script: {r:?}");
+        let r = send(host.clone(), "/.magicpipes/callback.js", &[("service-worker", "script")]).await;
+        assert_eq!(r.status(), StatusCode::NOT_FOUND, "{host}: not a service worker's script: {r:?}");
+    }
+    let r = send(wiki.clone(), "/", &[("accept", "text/html")]).await;
+    assert_eq!(r.status(), StatusCode::SEE_OTHER, "{r:?}");
+    assert_eq!(r.headers().get("clear-site-data").and_then(|v| v.to_str().ok()), Some(r#""cache", "storage""#), "{r:?}");
+}
+
 /// Signing in to private tunnels in a real browser (headless Chrome via `scripts/browser-sign-in.mjs`):
 /// plain HTTP clients don't apply CSP or cookie rules, and that is where sign-in flows break.
 /// Not run by default; needs Chrome and Node 22 or newer:

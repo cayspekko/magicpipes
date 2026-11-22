@@ -37,7 +37,7 @@ pub const SESSION_COOKIE: &str = "__Host-mp_session";
 pub const CODE_COOKIE: &str = "__Host-mp_code";
 pub const OIDC_COOKIE: &str = "__Host-mp_oidc";
 pub const MANAGEMENT_COOKIES: [&str; 3] = [SESSION_COOKIE, CODE_COOKIE, OIDC_COOKIE];
-/// Paths on every private tunnel host that MagicPipes answers itself.
+/// Paths on every tunnel host that MagicPipes answers itself.
 pub const RESERVED_PREFIX: &str = "/.magicpipes/";
 pub const CALLBACK_PATH: &str = "/.magicpipes/callback";
 pub const CALLBACK_SCRIPT_PATH: &str = "/.magicpipes/callback.js";

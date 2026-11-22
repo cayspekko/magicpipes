@@ -87,8 +87,10 @@ async fn proxy(dp: &Arc<DataPlane>, conn: &ConnInfo, mut req: Request<Incoming>)
     if !route.access.allows_network(client_ip) {
         return Err(error_page(ErrorCode::TunnelNotFound, "There is no tunnel at this address."));
     }
-    // Private tunnel hosts: MagicPipes answers its own sign-in paths.
-    if !route.access.authz.public && req.uri().path().starts_with(crate::tunnel_auth::RESERVED_PREFIX) {
+    // MagicPipes answers its own sign-in paths, on public tunnels too: a name can turn private or
+    // pass to someone else's private tunnel, and what a public application put at these paths
+    // (a cached page, a service worker's script) must not be there for its sign-in.
+    if req.uri().path().starts_with(crate::tunnel_auth::RESERVED_PREFIX) {
         return Err(gate::reserved(dp, req, &host).await);
     }
     // Public tunnels admit anyone; private ones a signed-in user who may connect.

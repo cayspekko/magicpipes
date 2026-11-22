@@ -849,10 +849,14 @@ exact name, or those under a wildcard that have no registration of their own.
   management host's session, even from a client that sends it there.
 * Taking a tag away, disabling a user or "Sign out everywhere" takes effect on the next request,
   and closes open WebSockets.
-* `https://<tunnel>/.magicpipes/` is reserved on private tunnels (`/.magicpipes/logout` signs out
-  of that tunnel). Signing in to a private tunnel needs JavaScript: the one-time sign-in code
-  travels in the URL fragment, where no server or log sees it, and a small page of MagicPipes'
-  passes it on.
+* `https://<tunnel>/.magicpipes/` is reserved on every tunnel, public ones too
+  (`/.magicpipes/logout` signs out of a private one). Signing in to a private tunnel needs
+  JavaScript: the one-time sign-in code travels in the URL fragment, where no server or log sees
+  it, and a small page of MagicPipes' passes it on.
+* Being sent to sign in to a private tunnel clears what the browser keeps for its address
+  (`Clear-Site-Data: "cache", "storage"`: service workers, local storage, IndexedDB, cached pages),
+  so that nothing a previous holder of the name left there can watch the sign-in. An application
+  that keeps data in the browser loses it when its visitor signs in again; cookies stay.
 * The readiness check of a private tunnel goes through the server to the local application
   (the public address would ask for a sign-in).
 * A private TCP or UDP tunnel has no public port, since a raw port can't ask anyone to sign in:

@@ -109,11 +109,16 @@ fn set_cookie(resp: &mut Response<ProxyBody>, name: &str, value: &str, max_age: 
     }
 }
 
+/// The sign-in redirect of a private tunnel. It also ends what the origin holds in the browser
+/// (`Clear-Site-Data`): service workers, storage and cache that the hostname's previous holder, or
+/// the tunnel's application while it was public, left there could otherwise answer the sign-in's
+/// callback and read its code. The tunnel's own application loses them too, once per sign-in.
 fn redirect(to: &str) -> Response<ProxyBody> {
     Response::builder()
         .status(StatusCode::SEE_OTHER)
         .header(header::LOCATION, to)
         .header(header::CACHE_CONTROL, "no-store")
+        .header("clear-site-data", r#""cache", "storage""#)
         .header(ERROR_HEADER, ErrorCode::Unauthenticated.as_str())
         .body(Full::new(Bytes::new()).map_err(|never| match never {}).boxed())
         .unwrap_or_else(|_| error_page(ErrorCode::BadUri, "Invalid address."))
@@ -186,7 +191,7 @@ pub(super) fn check(dp: &DataPlane, req: &Request<Incoming>, host: &str, route: 
     Err(resp)
 }
 
-/// The `/.magicpipes/` paths of a private tunnel host, which MagicPipes answers itself:
+/// The `/.magicpipes/` paths of a tunnel host, public or private, which MagicPipes answers itself:
 ///
 /// * `GET /.magicpipes/callback#code=…&return=…`: where the management host sends a browser
 ///   after sign-in. The code is in the fragment, so it never reaches a server, a log or the
@@ -194,6 +199,10 @@ pub(super) fn check(dp: &DataPlane, req: &Request<Incoming>, host: &str, route: 
 /// * `POST /.magicpipes/callback`: exchanges the code for the tunnel cookie.
 /// * `/.magicpipes/logout`: forgets the tunnel cookie.
 pub(super) async fn reserved(dp: &DataPlane, req: Request<Incoming>, host: &str) -> Response<ProxyBody> {
+    // Nothing here is a service worker's script, whatever scope a page asks for.
+    if req.headers().contains_key("service-worker") {
+        return error_page(ErrorCode::NotFound, "There is nothing here.");
+    }
     match (req.method().clone(), req.uri().path()) {
         (Method::GET | Method::HEAD, CALLBACK_PATH) => callback_page(),
         (Method::GET | Method::HEAD, CALLBACK_SCRIPT_PATH) => callback_script(),

@@ -622,7 +622,9 @@ a cookie of its own:
 
 1. A browser without a valid tunnel cookie gets a short-lived state cookie on the tunnel host,
    `__Host-mp_state_<nonce>`, one per sign-in attempt so tabs signing in at once don't overwrite
-   each other's. It is then redirected to
+   each other's, and `Clear-Site-Data: "cache", "storage"`, which ends service workers and stored
+   state on that origin: a worker a previous holder of the name registered would otherwise
+   answer the callback below and read its code. It is then redirected to
    `https://<management>/auth/tunnel?host=<tunnel host>&state=<nonce>&return=<path>`. The
    `return` path must be relative.
 2. **Not signed in there?** The login screen above is shown. After signing in (and a forced
@@ -645,9 +647,11 @@ a cookie of its own:
      `{user, host, issued_at, expiry}`, HMAC-signed with a server key in
      `data_dir/session-key` (0600). Every request checks the signature and then runs
      `authorize()` against the current snapshot, so revocation still works.
-5. The proxy removes `__Host-mp_tunnel` and the state cookies from the `Cookie` header before
-   forwarding, so the tunnel app never sees them. The proxy reserves `/.magicpipes/` on tunnel
-   hosts.
+5. The proxy removes `__Host-mp_tunnel`, the state cookies and the management host's cookies from
+   the `Cookie` header before forwarding, so the tunnel app never sees them. The proxy reserves
+   `/.magicpipes/` on every tunnel host, public ones too, and answers no request for a service
+   worker's script there: a name can turn private or pass to another owner, and a page or worker
+   a public application left at those paths must not be what answers the callback.
 6. The app receives `X-MagicPipes-User` (email) and `X-MagicPipes-User-Id`. Clients can't
    forge them: the proxy already strips client-sent `x-magicpipes-*` headers.
 
