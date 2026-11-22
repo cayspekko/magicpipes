@@ -202,6 +202,27 @@ pub struct RouteTable {
     pub users: HashMap<String, TunnelUser>,
     /// Public keys for the SSH gateway, by SHA-256 fingerprint.
     pub ssh_keys: HashMap<String, GatewayKey>,
+    /// For each domain with a web tunnel's hostname, a registered hostname or a wildcard's names
+    /// below it, how many there are: an application's cookie for such a domain would reach them
+    /// ([`RouteTable::count_below`]).
+    pub below: HashMap<String, u32>,
+}
+
+impl RouteTable {
+    /// Counts `hostnames` (a wildcard as `*.<domain>`) in [`RouteTable::below`] under each domain
+    /// above them.
+    pub fn count_below<'a>(&mut self, hostnames: impl IntoIterator<Item = &'a str>) {
+        let unique: std::collections::HashSet<&str> = hostnames.into_iter().collect();
+        for host in unique {
+            for (i, b) in host.bytes().enumerate() {
+                if b == b'.'
+                    && let Some(domain) = host.get(i + 1..).filter(|d| !d.is_empty())
+                {
+                    *self.below.entry(domain.to_string()).or_default() += 1;
+                }
+            }
+        }
+    }
 }
 
 /// A public key the SSH gateway knows, and whose it is.

@@ -1727,7 +1727,6 @@ async fn our_cookies_never_reach_an_application_and_its_cookies_stay_on_its_host
 /// (its own name) is sent by browsers to Alice's hostname too: it must be taken off, as it is for
 /// the base domain.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "SEC candidate T02-3: an app's cookie for its own name reaches another member's hostname below it"]
 async fn an_applications_cookie_never_reaches_a_hostname_below_its_own() {
     cookies_stay_on_their_host(true).await;
 }

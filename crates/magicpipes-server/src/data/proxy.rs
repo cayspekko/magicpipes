@@ -208,7 +208,9 @@ async fn proxy(dp: &Arc<DataPlane>, conn: &ConnInfo, mut req: Request<Incoming>)
     } else {
         clean_response_headers(resp.headers_mut(), false);
     }
-    gate::keep_cookies_to_the_tunnel(resp.headers_mut(), &dp.settings.shared_domains);
+    if !dp.settings.shared_domains.is_empty() && resp.headers().contains_key(header::SET_COOKIE) {
+        gate::keep_cookies_to_the_tunnel(resp.headers_mut(), &host, &dp.settings.shared_domains, &dp.table().below);
+    }
     if let Some(nonce) = probe
         && let Ok(v) = HeaderValue::from_str(&format!("{} {}", route.tunnel_id, nonce)) {
             resp.headers_mut().insert(PROBE_ACK_HEADER, v);

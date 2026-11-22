@@ -506,6 +506,8 @@ impl ControlPlane {
                 }
             }
         }
+        let registered = st.dir.hostnames().map(|h| h.hostname.as_str());
+        table.count_below(st.tunnels.values().filter(|t| t.row.kind.is_http()).map(|t| t.row.hostname.as_str()).chain(registered));
         self.data.publish(table);
         let mut wanted: std::collections::HashSet<&str> =
             st.tunnels.values().filter(|t| t.row.kind.is_http()).map(|t| t.row.hostname.as_str()).collect();

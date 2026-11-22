@@ -57,21 +57,29 @@ pub(super) fn strip_cookies(headers: &mut HeaderMap) {
     }
 }
 
-/// Takes `Domain` off an application's cookies where it would reach beyond its own tunnel, to other
-/// tunnels and the management host (`shared`). The cookie then belongs to the tunnel's hostname.
-/// A custom hostname's own domain, or its own hostname, is left alone.
-pub(super) fn keep_cookies_to_the_tunnel(headers: &mut HeaderMap, shared: &[String]) {
+/// Takes `Domain` off an application's cookies where it would reach beyond its own tunnel at `host`:
+/// to other tunnels and the management host (`shared`), or to another hostname below the domain it
+/// names (`below`, from the route table: another member's custom hostname under this tunnel's
+/// name, say). The cookie then belongs to the tunnel's hostname. A custom hostname's own domain, or
+/// its own hostname, is left alone when nothing else is below it.
+pub(super) fn keep_cookies_to_the_tunnel(headers: &mut HeaderMap, host: &str, shared: &[String], below: &std::collections::HashMap<String, u32>) {
     if shared.is_empty() || !headers.contains_key(header::SET_COOKIE) {
         return;
     }
-    let cleaned: Vec<HeaderValue> = headers.get_all(header::SET_COOKIE).iter().map(|c| without_shared_domain(c, shared)).collect();
+    // Other hostnames below `domain` than this tunnel's own.
+    let others_below = |domain: &str| {
+        let own = u32::from(host.len() > domain.len() && host.ends_with(domain) && host.as_bytes().get(host.len() - domain.len() - 1) == Some(&b'.'));
+        below.get(domain).is_some_and(|n| *n > own)
+    };
+    let reaches = |domain: &str| shared.iter().any(|h| *h == domain || h.ends_with(&format!(".{domain}"))) || others_below(domain);
+    let cleaned: Vec<HeaderValue> = headers.get_all(header::SET_COOKIE).iter().map(|c| without_shared_domain(c, &reaches)).collect();
     headers.remove(header::SET_COOKIE);
     for cookie in cleaned {
         headers.append(header::SET_COOKIE, cookie);
     }
 }
 
-fn without_shared_domain(cookie: &HeaderValue, shared: &[String]) -> HeaderValue {
+fn without_shared_domain(cookie: &HeaderValue, reaches: &dyn Fn(&str) -> bool) -> HeaderValue {
     let reaches_shared = |attribute: &[u8]| {
         let mut parts = attribute.splitn(2, |b| *b == b'=');
         let (Some(name), Some(value)) = (parts.next(), parts.next()) else { return false };
@@ -79,7 +87,7 @@ fn without_shared_domain(cookie: &HeaderValue, shared: &[String]) -> HeaderValue
             return false;
         }
         let value = String::from_utf8_lossy(value).trim().trim_matches('.').to_ascii_lowercase();
-        !value.is_empty() && shared.iter().any(|host| *host == value || host.ends_with(&format!(".{value}")))
+        !value.is_empty() && reaches(&value)
     };
     // The first part is the cookie's name and value, even if it's called `domain`.
     let parts: Vec<&[u8]> = cookie.as_bytes().split(|b| *b == b';').collect();
@@ -348,7 +356,7 @@ mod tests {
         let clean = |cookie: &'static str| {
             let mut h = HeaderMap::new();
             h.append(header::SET_COOKIE, HeaderValue::from_static(cookie));
-            keep_cookies_to_the_tunnel(&mut h, &shared);
+            keep_cookies_to_the_tunnel(&mut h, "app.t.example.com", &shared, &Default::default());
             h.get(header::SET_COOKIE).unwrap().to_str().unwrap().to_string()
         };
         // The base domain, the management host, and anything above them.
@@ -365,13 +373,30 @@ mod tests {
         let mut h = HeaderMap::new();
         h.append(header::SET_COOKIE, HeaderValue::from_static("a=1; Domain=example.com"));
         h.append(header::SET_COOKIE, HeaderValue::from_static("b=2"));
-        keep_cookies_to_the_tunnel(&mut h, &shared);
+        keep_cookies_to_the_tunnel(&mut h, "app.t.example.com", &shared, &Default::default());
         assert_eq!(h.get_all(header::SET_COOKIE).iter().map(|v| v.to_str().unwrap()).collect::<Vec<_>>(), ["a=1", "b=2"]);
+
+        // SEC-017: a domain with another hostname below it, whether it is the tunnel's own name or a
+        // custom hostname's domain; one with only the tunnel itself below is kept.
+        let mut table = super::super::RouteTable::default();
+        table.count_below(["app.t.example.com", "qshop.app.t.example.com", "shop.example.org", "*.dev.example.net"]);
+        let below = |table: &super::super::RouteTable, host: &str, cookie: &'static str| {
+            let mut h = HeaderMap::new();
+            h.append(header::SET_COOKIE, HeaderValue::from_static(cookie));
+            keep_cookies_to_the_tunnel(&mut h, host, &shared, &table.below);
+            h.get(header::SET_COOKIE).unwrap().to_str().unwrap().to_string()
+        };
+        assert_eq!(below(&table, "app.t.example.com", "a=1; Domain=APP.t.example.com."), "a=1");
+        assert_eq!(below(&table, "qshop.app.t.example.com", "a=1; Domain=qshop.app.t.example.com"), "a=1; Domain=qshop.app.t.example.com");
+        assert_eq!(below(&table, "shop.example.org", "a=1; Domain=example.org"), "a=1; Domain=example.org");
+        assert_eq!(below(&table, "dev.example.net", "a=1; Domain=dev.example.net"), "a=1", "a wildcard's names may come");
+        table.count_below(["blog.example.org"]);
+        assert_eq!(below(&table, "shop.example.org", "a=1; Domain=example.org; Secure"), "a=1; Secure");
 
         // `public.allow_cookie_domain`.
         let mut h = HeaderMap::new();
         h.append(header::SET_COOKIE, HeaderValue::from_static("a=1; Domain=example.com"));
-        keep_cookies_to_the_tunnel(&mut h, &[]);
+        keep_cookies_to_the_tunnel(&mut h, "app.t.example.com", &[], &Default::default());
         assert_eq!(h.get(header::SET_COOKIE).unwrap(), "a=1; Domain=example.com");
     }
 

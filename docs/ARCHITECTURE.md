@@ -1368,7 +1368,12 @@ compromised server can do is have an opted-in machine install a genuine newer re
   the base domain or the management host (`public.allow_cookie_domain` turns this off), since one
   tunnel could otherwise log visitors in to another as someone else, or lock them out of the
   management UI with oversized headers. A Public Suffix List entry for a shared base domain makes
-  browsers enforce the same thing.
+  browsers enforce the same thing. It is also taken off when another hostname lies below the
+  domain the cookie names, even the tunnel's own name (a custom hostname `shop.app.<base>` under
+  someone's `app`, or a wildcard's names): `RouteTable::below` counts them at each publish, so a
+  response with a `Set-Cookie` looks up one map entry. A cookie set before such a hostname was
+  added still reaches it. Cookies a page's script sets never pass through the server, so none of
+  this applies to them (EXC-13).
 * Every response MagicPipes writes itself carries `Strict-Transport-Security: max-age=31536000`:
   on the management host, and on tunnel hosts the sign-in redirect, the `/.magicpipes/` pages and
   the error pages (`proxy::handle`). An application's own responses carry what it sends.
