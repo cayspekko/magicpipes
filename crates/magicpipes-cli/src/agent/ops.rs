@@ -882,8 +882,6 @@ mod tests {
         for (name, domain) in [("t.example.com", true), ("0.0.1", false), ("127.0.0.1", false), ("2130706433", false), ("x.0x7F", false), ("::1", false), ("a.example.0com", true), ("t.test.", true), ("", false)] {
             assert_eq!(a_domain_name(name), domain, "{name}");
         }
-        for (i, custom) in [(info("x.0x7f", "https://x.0x7f", None), Some("x.0x7f"))] {
-            assert!(!ours(&i, custom), "{} at {}", i.public_url, i.hostname);
-        }
+        assert!(!ours(&info("x.0x7f", "https://x.0x7f", None), Some("x.0x7f")), "a custom name that reads as an address");
     }
 }
