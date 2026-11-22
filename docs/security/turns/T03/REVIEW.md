@@ -269,3 +269,187 @@ I read the code but no test covers it.
 - The `Relay` worker (U-1), Firefox and Safari, and browsers without Fetch Metadata were not tried.
 - No benchmark: the data-path findings stay **needs-bench (Linux)** as the fixer reported.
 - Clippy, `cargo deny`, the other `browser_*` tests and the full `e2e` suite were not run by me.
+
+## Second pass
+
+A second reviewer, 2026-11-22, on `43a0038`. This is Part 2 for the files the first pass lists under
+"Not reviewed": every `mgmt/` page (`accounts.rs`, `api.rs`, `settings.rs`, `email.rs`, `codes.rs`,
+`oidc.rs`, `proxy_auth.rs`, `machine.rs`, `notify.rs`, `certificates.rs`, `upgrades.rs`, `ui.rs`,
+`extract.rs`, `picker.rs`, `html.rs`, `mod.rs`), `mgmt/ui.js`, `github.rs`, `proxy_auth.rs`,
+`control/device.rs`, `control/settings.rs`, `store/settings.rs` and `mail.rs`. I also read
+`control/sso.rs` and `control/rules.rs` as far as the candidates below needed. `terminal.rs`,
+`desktop.rs`, `novnc.rs` and `ssh.rs` are T04's. Nothing changed but this file.
+
+What I ran: `cargo test --locked -p magicpipes-server --bin magicpipesd -- github:: proxy_auth::
+control::device:: store::settings:: mail::`: 34 passed, 1 ignored (SEC-023). Everything else here
+comes from reading the code.
+
+What held, so the next turn needn't redo it:
+
+- **Output**: every value I followed into HTML goes through `esc` (`page` escapes the title;
+  `menu_post`, `row_menu`, `picker::Edit::link`, `shown_once`, `not_there`, `leaving_page` and
+  `continue_page` escape their arguments). The tag registry's JSON escapes `<` (`picker.rs:60`).
+  `ui.js` writes data only with `textContent`, and its `innerHTML` strings are constants. `Refresh`
+  and `Location` values are `safe_path` paths or provider URLs that `allowed_url` parsed as a `Uri`,
+  so `Redirect::to` can't panic on them.
+- **Access**: every page and API handler passes the caller to a control-plane call that authorizes
+  it. `Caller` takes only a bearer token, so a session cookie never reaches the API (`api.rs:66`).
+  Settings changes take `AdminPosted` and are checked again by `settings_admin`
+  (`control/settings.rs:268`). The inline role checks are listed under T03-R-8.
+- **Secrets**: OIDC client secrets and the SMTP password are written 0600 (`write_private`), never
+  sent back to a form, and audited only as "new client secret" or "new password". A provider id
+  must be `[a-z0-9-]{1,40}` before it names a file (`config.rs:393`). Device codes are
+  `secret::new_token` and kept as digests; user codes are 40 bits, shown with the requester's
+  address.
+- **Mail**: `mail.rs` builds only plain text from fixed templates. Addresses parse as `Mailbox`,
+  `lettre` encodes the headers, a `username` without TLS is refused (`settings_that_cannot_work_are_refused`),
+  and every send has a 12 s limit, inside the request deadline.
+- **Proxy sign-in**: plain headers count only from a `trusted_proxies` peer with the secret
+  (constant-time compare, `proxy_auth.rs:119-121`); a repeated header counts as nobody. With
+  `proxy_protocol` on, `PeerAddr` is the address the PROXY header gave, which only a trusted
+  proxy can set, so this fails closed. `KeysUnavailable` refuses the page but keeps the session.
+
+### Fixes
+
+None to judge here: the first pass covers this turn's fixes.
+
+### Tests
+
+| Test | Sound? | Note |
+|---|---|---|
+| `a_clients_copy_in_any_spelling_counts_as_a_second_header` (`proxy_auth.rs`) | yes | Control: the proxy's own pair |
+| `a_waiting_login_outlasts_clients_that_keep_the_table_full`, `many_addresses_cannot_fill_the_table` (`control/device.rs`) | yes | Control: the table is full |
+| `only_a_verified_address_counts`, `organizations_and_teams_are_claims_in_lowercase` (`github.rs`) | yes, narrow | Nothing covers an organization's name changing hands (T03-R-6) |
+| e2e `settings_page_adds_providers_without_a_restart` (`e2e.rs:4364`, removal at `:4514`) | yes, narrow | Removing a provider is checked for its button, secret and accounts, not for the sessions and tags it gave (T03-R-5) |
+| `providers_and_rules`, `a_providers_kind_is_kept_and_an_unknown_one_is_off` (`store/settings.rs`) | yes | |
+
+### Candidates
+
+#### T03-R-5 Removing a sign-in provider leaves its sessions and its rules' tags in force
+
+- **Severity**: Low (proposed)
+- **Attacker and what they need**: Z7, a provider an administrator added on the Settings page that
+  turns out to be hostile or mistaken (for example `trust_email` with `link_by_email`, the ISO-I8
+  path the test author showed), or T2 Mallory who got in through it. The administrator finds out
+  and removes the provider, expecting that to shut that way in.
+- **Path**: `control/settings.rs:430-441` `delete_oidc_provider` deletes the row and the secret file
+  and reloads the settings. It ends no session and clears no rule match. `control/sso.rs:94-97`:
+  a session whose provider is gone is marked rechecked and "lasts its age". The provider's tag rules
+  stay (`control/rules.rs:133` shows them as "not a sign-in here now"), and their matches count
+  until `prune_rule_matches` drops them after `session_max_age_secs` (`control/rules.rs:228-233`).
+  Tunnel cookies and connect passes from those sessions are checked only against
+  `sessions_valid_after`, so they last as well. GitHub sessions are never rechecked at all.
+- **What they get**: up to `session_max_age_secs` (12 h by default) more of the account's management
+  session, private tunnels, connect passes, and the tags the removed provider's rules gave. The
+  administrator has to find and disable or reset each account separately.
+- **Breaks**: ISO-I6 · ASVS 7.4.1, 7.4.3 · CWE-613. README (lines 432-434) says only that removing a
+  provider keeps the accounts. EXC-14 covers removal *at* a provider, not removal *of* one.
+- **How to test**: a trust test with `FakeOidc` as a Settings-page provider and a tag rule on one of
+  its claims. Carol signs in through it and opens a tunnel shared with the rule's tag (the control).
+  The administrator removes the provider. Expected: her session cookie gets `/login`, her tunnel
+  cookie is refused, and the tag is gone from `/api/v1/users/<id>`. Today all three still work.
+  A likely fix: on delete, end the sessions whose identity's issuer is that provider, clear its
+  rule matches with `set_rule_matches(…, &[])`, and `refresh()`. Whether accounts that could sign
+  in only through it should also be disabled is for the owner.
+
+#### T03-R-6 GitHub organization and team rules match a name, and GitHub releases a renamed organization's name
+
+- **Severity**: Low (proposed; needs a rule naming an organization that was renamed or deleted, or
+  one nobody owns, such as a typo)
+- **Attacker and what they need**: T2 Mallory, who signs in here with GitHub (a member, or anyone
+  whose address meets an allowed email domain). There is a rule `github:org has acme` or
+  `github:team has acme/platform`, and GitHub no longer holds the name `acme` for the real
+  organization (GitHub's documentation on renaming an organization says the old name becomes
+  available to others).
+- **Path**: she creates the organization `acme` on GitHub (and a team `platform` in it), then signs
+  in. `github.rs:147-148` reads `/user/orgs` and `/user/teams`. `group_claims` (`github.rs:86-97`)
+  keeps only `login` and `organization.login/slug`, dropping GitHub's numeric `id`.
+  `match_tag_rules` (`control/rules.rs:209-224`) compares the values and gives the rule's tag.
+  A GitHub session is never rechecked, so the match holds for `session_max_age_secs` after each
+  sign-in.
+- **What they get**: the tag, and so every private tunnel shared with it.
+- **Breaks**: ISO-I8 (a way in an administrator didn't mean) · ASVS 10.5.2 by analogy (identify by an
+  immutable value) · CWE-706. The module's own doc says why the user is keyed by numeric id ("A
+  username can change hands"); the same applies to organizations. The README's rule section
+  (lines 342-345) doesn't say a rule names an organization by name.
+- **How to test**: a unit test in `github.rs` or `control/rules.rs`: a rule made for organization id
+  `1` called `acme` doesn't match a person whose `/user/orgs` lists `{"login":"acme","id":2}`, and
+  does match `{"login":"acme-inc","id":1}` (the rename). Today the first matches and the second
+  doesn't. The fix needs a decision (store the id when the rule is made, or claims by id), so the
+  owner should decide; until then, the README should warn about it.
+
+#### T03-R-7 An invitation accepted through a provider is audited as `anonymous`
+
+- **Severity**: Info (a sibling of SEC-024)
+- **Path**: `control/email.rs:353` audits `invitation.accept` with `Principal::Anonymous`, though
+  the new account's id is known. The password path names the person (`control/email.rs:331-332`).
+- **Breaks**: ISO-R1-style accountability · ASVS 16.3.1 · CWE-778
+- **How to test**: extend `tags_a_rule_gives_are_logged_with_their_source_as_the_actor` or an e2e
+  invitation test with `FakeOidc`: the `invitation.accept` entry's actor is the new user's id.
+
+#### T03-R-8 Role checks made outside `authz::authorize`
+
+- **Severity**: Info (no path found to something unauthorized: each is backed by a control-plane
+  check, except where noted)
+- **Path**: `Principal::is_admin()` (`authz.rs:29`) is a role comparison in place, used as the decision
+  in `mgmt/extract.rs:99` (`AdminUser`, `AdminPosted`), `mgmt/api.rs:446` (`list_tags`),
+  `mgmt/upgrades.rs:188` (`api_status`), `mgmt/ui.rs:624` and `mgmt/picker.rs:55`; and
+  `role != Role::Admin` in `control/notify.rs:489`. `upgrades::api_status` relies on its check
+  alone, because `ControlPlane::releases()` takes no principal.
+- **Breaks**: `CLAUDE.md` "One authorization function" · ASVS 8.3.1 (L2: one enforcement point)
+- **How to test**: reading. A test like the router test in `mgmt/mod.rs` could forbid `is_admin()`
+  outside `authz.rs`, once these use `authorize(who, Action::Manage, Resource::Org)`.
+
+### Unconfirmed
+
+- **U-4 A device login approved twice at once leaves an enrollment behind.** `answer_device_login`
+  (`control/device.rs:183-203`) checks that a request is waiting, drops the lock, creates the
+  enrollment in the database, and only then marks the request. Two approvals at once (or an
+  approval racing a denial) each create an enrollment, and only the first is handed out. The other's
+  secret is never shown, so it can't be used, but its row stays. To settle: whether such a row
+  is listed, counted against a limit or expires.
+- **U-5 `Origin: null` passes the login-CSRF guard where `Sec-Fetch-Site` is missing.**
+  `cross_site` (`mgmt/ui.rs:975-983`) accepts `Origin: null` because `Referrer-Policy: no-referrer`
+  makes the server's own forms send it. In a browser without Fetch Metadata (Safari before 16.4),
+  a form posted from another site's sandboxed iframe also says `Origin: null`. That would let it
+  sign the browser in to the attacker's account (`/login`, `/login/link`, `/invite/accept`), which
+  the code's own comment says leads to a machine enrolled as the attacker's. This is the same
+  fallback as the first pass's SEC-021 concern. To settle: try that browser.
+- **U-6 An unknown sign-in rule kind would read as an allowed domain.** `store/settings.rs:157-160`
+  maps any kind other than `bootstrap_admin` to `email_domains`. Today the table's `CHECK`
+  allows only two kinds. A future kind (say a block-list) added by rebuilding the table would be
+  read by the previous release, running beside it during an upgrade without downtime, as a domain
+  that may create accounts. `oidc_provider_rows` turns an unknown kind off instead. To settle:
+  only matters if a kind is ever added; the same fail-closed `match` would remove the question.
+- **U-7 A failed reload keeps a removed provider usable.** If `settings_changed` fails after
+  `delete_oidc_provider` removed the row and the secret (a database read error in
+  `effective_config`), the old `SignIn` in memory keeps the provider until the next successful
+  change or a restart. To settle: a test with a store that fails on the second read.
+
+### ASVS
+
+Additions to the first pass's table, from these files only.
+
+| Requirement | Verdict | Evidence |
+|---|---|---|
+| 7.4.1, 7.4.3 | **not met** for removing a provider | T03-R-5 |
+| 8.3.1 | met in effect, not in form | T03-R-8 |
+| 10.5.2 | met for people (numeric GitHub id, OIDC `sub`); **not met** for GitHub organization and team rules | T03-R-6 |
+| 16.3.1 | partial | T03-R-7, besides SEC-024's remainder |
+| 6.5.3 (device user code) | met | 8 of 32 symbols, unbiased (`control/device.rs:90-94`), 10 minutes, at most 1,000 waiting |
+| 1.2.1 (`ui.js`) | met | `textContent` only; constant `innerHTML` |
+| 3.4.x | met | `security_headers` (`mgmt/mod.rs:276-288`) on every response, `require_host` before routing |
+
+### Exceptions checked
+
+| EXC | Bounded as documented? | Told to the user where? | Edges tested by |
+|---|---|---|---|
+| EXC-14 | yes for removal at the provider; **no** for removing the provider here, which EXC-14 doesn't name (T03-R-5) | README single sign-on section; nothing on removing a provider | none for removing a provider |
+
+### Not reviewed
+
+- `mgmt/health.rs`, `mgmt/chart.rs` and `mgmt/upgrades.rs` only for escaping and access, not the
+  outside reports and release checks behind them (T07).
+- Outbound requests from these files (provider discovery, `github::check`, `Mailer::check`): T07.
+  I note only that `set_smtp` returns the mail server's own error text to the administrator.
+- No browser was used. U-5 needs an old Safari.
