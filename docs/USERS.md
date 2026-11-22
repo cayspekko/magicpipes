@@ -640,7 +640,8 @@ a cookie of its own:
 3. **Signed in?** The server runs `authorize(user, Connect, tunnel)`.
    - If denied, it shows the access-denied page, whose "Switch account" comes back here.
    - If allowed, it redirects to `https://<tunnel host>/.magicpipes/callback#code=…&return=…`.
-     The code is HMAC-signed, valid for 60 s, and bound to the host and the nonce. It travels
+     The code is HMAC-signed, valid for 60 s, and bound to the host, the tunnel that holds it
+     now (its id) and the nonce. It travels
      in the URL fragment, so no server, log or Referer header sees it.
 4. The callback page (served by MagicPipes on the tunnel host, under a CSP that allows only its
    own script and requests to its own host) removes the fragment from the history and posts the
@@ -649,9 +650,13 @@ a cookie of its own:
      and only with the attempt's state cookie. Without that check, someone could send a victim
      a link that logs them into the tunnel under the sender's account.
    - The answer sets `__Host-mp_tunnel`: HttpOnly, Secure, `SameSite=Lax`, with
-     `{user, host, issued_at, expiry}`, HMAC-signed with a server key in
+     `{user, host/tunnel id, issued_at, expiry}`, HMAC-signed with a server key in
      `data_dir/session-key` (0600). Every request checks the signature and then runs
-     `authorize()` against the current snapshot, so revocation still works.
+     `authorize()` against the current snapshot, so revocation still works. A name that passes
+     to another tunnel (removed and added again, or taken by someone else) has a new id, so a
+     cookie or code from the earlier tunnel is no use on it, even to someone allowed on both:
+     they sign in again, which is what clears what the earlier holder left in the browser
+     (SEC-027). Cookies from 0.2.0 and earlier name the host only, and stop working once.
 5. The proxy removes `__Host-mp_tunnel`, the state cookies and the management host's cookies from
    the `Cookie` header before forwarding, so the tunnel app never sees them. The proxy reserves
    `/.magicpipes/` on every tunnel host, public ones too, and answers no request for a service

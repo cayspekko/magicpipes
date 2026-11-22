@@ -2757,7 +2757,7 @@ async fn browser_a_relaying_worker_does_not_keep_the_visitor_out() {
 /// there, so none of SEC-012's measures is skipped. The control: in phase "first" she reached the
 /// earlier tunnel's content.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "SEC-027 (open): a cookie from the name's earlier tunnel lets a worker read the next; needs Chrome and Node 22+"]
+#[ignore = "needs Chrome and Node 22+"]
 async fn browser_a_cookie_from_the_names_earlier_tunnel_gives_a_worker_nothing() {
     let run = isolation_in_a_browser_with(Worker::Reader, true).await;
     let app = &run.r["app"];
@@ -4028,7 +4028,6 @@ async fn an_open_terminal_desktop_or_connection_ends_with_the_credential_that_op
 /// measures). Nothing reaches Bob's app as Carol until she signs in to it. The controls: the cookie
 /// worked on Alice's `app`, and a sign-in of her own to Bob's lets her in.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "SEC-027 (open): a tunnel cookie and a sign-in code are bound to the hostname, not the tunnel"]
 async fn a_cookie_or_code_from_a_names_earlier_tunnel_is_no_use_on_the_next() {
     let env = server().await;
     let cast = Cast::new(&env).await;

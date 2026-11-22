@@ -607,14 +607,14 @@ impl ControlPlane {
     pub fn tunnel_sign_in(&self, who: &Principal, host: &str, state: &str) -> TunnelSignIn {
         let host = host.trim().to_ascii_lowercase();
         let Principal::User { id, .. } = who else { return TunnelSignIn::Denied };
-        let (allowed, valid_after) = {
+        let (allowed, valid_after, tunnel_id) = {
             let st = self.state.lock().unwrap();
             let found = st.tunnels.values().find(|t| {
                 t.row.hostname == host && t.row.kind.is_http() && t.row.visibility == Visibility::Private && st.dir.agent_active(&t.row.agent_id)
             });
             match found {
                 None => return TunnelSignIn::NotFound,
-                Some(t) => (st.may(who, Action::Connect, t), st.dir.sessions_valid_after(id)),
+                Some(t) => (st.may(who, Action::Connect, t), st.dir.sessions_valid_after(id), t.row.id.clone()),
             }
         };
         // Someone the directory doesn't know (yet) gets nothing.
@@ -624,7 +624,8 @@ impl ControlPlane {
             return TunnelSignIn::Denied;
         }
         self.audit(who, "tunnel.sign_in", &host, "");
-        let code = self.data.signer().code_after(id, &host, state, valid_after);
+        // For this tunnel, not the next to hold the name (SEC-027).
+        let code = self.data.signer().code_after(id, &crate::tunnel_auth::tunnel_scope(&host, &tunnel_id), state, valid_after);
         let enc = |s: &str| s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect::<String>();
         TunnelSignIn::Allowed { callback: format!("{}{}#code={}", self.cfg.public_url(&host), crate::tunnel_auth::CALLBACK_PATH, enc(&code)) }
     }

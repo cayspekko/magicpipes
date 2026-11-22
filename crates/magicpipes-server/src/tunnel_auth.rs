@@ -8,14 +8,14 @@
 //!    `/auth/tunnel?host=…&state=<nonce>` on the management host. Only a browser's own navigation
 //!    gets this redirect, and the cookie's value is a MAC of the host and nonce
 //!    ([`Signer::state`]), so a page's script can't start a sign-in whose state it made itself.
-//! 2. There, a signed-in user who may connect gets a code, valid for 60 s and bound to the host
-//!    and the nonce, and is sent to `https://<host>/.magicpipes/callback#code=…`. The code is in
+//! 2. There, a signed-in user who may connect gets a code, valid for 60 s and bound to the host,
+//!    the tunnel that holds it now ([`tunnel_scope`]) and the nonce, and is sent to `https://<host>/.magicpipes/callback#code=…`. The code is in
 //!    the fragment, so no server, log or Referer sees it. Sign-in forms never redirect there
 //!    directly: browsers apply `form-action 'self'` to a form's redirects, so the management
 //!    host answers a sign-in with a page that moves on by itself.
 //! 3. The callback page's script posts the code to its own host, which accepts it once, only
-//!    with the matching state cookie, and sets `__Host-mp_tunnel`: the user and host, signed,
-//!    until the session's maximum age; and `__Host-mp_cleared` ([`Signer::cleared`]), which
+//!    with the matching state cookie, and sets `__Host-mp_tunnel`: the user, host and tunnel,
+//!    signed, until the session's maximum age; and `__Host-mp_cleared` ([`Signer::cleared`]), which
 //!    says this browser's storage for the host was cleared for this tunnel, so later sign-ins
 //!    to it leave the application's storage alone.
 //!
@@ -62,6 +62,24 @@ const MAX_PATH: usize = 2048;
 /// after still works.
 pub fn issued_after(valid_after: i64) -> i64 {
     unix_now().max(valid_after.saturating_add(1))
+}
+
+/// What a sign-in code and a tunnel cookie are bound to: the host, and the tunnel that holds it when
+/// they're issued. A name passes to a new tunnel (a new id) when it changes hands, or is removed and
+/// added again, so what was issued for the earlier one is no use on the next (SEC-027): its visitor
+/// signs in again, which is what clears what the name's previous holder left in the browser.
+pub fn tunnel_scope(host: &str, tunnel_id: &str) -> String {
+    format!("{}/{tunnel_id}", host.to_ascii_lowercase())
+}
+
+/// Whether a token's host field is `expected`: a host without case, a tunnel ([`tunnel_scope`])
+/// exactly.
+fn same_scope(field: &str, expected: &str) -> bool {
+    match (field.split_once('/'), expected.split_once('/')) {
+        (Some((host, tunnel)), Some((want_host, want_tunnel))) => host.eq_ignore_ascii_case(want_host) && tunnel == want_tunnel,
+        (None, None) => field.eq_ignore_ascii_case(expected),
+        _ => false,
+    }
 }
 
 /// Whether something issued at `issued_at` outlives the user's last revocation at `valid_after`.
@@ -203,13 +221,14 @@ impl Signer {
         self.mac(&format!("v~{}~{tunnel_id}", host.to_ascii_lowercase()))
     }
 
-    /// A one-time code for `host`, bound to the browser's state nonce, for a user whose sessions
-    /// count from `valid_after`.
+    /// A one-time code for `host` (for a tunnel: [`tunnel_scope`]), bound to the browser's state
+    /// nonce, for a user whose sessions count from `valid_after`.
     pub fn code_after(&self, user_id: &str, host: &str, nonce: &str, valid_after: i64) -> String {
         self.issue_at(Kind::Code, user_id, host, nonce, issued_after(valid_after), CODE_TTL_SECS)
     }
 
-    /// The cookie for `host`, for a user whose sessions count from `valid_after`.
+    /// The cookie for `host` (for a tunnel: [`tunnel_scope`]), for a user whose sessions count from
+    /// `valid_after`.
     pub fn cookie_after(&self, user_id: &str, host: &str, ttl_secs: i64, valid_after: i64) -> String {
         self.issue_at(Kind::Cookie, user_id, host, "-", issued_after(valid_after), ttl_secs)
     }
@@ -232,7 +251,7 @@ impl Signer {
         let parts: Vec<&str> = payload.split('~').collect();
         let [k, user, h, nonce, issued, expires] = parts.as_slice() else { return None };
         let (issued, expires): (i64, i64) = (issued.parse().ok()?, expires.parse().ok()?);
-        let ok = *k == kind.tag() && h.eq_ignore_ascii_case(host) && expires >= unix_now() && user.starts_with("us_");
+        let ok = *k == kind.tag() && same_scope(h, host) && expires >= unix_now() && user.starts_with("us_");
         ok.then(|| Claims { user_id: user.to_string(), nonce: nonce.to_string(), issued_at: issued })
     }
 
@@ -362,6 +381,24 @@ mod tests {
         assert!(s.verify_pass(&s.cookie("us_ann", "m.t.test", 3600), "m.t.test").is_none(), "a cookie is not a pass");
         assert!(s.verify_pass(&pass, "other.t.test").is_none(), "another server");
         assert!(token_safe("us_Ab1-x") && !token_safe("a~b") && !token_safe(""));
+    }
+
+    /// SEC-027. A code or cookie issued for one tunnel on a host is no use for the next tunnel that
+    /// holds it, nor one for the host alone (as issued before); the host is still compared without
+    /// case, the tunnel exactly.
+    #[test]
+    fn codes_and_cookies_are_bound_to_their_tunnel() {
+        let s = Signer::for_tests();
+        let (first, next) = (tunnel_scope("App.t.test", "tn_Ab1"), tunnel_scope("app.t.test", "tn_Zz9"));
+        assert_eq!(first, "app.t.test/tn_Ab1");
+        let cookie = s.cookie("us_ann", &first, 3600);
+        assert!(s.verify_cookie(&cookie, &tunnel_scope("APP.t.test", "tn_Ab1")).is_some(), "the control");
+        assert!(s.verify_cookie(&cookie, &next).is_none(), "the name's next tunnel");
+        assert!(s.verify_cookie(&cookie, &tunnel_scope("app.t.test", "tn_ab1")).is_none(), "a tunnel id is compared exactly");
+        assert!(s.verify_cookie(&cookie, "app.t.test").is_none());
+        assert!(s.verify_cookie(&s.cookie("us_ann", "app.t.test", 3600), &first).is_none(), "one issued for the host alone");
+        let code = s.code("us_ann", &first, "n1");
+        assert!(s.verify_code(&code, &first).is_some() && s.verify_code(&code, &next).is_none());
     }
 
     /// ISO-I3. Everything signed with the session key opens only as the kind it was signed as: a

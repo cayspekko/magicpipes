@@ -153,7 +153,9 @@ connections:
 * Private tunnels (`data/gate.rs`, `tunnel_auth.rs`): the management cookie never leaves the
   management host, so a private tunnel's host gets its own signed cookie (`__Host-mp_tunnel`,
   HMAC-SHA256 with `data_dir/session-key`) through a redirect to `/auth/tunnel` and a one-time,
-  60-second code bound to a state cookie. The redirect goes only to a request the browser marks as
+  60-second code bound to a state cookie. The code and the cookie name the host and the tunnel id
+  (`tunnel_auth::tunnel_scope`), so a name's next tunnel admits nobody on what was issued for the
+  earlier one: everyone signs in to it, and its first sign-in clears the browser (SEC-027). The redirect goes only to a request the browser marks as
   a top-level navigation (`Sec-Fetch-Mode: navigate`, `Sec-Fetch-Dest: document`, or none of these
   headers), and the state cookie's value is an HMAC of host and nonce (`Signer::state`), so no page
   script or application can start a sign-in whose state it made. Every request rechecks the cookie
