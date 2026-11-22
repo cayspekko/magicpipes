@@ -641,10 +641,11 @@ fn is_upgrade(headers: &HeaderMap) -> bool {
 /// Whether a client's header `name` is one only the server may send an application: MagicPipes'
 /// own, or an authenticating proxy's `identity` headers; or a spelling of one of those or of a
 /// forwarding header with `_` for `-` (SEC-028), which servers that map both to one variable
-/// (`HTTP_X_FORWARDED_PREFIX`) read as the real one. Other names with `_` pass, as applications
-/// use them (`api_key`).
+/// (`HTTP_X_FORWARDED_PREFIX`) read as the real one. An identity header's name is compared with
+/// `_` read as `-` on both sides, since one may be configured with either (SEC-045). Other names
+/// with `_` pass, as applications use them (`api_key`).
 fn only_the_servers(name: &str, identity: &[HeaderName]) -> bool {
-    if name.starts_with("x-magicpipes-") || identity.iter().any(|h| h.as_str() == name) {
+    if name.starts_with("x-magicpipes-") || identity.iter().any(|h| same_when_dashed(h.as_str(), name)) {
         return true;
     }
     if !name.contains('_') {
@@ -652,6 +653,12 @@ fn only_the_servers(name: &str, identity: &[HeaderName]) -> bool {
     }
     let dashed = name.replace('_', "-");
     dashed.starts_with("x-magicpipes-") || crate::forwarded::is_forwarding(&dashed) || identity.iter().any(|h| h.as_str() == dashed)
+}
+
+/// Whether two header names are the same with every `_` read as `-`.
+fn same_when_dashed(a: &str, b: &str) -> bool {
+    let dash = |c: u8| if c == b'_' { b'-' } else { c };
+    a.len() == b.len() && a.bytes().zip(b.bytes()).all(|(x, y)| dash(x) == dash(y))
 }
 
 /// Removes hop-by-hop and MagicPipes headers and adds forwarding headers.
@@ -777,7 +784,6 @@ mod tests {
     /// (`HTTP_X_AUTH_USER`) would read a client's `X-Auth-User` as the proxy's. The control: the
     /// configured spelling itself is dropped.
     #[test]
-    #[ignore = "SEC candidate T05-6: an identity header configured with `_` lets its `-` spelling through"]
     fn an_identity_header_with_underscores_is_dropped_in_every_spelling() {
         let identity = [http::HeaderName::from_bytes(b"X_Auth_User").unwrap()];
         assert!(only_the_servers("x_auth_user", &identity), "the control");
