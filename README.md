@@ -1023,8 +1023,12 @@ Checking program...           ✓
   as you, so share it like a password. Running the same `add` again prints the same link;
   `magicpipes remove <name>` revokes it, and re-adding without `--write` ends open sessions.
 * The program runs in the directory where you ran `add`, with the agent's environment, plus
-  `TERM=xterm-256color` and without `MAGICPIPES_TOKEN` and `MAGICPIPES_API_TOKEN`. On Windows the
-  default is PowerShell (ConPTY).
+  `TERM=xterm-256color` and without `MAGICPIPES_TOKEN` and `MAGICPIPES_API_TOKEN`; an agent the
+  CLI starts doesn't have them either. An agent you run yourself (`magicpipes agent run`, as in a
+  container) keeps the environment it was started with, which on Linux a program it starts can
+  read (`/proc/<pid>/environ`): there, give the enrollment token as `MAGICPIPES_TOKEN_FILE`, and
+  anyone with a `--write` link can read whatever the agent's user can. On Windows the default is
+  PowerShell (ConPTY).
 * Nerd Font icons (Starship, Powerlevel10k, `eza --icons`, …) render for every viewer: the
   page bundles the symbols-only Nerd Font and downloads it (1.2 MB, once) only when an icon is
   on screen. Emoji and CJK take two columns, as in current terminals.

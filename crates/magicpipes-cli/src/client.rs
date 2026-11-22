@@ -104,6 +104,12 @@ fn spawn_detached() -> std::io::Result<Child> {
     }
     let mut cmd = std::process::Command::new(exe);
     cmd.args(["agent", "run", "--detached"]).stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log);
+    // A detached agent reads neither, and its own environment stays readable to what it starts,
+    // through /proc/<its pid>/environ on Linux, where removing a variable later wouldn't erase it
+    // (SEC-053).
+    for var in platform::SECRET_VARS {
+        cmd.env_remove(var);
+    }
     platform::detach(&mut cmd);
     cmd.spawn()
 }

@@ -5759,7 +5759,6 @@ async fn one_visitor_cannot_hold_every_archive_download_of_an_agent() {
 /// environment is printed (`MAGICPIPES_HOME` is in it). Elsewhere there is no `/proc`, and the
 /// test says so and returns.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "SEC-053 (open): Linux only (returns elsewhere); not run on Linux in T06"]
 async fn a_writable_terminal_cannot_read_the_agents_tokens_from_its_parent() {
     if !cfg!(target_os = "linux") {
         println!("skipped: /proc/$PPID/environ is Linux's");

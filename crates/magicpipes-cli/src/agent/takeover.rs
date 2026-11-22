@@ -86,6 +86,10 @@ impl Agent {
         let (ours, theirs) = std::os::unix::net::UnixStream::pair().map_err(|e| failed(e.to_string()))?;
         let log = crate::platform::private_options().create(true).append(true).open(state::log_path()).map_err(|e| failed(e.to_string()))?;
         let mut cmd = std::process::Command::new(&exe);
+        // A detached agent reads none of the secret variables (SEC-053, as `client::spawn_detached`).
+        for var in crate::platform::SECRET_VARS {
+            cmd.env_remove(var);
+        }
         cmd.args(["agent", "run", "--detached"])
             .env(REPLACES_ENV, self.session.instance())
             .stdin(std::process::Stdio::null())
