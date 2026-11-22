@@ -334,6 +334,11 @@ where
 {
     let (mut from_machine, mut to_machine) = tokio::io::split(machine);
     let mut changes = dp.generation.subscribe();
+    // A change published while the machine was being reached hasn't been seen yet (as SEC-048).
+    if admitted(&dp.table(), o, kind).is_none() {
+        let _ = tokio::time::timeout(Duration::from_secs(5), ws.close(None)).await;
+        return;
+    }
     let mut ping = tokio::time::interval(PING_EVERY);
     ping.tick().await;
     let expiry = super::terminal::until(o.expires_at);
