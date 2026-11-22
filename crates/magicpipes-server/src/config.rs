@@ -941,12 +941,23 @@ pub fn optional_secs(secs: Option<u64>) -> Option<Duration> {
     secs.filter(|s| *s > 0).map(Duration::from_secs)
 }
 
+/// Where a configuration file is wrong, and what's wrong, without its text: the `toml` crate's own
+/// message quotes the line, which may hold a secret written inline (SEC-079).
+fn parse_error(path: &Path, text: &str, e: &toml::de::Error) -> anyhow::Error {
+    let message = magicpipes_core::secret::without_quoted_values(e.message().trim_end());
+    let Some(at) = e.span().and_then(|span| text.get(..span.start)) else {
+        return anyhow::anyhow!("parsing {}: {message}", path.display());
+    };
+    let line = at.matches('\n').count() + 1;
+    let column = at.rsplit('\n').next().map_or(0, |l| l.chars().count()) + 1;
+    anyhow::anyhow!("parsing {}: line {line}, column {column}: {message}", path.display())
+}
+
 impl Config {
     pub fn load(path: &Path) -> anyhow::Result<Self> {
         let text = std::fs::read_to_string(path)
             .with_context(|| format!("reading config file {}", path.display()))?;
-        let mut cfg: Config =
-            toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+        let mut cfg: Config = toml::from_str(&text).map_err(|e| parse_error(path, &text, &e))?;
         if cfg.data_dir.is_relative() {
             let base = path.parent().unwrap_or(Path::new("."));
             cfg.data_dir = base.join(&cfg.data_dir);
@@ -1408,7 +1419,6 @@ key_file = "/data/provided-certs/abc.key"
     /// after it; a well-formed file with the secret under a name the settings don't know. Control:
     /// each fails to load, and the message says where.
     #[test]
-    #[ignore = "SEC candidate T08-1: a TOML error quotes the offending line, secret and all"]
     fn a_config_error_does_not_quote_a_secret_written_inline() {
         let dir = std::env::temp_dir().join(format!("mp-config-{}", magicpipes_core::secret::random_string(8)));
         std::fs::create_dir_all(&dir).unwrap();

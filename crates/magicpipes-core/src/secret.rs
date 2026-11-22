@@ -60,9 +60,36 @@ pub fn verify(token: &str, stored_hash: &str) -> bool {
     constant_time_eq(sha256_hex(token).as_bytes(), stored_hash.as_bytes())
 }
 
+/// A parser's message about a file without the values it quotes: serde quotes a string of the wrong
+/// type (`invalid type: string "…", expected u16`), which may be a secret written in the wrong
+/// place, and the message goes to a terminal or a log (SEC-079). Names of settings, in backticks,
+/// stay.
+pub fn without_quoted_values(message: &str) -> String {
+    let mut out = String::with_capacity(message.len());
+    let mut parts = message.split('"');
+    out.push_str(parts.next().unwrap_or(""));
+    let mut quoted = true;
+    for part in parts {
+        if quoted {
+            out.push_str("\"…\"");
+        } else {
+            out.push_str(part);
+        }
+        quoted = !quoted;
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_errors_lose_the_values_they_quote() {
+        assert_eq!(without_quoted_values("invalid type: string \"hunter2\", expected u16"), "invalid type: string \"…\", expected u16");
+        assert_eq!(without_quoted_values("unknown field `client_secret`, expected `id`"), "unknown field `client_secret`, expected `id`");
+        assert_eq!(without_quoted_values("an unclosed \"hunter2"), "an unclosed \"…\"");
+    }
 
     #[test]
     fn tokens() {

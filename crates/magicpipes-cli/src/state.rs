@@ -135,7 +135,7 @@ pub struct AgentConfig {
 impl AgentConfig {
     pub fn load() -> anyhow::Result<Option<Self>> {
         match std::fs::read_to_string(config_path()) {
-            Ok(text) => Ok(Some(serde_json::from_str(&text).context("parsing config.json")?)),
+            Ok(text) => Ok(Some(serde_json::from_str(&text).map_err(|e| anyhow::anyhow!("parsing config.json: {}", magicpipes_core::secret::without_quoted_values(&e.to_string())))?)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e).context("reading config.json"),
         }
@@ -333,7 +333,7 @@ pub fn address(scheme: &str, host: &str, port: u16) -> String {
 
 pub fn load_tunnels() -> anyhow::Result<Vec<LocalTunnel>> {
     match std::fs::read_to_string(tunnels_path()) {
-        Ok(text) => Ok(serde_json::from_str(&text).context("parsing tunnels.json")?),
+        Ok(text) => Ok(serde_json::from_str(&text).map_err(|e| anyhow::anyhow!("parsing tunnels.json: {}", magicpipes_core::secret::without_quoted_values(&e.to_string())))?),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
         Err(e) => Err(e).context("reading tunnels.json"),
     }
