@@ -164,7 +164,12 @@ connections:
   `X-MagicPipes-User`. Upgraded connections watch the table's generation and close when their
   user loses access, and when the cookie they were opened with expires; so do browser terminals
   and desktops at their session's expiry, and `connect` connections at their pass's
-  (`terminal::until`, one timer each, which their own limits bound; SEC-032). The exchange also sets `__Host-mp_cleared`, an HMAC of host and tunnel id
+  (`terminal::until`, one timer each, which their own limits bound; SEC-032). A private tunnel's
+  ordinary response ends the same way, without a task or timer: its body (`proxy::Admitting`)
+  checks the cookie's expiry at each frame it passes on, and the visitor's access after a
+  publish, and fails (cutting the connection) at the first frame after either ends, so a stream
+  the application has stopped sending ends at its next frame or its idle timeout (SEC-035). A
+  public tunnel's response that began before the tunnel turned private runs to its end. The exchange also sets `__Host-mp_cleared`, an HMAC of host and tunnel id
   (`Signer::cleared`): the sign-in redirect sends `Clear-Site-Data: "cache", "storage"` only to a
   browser without a valid one, so a name's next holder (a new tunnel id) clears what the previous
   one left, and a tunnel's own application keeps its storage after the first sign-in. A request
