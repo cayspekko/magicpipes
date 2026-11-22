@@ -1171,7 +1171,6 @@ async fn a_failed_directory_reload_keeps_no_revoked_access() {
 /// `mp.example.test` and tunnels under `t.example.test`, `mp.t.example.test` would pass for it.
 /// (`mgmt` and a few others are reserved anyway; `mp` isn't.) The control: a name beside it.
 #[tokio::test]
-#[ignore = "SEC-011: the management host's first label is a tunnel name"]
 async fn the_management_hosts_label_is_not_a_tunnel_name() {
     let dir = std::env::temp_dir().join(format!("mp-control-{}", secret::random_string(8)));
     std::fs::create_dir_all(&dir).unwrap();

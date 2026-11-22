@@ -39,6 +39,12 @@ fn private_port(allow: &[String], remote_port: Option<u16>) -> Result<Option<u16
 }
 
 impl ControlPlane {
+    /// Whether a new tunnel may not take `name`: a sign-in name, or the management host's first
+    /// label (`mp` for `mp.example.com`), whose tunnel at `mp.<base domain>` would pass for it.
+    fn reserved_name(&self, name: &str) -> bool {
+        SIGN_IN_NAMES.contains(&name) || self.cfg.management.hostname.split('.').next().is_some_and(|label| label.eq_ignore_ascii_case(name))
+    }
+
     /// What a registration asks for, within the agent's enrollment. Without a visibility, a new
     /// tunnel gets the agent's default and an existing one keeps its settings as stored. With
     /// one, the tags asked for replace the stored ones and are checked against what the agent may
@@ -271,13 +277,13 @@ impl ControlPlane {
                 .as_deref()
                 .and_then(|h| h.split('.').next())
                 .and_then(|l| names::validate(l).ok())
-                .filter(|n| !taken(n) && !SIGN_IN_NAMES.contains(&n.as_str()))
+                .filter(|n| !taken(n) && !self.reserved_name(n))
                 .into_iter()
                 .chain((0..10).map(names::random))
                 .find(|n| !taken(n))
                 .ok_or_else(|| err(ErrorCode::Internal, "could not allocate a tunnel name"))?,
         };
-        if SIGN_IN_NAMES.contains(&name.as_str()) {
+        if self.reserved_name(&name) {
             return Err(err(ErrorCode::InvalidName, format!("'{name}' is reserved")));
         }
         let hostname = custom.clone().unwrap_or_else(|| self.cfg.hostname_for(&name));
