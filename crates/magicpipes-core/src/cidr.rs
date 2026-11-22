@@ -61,6 +61,18 @@ fn masked(bits: u128, prefix: u8, width: u32) -> u128 {
     if prefix == 0 { 0 } else { bits >> (width - u32::from(prefix)) }
 }
 
+impl Cidr {
+    /// Whether every address in `self` is in `other`.
+    pub fn within(&self, other: &Cidr) -> bool {
+        self.addr.is_ipv4() == other.addr.is_ipv4() && other.prefix <= self.prefix && other.contains(self.addr)
+    }
+}
+
+/// Whether allow-list `new` lets in no one that `old` doesn't (an empty list allows everyone).
+pub fn narrows(new: &[Cidr], old: &[Cidr]) -> bool {
+    old.is_empty() || (!new.is_empty() && new.iter().all(|n| old.iter().any(|o| n.within(o))))
+}
+
 /// Parses an allow-list (each entry displays in canonical `addr/prefix` form).
 pub fn parse_list(items: &[String]) -> Result<Vec<Cidr>, String> {
     items.iter().map(|s| Cidr::parse(s)).collect()
@@ -113,5 +125,19 @@ mod tests {
         for bad in ["", "10.0.0.0/33", "::/129", "example.com", "10.0.0.0/x", "1.2.3"] {
             assert!(Cidr::parse(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_list_narrows_only_within_the_old_one() {
+        let l = |items: &[&str]| parse_list(&items.iter().map(|s| s.to_string()).collect::<Vec<_>>()).unwrap();
+        let old = l(&["10.0.0.0/8", "2001:db8::/32"]);
+        for ok in [&["10.1.0.0/16"][..], &["10.0.0.0/8"], &["10.1.2.3", "2001:db8:1::/48"], &["::ffff:10.0.0.1"]] {
+            assert!(narrows(&l(ok), &old), "{ok:?}");
+        }
+        for wider in [&[][..], &["0.0.0.0/0"], &["::/0"], &["10.0.0.0/7"], &["10.0.0.0/8", "11.0.0.1"], &["0.0.0.0/1", "128.0.0.0/1"], &["2001:db8::/31"], &["::ffff:0.0.0.0/96"]] {
+            assert!(!narrows(&l(wider), &old), "{wider:?}");
+        }
+        assert!(narrows(&l(&["0.0.0.0/0"]), &[]), "anyone before");
+        assert!(narrows(&[], &[]));
     }
 }

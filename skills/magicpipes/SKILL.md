@@ -111,8 +111,9 @@ opens it, the VNC server's own password (if any) is typed there, and viewers rea
 by default on a machine whose tunnels are private, it gets no public port: `public_url` is then
 `magicpipes connect <name>`, the command people run on their own computer to reach it. A public port
 needs `--allow-cidr <network>` or `--allow-any`; only use `--allow-any` if the user asked for the
-whole internet. A port that has a list isn't opened to everyone in place (`invalid_request`): that
-takes `magicpipes remove` and a new `add` with `--allow-any`, which may give it another port. `invalid_request` without either means this machine's default is public: ask the
+whole internet. A port that has a list is never widened in place (`invalid_request`, "remove it
+first"): a re-add's `--allow-cidr` may only narrow it, and `--allow-any` or a wider network takes
+`magicpipes remove` and a new `add` (with `--remote-port` to keep the port, if it's still free). `invalid_request` without either means this machine's default is public: ask the
 user which they want.
 
 To reach a private TCP or UDP tunnel from this computer:

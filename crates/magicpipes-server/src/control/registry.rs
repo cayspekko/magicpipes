@@ -138,11 +138,8 @@ impl ControlPlane {
         let who = Principal::Agent(agent_id.to_string());
         let check_path = req.check_path.as_deref().map(check_path).transpose()?;
         let target: String = req.target.chars().filter(|c| !c.is_control()).take(200).collect();
-        let allow: Vec<String> = cidr::parse_list(&req.allow)
-            .map_err(|m| err(ErrorCode::InvalidCidr, m))?
-            .iter()
-            .map(ToString::to_string)
-            .collect();
+        let asked = cidr::parse_list(&req.allow).map_err(|m| err(ErrorCode::InvalidCidr, m))?;
+        let allow: Vec<String> = asked.iter().map(ToString::to_string).collect();
         let custom = match &req.hostname {
             None => None,
             Some(_) if !req.kind.is_http() => {
@@ -229,11 +226,17 @@ impl ControlPlane {
                 self.store.forget_ssh_host_key(&id).map_err(internal)?;
             }
             row.target = target;
-            // A public port's allow-list is never emptied by a registration, since empty means
-            // anyone: a reconnect that sends none keeps it, and opening the port to everyone takes
-            // a new registration with --allow-any, as it does for a new port.
-            let opens_a_list = row.kind.has_port() && row.visibility == Visibility::Public && allow.is_empty() && !row.allow.is_empty();
-            if opens_a_list && req.visibility.is_some() {
+            // A public port's allow-list is never widened by a registration (SEC-008): not emptied,
+            // since empty means anyone, and not replaced by a list that lets in anyone the stored
+            // one doesn't (`0.0.0.0/0`, two halves, a wider network). Such a list is not taken: the
+            // stored one stays, and the attempt is in the audit log. Asking to open the port to
+            // anyone (an empty list) with a visibility is refused, as for a new port; letting more
+            // in takes removing the tunnel and adding it again. A stored list that can't be read
+            // counts as one nothing widens.
+            let widens = row.kind.has_port()
+                && row.visibility == Visibility::Public
+                && !cidr::parse_list(&row.allow).is_ok_and(|stored| cidr::narrows(&asked, &stored));
+            if widens && allow.is_empty() && req.visibility.is_some() {
                 return Err(err(
                     ErrorCode::InvalidRequest,
                     format!(
@@ -245,7 +248,10 @@ impl ControlPlane {
                     ),
                 ));
             }
-            if !opens_a_list {
+            if widens {
+                let detail = format!("asked for {}; kept {}", if allow.is_empty() { "anyone".to_string() } else { allow.join(", ") }, row.allow.join(", "));
+                self.audit(&who, "tunnel.allow_kept", &row.id, &detail);
+            } else {
                 row.allow = allow;
             }
             row.checks = req.checks.unwrap_or(row.checks);

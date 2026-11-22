@@ -279,6 +279,27 @@ impl Agent {
                 format!("tunnel '{}' is private, so it has no public port to allow anyone in; to open one, remove it and add it again with --public", t.name),
             ));
         }
+        // A port's list only narrows in place: the server keeps the stored list rather than widen
+        // it (SEC-008), so say so here instead of reporting a list that isn't in force.
+        if let Some(t) = &existing
+            && allow_list
+            && req.kind.has_port()
+            && t.visibility != Some(Visibility::Private)
+            && !t.allow.is_empty()
+            && !cidr::parse_list(&t.allow).is_ok_and(|old| cidr::parse_list(&asked).is_ok_and(|new| cidr::narrows(&new, &old)))
+        {
+            let how = if asked.is_empty() { "--allow-any" } else { "the new --allow-cidr" };
+            return Err(ErrorInfo::new(
+                ErrorCode::InvalidRequest,
+                format!(
+                    "{} port tunnel '{}' admits only {}, and a re-add can only narrow that; to let more in, remove it first (`magicpipes remove {}`) and add it again with {how}",
+                    req.kind,
+                    t.name,
+                    t.allow.join(", "),
+                    t.name
+                ),
+            ));
+        }
         let allow = match &existing {
             _ if allow_list || !req.kind.has_port() => asked,
             Some(t) => t.allow.clone(),
