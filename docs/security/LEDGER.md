@@ -5,7 +5,7 @@ first. If this file and anything else disagree, this file is wrong: fix it befor
 
 ## Now
 
-- **Turn**: T04 is closed (`turns/T04/VERDICT.md`). T01 to T04 are closed.
+- **Turn**: T05 in progress (W5). Step 2: the trust test author (`turns/T05/ASSIGNMENT.md`). T01 to T04 are closed (`turns/T0N/VERDICT.md`).
 - **Next**: T05, workstream W5 (the agent and its machine), with the tests and fixes T04's review
   left: SEC-034 to SEC-039, a test for the WebSocket part of SEC-032, and leads LR-25 to LR-29.
 - **One High finding is open**: SEC-013, which waits on the owner. SEC-012 is verified in Chrome
