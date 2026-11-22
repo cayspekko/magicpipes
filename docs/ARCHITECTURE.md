@@ -1294,8 +1294,10 @@ minutes, doubling after each further failure up to a day (`agent/upgrades.rs`, S
   table makes room by forgetting an entry that is blocked or slowed down; when every entry is,
   what doesn't fit is counted together in one of 4,096 buckets (a keyed hash of the account, or
   of the client's /24 or /48), which then limits everyone in it. A full table never means "not
-  counted"; while an attack keeps one full, an honest person in a busy bucket is slowed (accounts)
-  or kept from password sign-in for the rest of 5 minutes (clients).
+  counted"; while an attack keeps one full, an honest person in a busy bucket is slowed: an
+  account shares its bucket's one attempt per 10 seconds; a client the bucket doesn't remember
+  failing (it keeps the last 16) shares one failed attempt per 30 seconds with the others, and
+  is refused for the rest of the bucket's 5 minutes only once it has failed itself (SEC-057).
 * Roles: `admin` and `member`, checked only through `authz::authorize`. Users can't change their
   own role or status. The audit log (bounded: 90 days by default, at most 100,000 rows) records
   sign-ins, failed sign-ins, account changes, tunnel deletions, agent revocations and

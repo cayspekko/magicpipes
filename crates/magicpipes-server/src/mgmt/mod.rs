@@ -370,6 +370,11 @@ const MAX_TRACKED: usize = 10_000;
 
 /// Buckets for the clients that don't fit in a full table of blocked ones.
 const OVERFLOW_BUCKETS: usize = 4096;
+/// Clients a bucket remembers failing in it, which stay blocked with it.
+const REMEMBERED: usize = 16;
+/// While a bucket is blocked, the clients it doesn't remember share one failed attempt this often:
+/// as many as [`MAX_FAILURES`] a [`FAILURE_WINDOW`].
+const BUCKET_SPACING: Duration = Duration::from_secs(FAILURE_WINDOW.as_secs() / MAX_FAILURES as u64);
 
 /// Failed credential checks per client. Admin and API tokens carry at least 192 bits, so for
 /// them this sheds load from guessing rather than protecting the secret: callers check them
@@ -380,14 +385,18 @@ const OVERFLOW_BUCKETS: usize = 4096;
 /// As the per-account limiter does (`control::users::AccountLimiter`), a full table makes room by
 /// forgetting a client that isn't blocked, never one that is (SEC-022). If every entry is blocked,
 /// a client that doesn't fit is counted in one of [`OVERFLOW_BUCKETS`] buckets, chosen by a keyed
-/// hash of its network (IPv4 /24, IPv6 /48), so an attacker's own addresses share few buckets. What
-/// that costs honest people: while the table stays full of blocked clients (100,000 failures every
-/// 5 minutes), a client whose bucket is blocked can't sign in with a password for the rest of the
-/// bucket's 5 minutes; tokens, sessions and other networks' buckets are unaffected.
+/// hash of its network (IPv4 /24, IPv6 /48), so an attacker's own addresses share few buckets. A
+/// blocked bucket refuses the clients that failed in it (the last [`REMEMBERED`] of them), and
+/// slows the others down rather than locking them out (SEC-057): together they get one failed
+/// attempt per [`BUCKET_SPACING`], and a client that never failed may always try once that has
+/// passed. What that costs honest people, while the table stays full of blocked clients (100,000
+/// failures every 5 minutes): one whose bucket is blocked may wait up to 30 s to try, and is
+/// refused for the rest of the bucket's 5 minutes after one failure; tokens, sessions and other
+/// networks' buckets are unaffected.
 #[derive(Default)]
 struct FailureLimiter {
     map: Mutex<HashMap<IpAddr, (u32, Instant)>>,
-    overflow: Mutex<HashMap<usize, (u32, Instant)>>,
+    overflow: Mutex<HashMap<usize, Bucket>>,
     hasher: std::collections::hash_map::RandomState,
 }
 
@@ -405,6 +414,51 @@ fn count(e: &mut (u32, Instant)) -> bool {
     e.0 > MAX_FAILURES
 }
 
+/// The failures of clients that don't fit the table, in one bucket: counted together, with the
+/// last [`REMEMBERED`] clients that made them (keyed digests of their addresses).
+struct Bucket {
+    failures: (u32, Instant),
+    /// When a client the bucket doesn't remember may fail again while it is blocked.
+    next: Instant,
+    who: [u64; REMEMBERED],
+    remembered: usize,
+}
+
+impl Bucket {
+    fn new() -> Self {
+        let now = Instant::now();
+        Self { failures: (0, now), next: now, who: [0; REMEMBERED], remembered: 0 }
+    }
+
+    fn knows(&self, who: u64) -> bool {
+        self.who[..self.remembered.min(REMEMBERED)].contains(&who)
+    }
+
+    /// Whether a client is refused before it is checked.
+    fn refuses(&self, who: u64) -> bool {
+        blocked(&self.failures) && (self.knows(who) || Instant::now() < self.next)
+    }
+
+    /// Counts a failure of `who`; `true` when it was already over the limit.
+    fn count(&mut self, who: u64) -> bool {
+        if self.failures.1.elapsed() >= FAILURE_WINDOW {
+            *self = Self::new();
+        }
+        let over = self.refuses(who);
+        // Only a failure that was let through spends the shared attempt: the refused ones of
+        // clients already known can't keep everyone else waiting.
+        if blocked(&self.failures) && !over {
+            self.next = Instant::now() + BUCKET_SPACING;
+        }
+        self.failures.0 = self.failures.0.saturating_add(1);
+        if !self.knows(who) {
+            self.who[self.remembered % REMEMBERED] = who;
+            self.remembered = self.remembered.wrapping_add(1);
+        }
+        over
+    }
+}
+
 impl FailureLimiter {
     fn bucket(&self, ip: IpAddr) -> usize {
         use std::hash::BuildHasher;
@@ -415,13 +469,19 @@ impl FailureLimiter {
         (self.hasher.hash_one(network) % OVERFLOW_BUCKETS as u64) as usize
     }
 
+    /// The client as a bucket remembers it.
+    fn digest(&self, ip: IpAddr) -> u64 {
+        use std::hash::BuildHasher;
+        self.hasher.hash_one(ip)
+    }
+
     /// Is the client over the limit? Records nothing.
     fn over_limit(&self, ip: Option<IpAddr>) -> bool {
         let Some(ip) = ip.map(client_key) else { return false };
         if let Some(e) = self.map.lock().unwrap().get(&ip) {
             return blocked(e);
         }
-        self.overflow.lock().unwrap().get(&self.bucket(ip)).is_some_and(blocked)
+        self.overflow.lock().unwrap().get(&self.bucket(ip)).is_some_and(|b| b.refuses(self.digest(ip)))
     }
 
     /// Records a failed attempt; `true` when the client was already over the limit.
@@ -439,8 +499,7 @@ impl FailureLimiter {
                     None => {
                         drop(map);
                         let mut overflow = self.overflow.lock().unwrap();
-                        let bucket = self.bucket(ip);
-                        return count(overflow.entry(bucket).or_insert((0, Instant::now())));
+                        return overflow.entry(self.bucket(ip)).or_insert_with(Bucket::new).count(self.digest(ip));
                     }
                 }
             }
@@ -568,7 +627,6 @@ mod tests {
     /// out by failures it didn't make. A second control: an innocent client whose bucket isn't
     /// blocked gets in.
     #[test]
-    #[ignore = "SEC candidate T06-30: a blocked overflow bucket locks an innocent client out of password sign-in for 5 minutes"]
     fn a_client_that_never_failed_is_not_locked_out_by_its_overflow_bucket() {
         let l = full_of_blocked_clients();
         let innocent: IpAddr = "198.51.100.20".parse().unwrap();
@@ -609,6 +667,24 @@ mod tests {
         assert!(poisoned.is_err() && l.map.is_poisoned(), "the control: the lock is poisoned");
         let later = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (l.over_limit(Some(ip)), l.reject(Some(ip)))));
         assert!(later.is_ok(), "after one panic under the lock, every later credential check panics");
+    }
+
+    /// SEC-057's other edge: in a blocked bucket, networks it doesn't remember share one failed
+    /// attempt per spacing, so fresh networks don't give an attacker more tries than the bucket had.
+    #[test]
+    fn fresh_networks_in_a_blocked_bucket_share_one_attempt() {
+        let l = full_of_blocked_clients();
+        let first = IpAddr::from([192, 0, 2, 1]);
+        let bucket = l.bucket(first);
+        let mut same = (0u32..).map(|n| IpAddr::from((0xc633_0000 + (n << 8) + 1).to_be_bytes())).filter(|ip| l.bucket(*ip) == bucket);
+        for _ in 0..MAX_FAILURES {
+            l.reject(same.next());
+        }
+        let (a, b) = (same.next().unwrap(), same.next().unwrap());
+        assert!(!l.over_limit(Some(a)) && !l.reject(Some(a)), "a network that never failed may try");
+        assert!(l.over_limit(Some(a)), "and is blocked with the bucket once it failed");
+        assert!(l.over_limit(Some(b)) && l.reject(Some(b)), "the next fresh network waits its turn");
+        assert!(l.overflow.lock().unwrap().len() <= OVERFLOW_BUCKETS);
     }
 
     #[test]
