@@ -156,6 +156,8 @@ acme_directory = "letsencrypt"
 
 # A mail server, for inviting people by email and for sign-in links when a password is forgotten. Or
 # set it on the Settings page, which keeps the password in <data_dir>/smtp-password. Off unless present.
+# The server sends at most 500 messages an hour (100 per administrator), at most 300 of them sign-in
+# links; these limits aren't settings.
 # [smtp]
 # host = "smtp.example.com"
 # username = "magicpipes@example.com"

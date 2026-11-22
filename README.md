@@ -661,7 +661,8 @@ only goes to an account with a password and a confirmed address:
 The page answers the same way in the same time whether or not an account exists: requests are only
 queued there, and everything else happens in the background. Each address gets at most 3 links per 15
 minutes, each client may ask 10 times an hour, and the server sends at most 500 messages an hour
-(100 per administrator). A code stays out of every server's logs because it's in the link's `#fragment`,
+(100 per administrator), of which at most 300 are sign-in links, so that people asking for links
+can't use up what invitations, confirmations and alerts need. A code stays out of every server's logs because it's in the link's `#fragment`,
 and only pressing the page's button uses it, so a mail scanner opening the link changes nothing.
 Without scripts, the page asks for the code, which the message also gives on its own line.
 

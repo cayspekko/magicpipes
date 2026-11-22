@@ -54,6 +54,9 @@ const PER_ADMIN: (u32, Duration) = (100, Duration::from_secs(3600));
 /// Everything this server sends. A mail server or service has limits of its own, and one account
 /// being abused shouldn't get the server's address blocked.
 const PER_SERVER: (u32, Duration) = (500, Duration::from_secs(3600));
+/// Of those, the sign-in links, which anyone can ask for without signing in: a few addresses
+/// asking for links can't use up what invitations, confirmations and alerts need (SEC-058).
+const PER_SERVER_LINKS: (u32, Duration) = (300, Duration::from_secs(3600));
 /// Clients and administrators remembered per limit. The oldest makes way.
 const TRACKED: usize = 10_000;
 
@@ -100,6 +103,7 @@ pub(super) struct MailState {
     by_account: Allowance<String>,
     by_admin: Allowance<String>,
     by_server: Allowance<()>,
+    links: Allowance<()>,
 }
 
 impl Default for MailState {
@@ -113,6 +117,7 @@ impl Default for MailState {
             by_account: Allowance::new(PER_ACCOUNT),
             by_admin: Allowance::new(PER_ADMIN),
             by_server: Allowance::new(PER_SERVER),
+            links: Allowance::new(PER_SERVER_LINKS),
         }
     }
 }
@@ -417,6 +422,10 @@ impl ControlPlane {
             tracing::info!(user = %user.id, "enough sign-in links went to this account for now");
             return;
         }
+        if !self.mail.links.allow(()) {
+            tracing::warn!(user = %user.id, "this server has sent as many sign-in links as it may this hour");
+            return;
+        }
         let code = secret::new_token("mpl");
         let hash = digest(&code);
         if self.store.create_email_token(LinkPurpose::SignIn, &user.id, &hash, SIGN_IN_LINK_MINUTES * 60).or_log().is_none() {
@@ -568,7 +577,6 @@ mod tests {
     /// fails with `mail_failed`, and one that doesn't with `rate_limited`. The control: an invitation
     /// before the flood gets as far as the mail server.
     #[tokio::test]
-    #[ignore = "SEC candidate T06-31: 50 client addresses asking for sign-in links use up the server's 500 messages an hour"]
     async fn a_few_addresses_cannot_use_up_the_servers_mail() {
         let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = closed.local_addr().unwrap().port();

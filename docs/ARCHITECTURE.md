@@ -1383,8 +1383,8 @@ minutes, doubling after each further failure up to a day (`agent/upgrades.rs`, S
   concurrent ACME orders, per-hostname failure backoff (renewals included); for email, 4 messages
   being sent at once (8 s per step and 12 s per message), a queue of 256 requests for sign-in links
   answered one at a time, 3 links per account per 15 minutes, 10 requests per client per hour, 100
-  messages per administrator and 500 per server per hour (counters in memory, at most 10,000 keys
-  each), 1,000 waiting invitations and 8 open links per account; at most 8 archive
+  messages per administrator and 500 per server per hour, at most 300 of them sign-in links
+  (counters in memory, at most 10,000 keys each), 1,000 waiting invitations and 8 open links per account; at most 8 archive
   downloads at once per agent, 2 of them for one client (its `X-Forwarded-For` chain, IPv6 by
   /64) and 6 for one tunnel, each dropped after 30 s without reading or, after its first 30 s,
   when it averages under 16 KiB/s; at most 5000 names in a selection. Upgraded (WebSocket)

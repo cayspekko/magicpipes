@@ -56,7 +56,8 @@ acme_directory = "letsencrypt-staging"   # switch to "letsencrypt" once it works
 # kind = "github"     # for GitHub, with issuer = "https://github.com"
 
 # A mail server, for inviting people by email and for sign-in links; mount the password into the
-# container. Or set it on the Settings page, which keeps the password in the data volume.
+# container. Or set it on the Settings page, which keeps the password in the data volume. At most
+# 500 messages an hour (100 per administrator), at most 300 of them sign-in links.
 # [smtp]
 # host = "smtp.example.com"
 # username = "magicpipes@example.com"
