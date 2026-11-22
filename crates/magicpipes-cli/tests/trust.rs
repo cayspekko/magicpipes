@@ -4076,7 +4076,6 @@ async fn a_cookie_or_code_from_a_names_earlier_tunnel_is_no_use_on_the_next() {
 /// `X_MagicPipes_User` and `X_MagicPipes_User_Id`, on a request, a readiness probe and an upgrade,
 /// to a public and a private tunnel. The control: `X-Theirs` arrives everywhere.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "SEC-028 (open): underscore spellings of forwarding and identity headers reach applications"]
 async fn underscore_spellings_of_forwarding_and_identity_headers_never_reach_an_application() {
     let env = server().await;
     let cast = Cast::new(&env).await;

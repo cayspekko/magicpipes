@@ -245,9 +245,11 @@ sees real client addresses (for login rate limits, per-client connection caps, `
 and the `X-Forwarded-For` tunnels receive). From anyone else, the forwarding headers a client sends
 (`Forwarded`, `X-Real-IP`, `X-Forwarded-Port`, `-Prefix`, `-Server`, `-Scheme`, `-Ssl`,
 `X-Original-URL`, `X-Rewrite-URL`, `X-Original-Host` and the like) never reach an application;
-`X-Forwarded-For`, `-Host` and `-Proto` are set by the server. A TCP load balancer that passes TLS
-through, such as HAProxy in `mode tcp`, should send a PROXY header (`send-proxy-v2` on its
-`server` lines), and the matching listeners need `proxy_protocol = true`:
+`X-Forwarded-For`, `-Host` and `-Proto` are set by the server. Their spellings with `_` for `-`
+(`X_Forwarded_For`), and those of `X-MagicPipes-User` and the like, never reach one from anybody,
+since some application servers read both spellings as one; other names with `_` pass. A TCP load
+balancer that passes TLS through, such as HAProxy in `mode tcp`, should send a PROXY header
+(`send-proxy-v2` on its `server` lines), and the matching listeners need `proxy_protocol = true`:
 
 ```toml
 trusted_proxies = ["172.23.0.2/32"]   # the proxy's own address

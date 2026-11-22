@@ -115,13 +115,10 @@ async fn proxy(dp: &Arc<DataPlane>, conn: &ConnInfo, mut req: Request<Incoming>)
     let probe = take_probe_nonce(req.headers_mut());
     let upgrade = is_upgrade(req.headers());
     let client_upgrade = upgrade.then(|| hyper::upgrade::on(&mut req));
-    prepare_request(&mut req, &host, conn.peer, upgrade, &dp.settings.trusted_proxies)?;
+    prepare_request(&mut req, &host, conn.peer, upgrade, &dp.settings.trusted_proxies, &dp.settings.identity_headers)?;
     // MagicPipes' own cookies are never the application's, public or private: a name can pass to
     // someone else, and a browser still sends what it was given for it.
     gate::strip_cookies(req.headers_mut());
-    for name in &dp.settings.identity_headers {
-        req.headers_mut().remove(name);
-    }
     if let Some(a) = &admitted {
         // The application learns who is asking. Clients can't forge these: `prepare_request`
         // dropped every client-sent x-magicpipes-* header.
@@ -557,6 +554,22 @@ fn is_upgrade(headers: &HeaderMap) -> bool {
     headers.contains_key(header::UPGRADE) && connection_has(headers, "upgrade")
 }
 
+/// Whether a client's header `name` is one only the server may send an application: MagicPipes'
+/// own, or an authenticating proxy's `identity` headers; or a spelling of one of those or of a
+/// forwarding header with `_` for `-` (SEC-028), which servers that map both to one variable
+/// (`HTTP_X_FORWARDED_PREFIX`) read as the real one. Other names with `_` pass, as applications
+/// use them (`api_key`).
+fn only_the_servers(name: &str, identity: &[HeaderName]) -> bool {
+    if name.starts_with("x-magicpipes-") || identity.iter().any(|h| h.as_str() == name) {
+        return true;
+    }
+    if !name.contains('_') {
+        return false;
+    }
+    let dashed = name.replace('_', "-");
+    dashed.starts_with("x-magicpipes-") || crate::forwarded::is_forwarding(&dashed) || identity.iter().any(|h| h.as_str() == dashed)
+}
+
 /// Removes hop-by-hop and MagicPipes headers and adds forwarding headers.
 fn prepare_request(
     req: &mut Request<Incoming>,
@@ -564,6 +577,7 @@ fn prepare_request(
     peer: SocketAddr,
     upgrade: bool,
     trusted: &TrustedProxies,
+    identity: &[HeaderName],
 ) -> Result<(), Response<ProxyBody>> {
     // Absolute-form -> origin-form.
     if req.uri().authority().is_some() {
@@ -573,7 +587,7 @@ fn prepare_request(
     let headers = req.headers_mut();
     let upgrade_value = headers.get(header::UPGRADE).cloned();
     strip_hop_by_hop(headers);
-    let mp: Vec<HeaderName> = headers.keys().filter(|k| k.as_str().starts_with("x-magicpipes-")).cloned().collect();
+    let mp: Vec<HeaderName> = headers.keys().filter(|k| only_the_servers(k.as_str(), identity)).cloned().collect();
     for k in mp {
         headers.remove(k);
     }
@@ -658,7 +672,20 @@ mod tests {
     use http_body_util::BodyExt;
     use magicpipes_core::error::ErrorCode;
 
-    use super::{error_page, response_within};
+    use super::{error_page, only_the_servers, response_within};
+
+    /// SEC-028. Spellings with `_` of what the server strips or sets never reach an application;
+    /// other names with `_`, and lookalikes with `-`, do.
+    #[test]
+    fn underscore_spellings_of_the_servers_headers_are_dropped() {
+        let identity = [http::HeaderName::from_static("remote-user")];
+        for name in ["x-magicpipes-user", "x_magicpipes_user", "x_magicpipes-user_id", "x_forwarded_for", "x_forwarded_prefix", "x_real_ip", "x_original_url", "true_client_ip", "remote-user", "remote_user"] {
+            assert!(only_the_servers(name, &identity), "{name}");
+        }
+        for name in ["api_key", "x_theirs", "x-forwarded", "x-real-ipx", "remote_user_name", "accept", "x-theirs"] {
+            assert!(!only_the_servers(name, &identity), "{name}");
+        }
+    }
 
     /// SEC-025. The error page escapes its message, whatever a caller puts in it (an address, a
     /// host); the control: plain text reads as it was.

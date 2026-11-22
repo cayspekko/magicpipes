@@ -1313,7 +1313,10 @@ compromised server can do is have an opted-in machine install a genuine newer re
   PROXY header (listeners with `proxy_protocol = true`) or the right-most untrusted
   X-Forwarded-For entry. Tunnels receive `X-Forwarded-For` rewritten accordingly; from untrusted
   peers `Forwarded`, `X-Real-IP` and the other headers that say how a request came (port, prefix,
-  server, scheme, original URL or host: `forwarded::FORWARDING`) are dropped.
+  server, scheme, original URL or host: `forwarded::FORWARDING`) are dropped. From every peer,
+  a name with `_` that reads as one of those, an `x-forwarded-*`, an `x-magicpipes-*` or an
+  identity header once `_` is `-` is dropped (`proxy::only_the_servers`, SEC-028), as servers
+  such as Puma before 6.4.3 and CGI map both spellings to one variable.
 * Data streams need no separate credential: the server opens them only on the authenticated
   session of the agent that owns the tunnel, and the agent only dials targets from its own table.
   The server can name a tunnel, never an address.

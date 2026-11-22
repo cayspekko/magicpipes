@@ -35,6 +35,11 @@ const FORWARDING: [&str; 19] = [
     "x-client-ip",
 ];
 
+/// Whether `name` (lowercase, with `-`) is a forwarding header the server drops or sets.
+pub fn is_forwarding(name: &str) -> bool {
+    name.starts_with("x-forwarded-") || FORWARDING.contains(&name)
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct TrustedProxies(Vec<Cidr>);
 
