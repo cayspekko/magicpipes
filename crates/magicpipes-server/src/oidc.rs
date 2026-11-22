@@ -897,16 +897,40 @@ async fn send(method: Method, url: &str, headers: &[(header::HeaderName, String)
     };
     let req = b.body(Full::new(body))?;
 
-    let tcp = TcpStream::connect((bare, port)).await.with_context(|| format!("connecting to {authority}"))?;
-    let resp = if tls {
-        let name = ServerName::try_from(bare.to_string()).map_err(|_| anyhow!("invalid host name"))?;
-        let stream = TlsConnector::from(tls_config()?).connect(name, tcp).await.with_context(|| format!("TLS with {authority}"))?;
-        exchange(TokioIo::new(stream), req).await?
-    } else {
-        exchange(TokioIo::new(tcp), req).await?
+    let name = if tls { Some(ServerName::try_from(bare.to_string()).map_err(|_| anyhow!("invalid host name"))?) } else { None };
+    let exchanged = async {
+        let tcp = TcpStream::connect((bare, port)).await.with_context(|| format!("connecting to {authority}"))?;
+        match name {
+            Some(name) => {
+                let stream = TlsConnector::from(tls_config()?).connect(name, tcp).await.with_context(|| format!("TLS with {authority}"))?;
+                exchange(TokioIo::new(stream), req).await
+            }
+            None => exchange(TokioIo::new(tcp), req).await,
+        }
     };
-    Ok(resp)
+    // Whatever went wrong before an answer, one text: the stage that failed would tell whoever
+    // chose the address (an administrator's webhook or provider) whether a port behind this server
+    // is open (SEC-072). The detail is the server log's.
+    exchanged.await.map_err(|e| {
+        if e.downcast_ref::<Answered>().is_some() {
+            return e;
+        }
+        tracing::info!(to = %authority, error = %format!("{e:#}"), "an outbound request got no answer");
+        anyhow!("{authority} didn't answer with HTTPS (the server's log says why)")
+    })
 }
+
+/// What went wrong once a peer had answered with HTTP, which may be told as it is.
+#[derive(Debug)]
+struct Answered(String);
+
+impl std::fmt::Display for Answered {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Answered {}
 
 async fn exchange<I>(io: I, req: Request<Full<Bytes>>) -> anyhow::Result<(http::StatusCode, Bytes)>
 where
@@ -917,7 +941,7 @@ where
     let result = async {
         let resp = sender.send_request(req).await?;
         let status = resp.status();
-        let body = Limited::new(resp.into_body(), MAX_RESPONSE).collect().await.map_err(|e| anyhow!("reading the answer: {e}"))?.to_bytes();
+        let body = Limited::new(resp.into_body(), MAX_RESPONSE).collect().await.map_err(|e| Answered(format!("reading the answer: {e}")))?.to_bytes();
         Ok((status, body))
     }
     .await;

@@ -663,7 +663,6 @@ mod tests {
     /// reach, so a failed test delivery must not say what is listening there: an address whose
     /// port is closed and one where something other than a web server answers read the same.
     #[tokio::test]
-    #[ignore = "SEC candidate T07-21: a webhook's error tells an administrator whether a port behind the server is open"]
     async fn a_failed_webhook_does_not_tell_an_open_port_from_a_closed_one() {
         // Control: both addresses pass the check and both deliveries fail.
         let (open, seen) = listener(b"SSH-2.0-OpenSSH_9.9\r\n").await;
