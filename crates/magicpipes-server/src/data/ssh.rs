@@ -496,29 +496,40 @@ mod tests {
     use crate::authz::Role;
     use crate::data::TunnelUser;
 
-    /// LR-26, V16: what the gateway, terminals, desktops and `connect` report waits in a queue of
-    /// `REPORT_QUEUE` for the control threads, which write the audit log. While they are held up
-    /// (here: not started yet; in life, a slow or stuck database, or a backup's `VACUUM INTO`), a
-    /// burst of 300 `connect`s by 300 people must still each leave an audit entry once they catch
-    /// up, or say somewhere that some were dropped. Control: the queued ones are written.
+    /// LR-26, V16, SEC-070: what the gateway, terminals, desktops and `connect` report waits in a
+    /// queue of `REPORT_QUEUE` for the control threads, which write the audit log. While they are
+    /// held up (here: not started yet; in life, a slow or stuck database, or a backup's
+    /// `VACUUM INTO`), a burst of 300 `connect`s by 300 people must each either leave an audit
+    /// entry once they catch up or be counted in an `audit.dropped` entry: written + counted = sent.
+    /// The data plane doesn't wait, so "none is lost" can't hold. Control: the queued ones are
+    /// written.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[ignore = "SEC candidate T07-2: a burst over REPORT_QUEUE drops audit entries silently"]
     async fn a_burst_of_reports_while_the_control_threads_are_busy_loses_no_audit_entry() {
         let f = crate::control::tests::fixture();
         let client: std::net::IpAddr = "203.0.113.5".parse().unwrap();
-        let queued = (0..300)
-            .filter(|i| f.data.ssh_reports.try_send(Report::Connect { user_id: format!("us_{i}"), tunnel_id: "tn_x".into(), client }).is_ok())
-            .count();
+        for i in 0..300 {
+            f.data.report(Report::Connect { user_id: format!("us_{i}"), tunnel_id: "tn_x".into(), client });
+        }
         let stop = CancellationToken::new();
         f.cp.start(stop.clone());
-        let written = || f.cp.audit_entries(&crate::authz::Principal::AdminToken, 1000).unwrap().iter().filter(|a| a.action == "tunnel.connect").count();
-        let until = std::time::Instant::now() + Duration::from_secs(10);
-        while written() < queued && std::time::Instant::now() < until {
+        let tally = || {
+            let entries = f.cp.audit_entries(&crate::authz::Principal::AdminToken, 1000).unwrap();
+            let written = entries.iter().filter(|a| a.action == "tunnel.connect").count();
+            let counted: usize = entries
+                .iter()
+                .filter(|a| a.action == "audit.dropped")
+                .filter_map(|a| a.detail.strip_suffix(" connection reports not recorded")?.parse::<usize>().ok())
+                .sum();
+            (written, counted)
+        };
+        let until = std::time::Instant::now() + Duration::from_secs(20);
+        while { let (w, c) = tally(); w + c < 300 } && std::time::Instant::now() < until {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         stop.cancel();
-        assert_eq!(written(), queued, "the control: what was queued is written");
-        assert_eq!(written(), 300, "{} of 300 people's connections left no audit entry, and nothing says so", 300 - written());
+        let (written, counted) = tally();
+        assert!(written > 0, "the control: what was queued is written");
+        assert_eq!(written + counted, 300, "{written} written and {counted} counted as dropped of 300 people's connections");
     }
 
     /// SEC-070: reports that don't fit the queue are counted, and the count reaches the log and
@@ -533,8 +544,15 @@ mod tests {
         let stop = CancellationToken::new();
         f.cp.start(stop.clone());
         let entries = || f.cp.audit_entries(&crate::authz::Principal::AdminToken, 1000).unwrap();
+        // The count can be written before or after the queued reports (the interval's first tick
+        // fires at once), so wait for both, in whichever order they come.
+        let all_there = || {
+            let entries = entries();
+            entries.iter().any(|a| a.action == "audit.dropped")
+                && entries.iter().filter(|a| a.action == "tunnel.connect").count() >= REPORT_QUEUE
+        };
         let until = std::time::Instant::now() + Duration::from_secs(20);
-        while !entries().iter().any(|a| a.action == "audit.dropped") && std::time::Instant::now() < until {
+        while !all_there() && std::time::Instant::now() < until {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         stop.cancel();

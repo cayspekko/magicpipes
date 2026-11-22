@@ -277,6 +277,34 @@ mod tests {
         assert_eq!(normalize_user_code(&c.to_lowercase()), c);
     }
 
+    /// SEC-074's rest, T07-R-4, ASVS 16.4.1: the machine name a device login brings (from anyone,
+    /// before sign-in) can't turn the approval prompt's text around or break it across a line, and
+    /// neither can it in the audit entry the answer writes. U+202E (right-to-left override) and
+    /// U+2028 (line separator), as `clean_name` drops them for agents. Control: the rest of the name
+    /// is kept, and the answer is in the audit log.
+    #[tokio::test]
+    #[ignore = "SEC-074: a device login's machine name keeps U+202E and U+2028 (only is_control is filtered)"]
+    async fn a_device_logins_machine_name_cannot_turn_the_prompt_or_the_audit_line_around() {
+        let f = crate::control::tests::fixture();
+        let asked = "dev\u{202e}xob\u{2028}x \u{2066}a\u{2069}";
+        let (_, code) = f.cp.start_device_login(asked, IpAddr::from([198, 51, 100, 7]), Purpose::Enroll).unwrap();
+        let shown = f.cp.device_request(&code).expect("control: the request waits for an answer").agent_name;
+        let carol = crate::authz::Principal::User { id: "us_carol".into(), role: crate::authz::Role::Member, tags: vec![] };
+        f.cp.answer_device_login(&carol, &code, false).unwrap();
+        let entries = f.cp.audit_entries(&crate::authz::Principal::AdminToken, 100).unwrap();
+        let written = entries.iter().find(|a| a.action == "device.deny").map(|a| a.detail.clone()).expect("control: the answer is in the audit log");
+        let turns = |s: &str| s.chars().any(|c| matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{2028}' | '\u{2029}'));
+        assert!(shown.starts_with("dev") && shown.contains("xob"), "control: the rest of the name is kept: {shown:?}");
+        let mut wrong = Vec::new();
+        if turns(&shown) {
+            wrong.push(format!("the approval page's machine name: {:?}", shown.escape_unicode().to_string()));
+        }
+        if turns(&written) {
+            wrong.push(format!("the audit entry's detail: {:?}", written.escape_unicode().to_string()));
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
     #[tokio::test]
     async fn many_addresses_cannot_fill_the_table() {
         let f = crate::control::tests::fixture();

@@ -337,6 +337,10 @@ impl EveryKind {
         if let Some(p) = t.public_port {
             self.ports.lock().unwrap().insert(name, p);
         }
+        if kind == Kind::Http {
+            // Its certificate is issued after the registration answers (LR-16, LR-36).
+            self.agent.cert_ready(&t.hostname).await;
+        }
         let id = t.id;
         let target = self.targets.get(name).or_else(|| self.targets.get("pub")).copied().unwrap_or_else(|| panic!("no target for {name}"));
         self.agent.serve(&id, target);

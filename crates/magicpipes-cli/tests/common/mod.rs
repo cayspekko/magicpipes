@@ -143,22 +143,28 @@ impl Env {
 
     /// `top` goes before the first section of the server's configuration, `extra` after the last.
     pub async fn with_settings(tls: Tls, top: &str, extra: &str) -> Env {
-        Self::build(tls, top, extra, false, "localhost").await
+        Self::build(tls, top, "", extra, false, "localhost").await
+    }
+
+    /// As [`Env::with_settings`], with `agents` added to the server's `[agents]` section (where
+    /// the per-agent limits are).
+    pub async fn with_agent_settings(tls: Tls, top: &str, agents: &str, extra: &str) -> Env {
+        Self::build(tls, top, agents, extra, false, "localhost").await
     }
 
     /// The management host on the tunnels' port (`mgmt_port` is `https_port`), told apart by SNI.
     pub async fn sharing_one_port(tls: Tls) -> Env {
-        Self::build(tls, "", "", true, "localhost").await
+        Self::build(tls, "", "", "", true, "localhost").await
     }
 
     /// As [`Env::with_settings`], with the management host at `host` (for example under the base
     /// domain, where a browser counts it as the same site as the tunnels). Only clients that connect
     /// to 127.0.0.1 themselves reach it, as the helpers here do: `magicpipes login` can't resolve it.
     pub async fn with_management_host(tls: Tls, host: &str, top: &str, extra: &str) -> Env {
-        Self::build(tls, top, extra, false, host).await
+        Self::build(tls, top, "", extra, false, host).await
     }
 
-    async fn build(tls: Tls, top: &str, extra: &str, one_port: bool, mgmt_host: &str) -> Env {
+    async fn build(tls: Tls, top: &str, agents: &str, extra: &str, one_port: bool, mgmt_host: &str) -> Env {
         let root = std::env::temp_dir().join(format!("mpe2e-{}", magicpipes_core_rand()));
         std::fs::create_dir_all(root.join("home")).unwrap();
         let (https_port, mut http_port) = (free_port(), free_port());
@@ -221,6 +227,7 @@ hostname = "{mgmt_host}"
 {tls_section}
 [agents]
 session_timeout_secs = 20
+{agents}
 [ports]
 range = "{first}-{last}"
 bind = "127.0.0.1"

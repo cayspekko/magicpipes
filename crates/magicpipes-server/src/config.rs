@@ -1399,4 +1399,38 @@ key_file = "/data/provided-certs/abc.key"
         }
         assert_eq!(written.matches("kind = ").count(), 1, "a provider that speaks OpenID Connect doesn't say so: {written}");
     }
+
+    /// LR-44, ASVS 14.2 / 16.2, CWE-532: an administrator writes a secret inline by mistake (an
+    /// OIDC `client_secret`, an SMTP `password`, where the settings take a file), with a syntax
+    /// error on that line or the next. What `magicpipesd` prints when it won't start (`main`
+    /// returns the error, so the process prints its `Debug` form, chain and all) must not quote the
+    /// secret. Cases: an unterminated string on the secret's own line; a bad value on the line
+    /// after it; a well-formed file with the secret under a name the settings don't know. Control:
+    /// each fails to load, and the message says where.
+    #[test]
+    #[ignore = "SEC candidate T08-1: a TOML error quotes the offending line, secret and all"]
+    fn a_config_error_does_not_quote_a_secret_written_inline() {
+        let dir = std::env::temp_dir().join(format!("mp-config-{}", magicpipes_core::secret::random_string(8)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let secret = "hunter2-Sup3rS3cretClientValue";
+        let head = "base_domain = \"t.example.com\"\n[management]\nhostname = \"example.com\"\n";
+        let cases = [
+            ("an unterminated string", format!("{head}[[oidc]]\nid = \"idp\"\nlabel = \"L\"\nissuer = \"https://idp.example.com\"\nclient_id = \"c\"\nclient_secret = \"{secret}\n")),
+            ("a bad value on the next line", format!("{head}[smtp]\nhost = \"mail.example.com\"\npassword = \"{secret}\"\nport = 58 7\n")),
+            ("an unknown setting", format!("{head}[[oidc]]\nid = \"idp\"\nlabel = \"L\"\nissuer = \"https://idp.example.com\"\nclient_id = \"c\"\nclient_secret = \"{secret}\"\n")),
+        ];
+        let mut wrong = Vec::new();
+        for (what, text) in cases {
+            let path = dir.join("magicpipesd.toml");
+            std::fs::write(&path, text).unwrap();
+            let e = Config::load(&path).expect_err(what);
+            let printed = format!("{e:?}");
+            assert!(printed.contains("magicpipesd.toml") && printed.contains("line"), "control: {what}: the message says where: {printed}");
+            if printed.contains(secret) {
+                wrong.push(format!("{what}:\n{printed}"));
+            }
+        }
+        std::fs::remove_dir_all(&dir).ok();
+        assert!(wrong.is_empty(), "the start-up message quotes the secret:\n{}", wrong.join("\n---\n"));
+    }
 }

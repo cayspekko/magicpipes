@@ -167,3 +167,89 @@ impl ControlPlane {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    use super::*;
+
+    /// What a test's log lines say, as the server's own log would.
+    #[derive(Clone, Default)]
+    struct Captured(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Captured {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// SEC-074's rest, T07-R-4, ASVS 16.4.1, CWE-117: the warning written when an account the
+    /// server disabled for going quiet can't be emailed quotes the mail server's reply, which can
+    /// hold a bare line feed (lettre ends a reply line only at CRLF). That reply must not start a
+    /// line of the server's log of its own. The mail server refuses `MAIL FROM` with
+    /// `550 refused<LF>level=ERROR injected=yes`. Control: the warning is written, and the account
+    /// was disabled.
+    #[tokio::test]
+    #[ignore = "SEC-074: control/sso.rs logs a mail server's reply with %e.message, unescaped"]
+    async fn a_mail_servers_reply_cannot_write_a_line_of_the_log() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((c, _)) = l.accept().await {
+                tokio::spawn(async move {
+                    let (r, mut c) = c.into_split();
+                    let mut lines = BufReader::new(r).lines();
+                    let _ = c.write_all(b"220 fake ESMTP\r\n").await;
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        let verb = line.split(' ').next().unwrap_or("").to_ascii_uppercase();
+                        let answer: &[u8] = match verb.as_str() {
+                            "EHLO" => b"250-fake\r\n250 8BITMIME\r\n",
+                            "MAIL" => b"550 refused\nlevel=ERROR injected=yes\r\n",
+                            "QUIT" => b"221 bye\r\n",
+                            _ => b"250 ok\r\n",
+                        };
+                        if c.write_all(answer).await.is_err() || verb == "QUIT" {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        let dir = crate::control::tests::fixture().stop();
+        let extra = format!(
+            "[smtp]\nhost = \"127.0.0.1\"\nport = {port}\ntls = \"none\"\nfrom = \"MagicPipes <mp@example.com>\"\n[users]\ndisable_idle_after_days = 30\n"
+        );
+        let f = crate::control::tests::fixture_in(dir.clone(), &extra);
+        assert!(f.cp.mail_on(), "control: mail is on");
+        // Ann signs in only through a provider, last a year ago, and owns a machine.
+        let c = rusqlite::Connection::open(dir.join("db.sqlite")).unwrap();
+        c.execute("INSERT INTO users (id, email, created_at, email_verified_at) VALUES ('us_ann', 'ann@example.com', 100, 100)", []).unwrap();
+        c.execute("INSERT INTO memberships (org_id, user_id, role, created_at) VALUES ('org_default', 'us_ann', 'member', 100)", []).unwrap();
+        c.execute("INSERT INTO identities (issuer, subject, user_id, last_login_at) VALUES ('https://idp.example.com', 'ann', 'us_ann', 1000)", []).unwrap();
+        c.execute("INSERT INTO agents (id, name, token_hash, created_at, owner_user_id) VALUES ('ag_ann', 'laptop', 'x', 100, 'us_ann')", []).unwrap();
+        drop(c);
+
+        let log = Captured::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt().with_ansi(false).with_writer(move || writer.clone()).finish();
+        let _scope = tracing::subscriber::set_default(subscriber);
+        f.cp.disable_idle_accounts();
+        let text = || String::from_utf8_lossy(&log.0.lock().unwrap()).into_owned();
+        let until = std::time::Instant::now() + Duration::from_secs(20);
+        while !text().contains("couldn't email someone whose account was disabled") && std::time::Instant::now() < until {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let text = text();
+        assert!(f.cp.store.user("us_ann").unwrap().unwrap().disabled, "control: Ann's account was disabled");
+        assert!(text.contains("couldn't email someone whose account was disabled"), "control: the warning is written: {text:?}");
+        let forged: Vec<&str> = text.lines().filter(|l| l.starts_with("level=ERROR")).collect();
+        assert!(forged.is_empty(), "the mail server wrote a line of the log: {forged:?}\n{text}");
+    }
+}

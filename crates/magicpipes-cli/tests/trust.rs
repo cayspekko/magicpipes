@@ -371,6 +371,7 @@ async fn an_agent_reaches_only_its_own_tunnels_through_every_rpc() {
     let alice = HostileAgent::connect(&env, &cast.laptop_a.token, Hello::instance("aaaaaaaaaaaaaaaaaaaaaaaa")).await.unwrap();
     let wiki = info(alice.rpc(&Rpc::Register(private("wiki", &[TEAM_A]))).await);
     alice.serve(&wiki.id, app.port);
+    alice.cert_ready(&wiki.hostname).await;
     let store = info(alice.rpc(&Rpc::Register(RegisterTunnel { name: None, hostname: Some(shop.clone()), ..private("x", &[]) })).await);
     let port = info(alice.rpc(&Rpc::Register(RegisterTunnel {
         kind: magicpipes_core::proto::Kind::Tcp,
@@ -1123,6 +1124,7 @@ async fn with_replicas_on_another_run_serves_beside_and_shows_in_the_run_count()
     let first = HostileAgent::connect(&env, &cast.laptop_a.token, Hello::instance("aliceinstance0000000000a")).await.unwrap();
     let site = info(first.rpc(&Rpc::Register(RegisterTunnel { visibility: Some(Visibility::Public), ..hostile::http("site") })).await);
     first.serve(&site.id, first_app.port);
+    first.cert_ready(&site.hostname).await;
     let (s, v) = env.api_json("PATCH", &format!("/api/v1/agents/{}", cast.laptop_a.id), Some(&cast.alice.api), json!({ "replicas": true })).await;
     assert_eq!(s, StatusCode::OK, "{v}");
     let thief = HostileAgent::connect(&env, &cast.laptop_a.token, Hello::instance("thiefthiefthiefthiefthie")).await.unwrap();
@@ -1344,7 +1346,10 @@ async fn pooled_connections_carry_only_their_own_tunnels_requests() {
     let t2 = info(first.rpc(&Rpc::Register(public("two", "http://127.0.0.1:2"))).await);
     first.serve(&t1.id, one.port);
     first.serve(&t2.id, two.port);
-    let check = |label: &'static str, host: String, i: usize| {
+    // Their certificates are issued after the registration answers (LR-16, LR-36).
+    first.cert_ready(&t1.hostname).await;
+    first.cert_ready(&t2.hostname).await;
+    let check =|label: &'static str, host: String, i: usize| {
         let env = &env;
         async move {
             let (s, _, body) = env.get_public(&host, &format!("/{i}")).await;
@@ -2585,8 +2590,10 @@ async fn isolation_in_a_browser_with(worker: Worker, earlier: bool) -> Isolation
     let m = HostileAgent::connect(&env, &laptop_m, Hello::default()).await.unwrap();
     let wiki = info(a.rpc(&Rpc::Register(private("wiki", &[TEAM_A]))).await);
     a.serve(&wiki.id, wiki_app.port);
+    a.cert_ready(&wiki.hostname).await;
     let ci = info(b.rpc(&Rpc::Register(private("ci", &[TEAM_B]))).await);
     b.serve(&ci.id, ci_app.port);
+    b.cert_ready(&ci.hostname).await;
     let url = |h: &str| format!("https://{h}:{}", env.https_port);
     let app_host = format!("app.{BASE}");
     let profile = std::env::temp_dir().join(format!("mp-chrome-isolation-{}-{worker:?}-{}", std::process::id(), fresh_client()));
@@ -2600,6 +2607,7 @@ async fn isolation_in_a_browser_with(worker: Worker, earlier: bool) -> Isolation
     if earlier {
         let alices = info(a.rpc(&Rpc::Register(private("app", &[TEAM_A]))).await);
         a.serve(&alices.id, alice_app_secret.port);
+        a.cert_ready(&alices.hostname).await;
         opts["phase"] = json!("first");
         first = browser(&opts).await;
         println!("{worker:?}, phase first: {first:#}");
@@ -2609,6 +2617,7 @@ async fn isolation_in_a_browser_with(worker: Worker, earlier: bool) -> Isolation
     }
     let app = info(m.rpc(&Rpc::Register(RegisterTunnel { visibility: Some(Visibility::Public), ..hostile::http("app") })).await);
     m.serve(&app.id, mallory_app.port);
+    m.cert_ready(&app.hostname).await;
     assert_eq!(app.hostname, app_host);
     let sw = browser(&opts).await;
     println!("{worker:?}, phase sw: {sw:#}");
@@ -2618,6 +2627,7 @@ async fn isolation_in_a_browser_with(worker: Worker, earlier: bool) -> Isolation
     assert_eq!(outcome(&m.rpc(&Rpc::Unregister { id: app.id.clone() }).await), "ok");
     let alices = info(a.rpc(&Rpc::Register(private("app", &[TEAM_A]))).await);
     a.serve(&alices.id, alice_app_secret.port);
+    a.cert_ready(&alices.hostname).await;
 
     opts["phase"] = json!("visit");
     let r = browser(&opts).await;
@@ -4670,9 +4680,10 @@ async fn magicpipes_connect_shows_no_terminal_controls_from_a_server() {
 /// stand-in, served by `port`: its id.
 async fn one_more(w: &W4, name: &str, kind: magicpipes_core::proto::Kind, port: u16) -> String {
     let req = RegisterTunnel { kind, visibility: Some(Visibility::Private), tags: vec![TEAM_A.into()], target: "tcp://127.0.0.1:1".into(), ..hostile::http(name) };
-    let id = info(w.every.agent.rpc(&Rpc::Register(req)).await).id;
-    w.every.agent.serve(&id, port);
-    id
+    let t = info(w.every.agent.rpc(&Rpc::Register(req)).await);
+    w.every.agent.serve(&t.id, port);
+    w.every.agent.cert_ready(&t.hostname).await;
+    t.id
 }
 
 /// SEC-034, ISO-Q5, S4. A machine whose sshd completes the handshake, accepts the certificate and
@@ -6162,4 +6173,599 @@ async fn a_writable_terminals_key_has_at_least_192_bits() {
     let alphabet = if key.bytes().all(|b| b.is_ascii_alphanumeric()) { 62f64 } else { 64f64 };
     let bits = key.len() as f64 * alphabet.log2();
     assert!(bits >= 192.0, "the key is {} characters of {alphabet}: {bits:.1} bits", key.len());
+}
+
+// ---- T08: what one agent or one stalled peer can use up of what everyone shares (ISO-Q3, ISO-Q5) --
+
+/// The server's resident size, in KiB, as `ps` reports it.
+fn resident_kib(pid: i32) -> u64 {
+    let out = std::process::Command::new("ps").args(["-o", "rss=", "-p", &pid.to_string()]).output().expect("ps");
+    String::from_utf8_lossy(&out.stdout).trim().parse().unwrap_or_else(|_| panic!("ps said {:?}", String::from_utf8_lossy(&out.stdout)))
+}
+
+/// An application that answers every request with a body that never ends, written as fast as it
+/// is taken, 256 KiB at a time: its port, and how many bytes it has written in all.
+async fn firehose() -> (u16, std::sync::Arc<std::sync::atomic::AtomicU64>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    let written = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let w = written.clone();
+    tokio::spawn(async move {
+        while let Ok((mut c, _)) = l.accept().await {
+            let w = w.clone();
+            tokio::spawn(async move {
+                let mut head = Vec::new();
+                let mut buf = [0u8; 4096];
+                while !head.windows(4).any(|x| x == b"\r\n\r\n") && head.len() < 65536 {
+                    match c.read(&mut buf).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => head.extend_from_slice(&buf[..n]),
+                    }
+                }
+                if c.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 1000000000000\r\n\r\n").await.is_err() {
+                    return;
+                }
+                let chunk = vec![b'x'; 256 * 1024];
+                while c.write_all(&chunk).await.is_ok() {
+                    w.fetch_add(chunk.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                }
+            });
+        }
+    });
+    (port, written)
+}
+
+/// LR-40, EXC-22, ISO-Q3. What one agent connection can make the server hold: Mallory's machine,
+/// with one connection, serves a public tunnel whose application sends without end, as fast as the
+/// server's receive windows let it; Eve asks for it from four addresses, 56 requests each (224, the
+/// data streams one connection gives visitors), and reads nothing. Once the application can write
+/// no more, the server's resident size has grown by at most the 128 MiB receive window EXC-22 names
+/// for one connection (plus 32 MiB for everything else 224 requests cost). Prints the numbers. The
+/// controls: a visitor who reads gets the body, and the flood took at least 200 streams.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "SEC candidate T08-4: one agent connection and 224 visitors who don't read make the server hold over 300 MiB"]
+async fn one_agent_connection_makes_the_server_hold_no_more_than_its_receive_window() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let env = server().await;
+    let cast = Cast::new(&env).await;
+    let (port, written) = firehose().await;
+    let agent = HostileAgent::connect(&env, &cast.laptop_m.token, Hello::instance("mmmmmmmmmmmmmmmmmmmmmmmm")).await.unwrap();
+    let t = info(agent.rpc(&Rpc::Register(RegisterTunnel { visibility: Some(Visibility::Public), ..hostile::http("hose") })).await);
+    agent.serve(&t.id, port);
+    agent.cert_ready(&t.hostname).await;
+    let p = env.https_port;
+    {
+        let mut tls = env.connect(&t.hostname, p).await;
+        tls.write_all(format!("GET / HTTP/1.1\r\nHost: {}:{p}\r\nX-Forwarded-For: 198.51.100.30\r\n\r\n", t.hostname).as_bytes()).await.unwrap();
+        let mut got = 0usize;
+        let mut buf = vec![0u8; 65536];
+        while got < 4 << 20 {
+            let n = tokio::time::timeout(Duration::from_secs(10), tls.read(&mut buf)).await.expect("the body flows").unwrap();
+            assert!(n > 0, "the control: the body flows");
+            got += n;
+        }
+    }
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let pid = env.server_pid().expect("the server's pid");
+    let before = resident_kib(pid);
+    let at_start = written.load(std::sync::atomic::Ordering::Relaxed);
+
+    let mut held = Vec::new();
+    for c in 1..=4 {
+        for _ in 0..56 {
+            let mut tls = env.connect(&t.hostname, p).await;
+            tls.write_all(format!("GET / HTTP/1.1\r\nHost: {}:{p}\r\nX-Forwarded-For: 203.0.113.{c}\r\n\r\n", t.hostname).as_bytes()).await.unwrap();
+            held.push(tls);
+        }
+    }
+    let until = std::time::Instant::now() + Duration::from_secs(60);
+    while agent.opened(&t.id) < 200 {
+        assert!(std::time::Instant::now() < until, "the control: Eve's 224 requests opened only {} streams", agent.opened(&t.id));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    // Until the application can write no more: no progress for 3 s (at most 120 s).
+    let until = std::time::Instant::now() + Duration::from_secs(120);
+    let (mut last, mut still) = (0, 0);
+    while still < 6 && std::time::Instant::now() < until {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let now = written.load(std::sync::atomic::Ordering::Relaxed);
+        still = if now == last { still + 1 } else { 0 };
+        last = now;
+    }
+    let after = resident_kib(pid);
+    let pushed = (last - at_start) >> 20;
+    let grown = after.saturating_sub(before) >> 10;
+    println!(
+        "LR-40: server RSS {} MiB before, {} MiB after ({grown} MiB more); the application wrote {pushed} MiB to the agent's side; {} streams opened; settled: {}",
+        before >> 10,
+        after >> 10,
+        agent.opened(&t.id),
+        still >= 6
+    );
+    drop(held);
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    println!("LR-40: server RSS {} MiB 5 s after the visitors closed", resident_kib(pid) >> 10);
+    assert!(grown <= 160, "one agent connection made the server hold {grown} MiB more (EXC-22 names 128 MiB)");
+}
+
+/// LR-41, ISO-Q3, L29. One agent's flood of registrations and removals can't make another agent or
+/// the management host wait: Mallory's machine opens four connections of one run and keeps 250
+/// register-then-remove calls in flight on each for 10 s, on 40 names (under the 50 tunnels it may
+/// own), connecting again whenever a connection closes, while Alice's machine pings and Alice
+/// reads her tunnels through the API. Each of Alice's requests is answered within 10 s (a bound
+/// that names a hang, not a speed); the times before and during are printed. The controls: they
+/// are answered before, and the flood made at least 1,000 registrations.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_agents_flood_of_registrations_leaves_others_their_pings_and_pages() {
+    let env = server().await;
+    let cast = Cast::new(&env).await;
+    let alice = HostileAgent::connect(&env, &cast.laptop_a.token, Hello::instance("aaaaaaaaaaaaaaaaaaaaaaaa")).await.unwrap();
+    let sample = |what: &'static str| {
+        let (env, alice, api) = (&env, &alice, cast.alice.api.clone());
+        async move {
+            let t = std::time::Instant::now();
+            let answered = match what {
+                "ping" => matches!(tokio::time::timeout(Duration::from_secs(10), alice.rpc(&Rpc::Ping)).await, Ok(magicpipes_core::proto::Response::Pong)),
+                _ => matches!(tokio::time::timeout(Duration::from_secs(10), env.api("GET", "/api/v1/tunnels", Some(&api))).await, Ok((s, _)) if s == StatusCode::OK),
+            };
+            (answered, t.elapsed())
+        }
+    };
+    let mut before = Vec::new();
+    for _ in 0..10 {
+        for what in ["ping", "page"] {
+            let (ok, took) = sample(what).await;
+            assert!(ok, "the control: Alice's {what} is answered before");
+            before.push((what, took));
+        }
+    }
+
+    let stop = tokio_util::sync::CancellationToken::new();
+    let outcomes: std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<String, usize>>> = std::sync::Arc::default();
+    // 250, not 256: a connection's streams are at most 256 (`mux::MAX_STREAMS`) in both directions,
+    // keep-alive pings included. Even at 250 the server closes Mallory's connections every few
+    // milliseconds, and refuses streams past the 64 its gateway queues (`mux::INBOUND_QUEUE`):
+    // what that costs is Mallory's own.
+    const IN_FLIGHT: usize = 250;
+    let reconnects = std::sync::atomic::AtomicUsize::new(0);
+    // One of Mallory's four connections, made again whenever it closes, with IN_FLIGHT calls in flight.
+    let connection = |c: usize| {
+        let (env, stop, outcomes, reconnects, token) = (&env, stop.clone(), outcomes.clone(), &reconnects, cast.laptop_m.token.clone());
+        async move {
+            while !stop.is_cancelled() {
+                let Ok(conn) = HostileAgent::connect(env, &token, Hello::instance("mallorymallorymallorymal")).await else {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                };
+                reconnects.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let conn = std::sync::Arc::new(conn);
+                let mut workers = tokio::task::JoinSet::new();
+                for i in 0..IN_FLIGHT {
+                    let (conn, stop, outcomes) = (conn.clone(), stop.clone(), outcomes.clone());
+                    workers.spawn(async move {
+                        let note = |what: String| *outcomes.lock().unwrap().entry(what).or_default() += 1;
+                        while !stop.is_cancelled() && !conn.is_closed() {
+                            // 40 names, under `max_tunnels_per_agent` (50): as many registrations as can succeed.
+                            let req = Rpc::Register(RegisterTunnel { visibility: Some(Visibility::Public), ..hostile::http(&format!("churn-{}", (c * IN_FLIGHT + i) % 40)) });
+                            match tokio::time::timeout(Duration::from_secs(30), conn.try_rpc(&req)).await {
+                                Ok(Ok(magicpipes_core::proto::Response::Tunnel(t))) => {
+                                    note("register: tunnel".into());
+                                    match tokio::time::timeout(Duration::from_secs(30), conn.try_rpc(&Rpc::Unregister { id: t.id })).await {
+                                        Ok(Ok(r)) => note(format!("unregister: {}", outcome(&r))),
+                                        Ok(Err(e)) => note(format!("unregister: no answer ({:?})", e.kind())),
+                                        Err(_) => note("unregister: 30 s".into()),
+                                    }
+                                }
+                                Ok(Ok(r)) => note(format!("register: {}", outcome(&r))),
+                                Ok(Err(e)) => note(format!("register: no answer ({:?})", e.kind())),
+                                Err(_) => note("register: 30 s".into()),
+                            }
+                        }
+                    });
+                }
+                while !stop.is_cancelled() && !conn.is_closed() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                workers.abort_all();
+                while workers.join_next().await.is_some() {}
+            }
+        }
+    };
+    let flood = futures_util::future::join_all((0..4).map(connection));
+    let sampler = async {
+        let mut during = Vec::new();
+        let mut wrong = Vec::new();
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        while std::time::Instant::now() < until {
+            for what in ["ping", "page"] {
+                let (ok, took) = sample(what).await;
+                if !ok {
+                    wrong.push(format!("Alice's {what} wasn't answered within 10 s during the flood"));
+                }
+                during.push((what, took));
+            }
+        }
+        stop.cancel();
+        (during, wrong)
+    };
+    let (_, (during, wrong)) = tokio::join!(flood, sampler);
+    let stats = |v: &[(&str, Duration)], what: &str| {
+        let mut ms: Vec<u128> = v.iter().filter(|(w, _)| *w == what).map(|(_, d)| d.as_millis()).collect();
+        ms.sort();
+        format!("{what}: {} samples, median {} ms, max {} ms", ms.len(), ms.get(ms.len() / 2).copied().unwrap_or(0), ms.last().copied().unwrap_or(0))
+    };
+    println!("LR-41 before: {}; {}", stats(&before, "ping"), stats(&before, "page"));
+    println!("LR-41 during: {}; {}", stats(&during, "ping"), stats(&during, "page"));
+    let outcomes = outcomes.lock().unwrap().clone();
+    let n: usize = outcomes.iter().filter(|(k, _)| !k.contains("no answer") && !k.contains("30 s")).map(|(_, v)| v).sum();
+    println!("LR-41 flood: {n} answered calls in about 10 s on {} connections made: {outcomes:?}", reconnects.load(std::sync::atomic::Ordering::Relaxed));
+    assert!(outcomes.get("register: tunnel").copied().unwrap_or(0) >= 1000, "the control: the flood made too few registrations: {outcomes:?}");
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A public TCP port registration, as the real agent sends one.
+fn public_port(name: &str) -> RegisterTunnel {
+    RegisterTunnel { kind: magicpipes_core::proto::Kind::Tcp, visibility: Some(Visibility::Public), allow: vec!["0.0.0.0/0".into()], ..hostile::http(name) }
+}
+
+/// ISO-Q3. One machine holds at most its share of what machines share: `max_ports_per_agent`
+/// public ports (3 here, of a range of 8) and `max_tunnels_per_agent` tunnels (6 here), refused
+/// past that with `limit_reached`; another member's machine still gets a port and a tunnel. The
+/// controls: Mallory's machine got its share, and the refusals name the limit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_machine_holds_at_most_its_share_of_ports_and_tunnels() {
+    let env = Env::with_agent_settings(Tls::DevCa, "trusted_proxies = [\"127.0.0.1/32\"]", "max_tunnels_per_agent = 6\nmax_ports_per_agent = 3", "").await;
+    let cast = Cast::new(&env).await;
+    let m = HostileAgent::connect(&env, &cast.laptop_m.token, Hello::default()).await.unwrap();
+    let a = HostileAgent::connect(&env, &cast.laptop_a.token, Hello::default()).await.unwrap();
+    let mut wrong = Vec::new();
+    let mut ports = Vec::new();
+    for i in 0..3 {
+        ports.push(info(m.rpc(&Rpc::Register(public_port(&format!("mport-{i}")))).await).public_port.expect("the control: a port"));
+    }
+    let more = m.rpc(&Rpc::Register(public_port("mport-3"))).await;
+    if outcome(&more) != "limit_reached" {
+        wrong.push(format!("Mallory's machine's fourth port: {more:?}"));
+    }
+    let mut tunnels = 3;
+    while tunnels < 10 {
+        let r = m.rpc(&Rpc::Register(RegisterTunnel { visibility: Some(Visibility::Public), ..hostile::http(&format!("m-{tunnels}")) })).await;
+        if outcome(&r) != "tunnel" {
+            if outcome(&r) != "limit_reached" {
+                wrong.push(format!("the refusal of tunnel {tunnels}: {r:?}"));
+            }
+            break;
+        }
+        tunnels += 1;
+    }
+    if tunnels != 6 {
+        wrong.push(format!("Mallory's machine holds {tunnels} tunnels, the limit is 6"));
+    }
+    let alices = a.rpc(&Rpc::Register(public_port("aport"))).await;
+    if outcome(&alices) != "tunnel" {
+        wrong.push(format!("Alice's machine got no port once Mallory's had its share: {alices:?}"));
+    }
+    let alices = a.rpc(&Rpc::Register(RegisterTunnel { visibility: Some(Visibility::Public), ..hostile::http("aweb") })).await;
+    if outcome(&alices) != "tunnel" {
+        wrong.push(format!("Alice's machine got no tunnel once Mallory's had its share: {alices:?}"));
+    }
+    println!("Mallory's ports: {ports:?}; tunnels: {tunnels}");
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// ISO-Q3, the same per member: one member with several machines (25 by default,
+/// `max_agents_per_user`) holds `max_ports_per_agent` ports on each, and nothing counts them
+/// together. Mallory's three machines, 3 ports each, against a range of 8: Alice's machine must
+/// still get a port. The control: Alice's first port, taken before, works.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "SEC candidate T08-2: one member's machines take every public port; ports are limited per machine only"]
+async fn one_member_cannot_take_every_public_port_with_several_machines() {
+    let env = Env::with_agent_settings(Tls::DevCa, "trusted_proxies = [\"127.0.0.1/32\"]", "max_ports_per_agent = 3", "").await;
+    let cast = Cast::new(&env).await;
+    let a = HostileAgent::connect(&env, &cast.laptop_a.token, Hello::default()).await.unwrap();
+    assert_eq!(outcome(&a.rpc(&Rpc::Register(public_port("aport-0"))).await), "tunnel", "the control: Alice's machine gets a port");
+    let mut taken = 0;
+    let mut machines = vec![HostileAgent::connect(&env, &cast.laptop_m.token, Hello::default()).await.unwrap()];
+    for n in 2..=3 {
+        let token = machine_token(&env, &cast.admin, &cast.mallory.id, &format!("laptop-m{n}")).await;
+        machines.push(HostileAgent::connect(&env, &token, Hello::default()).await.unwrap());
+    }
+    for (k, m) in machines.iter().enumerate() {
+        for i in 0..3 {
+            if outcome(&m.rpc(&Rpc::Register(public_port(&format!("m{k}-port-{i}")))).await) == "tunnel" {
+                taken += 1;
+            }
+        }
+    }
+    let alices = a.rpc(&Rpc::Register(public_port("aport-1"))).await;
+    assert_eq!(outcome(&alices), "tunnel", "Mallory's {} machines took {taken} of the 8 ports and Alice's machine got: {alices:?}", machines.len());
+}
+
+/// ISO-Q3, certificates and ACME orders. In ACME mode every new hostname costs an order from a
+/// certificate authority whose limits all agents share, so a machine may add at most
+/// `max_new_certificates_per_day` new names (3 here): the fourth is refused with `limit_reached`,
+/// removing one gives nothing back, and another member's machine still adds a name. The ACME
+/// server here is down (`Tls::BrokenAcme`): what is counted is the order asked for, not its result.
+/// The control: the first three are accepted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_machine_orders_at_most_its_share_of_new_certificates() {
+    let env = Env::with_agent_settings(Tls::BrokenAcme, "trusted_proxies = [\"127.0.0.1/32\"]", "max_new_certificates_per_day = 3", "").await;
+    let cast = Cast::new(&env).await;
+    let m = HostileAgent::connect(&env, &cast.laptop_m.token, Hello::default()).await.unwrap();
+    let a = HostileAgent::connect(&env, &cast.laptop_a.token, Hello::default()).await.unwrap();
+    let web = |name: &str| Rpc::Register(RegisterTunnel { visibility: Some(Visibility::Public), ..hostile::http(name) });
+    let mut first = Vec::new();
+    for i in 0..3 {
+        first.push(info(m.rpc(&web(&format!("new-{i}"))).await));
+    }
+    let mut wrong = Vec::new();
+    let fourth = m.rpc(&web("new-3")).await;
+    if outcome(&fourth) != "limit_reached" {
+        wrong.push(format!("the fourth new name: {fourth:?}"));
+    }
+    assert_eq!(outcome(&m.rpc(&Rpc::Unregister { id: first[0].id.clone() }).await), "ok");
+    let after = m.rpc(&web("new-4")).await;
+    if outcome(&after) != "limit_reached" {
+        wrong.push(format!("a new name after removing one: {after:?}"));
+    }
+    let alices = a.rpc(&web("alices-new")).await;
+    if outcome(&alices) != "tunnel" {
+        wrong.push(format!("Alice's machine couldn't add a name: {alices:?}"));
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// What a stalled identity provider does to everyone else: provider `idp`'s token endpoint never
+/// answers (`FakeOidc::hold_token` with no permits) while 32 sign-ins through it wait on it (as many
+/// as an outage gathers, or as Eve starts: an attempt and a callback with any code need no
+/// account). Meanwhile, each within 10 s (a bound that names a hang, not a speed): Carol's password
+/// sign-in, a visitor's request to Alice's public `site`, and Bob's sign-in through another
+/// provider, `idp2`, which answers. The controls: all three work before, and `idp`'s sign-ins
+/// reached its token endpoint.
+struct Stalled {
+    before: (bool, Duration, bool, Duration, bool, Duration),
+    during: (bool, Duration, bool, Duration, bool, Duration),
+    at_the_provider: usize,
+}
+
+async fn a_stalled_provider() -> Stalled {
+    use std::sync::atomic::Ordering::SeqCst;
+    let env = server().await;
+    let cast = Cast::new(&env).await;
+    let (idp, idp2) = (common::FakeOidc::start().await, common::FakeOidc::start().await);
+    let app = CountingApp::start("alice-site").await;
+    let site = hostname(cast.add(&env, &cast.laptop_a, &[&app.port.to_string(), "--name", "site", "--public"]).await["public_url"].as_str().unwrap());
+    add_provider(&env, &cast.root.cookie, &idp, "idp", &["link_by_email"]).await;
+    add_provider(&env, &cast.root.cookie, &idp2, "idp2", &["link_by_email"]).await;
+    *idp.person.lock().unwrap() = common::OidcPerson::new("mallory-sub", &cast.mallory.email);
+    *idp2.person.lock().unwrap() = common::OidcPerson::new("bob-sub", &cast.bob.email);
+    assert!(oidc_sign_in(&env, "idp").await.cookie.is_some(), "the control: idp signs people in");
+    let timed = || async {
+        let t = std::time::Instant::now();
+        let password = tokio::time::timeout(Duration::from_secs(10), env.ui("/login", None, Some(&[("email", cast.carol.email.as_str()), ("password", PASSWORD)])))
+            .await
+            .is_ok_and(|r| r.cookie.is_some());
+        let password_took = t.elapsed();
+        let t = std::time::Instant::now();
+        let reached = tokio::time::timeout(Duration::from_secs(10), env.get_public(&site, "/")).await.is_ok_and(|r| r.0 == StatusCode::OK);
+        let reached_took = t.elapsed();
+        let t = std::time::Instant::now();
+        let other = tokio::time::timeout(Duration::from_secs(10), oidc_sign_in(&env, "idp2")).await.is_ok_and(|r| r.cookie.is_some());
+        (password, password_took, reached, reached_took, other, t.elapsed())
+    };
+    let before = timed().await;
+    assert!(before.0 && before.2 && before.4, "the control: everything works before: {before:?}");
+
+    let hold = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+    let mut stalled = common::OidcPerson::new("mallory-sub", &cast.mallory.email);
+    stalled.hold_token = Some(hold.clone());
+    *idp.person.lock().unwrap() = stalled;
+    let mut pending = Vec::new();
+    for _ in 0..32 {
+        let start = env.ui("/auth/oidc/idp", None, None).await;
+        let attempt = start.cookie.clone().expect("attempt cookie");
+        let (_, back) = plain_get(start.location.as_deref().unwrap()).await;
+        let callback = back.strip_prefix(&format!("https://{}:{}", env.mgmt_host, env.mgmt_port)).expect("back to the management host").to_string();
+        pending.push((callback, attempt));
+    }
+    let callbacks = futures_util::future::join_all(pending.iter().map(|(callback, attempt)| env.ui(callback, Some(attempt), None)));
+    let probe = async {
+        // At least one waits at the token endpoint, then the rest have had their moment.
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        while idp.token_requests.load(SeqCst) < 1000 {
+            assert!(std::time::Instant::now() < until, "the control: no sign-in reached idp's token endpoint");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let at_the_provider = idp.token_requests.load(SeqCst) / 1000;
+        let during = timed().await;
+        hold.add_permits(64);
+        (during, at_the_provider)
+    };
+    let (_, (during, at_the_provider)) = tokio::join!(callbacks, probe);
+    println!("stalled provider: {at_the_provider} sign-ins waiting at it; before {before:?}; during {during:?} (password, took, site, took, idp2, took)");
+    Stalled { before, during, at_the_provider }
+}
+
+/// ISO-Q5. An identity provider that never answers holds up neither password sign-ins nor tunnel
+/// traffic (see [`a_stalled_provider`]).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_provider_that_never_answers_holds_up_no_password_sign_in_or_tunnel() {
+    let s = a_stalled_provider().await;
+    assert!(s.before.0 && s.before.2, "the control");
+    assert!(s.during.0, "Carol's password sign-in wasn't answered within 10 s while {} sign-ins waited at a provider", s.at_the_provider);
+    assert!(s.during.2, "the site wasn't answered within 10 s while {} sign-ins waited at a provider", s.at_the_provider);
+}
+
+/// ISO-Q5. An identity provider that never answers holds up only its own sign-ins, not another
+/// provider's (see [`a_stalled_provider`]).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "SEC candidate T08-3: one stalled provider holds the server's 16 sign-in exchanges; other providers' sign-ins are refused as busy"]
+async fn a_provider_that_never_answers_holds_up_no_other_providers_sign_in() {
+    let s = a_stalled_provider().await;
+    assert!(s.before.4, "the control: idp2 signs Bob in before");
+    assert!(s.during.4, "Bob's sign-in through idp2 failed while {} sign-ins waited at idp", s.at_the_provider);
+}
+
+/// LR-34, ISO-Q3 (the agent's side), `CLAUDE.md` "The agent stays small". A writable terminal's
+/// input waits in a queue of 256 messages of up to 1 MiB (`agent/shell/session.rs`) for a program
+/// that may never read it. Someone with the terminal's key sends 320 messages of 1 MiB to a program
+/// that never reads (`sleep`): the agent's resident size is printed before, after, and 5 s after
+/// the session closes, and must grow by at most the queue's 256 MiB plus 64 MiB for the rest. The
+/// control: the program started for that key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_writable_terminals_unread_input_holds_at_most_its_queue_in_the_agent() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
+    let env = Env::new(Tls::DevCa).await;
+    env.login().await;
+    let rw = env.cli_json(&["add", "--shell", "--write", "--public", "--name", "rw", "--json", "--", "/bin/sh", "-c", "echo STARTED; exec sleep 600"]).await;
+    let key = rw["share_url"].as_str().and_then(|u| u.split_once("#k=")).map(|(_, k)| k.to_string()).expect("a key");
+    let host = format!("rw.{BASE}");
+    let pid = env.agent_pid().expect("the agent's pid");
+    let before = resident_kib(pid);
+    let tls = env.connect(&host, env.https_port).await;
+    let mut req = format!("wss://{host}/ws").into_client_request().unwrap();
+    req.headers_mut().insert("origin", format!("https://{host}").parse().unwrap());
+    let (mut ws, _) = tokio_tungstenite::client_async(req, tls).await.expect("terminal handshake");
+    ws.send(Message::text(json!({ "type": "hello", "key": key, "cols": 100, "rows": 30 }).to_string())).await.unwrap();
+    let mut out = String::new();
+    let until = tokio::time::Instant::now() + Duration::from_secs(10);
+    while !out.contains("STARTED") {
+        match tokio::time::timeout_at(until, ws.next()).await {
+            Ok(Some(Ok(Message::Binary(b)))) => out.push_str(&String::from_utf8_lossy(&b)),
+            Ok(Some(Ok(_))) => {}
+            other => panic!("the control: the program starts for the key: {other:?} {out:?}"),
+        }
+    }
+    let chunk = bytes::Bytes::from(vec![b'a'; (1 << 20) - 64]);
+    let mut sent = 0;
+    for _ in 0..320 {
+        if tokio::time::timeout(Duration::from_secs(10), ws.send(Message::Binary(chunk.clone()))).await.is_ok_and(|r| r.is_ok()) {
+            sent += 1;
+        } else {
+            break;
+        }
+    }
+    // Until the agent has taken in what it will (no growth for 2 s, at most 60 s).
+    let until = std::time::Instant::now() + Duration::from_secs(60);
+    let (mut last, mut still) = (0, 0);
+    while still < 4 && std::time::Instant::now() < until {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let now = resident_kib(pid);
+        still = if now.abs_diff(last) < 1024 { still + 1 } else { 0 };
+        last = now;
+    }
+    let after = resident_kib(pid);
+    let _ = ws.close(None).await;
+    drop(ws);
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let closed = resident_kib(pid);
+    let grown = after.saturating_sub(before) >> 10;
+    println!("LR-34: agent RSS {} MiB before, {} MiB with {sent} MiB of unread input sent ({grown} MiB more), {} MiB 5 s after the session closed", before >> 10, after >> 10, closed >> 10);
+    let _ = env.cli(&["agent", "stop"]).await;
+    assert!(grown <= 320, "a writable terminal's unread input made the agent hold {grown} MiB more");
+}
+
+/// LR-32 (T05 review U-1), ISO-R2. A shell tunnel added again with another command serves only the
+/// new one, though the server keeps HTTP connections to the agent open between requests and the
+/// agent doesn't end a shell tunnel's kept connection when its settings change: after pages are
+/// fetched (so a kept connection exists) and the tunnel is removed and added again, a terminal opened on it
+/// runs the new command, never the old. The control: before, it runs the old one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_shell_tunnel_added_again_never_opens_its_old_terminal() {
+    let env = Env::new(Tls::DevCa).await;
+    env.login().await;
+    let host = format!("sh.{BASE}");
+    env.cli_json(&["add", "--shell", "--public", "--name", "sh", "--json", "--", "/bin/sh", "-c", "echo OLD-PROGRAM; exec sleep 30"]).await;
+    let (out, _) = web_terminal(&env, &host, None, "OLD-PROGRAM").await;
+    assert!(out.contains("OLD-PROGRAM"), "the control: the old command runs before: {out:?}");
+    for _ in 0..4 {
+        assert_eq!(env.get_public(&host, "/").await.0, StatusCode::OK, "the control: the page loads");
+    }
+    // The same name can't be added with other settings while it's there: removed, then added.
+    env.cli_ok(&["remove", "sh"]).await;
+    let again = env.cli(&["add", "--shell", "--public", "--name", "sh", "--json", "--", "/bin/sh", "-c", "echo NEW-PROGRAM; exec sleep 30"]).await;
+    assert!(again.status.success(), "{again:?}");
+    let mut wrong = Vec::new();
+    for i in 0..4 {
+        assert_eq!(env.get_public(&host, "/").await.0, StatusCode::OK, "the page loads after");
+        let (out, _) = web_terminal(&env, &host, None, "PROGRAM").await;
+        if out.contains("OLD-PROGRAM") || !out.contains("NEW-PROGRAM") {
+            wrong.push(format!("terminal {i} after adding it again: {out:?}"));
+        }
+    }
+    let _ = env.cli(&["agent", "stop"]).await;
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A load balancer stand-in on loopback in front of `to`: each connection it accepts is passed on
+/// with a PROXY v1 header naming the next of `clients` (round and round).
+async fn proxy_relay(to: u16, clients: Vec<String>) -> u16 {
+    use tokio::io::AsyncWriteExt;
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let mut n = 0usize;
+        while let Ok((mut inbound, _)) = l.accept().await {
+            let client = clients[n % clients.len()].clone();
+            n += 1;
+            tokio::spawn(async move {
+                let Ok(mut out) = tokio::net::TcpStream::connect(("127.0.0.1", to)).await else { return };
+                let (family, at) = if client.contains(':') { ("TCP6", "::1") } else { ("TCP4", "127.0.0.1") };
+                if out.write_all(format!("PROXY {family} {client} {at} 40000 {to}\r\n").as_bytes()).await.is_ok() {
+                    let _ = tokio::io::copy_bidirectional(&mut inbound, &mut out).await;
+                }
+            });
+        }
+    });
+    port
+}
+
+/// ISO-Q1 (the SSH gateway's authenticated connections; T04 tested those waiting to authenticate).
+/// Behind a load balancer the server trusts, one client holds at most `max_connections_per_client`
+/// (32) authenticated gateway connections, one IPv6 /64 counts as one client, and another client
+/// still gets a shell. Carol, from one IPv4 address and then from 34 addresses of one /64, holds
+/// 34 `ssh box` sessions each time. The controls: the first ones get a shell.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_client_holds_at_most_its_share_of_authenticated_gateway_connections() {
+    let Some(w) = w4(None, "", "proxy_protocol = true\n", "").await else { return };
+    let mut wrong = Vec::new();
+    let client_via = |port: u16, tag: &str| {
+        let text = std::fs::read_to_string(&w.carol_ssh.config).unwrap().replace(&format!("Port {}\n", w.gateway), &format!("Port {port}\n"));
+        let config = w.env.root.join(format!("carol_{tag}_config"));
+        std::fs::write(&config, text).unwrap();
+        common::SshClient { config, public: w.carol_ssh.public.clone() }
+    };
+    let mut held = Vec::new();
+    for (k, (who, clients)) in [("one IPv4 address", vec!["203.0.113.20".to_string()]), ("one IPv6 /64", (1..=34).map(|i| format!("2001:db8:5:6::{i:x}")).collect())].into_iter().enumerate() {
+        let relay = proxy_relay(w.gateway, clients).await;
+        let carol = client_via(relay, &format!("eve{k}"));
+        let mut shells = 0;
+        for _ in 0..34 {
+            match ssh_held(&carol, "box").await {
+                Ok(child) => {
+                    shells += 1;
+                    held.push(child);
+                }
+                Err(_) => break,
+            }
+        }
+        println!("gateway: {who}: {shells} authenticated sessions held");
+        if shells == 0 {
+            wrong.push(format!("the control: {who} got no shell at all"));
+        } else if shells > 32 {
+            wrong.push(format!("{who} holds {shells} authenticated gateway connections"));
+        }
+        let other = client_via(proxy_relay(w.gateway, vec!["198.51.100.20".into()]).await, &format!("other{k}"));
+        match ssh_held(&other, "box").await {
+            Ok(child) => held.push(child),
+            Err(e) => wrong.push(format!("with {who} holding its share, another client got no shell: {e}")),
+        }
+    }
+    for mut c in held {
+        let _ = c.kill().await;
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

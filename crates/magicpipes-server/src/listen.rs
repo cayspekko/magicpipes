@@ -787,9 +787,13 @@ mod tests {
 
     /// SEC-064, ISO-Q1: four connections that send a PROXY header naming four clients and then
     /// nothing hold every place of a listener with `max_connections = 4` while they "set up"; a
-    /// fifth connection asking for the management host (`Site`) must still be answered. Controls:
-    /// the site answers before the four connect, and again once they close.
+    /// fifth connection asking for the management host (`Site`) must still be answered. Before the
+    /// four, one visitor's connection to a tunnel completes its handshake, gets an answer and is
+    /// kept open across them, as a visitor's keep-alive or an agent's session would be (T07-R-1).
+    /// Controls: the site answers before the four connect, and again once they close; the kept
+    /// connection is answered.
     #[tokio::test]
+    #[ignore = "SEC-064: an established connection leaves a stale entry in the handshake queue, so nobody gives way"]
     async fn connections_that_never_finish_their_handshake_leave_the_site_its_places() {
         use http_body_util::{BodyExt, Full};
         use rustls_pki_types::pem::PemObject;
@@ -846,6 +850,20 @@ mod tests {
         };
         assert_eq!(ask("m.t.test", "198.51.100.9").await.as_deref(), Some("site"), "control: the site answers");
 
+        // A visitor of a tunnel: one connection that has had its answer and stays open.
+        let kept = {
+            let mut tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+            tcp.write_all(b"PROXY TCP4 198.51.100.7 127.0.0.1 40000 443\r\n").await.unwrap();
+            let tls = client.connect(ServerName::try_from("app.t.test").unwrap(), tcp).await.unwrap();
+            let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls)).await.unwrap();
+            tokio::spawn(conn);
+            let req = Request::get("/").header("host", "app.t.test").body(Empty::<bytes::Bytes>::new()).unwrap();
+            let resp = tokio::time::timeout(Duration::from_secs(2), sender.send_request(req)).await.unwrap().unwrap();
+            let body = resp.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(&body[..], b"tunnels", "control: the visitor's connection is answered");
+            sender
+        };
+
         // Eve: four connections from four clients, each a PROXY header and then nothing.
         let mut held = Vec::new();
         for i in 1..=4 {
@@ -856,6 +874,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(200)).await;
         let during = ask("m.t.test", "198.51.100.9").await;
         drop(held);
+        drop(kept);
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!(ask("m.t.test", "198.51.100.9").await.as_deref(), Some("site"), "control: the site answers once they close");
         assert_eq!(during.as_deref(), Some("site"), "four half-open connections must not keep the management host from answering");
@@ -893,6 +912,95 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!(ask("198.51.100.9").await, Some(true), "control: once they close");
         assert_eq!(during, Some(true), "two addresses held every connection of the listener");
+    }
+
+    /// SEC-077, T07-R-2, ISO-Q1, at test size (`max_connections = 4`, `max_per_client = 2`, as
+    /// 1,024 and 64 on the management host and 10,000 and 64 on the tunnels): two clients (named in
+    /// PROXY headers) each keep two connections that have asked once and been answered, as they
+    /// would by asking again every 25 s. A third client's request must still be answered, on the
+    /// management site and, in a second run, on the tunnels' side. Controls: it is answered before
+    /// they connect and after they close, and each of their four connections was answered.
+    #[tokio::test]
+    #[ignore = "SEC-077: a connection that has asked once keeps its place, so two clients hold every place"]
+    async fn a_few_clients_that_asked_once_cannot_hold_every_place() {
+        use http_body_util::{BodyExt, Full};
+        use rustls_pki_types::pem::PemObject;
+        use rustls_pki_types::{CertificateDer, ServerName};
+
+        let dir = std::env::temp_dir().join(format!("mp-listen-{}", magicpipes_core::secret::random_string(8)));
+        let ca = crate::certs::devca::DevCa::load_or_create(&dir, &["t.test"]).unwrap();
+        let resolver = Arc::new(crate::certs::CertResolver::default());
+        for name in ["app.t.test", "m.t.test"] {
+            let (chain, key) = ca.issue(name).unwrap();
+            resolver.insert(name, crate::certs::load_pem(chain.as_bytes(), key.as_bytes()).unwrap().key);
+        }
+        let mut roots = rustls::RootCertStore::empty();
+        for cert in CertificateDer::pem_file_iter(ca.ca_path()).unwrap() {
+            roots.add(cert.unwrap()).unwrap();
+        }
+        std::fs::remove_dir_all(&dir).ok();
+        let client = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let client = tokio_rustls::TlsConnector::from(Arc::new(client));
+        let answer = |body: &'static str| {
+            move |_: ConnInfo| {
+                hyper::service::service_fn(move |_: Request<Incoming>| async move { Ok::<_, Infallible>(Response::new(Full::new(bytes::Bytes::from_static(body.as_bytes())))) })
+            }
+        };
+        let trusted = TrustedProxies::new(vec![magicpipes_core::cidr::Cidr::parse("127.0.0.1/32").unwrap()]);
+        let sized = ListenOpts { max_connections: 4, proxy_protocol: true, trusted_proxies: trusted, ..opts(2) };
+
+        let mut wrong = Vec::new();
+        for (name, said) in [("m.t.test", "site"), ("app.t.test", "tunnels")] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let site = Site { host: "m.t.test".into(), opts: sized.clone(), make_service: answer("site") };
+            let acceptor = TlsAcceptor::from(crate::certs::server_config(resolver.clone()));
+            let stop = Stop::default();
+            tokio::spawn(serve_with_site(listener, acceptor, sized.clone(), stop.clone(), TaskTracker::new(), answer("tunnels"), site));
+
+            // A connection from `from` that has asked `name` once, with its answer (within 2 s);
+            // `None` if it got none. The sender keeps it open.
+            let open = |from: &'static str| {
+                let client = client.clone();
+                async move {
+                    let work = async {
+                        let mut tcp = tokio::net::TcpStream::connect(addr).await.ok()?;
+                        tcp.write_all(format!("PROXY TCP4 {from} 127.0.0.1 40000 443\r\n").as_bytes()).await.ok()?;
+                        let tls = client.connect(ServerName::try_from(name).unwrap(), tcp).await.ok()?;
+                        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls)).await.ok()?;
+                        tokio::spawn(conn);
+                        let req = Request::get("/").header("host", name).body(Empty::<bytes::Bytes>::new()).unwrap();
+                        let body = sender.send_request(req).await.ok()?.into_body().collect().await.ok()?.to_bytes();
+                        Some((sender, String::from_utf8_lossy(&body).into_owned()))
+                    };
+                    tokio::time::timeout(Duration::from_secs(2), work).await.ok()?
+                }
+            };
+            let ask = |from: &'static str| async move { open(from).await.map(|(_, body)| body) };
+            assert_eq!(ask("198.51.100.9").await.as_deref(), Some(said), "{name}: control: answered before");
+
+            let mut kept = Vec::new();
+            for from in ["203.0.113.1", "203.0.113.1", "203.0.113.2", "203.0.113.2"] {
+                let (sender, body) = open(from).await.unwrap_or_else(|| panic!("{name}: control: {from}'s connection is answered"));
+                assert_eq!(body, said, "{name}");
+                kept.push(sender);
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let during = ask("198.51.100.9").await;
+            drop(kept);
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert_eq!(ask("198.51.100.9").await.as_deref(), Some(said), "{name}: control: answered once they close");
+            if during.as_deref() != Some(said) {
+                wrong.push(format!("{name}: two clients keeping two connections each that asked once kept a third client out ({during:?})"));
+            }
+            stop.shutdown.cancel();
+            stop.nobody_takes_over.cancel();
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
     /// SEC-074: a hundred refusals in a moment make one line, which counts them all.

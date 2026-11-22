@@ -1606,7 +1606,6 @@ async fn a_panic_under_the_registry_lock_does_not_stop_every_registration() {
 /// a constant, so no test-sized limit without product code) in seconds, the same agent's rows
 /// copied in one transaction; then the hourly `prune`. Control: the entry is there before.
 #[tokio::test]
-#[ignore = "SEC-066: prune keeps the newest 100,000 rows whoever wrote them"]
 async fn one_machines_registrations_cannot_push_an_administrators_entry_out_of_the_audit_log() {
     use crate::authz::Role;
     let dir = std::env::temp_dir().join(format!("mp-control-{}", secret::random_string(8)));
@@ -1638,7 +1637,45 @@ async fn one_machines_registrations_cannot_push_an_administrators_entry_out_of_t
     assert!(kept(), "control: still there before the prune");
 
     f.cp.prune();
-    let left = f.cp.store.audit_entries(1_000_000).unwrap();
-    assert!(left.iter().all(|a| a.action.starts_with("tunnel.")), "only the machine's rows are left");
     assert!(kept(), "one machine's registrations pushed the administrator's entry out of the audit log");
+}
+
+/// SEC-070's rest, T07-R-5, ISO-Q3, ASVS 16.4.2: the entry that says connection reports were lost
+/// (`audit.dropped`) outlasts a flood of failed sign-ins, which anyone can cause. It is written,
+/// then 100,001 `login.failed` rows as `anonymous` (copied in one transaction, as failed sign-ins
+/// from many addresses would write them over minutes), then the hourly `prune`. Controls: the entry
+/// is there before the prune, and the prune did trim the failed sign-ins.
+#[tokio::test]
+#[ignore = "SEC-070: audit.dropped is written as anonymous, the actor failed sign-ins inflate, so prune drops it first"]
+async fn the_record_of_lost_reports_outlasts_a_flood_of_failed_sign_ins() {
+    let dir = std::env::temp_dir().join(format!("mp-control-{}", secret::random_string(8)));
+    std::fs::create_dir_all(&dir).unwrap();
+    let f = fixture_in(dir.clone(), "");
+    let client: std::net::IpAddr = "203.0.113.5".parse().unwrap();
+    // Three more than the queue holds (`REPORT_QUEUE`, 256); nothing takes them off it here.
+    for i in 0..256 + 3 {
+        f.data.report(crate::data::ssh::Report::Connect { user_id: format!("us_{i}"), tunnel_id: "tn_x".into(), client });
+    }
+    f.cp.write_down_dropped_reports();
+    let kept = || f.cp.store.audit_entries(1_000_000).unwrap().iter().any(|a| a.action == "audit.dropped" && a.detail == "3 connection reports not recorded");
+    assert!(kept(), "control: the loss is written down");
+
+    let mut db = rusqlite::Connection::open(dir.join("db.sqlite")).unwrap();
+    let tx = db.transaction().unwrap();
+    tx.execute(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 100001)
+         INSERT INTO audit_log (at, org_id, actor, action, resource, detail)
+         SELECT strftime('%s', 'now'), 'org_default', 'anonymous', 'login.failed', 'eve' || i || '@example.com', 'wrong password' FROM n",
+        [],
+    )
+    .unwrap();
+    tx.commit().unwrap();
+    drop(db);
+    let failed = || f.cp.store.audit_entries(1_000_000).unwrap().iter().filter(|a| a.action == "login.failed").count();
+    assert_eq!(failed(), 100_001);
+    assert!(kept(), "control: still there before the prune");
+
+    f.cp.prune();
+    assert!(failed() < 100_001, "control: the prune trimmed the failed sign-ins");
+    assert!(kept(), "a flood of failed sign-ins pushed the record of lost connection reports out of the audit log");
 }

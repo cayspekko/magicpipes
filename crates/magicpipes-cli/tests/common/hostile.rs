@@ -116,11 +116,24 @@ impl HostileAgent {
         rpc_on(&self.handle, req).await.expect("an answer to the RPC")
     }
 
+    /// As [`HostileAgent::rpc`], with the error if no answer came (a flood counts them).
+    pub async fn try_rpc(&self, req: &Rpc) -> std::io::Result<RpcResponse> {
+        rpc_on(&self.handle, req).await
+    }
+
     /// Sends any JSON as an RPC: what a newer, older or broken agent might send.
     pub async fn rpc_json(&self, req: &serde_json::Value) -> serde_json::Value {
         let mut s = self.handle.open(Duration::from_secs(10)).await.unwrap();
         proto::write_frame(&mut s, req).await.unwrap();
         proto::read_frame(&mut s).await.unwrap()
+    }
+
+    /// Waits until `hostname`'s certificate is issued, as `magicpipes add` does. Certificates are
+    /// issued in a task after `Register` answers; until then a TLS hello for the name is refused
+    /// with an `AccessDenied` alert (LR-16, LR-36). A name that isn't one of this machine's web
+    /// tunnels answers at once.
+    pub async fn cert_ready(&self, hostname: &str) {
+        self.rpc(&Rpc::CertStatus { hostname: hostname.into(), wait_ms: 30_000 }).await;
     }
 
     /// From now on, data streams for `tunnel_id` go to `127.0.0.1:port`.

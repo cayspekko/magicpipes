@@ -642,7 +642,8 @@ mod tests {
         }
         assert!(eve.iter().all(|ip| l.over_limit(Some(*ip))), "the control: Eve's networks are blocked in their bucket");
         assert!(l.reject(Some(eve[0])), "the control: Eve stays blocked");
-        let elsewhere = (1u8..=254).map(|n| IpAddr::from([203, 0, 113, n])).find(|ip| l.bucket(*ip) != bucket).unwrap();
+        // One address in each of many /24s: a bucket is chosen per /24, so one /24 alone may be the innocent's.
+        let elsewhere = (0u8..=255).map(|n| IpAddr::from([203, 0, n, 1])).find(|ip| l.bucket(*ip) != bucket).unwrap();
         assert!(!l.over_limit(Some(elsewhere)), "the control: a client in a bucket that isn't blocked may try");
         assert!(l.map.lock().unwrap().len() <= MAX_TRACKED);
         assert!(!l.over_limit(Some(innocent)), "a client that never failed is refused its password sign-in because other networks share its bucket");

@@ -677,6 +677,39 @@ mod tests {
         assert_eq!(generic(&said[0]), generic(&said[1]), "open: {:?}, closed: {:?}", said[0], said[1]);
     }
 
+    /// SEC-072's rest, T07-R-6: a third address, where something accepts the connection and never
+    /// says a word (a silent service, or a firewall that holds it), must read like a closed port and
+    /// like one where something else answers. Control: all three are reached or refused as set up,
+    /// and every delivery fails.
+    #[tokio::test]
+    #[ignore = "SEC-072: a silent port's delivery says \"no answer within N seconds\", unlike the others"]
+    async fn a_failed_webhook_does_not_tell_a_silent_port_from_a_closed_or_open_one() {
+        let (open, seen) = listener(b"SSH-2.0-OpenSSH_9.9\r\n").await;
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let silent_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let silent = silent_listener.local_addr().unwrap().port();
+        let held = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let h = held.clone();
+        tokio::spawn(async move {
+            let mut kept = Vec::new();
+            while let Ok((c, _)) = silent_listener.accept().await {
+                h.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                kept.push(c);
+            }
+        });
+        let mut said = Vec::new();
+        for port in [open, closed, silent] {
+            let (url, host) = check_url(&format!("https://127.0.0.1:{port}/")).unwrap();
+            said.push(post(&Target { url, secret: "s".into() }, &host, "test", &Bytes::from_static(b"{}")).await.unwrap_err());
+        }
+        assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 1, "control: the open port was reached");
+        assert_eq!(held.load(std::sync::atomic::Ordering::SeqCst), 1, "control: the silent port was reached");
+        let generic = |s: &str| [open, closed, silent].iter().fold(s.to_string(), |s, p| s.replace(&p.to_string(), "PORT"));
+        let (open_said, closed_said, silent_said) = (generic(&said[0]), generic(&said[1]), generic(&said[2]));
+        assert_eq!(open_said, closed_said, "control (SEC-072's fix): open and closed read the same");
+        assert_eq!(silent_said, closed_said, "a silent port reads differently: {silent_said:?}, closed: {closed_said:?}");
+    }
+
     fn view(id: &str, subject: &str, severity: Severity) -> AlertView {
         AlertView {
             id: id.into(),
