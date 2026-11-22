@@ -10,10 +10,12 @@
 //! files are skipped; a failure while streaming aborts the response so the client sees a broken
 //! download rather than a silently truncated archive.
 
+use std::hash::BuildHasher;
 use std::io::{self, Read, Write};
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::{Arc, LazyLock};
+use std::sync::{LazyLock, Mutex, PoisonError};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -21,26 +23,81 @@ use bytes::Bytes;
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use hyper::body::{Body, Frame};
-use tokio::sync::{Semaphore, mpsc};
+use http::HeaderMap;
+use tokio::sync::mpsc;
 
 use super::{open_servable, servable_name};
 
 const CHUNK: usize = 64 * 1024;
 /// Archives being written at once, across all tunnels: each holds a blocking thread.
 const MAX_CONCURRENT: usize = 8;
+/// Of those, at most this many for one client and this many for one tunnel, so that one visitor
+/// who reads nothing can't hold every download of the agent, nor one tunnel those of its siblings
+/// (SEC-052).
+const PER_CLIENT: usize = 2;
+const PER_TUNNEL: usize = MAX_CONCURRENT - 2;
 /// A client that reads nothing for this long is dropped, freeing its thread.
 const SEND_TIMEOUT: Duration = Duration::from_secs(30);
 /// After [`RATE_GRACE`], a download averaging less than this many bytes a second is dropped.
 const MIN_RATE: u64 = 16 * 1024;
 const RATE_GRACE: Duration = Duration::from_secs(30);
 
-static SLOTS: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(MAX_CONCURRENT)));
+/// Who holds each download in progress: as long as [`MAX_CONCURRENT`], whatever the number of
+/// clients, so it never grows.
+static HOLDERS: Mutex<[Option<Holder>; MAX_CONCURRENT]> = Mutex::new([None; MAX_CONCURRENT]);
+/// Keys for [`Holder`]'s digests, chosen at random once, so that nobody can pick a client whose
+/// digest is someone else's.
+static KEYS: LazyLock<std::hash::RandomState> = LazyLock::new(std::hash::RandomState::new);
 
-/// Starts writing the archive and returns its body; `None` when too many are in progress.
-/// `names` are entries of `dir` (already validated as servable names); `root` is the canonical
-/// served root.
-pub fn stream(root: PathBuf, dir: PathBuf, names: Vec<String>) -> Option<ChannelBody> {
-    let slot = SLOTS.clone().try_acquire_owned().ok()?;
+/// Who asks for a download: the tunnel, and the client as the server's `X-Forwarded-For` chain
+/// names it (each address, IPv6 as its /64). Without a trusted proxy the server starts that chain
+/// itself, so it is exactly the client's address; behind one, a client that varies what it sends
+/// the proxy counts as several clients, but never as someone else.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Holder {
+    client: u64,
+    tunnel: u64,
+}
+
+impl Holder {
+    pub fn of(tunnel_id: &str, headers: &HeaderMap) -> Self {
+        let chain = headers.get_all(http::header::HeaderName::from_static("x-forwarded-for")).iter().filter_map(|v| v.to_str().ok());
+        let entries = chain.flat_map(|v| v.split(',')).map(|e| match e.trim().parse::<IpAddr>().map(|ip| ip.to_canonical()) {
+            Ok(IpAddr::V6(v6)) => IpAddr::V6((u128::from(v6) & !u128::from(u64::MAX)).into()).to_string(),
+            Ok(v4) => v4.to_string(),
+            Err(_) => e.trim().to_string(),
+        });
+        Self { client: KEYS.hash_one(entries.collect::<Vec<_>>()), tunnel: KEYS.hash_one(tunnel_id) }
+    }
+}
+
+/// A download's place in [`HOLDERS`], given up when its writer ends.
+struct Slot(usize);
+
+impl Slot {
+    fn take(who: Holder) -> Option<Self> {
+        let mut held = HOLDERS.lock().unwrap_or_else(PoisonError::into_inner);
+        let (mine, tunnels) = held.iter().flatten().fold((0, 0), |(c, t), h| (c + usize::from(h.client == who.client), t + usize::from(h.tunnel == who.tunnel)));
+        if mine >= PER_CLIENT || tunnels >= PER_TUNNEL {
+            return None;
+        }
+        let free = held.iter().position(Option::is_none)?;
+        held[free] = Some(who);
+        Some(Self(free))
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        HOLDERS.lock().unwrap_or_else(PoisonError::into_inner)[self.0] = None;
+    }
+}
+
+/// Starts writing the archive and returns its body; `None` when too many are in progress, for
+/// this client, this tunnel or the agent. `names` are entries of `dir` (already validated as
+/// servable names); `root` is the canonical served root.
+pub fn stream(root: PathBuf, dir: PathBuf, names: Vec<String>, who: Holder) -> Option<ChannelBody> {
+    let slot = Slot::take(who)?;
     let (tx, rx) = mpsc::channel(8);
     let rt = tokio::runtime::Handle::current();
     tokio::task::spawn_blocking(move || {
@@ -181,5 +238,24 @@ mod tests {
         assert!(!too_slow(0, Duration::from_secs(10)), "a grace period first");
         assert!(too_slow(70 * 1024, Duration::from_secs(50)), "a trickle");
         assert!(!too_slow(MIN_RATE * 60, Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn a_client_and_a_tunnel_each_get_a_share_of_the_downloads() {
+        let who = |tunnel: &str, chain: &str| {
+            let mut h = HeaderMap::new();
+            h.insert("x-forwarded-for", chain.parse().unwrap());
+            Holder::of(tunnel, &h)
+        };
+        assert!(who("t", "2001:db8::1") == who("t", "2001:db8::2"), "an IPv6 /64 is one client");
+        assert!(who("t", "203.0.113.1, 127.0.0.1") != who("t", "203.0.113.2, 127.0.0.1"), "behind a proxy, each client is its own");
+        let eve: Vec<Slot> = (0..MAX_CONCURRENT).filter_map(|_| Slot::take(who("files", "203.0.113.66"))).collect();
+        assert_eq!(eve.len(), PER_CLIENT);
+        let others: Vec<Slot> = (0..MAX_CONCURRENT).filter_map(|i| Slot::take(who("files", &format!("198.51.100.{i}")))).collect();
+        assert_eq!(eve.len() + others.len(), PER_TUNNEL, "one tunnel leaves the others a share");
+        let more = Slot::take(who("more", "198.51.100.200"));
+        assert!(more.is_some(), "another tunnel still gets one");
+        drop(eve);
+        assert!(Slot::take(who("files", "203.0.113.66")).is_some(), "given back when a download ends");
     }
 }

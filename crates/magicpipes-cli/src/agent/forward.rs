@@ -156,7 +156,7 @@ async fn handle(mut stream: MuxStream, tunnels: Arc<Tunnels>, reasons: bool, ask
                     // The server keeps HTTP connections for later requests: end this one when the
                     // tunnel's settings change, so it never serves the old ones.
                     tokio::select! {
-                        _ = serve::serve(stream, Arc::new(Site { root, list, scripts: site })) => {}
+                        _ = serve::serve(stream, Arc::new(Site { root, list, scripts: site, tunnel_id: tunnel_id.clone() })) => {}
                         _ = ended.cancelled() => {}
                     }
                 }

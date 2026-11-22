@@ -5722,7 +5722,6 @@ async fn get_from(env: &Env, host: &str, path: &str, client: &str) -> (StatusCod
 /// another visitor's archive of a small folder, on `files` and on `more` (another tunnel of the
 /// agent), still arrives. The control: the small archive arrives before.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "SEC-052 (open): eight unread archives hold every archive slot of the agent"]
 async fn one_visitor_cannot_hold_every_archive_download_of_an_agent() {
     let env = server().await;
     env.login().await;

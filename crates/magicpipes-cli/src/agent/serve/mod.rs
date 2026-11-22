@@ -65,6 +65,8 @@ pub struct Site {
     pub list: bool,
     /// Pages may run scripts (`--site`).
     pub scripts: bool,
+    /// The tunnel it is served on, whose share of downloads a request takes.
+    pub tunnel_id: String,
 }
 
 /// What publishing `root` would give away, if it's somewhere nobody means to publish whole: the
@@ -163,13 +165,14 @@ async fn handle(site: &Site, req: Request<Incoming>) -> Response<Body> {
     }
     let site_name = site_name(&site.root);
     let folder = segments.last().cloned().unwrap_or(site_name.clone());
+    let who = archive::Holder::of(&site.tunnel_id, req.headers());
     if method == Method::POST {
         let names = match selection(req).await {
             Ok(n) if !n.is_empty() => n,
             Ok(_) => return text(StatusCode::BAD_REQUEST, "nothing selected\n"),
             Err((status, msg)) => return text(status, msg),
         };
-        return archive_response(&site.root, opened.path, &folder, names);
+        return archive_response(&site.root, opened.path, &folder, names, who);
     }
     let path = opened.path.clone();
     // Not an empty listing: that would say there's nothing here.
@@ -178,7 +181,7 @@ async fn handle(site: &Site, req: Request<Incoming>) -> Response<Body> {
     };
     if has_flag(&query, "archive") {
         let names = entries.into_iter().map(|e| e.name).collect();
-        return archive_response(&site.root, path, &folder, names);
+        return archive_response(&site.root, path, &folder, names, who);
     }
     let nonce = magicpipes_core::secret::random_string(22);
     let html = listing::render(&Page { site: &site_name, segments: &segments, entries: &entries, omitted, nonce: &nonce });
@@ -243,8 +246,8 @@ fn parse_selection(body: &str) -> Result<Vec<String>, (StatusCode, &'static str)
     Ok(names)
 }
 
-fn archive_response(root: &Path, dir: PathBuf, folder: &str, names: Vec<String>) -> Response<Body> {
-    let Some(body) = archive::stream(root.to_path_buf(), dir, names) else {
+fn archive_response(root: &Path, dir: PathBuf, folder: &str, names: Vec<String>, who: archive::Holder) -> Response<Body> {
+    let Some(body) = archive::stream(root.to_path_buf(), dir, names, who) else {
         return text(StatusCode::SERVICE_UNAVAILABLE, "too many downloads in progress; try again shortly\n");
     };
     let body = body.boxed_unsync();
