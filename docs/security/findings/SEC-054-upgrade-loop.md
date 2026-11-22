@@ -1,7 +1,7 @@
 # SEC-054 A server allowed to upgrade an agent can keep it downloading, installing and rolling back
 
 - **Severity**: Low (only with the user's `--allow-remote`, EXC-16; never a downgrade or an unsigned binary)
-- **Status**: open (no test yet; T06's test author writes it)
+- **Status**: open (T06 fix list)
 - **Found**: T05, by the reviewer (candidate T05-R-7); by reading, not run
 - **Breaks**: ISO-A6 (the agent bounds what it accepts from the server) · ASVS 15.2.2 · CWE-400, CWE-799
 - **Attacker**: T5, a hostile server, against an agent whose user allowed remote upgrades
@@ -13,7 +13,11 @@ The server asks for an upgrade, then refuses the new agent's connection; after a
 
 ## How to see it
 
-No test yet. `HostileServer` with remote upgrade allowed asks again after every rollback; count the downloads `FakeRelease` serves in a few minutes (with the test's shortened waits).
+```bash
+cargo test --locked -p magicpipes-cli --test trust an_upgrade_rolled_back_is_not_asked_for_again -- --ignored
+```
+
+Reproduced by the auditor on `dfd24f0`. As first written: No test yet. `HostileServer` with remote upgrade allowed asks again after every rollback; count the downloads `FakeRelease` serves in a few minutes (with the test's shortened waits).
 
 ## What it should do
 

@@ -1,7 +1,7 @@
 # SEC-053 A writable web terminal still reads the agent's tokens from the agent's own environment
 
 - **Severity**: Info (EXC-03 already gives a key holder the agent's user; SEC-042's remainder)
-- **Status**: open (no test yet; T06's test author writes it)
+- **Status**: open (T06 fix list)
 - **Found**: T05, by the reviewer (candidate T05-R-6, on SEC-042's fix)
 - **Breaks**: ISO-A3 · the README's statement since SEC-042 that the program runs without the agent's tokens · CWE-526
 - **Attacker**: whoever holds a `--write` link, on Linux
@@ -13,7 +13,11 @@ The program a writable terminal starts can read its parent's environment on Linu
 
 ## How to see it
 
-No test yet. On Linux, a writable terminal runs `tr '\0' '\n' </proc/$PPID/environ`; the test is skipped elsewhere.
+```bash
+cargo test --locked -p magicpipes-cli --test trust a_writable_terminal_cannot_read_the_agents_tokens -- --ignored   # Linux only; returns at once elsewhere
+```
+
+**Not reproduced**: the test runs on Linux only and this audit ran on macOS. As first written: No test yet. On Linux, a writable terminal runs `tr '\0' '\n' </proc/$PPID/environ`; the test is skipped elsewhere.
 
 ## What it should do
 

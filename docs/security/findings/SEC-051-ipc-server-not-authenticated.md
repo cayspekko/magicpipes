@@ -13,7 +13,12 @@ A user who creates the pipe (or the socket, where `MAGICPIPES_SOCKET` points som
 
 ## How to see it
 
-No test. Unix: a socket at `MAGICPIPES_SOCKET` served by a process the test starts stands in for the other user as far as one uid allows: the size limit on answers and the owner check on the socket file can be tested; a second uid can't.
+```bash
+cargo test --locked -p magicpipes-cli --test trust the_cli_reads_a_bounded_answer -- --ignored
+cargo test --locked -p magicpipes-cli --test trust magicpipes_upgrade_replaces_only_its_own_binary -- --ignored
+```
+
+Reproduced by the auditor on `dfd24f0`. As first written: No test. Unix: a socket at `MAGICPIPES_SOCKET` served by a process the test starts stands in for the other user as far as one uid allows: the size limit on answers and the owner check on the socket file can be tested; a second uid can't.
 
 ## What it should do
 

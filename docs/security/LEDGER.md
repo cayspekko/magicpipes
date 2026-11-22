@@ -5,7 +5,7 @@ first. If this file and anything else disagree, this file is wrong: fix it befor
 
 ## Now
 
-- **Turn**: T06 in progress (W6). Step 2: the trust test author (`turns/T06/ASSIGNMENT.md`). T01 to T05 are closed (`turns/T0N/VERDICT.md`).
+- **Turn**: T06 in progress (W6). Step 4: the fixer (tests triaged, fix list in `turns/T06/ASSIGNMENT.md`). The test author did not reach all of W6 (see "Not done"), so **T07 takes W7 and the rest of W6 together**: the schedule allows it, W7 is independent of the others, and ISO-Q1, Q3 and Q5 can't be left `unknown`. T01 to T05 are closed (`turns/T0N/VERDICT.md`).
 - **Next**: T06, workstream W6 (shared resources and failure), with the tests and fixes T05's
   review left: SEC-048, SEC-049, SEC-051's Unix half, SEC-052, SEC-053, SEC-054, the last string
   of SEC-041, SEC-023, and leads LR-31 to LR-36.
@@ -98,13 +98,22 @@ why).
 | SEC-045 | Info | An identity header configured with `_` lets its `-` spelling through | ISO-I4 | T05, test (LR-27) | verified (T05); `needs-bench` on Linux | `data/proxy.rs` `an_identity_header_with_underscores_is_dropped_in_every_spelling` |
 | SEC-046 | Low | A sign-in in flight when its provider is removed still makes a session and gets the rule's tag | ISO-I6 | T05, test (LR-25) | verified (T05); left: LR-31 | `trust` `a_sign_in_in_flight_when_its_provider_goes_gives_nothing` |
 | SEC-047 | Low | `url` 2.5.8 has a published advisory (RUSTSEC-2026-0592); `cargo deny check` fails | CLAUDE.md dependencies | T05, gate | verified (T05) | `cargo deny check` |
-| SEC-048 | Low | A private tunnel's response outlives a revocation published before its head arrived | ISO-I6 | T05, review (T05-R-1, on SEC-035's fix) | open (T06) | none yet |
-| SEC-049 | Low | A hostile server chooses where the agent's `add` probe connects | ISO-A1 | T05, review (T05-R-2) | open (T06) | none yet |
+| SEC-048 | Low | A private tunnel's response outlives a revocation published before its head arrived | ISO-I6 | T05, review (T05-R-1, on SEC-035's fix) | open (T06) | `trust` `a_revocation_while_a_private_tunnels_answer_is_on_its_way_ends_it` |
+| SEC-049 | Low | A hostile server chooses where the agent's `add` probe connects | ISO-A1 | T05, review (T05-R-2) | open (T06) | `trust` `a_hostile_server_cannot_choose_where_the_add_probe_connects` |
 | SEC-050 | Medium | Windows: a served file swapped for a link after the check is served from outside the folder | ISO-A2 | T05, review (T05-R-3), by reading | deferred: no Windows machine to reproduce it or test a fix; for the owner | none (the Unix test is `#[cfg(unix)]`) |
-| SEC-051 | Medium (Windows), Low (Unix) | The CLI trusts whoever answers on the agent's pipe or socket | ISO-A4 | T05, review (T05-R-4), by reading | open (T06) for the Unix half; the Windows half deferred: no Windows machine; for the owner | none yet |
-| SEC-052 | Low | One visitor holds every archive download of an agent | ISO-Q1 | T05, review (T05-R-5) | open (T06) | none yet |
-| SEC-053 | Info | A writable web terminal still reads the agent's tokens from the agent's own environment (Linux) | ISO-A3 | T05, review (T05-R-6, on SEC-042's fix) | open (T06) | none yet |
-| SEC-054 | Low | A server allowed to upgrade an agent can keep it downloading, installing and rolling back | ISO-A6 | T05, review (T05-R-7), by reading | open (T06) | none yet |
+| SEC-051 | Medium (Windows), Low (Unix) | The CLI trusts whoever answers on the agent's pipe or socket | ISO-A4 | T05, review (T05-R-4), by reading | open (T06) for the Unix half; the Windows half deferred: no Windows machine; for the owner | `trust` `the_cli_reads_a_bounded_answer_from_whatever_holds_the_agents_socket`, `magicpipes_upgrade_replaces_only_its_own_binary_whatever_the_socket_says` (Unix) |
+| SEC-052 | Low | One visitor holds every archive download of an agent | ISO-Q1 | T05, review (T05-R-5) | open (T06) | `trust` `one_visitor_cannot_hold_every_archive_download_of_an_agent` |
+| SEC-053 | Info | A writable web terminal still reads the agent's tokens from the agent's own environment (Linux) | ISO-A3 | T05, review (T05-R-6, on SEC-042's fix) | open (T06) | `trust` `a_writable_terminal_cannot_read_the_agents_tokens_from_its_parent` (Linux only; not run) |
+| SEC-054 | Low | A server allowed to upgrade an agent can keep it downloading, installing and rolling back | ISO-A6 | T05, review (T05-R-7), by reading | open (T06) | `trust` `an_upgrade_rolled_back_is_not_asked_for_again_at_once` |
+| SEC-055 | Low | Four client addresses take an agent connection's data streams, and its other tunnels with them | ISO-Q2, S10 | T06, test (EXC-18) | excepted (EXC-18 proposed); a share per tunnel is the owner's | `trust` `a_flooded_tunnel_leaves_its_sibling_on_the_same_agent_its_share` (stays ignored); `an_agents_control_traffic_gets_through_when_its_data_streams_are_all_held` pins the numbers |
+| SEC-056 | Info | A writable terminal's key has 190.5 bits | CLAUDE.md secrets | T06, test (LR-33) | open (T06) | `trust` `a_writable_terminals_key_has_at_least_192_bits` |
+| SEC-057 | Low | With the client limiter's table kept full, a client that never failed is locked out of sign-in | ISO-Q4 | T06, test (LR-17, on SEC-022's fix) | open (T06) | `mgmt/mod.rs` `a_client_that_never_failed_is_not_locked_out_by_its_overflow_bucket` |
+| SEC-058 | Low | About fifty addresses use up the server's 500 messages an hour | ISO-Q4 | T06, test (LR-15) | open (T06) | `control/email.rs` `a_few_addresses_cannot_use_up_the_servers_mail` |
+| SEC-059 | Info | A device login approved twice at once makes two enrollments | CWE-362 | T06, test (LR-21) | open (T06) | `control/device.rs` `a_login_approved_twice_at_once_makes_one_enrollment` |
+| SEC-060 | Low | A provider removed while the settings reload fails stays on offer | CLAUDE.md fail closed | T06, test (LR-23) | open (T06) | `control/tests.rs` `a_removed_provider_is_not_left_on_offer_when_the_settings_reload_fails` |
+| SEC-061 | Info | A sign-in finishing after its provider was removed still spends an invitation, makes an account or links an identity | ISO-I6 | T06, test (LR-31) | open (T06) | `control/oidc.rs` `a_sign_in_finishing_after_its_provider_went_leaves_nothing_behind` |
+| SEC-062 | Info | A panic under a shared lock stops everyone after it until a restart | ISO-Q6 | T06, test (L34) | open (T06) | three `a_panic_under_the_…_lock_…` unit tests |
+| SEC-063 | Info | An RDP page's request split across WebSocket messages is refused | correctness | T06, test (L33) | open (T06) | `data/desktop.rs` `a_request_split_anywhere_reads_as_the_whole_request` |
 
 ## Leads
 
@@ -139,7 +148,13 @@ From `AUDIT-PLAN.md`. Each ends as a finding, an exception, or dismissed with th
 | L25 | T05 | Not settled: no Windows machine. By reading, `open_beneath` refuses a link only in the last component on Windows and the pipe's ACL is the default: EXC-11 |
 | L26 | T05 | Holds: only a tunnel's owner forgets a kept SSH host key or RDP certificate, audited; a changed key is refused with a message (`a_terminal_refuses_a_machine_whose_host_key_changed_until_its_owner_forgets_it`). The `--local-https` pin is the agent's own, reset by its user (by reading) |
 | L27 | T05 | Holds: an upgrade only with the user's opt-in, only a signed, newer release from the agent's own source (`a_server_can_ask_for_an_upgrade_only_to_a_signed_newer_release_its_user_allowed`). `MAGICPIPES_TEST_RELEASE_KEY` is read only in debug builds, by reading; no release build was made to show it |
-| L28 to L34 | T06 | |
+| L28 | T06 | By reading: 128 MiB of receive window per agent connection, up to 8 connections (4 by default) per machine, times the machines a member may enroll. EXC-22's numbers are right. Not measured: T07 |
+| L29 | T06 | Nothing limits how often one agent makes the server publish; each change publishes once (`one_agents_registration_churn_publishes_once_per_change`; 0.63 ms a publish at 201 tunnels in a debug build). A flood queues on the registry lock on the control threads. Larger tables not measured: T07 decides finding or exception |
+| L30 | T06 | The account limiter holds when full; the client limiter locks innocent clients out: finding SEC-057 |
+| L31 | T07 | Not reached in T06 (the DNS responder's parser was mutated: no panic) |
+| L32 | T07 | Not reached in T06 |
+| L33 | T06 | Done: 19 seeded mutation tests over every parser in scope, no panic; finding SEC-063 |
+| L34 | T06 | Finding SEC-062 |
 | L35 to L39 | T07 | |
 | LR-01 (T01 review) | T03 | Finding SEC-024 |
 | LR-02 (T01 review) | T08 | An API token can add an SSH key, a machine and another token, so a leaked token makes credentials that outlive it (with L02, EXC-23; SEC-009 covers recovery) |
@@ -152,13 +167,13 @@ From `AUDIT-PLAN.md`. Each ends as a finding, an exception, or dismissed with th
 | LR-11 (T02 review, U-3) | T08 | Firefox and Safari were not tried for anything in `browser_keeps_tunnels_apart` |
 | LR-12 (T02 review, U-4) | T05: finding SEC-040 | `agent/forward.rs` logs the server-sent `peer` with `%` at debug level: a hostile server could put newlines in the agent's log |
 | LR-13 (T02 review) | T09 | `control/mod.rs:146-152`: `run_address` was inserted under `serving`'s doc comment, which now describes the wrong function. Refused registrations (the SEC-008 refusal) leave no audit entry |
-| LR-17 (T03 review) | T06 | SEC-022's fix: with the client table kept full, a blocked overflow bucket (an IPv4 /24 or IPv6 /48 hashed with others) is a password lock-out for 5 minutes, not a slow-down; about 34,000 random /24s block every bucket |
+| LR-17 (T03 review) | T06: finding SEC-057 | SEC-022's fix: with the client table kept full, a blocked overflow bucket (an IPv4 /24 or IPv6 /48 hashed with others) is a password lock-out for 5 minutes, not a slow-down; about 34,000 random /24s block every bucket |
 | LR-18 (T03 review) | T09 | SEC-018's fix: many revocations in one second move an account's `sessions_valid_after` ahead of the clock; only the account itself or an administrator can do it. Info |
 | LR-19 (T03 review; U-5) | T04: terminal and desktop WebSockets go by `Origin` and hold; the tunnel sign-out is SEC-033; the rest, to T08 as documentation | Browsers without Fetch Metadata (Safari before 16.4): a sibling's form still signs a visitor out of a tunnel, a script's `fetch` can start a tunnel sign-in, and `Origin: null` passes the management host's login-CSRF guard (`mgmt/ui.rs:975-983`). Not tried in such a browser; the README doesn't say |
 | LR-20 (T03 fixer, review U-1) | T04: settled for Chrome, no bypass. The relaying worker reads nothing; the first navigation it relays never completes (one tab that never loads, once per browser), and by the next visit the worker is gone (`browser_a_relaying_worker_does_not_keep_the_visitor_out`). Firefox and Safari not tried. Was: | A worker that relays navigations (`respondWith(fetch(event.request))`) made the navigation hang in Chrome when the fixer tried it. Does `Clear-Site-Data` reach a response a worker fetched? A bypass of SEC-012's fix, or a way to deny the tunnel to that browser |
-| LR-21 (T03 review, U-4) | T06 | A device login approved twice at once creates two enrollments; the second's secret is never shown. Is its row listed, counted or expired? |
+| LR-21 (T03 review, U-4) | T06: finding SEC-059 | A device login approved twice at once creates two enrollments; the second's secret is never shown. Is its row listed, counted or expired? |
 | LR-22 (T03 review, U-6) | T09 | `store/settings.rs:157-160` reads any unknown sign-in rule kind as an allowed domain; a `match` that fails closed would be safer for the next kind. Info |
-| LR-23 (T03 review, U-7) | T06 | If the settings reload fails after a provider is removed, the provider stays usable in memory until the next change |
+| LR-23 (T03 review, U-7) | T06: finding SEC-060 | If the settings reload fails after a provider is removed, the provider stays usable in memory until the next change |
 | LR-24 (T03 review, U-3) | owner | The self-removing worker also unregisters a private application's own service worker once, for a browser with no marker (one that signed in before this change, or a new one) |
 | LR-25 (T04 review, U-1) | T05: finding SEC-046 | A sign-in through a provider that is in flight when the provider is removed (waiting on the token endpoint) creates a session and rule matches after the removal ended the others. Settle with a `FakeOidc` whose token endpoint is held open |
 | LR-26 (T04 review, U-2) | T07 | `ssh_reports` (256 places, `try_send`) carries audit entries, host keys and refusals for the gateway, terminals and desktops; a burst drops audit lines silently |
@@ -166,16 +181,16 @@ From `AUDIT-PLAN.md`. Each ends as a finding, an exception, or dismissed with th
 | LR-28 (T04 review, U-4) | T05: finding SEC-041 | `magicpipes connect` prints the server's error text raw (`connect.rs` `error_from`): a hostile server can put terminal escape sequences in it |
 | LR-29 (T04 review, U-5) | T05: holds by reading the vendored xterm.js 6.0.0 (only `http:` and `https:` targets can be activated, after a dialog that shows the real target); not tried in a browser | xterm.js OSC 8 links: a hostile machine prints a link whose text differs from its target; does the page's CSP stop a `javascript:` target? Not tried in a browser |
 | LR-30 (T04, auditor) | T09 | Firefox is installed on this machine; Safari would need a system setting changed. The browser tests drive Chrome's DevTools protocol only. Can the four SEC-012 workers and SEC-013 and SEC-014 be run in Firefox (WebDriver BiDi) without a new dependency? |
-| LR-31 (T05 review, on SEC-046) | T06 | A sign-in that finishes after its provider was removed still consumes an invitation or makes an account (`control/oidc.rs:162`, `:165`, before the check), with no session; `mark_email_verified` can run between the two checks. Info |
-| LR-32 (T05 review, U-1) | T06 | A shell tunnel's kept HTTP connection after the tunnel is added again (`agent/forward.rs:163-169` has no `select!` on `ended`, unlike `Static`): would a WebSocket upgrade on it use the old terminal, with the old key, command and directory? By reading, the server gives every upgrade its own connection |
-| LR-33 (T05 review, U-2) | T06 | The web terminal's write key is 32 base62 characters, 190.5 bits, under `CLAUDE.md`'s 192; 33 would meet it. It is kept in plain text in `tunnels.json` (needed to show the link again). Info |
-| LR-34 (T05 review, U-3) | T06 | A writable terminal session can queue 256 messages of 1 MiB of input (`shell/session.rs:311`), times `max_clients`: the agent's memory with a program that doesn't read its input |
-| LR-35 (T05 review, U-4) | T06 | Archive recursion has no depth limit (`serve/archive.rs:74`): a very deep tree in a served folder and the blocking thread's stack |
-| LR-36 (T05 review, U-6; with LR-16) | T06 | `trust` `a_connection_joins_only_its_own_agents_runs` failed with a TLS `AccessDenied` alert in the fixer's and the reviewer's full runs (not in the auditor's two), and passes alone. Is a server limit per client address answering handshakes with an alert under load? |
+| LR-31 (T05 review, on SEC-046) | T06: finding SEC-061 | A sign-in that finishes after its provider was removed still consumes an invitation or makes an account (`control/oidc.rs:162`, `:165`, before the check), with no session; `mark_email_verified` can run between the two checks. Info |
+| LR-32 (T05 review, U-1) | T07 (not reached in T06) | A shell tunnel's kept HTTP connection after the tunnel is added again (`agent/forward.rs:163-169` has no `select!` on `ended`, unlike `Static`): would a WebSocket upgrade on it use the old terminal, with the old key, command and directory? By reading, the server gives every upgrade its own connection |
+| LR-33 (T05 review, U-2) | T06: finding SEC-056 | The web terminal's write key is 32 base62 characters, 190.5 bits, under `CLAUDE.md`'s 192; 33 would meet it. It is kept in plain text in `tunnels.json` (needed to show the link again). Info |
+| LR-34 (T05 review, U-3) | T07 (not reached in T06) | A writable terminal session can queue 256 messages of 1 MiB of input (`shell/session.rs:311`), times `max_clients`: the agent's memory with a program that doesn't read its input |
+| LR-35 (T05 review, U-4) | T06: holds on macOS (477 levels, the path length bounds it: `an_archive_of_the_deepest_folder_possible_fits_a_blocking_threads_stack`); Linux allows about 2,000 levels and was not run | Archive recursion has no depth limit (`serve/archive.rs:74`): a very deep tree in a served folder and the blocking thread's stack |
+| LR-36 (T05 review, U-6; with LR-16) | T06: the test's fault. rustls sends `AccessDenied` only when no certificate is ready; the test fetched before its tunnel's certificate was issued. The test now waits for it. LR-16 probably has the same cause | `trust` `a_connection_joins_only_its_own_agents_runs` failed with a TLS `AccessDenied` alert in the fixer's and the reviewer's full runs (not in the auditor's two), and passes alone. Is a server limit per client address answering handshakes with an alert under load? |
 | LR-37 (T05 review, U-7) | T09 | The gateway keeps a deleted Service's cluster IP for up to 60 seconds (`RESYNC`); another namespace's new Service would have to be given that address, which the Ingress author doesn't control. Info |
 | LR-38 (T05 review, U-5) | T07 | Pre-release versions compare as strings (`core/release.rs:182`): `-rc.10` sorts before `-rc.9`. Matters only if pre-releases are signed into the release source |
 | LR-39 (T05 review) | T09 | A PROXY v2 command other than `LOCAL` or `PROXY` is read as `PROXY` (the specification says drop the connection); only a trusted proxy can send one. `platform::open_lock` follows a symlink at the lock's path. Info |
-| LR-15 (T03 tests) | T06 | About 50 addresses asking for sign-in links to about 40 real accounts use up the server's 500 messages an hour, and then no sign-in link or invitation goes out for an hour (`control/email.rs:49-56`); not run |
+| LR-15 (T03 tests) | T06: finding SEC-058 | About 50 addresses asking for sign-in links to about 40 real accounts use up the server's 500 messages an hour, and then no sign-in link or invitation goes out for an hour (`control/email.rs:49-56`); not run |
 | LR-16 (T03 tests) | T09 | `pooled_connections_carry_only_their_own_tunnels_requests` failed once in a TLS connect while the whole suite ran, and passed alone and on the rerun: a flaky test, or a server that refuses a connection under load |
 | LR-14 (T02 review, ASVS) | T08 (EXC-24 candidate) | No OCSP stapling (12.1.4), no ECH (12.1.5), no CSP `report-to` (3.4.7), no COOP on the callback page (3.4.8), no inactivity timeout on the tunnel cookie (7.3.1), HSTS without `includeSubDomains` (3.4.1): decide each as a finding, an exception or n/a |
 | LR-05 (T01 review; again T03-R-8) | T09 | `api_status` in `mgmt/upgrades.rs` relies on `is_admin()` alone. Inline `is_admin()` checks beside `authorize` (`mgmt/api.rs:446`, `control/tags.rs:217`, `:238`, `control/views.rs:284`, `mgmt/ui.rs:189`, `:419`, `:624`): each equals `authorize(Manage, Org)` today; Info |
@@ -365,3 +380,13 @@ What a turn skipped and why (a browser test with no Chrome, a Windows path with 
   `agent/health.rs` in depth (T06 covers `mux.rs` and `kube.rs`'s parsing), and delegated the
   reading of `agent/serve/`, `agent/shell/`, upgrade and IPC code to three readers of its own.
 - T05: static-Linux benchmarks, Windows clippy and `scripts/smoke-test.sh` not run.
+- T06: the test author did not reach: ISO-Q1 for the management host counted apart, the DNS
+  responder (L31), UDP flows by forged source (L32), the gateway's authenticated connections
+  per client, many IPv6 /64s; ISO-Q3 beyond publish rate (connections, windows, slow reads, RPC
+  floods, ACME orders, ports); ISO-Q5 for a stalled provider, mail server, webhook receiver,
+  DNS client and database; the `use_code` table; LR-32; LR-34; V16 under a flood. All go to T07.
+  SEC-053's test and LR-35 at Linux's depth need Linux and were not run; SEC-051 needs a second
+  local user.
+- T06: two start-up waits in the harness failed once each under the whole suite's load (a T05
+  test at "the agent never connected", an e2e at "port never opened") and pass alone: T09, with
+  LR-16.

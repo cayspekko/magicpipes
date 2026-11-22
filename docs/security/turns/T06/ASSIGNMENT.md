@@ -104,4 +104,33 @@
 
 ## Fix list
 
-Written by the auditor after the tests are triaged.
+Auditor, 2026-11-22, after reproducing every ignored test on `dfd24f0` (`trust -- --ignored
+--test-threads 1`: 14 fail as the table and the owner's list say; server unit `-- --ignored`: 10
+fail; `cargo deny check` passes). Highest severity first. Each test is `#[ignore]`d with its
+finding's or candidate's id; a fix removes that line and changes nothing else in the test.
+
+| # | Finding | Severity | Test | Notes for the fixer |
+|---|---|---|---|---|
+| 1 | SEC-051 (Unix half) | Low | `trust` `the_cli_reads_a_bounded_answer_from_whatever_holds_the_agents_socket`, `magicpipes_upgrade_replaces_only_its_own_binary_whatever_the_socket_says` | Also: before sending anything the CLI checks the peer is its own user (`peer_cred`) through `platform.rs`; say what you could test of that with one uid. Leave the Windows half (no way to compile or test it here): don't write Windows code blind beyond what keeps it compiling. README: `MAGICPIPES_SOCKET`'s directory must be the user's own |
+| 2 | SEC-049 | Low | `trust` `a_hostile_server_cannot_choose_where_the_add_probe_connects` | An architecture rule (`CLAUDE.md`, the server names a tunnel, never an address). Custom hostnames the user asked for and a server CA (`authority_ca`) must keep working: e2e covers them |
+| 3 | SEC-048 | Low | `trust` `a_revocation_while_a_private_tunnels_answer_is_on_its_way_ends_it` | Data path, private tunnels only: one table check on the first frame, or the receiver taken before admission. Measure as SEC-035 was |
+| 4 | SEC-052 | Low | `trust` `one_visitor_cannot_hold_every_archive_download_of_an_agent` | A share per client address and per tunnel; no table that grows with clients (the agent stays small: say what it does to memory). Documented numbers in the README change only if you say so in FIXES.md |
+| 5 | SEC-054 | Low | `trust` `an_upgrade_rolled_back_is_not_asked_for_again_at_once` | A back-off after a rollback, reset by a successful upgrade or the user's own `--upgrade` |
+| 6 | SEC-057 | Low | `mgmt/mod.rs` `a_client_that_never_failed_is_not_locked_out_by_its_overflow_bucket` | As the account limiter does (slowed, not refused). The attacker's own entries stay blocked: SEC-022's tests must keep passing |
+| 7 | SEC-058 | Low | `control/email.rs` `a_few_addresses_cannot_use_up_the_servers_mail` | Shares within the documented 500 an hour; README and the example configuration say what they are |
+| 8 | SEC-060 | Low | `control/tests.rs` `a_removed_provider_is_not_left_on_offer_when_the_settings_reload_fails` | |
+| 9 | SEC-023 | Low | `control/device.rs` `a_waiting_login_outlasts_clients_with_many_addresses` | From T03. If the table can't both stay bounded and keep a waiting login, say which and why, and propose an exception instead of fixing |
+| 10 | SEC-041 (last string) | Low | `trust` `magicpipes_status_shows_no_terminal_controls_from_a_stored_agent_id` | Also refuse or escape the id when `login` stores it |
+| 11 | SEC-053 | Info | `trust` `a_writable_terminal_cannot_read_the_agents_tokens_from_its_parent` (Linux only: it can't be run here) | If the variables can be removed from the agent's own environment safely (before any thread starts; note the 2024 edition's rules for `remove_var`), do it; otherwise correct the README and say so. Either way FIXES.md says the test was not run |
+| 12 | SEC-061 | Info | `control/oidc.rs` `a_sign_in_finishing_after_its_provider_went_leaves_nothing_behind` | |
+| 13 | SEC-059 | Info | `control/device.rs` `a_login_approved_twice_at_once_makes_one_enrollment` | |
+| 14 | SEC-063 | Info | `data/desktop.rs` `a_request_split_anywhere_reads_as_the_whole_request` | Within `MAX_REQUEST` and the existing timeout |
+| 15 | SEC-056 | Info | `trust` `a_writable_terminals_key_has_at_least_192_bits` | Existing links keep working |
+| 16 | SEC-062 | Info | `mgmt/mod.rs` `a_panic_under_the_client_limiters_lock_does_not_stop_every_check`, `control/device.rs` `a_panic_under_the_device_logins_lock_does_not_stop_every_login`, `control/tests.rs` `a_panic_under_the_registry_lock_does_not_stop_every_registration` | Last, and with care: recover only where the data is usable after an interrupted update; for the registry say why it is (or leave that test ignored with the reason, and the auditor decides). List in FIXES.md every lock you changed and every one you left, with the reason. Locks on the traffic path: no added cost |
+
+Not on the list (their tests stay ignored): SEC-055 (`a_flooded_tunnel_leaves_its_sibling_on_the_same_agent_its_share`:
+excepted under EXC-18, the owner's), SEC-007's name half, SEC-009 (two tests), SEC-013, SEC-014.
+SEC-050 and SEC-051's Windows half are deferred to the owner.
+
+If the list is too long for one pass, do it in this order and report what is left; a finding
+left open goes to T07.

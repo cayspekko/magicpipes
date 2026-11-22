@@ -28,3 +28,5 @@ Text from a server is shown with control characters removed or escaped, at the o
 ## Verification
 
 T05: reviewer verified (`turns/T05/REVIEW.md`); the auditor reran the gates and this finding's test on `bbbe17e` (`turns/T05/VERDICT.md`).
+
+T06: the remaining string has a test, `trust` `magicpipes_status_shows_no_terminal_controls_from_a_stored_agent_id` (fails on `dfd24f0`); on T06's fix list.

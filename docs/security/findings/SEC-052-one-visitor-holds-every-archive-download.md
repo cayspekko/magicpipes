@@ -1,7 +1,7 @@
 # SEC-052 One visitor holds every archive download of an agent
 
 - **Severity**: Low (availability of one feature, for every served folder of that agent)
-- **Status**: open (no test yet; T06's test author writes it)
+- **Status**: open (T06 fix list)
 - **Found**: T05, by the reviewer (candidate T05-R-5); the auditor read the lines
 - **Breaks**: `CLAUDE.md` "One public client must not be able to use up a resource shared with other tunnels" · ISO-Q1 · ASVS 15.2.2 · CWE-400
 - **Attacker**: T1 Eve, on any public `--serve` tunnel
@@ -13,7 +13,11 @@ Eight archive requests that are never read take every slot; archive downloads th
 
 ## How to see it
 
-No test yet. Eight stalled archive requests from one client address, then a ninth from another client (another address, or another tunnel of the agent) must get its archive. The agent sees the server's `peer` for a stream.
+```bash
+cargo test --locked -p magicpipes-cli --test trust one_visitor_cannot_hold_every_archive -- --ignored
+```
+
+Reproduced by the auditor on `dfd24f0`. As first written: No test yet. Eight stalled archive requests from one client address, then a ninth from another client (another address, or another tunnel of the agent) must get its archive. The agent sees the server's `peer` for a stream.
 
 ## What it should do
 

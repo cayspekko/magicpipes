@@ -1,7 +1,7 @@
 # SEC-049 A hostile server chooses where the agent's `add` probe connects
 
 - **Severity**: Low (a TCP connection, a TLS hello and, to an HTTPS host, one GET with the user's probe path, to any host and port the agent's machine reaches; no token is sent)
-- **Status**: open (no test yet; T06's test author writes it)
+- **Status**: open (T06 fix list)
 - **Found**: T05, by the reviewer (candidate T05-R-2); the auditor read the path
 - **Breaks**: ISO-A1 and `CLAUDE.md` "The server names a tunnel, never an address" · API Security API7, API10 · ASVS 13.2.4 · CWE-918
 - **Attacker**: T5, a hostile or compromised server, when a user runs `magicpipes add` for a public HTTP tunnel
@@ -13,7 +13,11 @@ After registering a tunnel the agent checks it from outside by requesting the tu
 
 ## How to see it
 
-No test yet. `HostileServer` answers `Register` with `public_url = https://localhost:<a bystander's port>`, and once with `authority_ca` set: the bystander must see no connection, and `add` must report `server_outdated` or a protocol error. Control: an honest answer is probed.
+```bash
+cargo test --locked -p magicpipes-cli --test trust a_hostile_server_cannot_choose_where -- --ignored
+```
+
+Reproduced by the auditor on `dfd24f0`. As first written: No test yet. `HostileServer` answers `Register` with `public_url = https://localhost:<a bystander's port>`, and once with `authority_ca` set: the bystander must see no connection, and `add` must report `server_outdated` or a protocol error. Control: an honest answer is probed.
 
 ## What it should do
 
