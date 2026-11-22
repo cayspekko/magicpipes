@@ -57,6 +57,8 @@ struct Pending {
 
 enum State {
     Waiting,
+    /// Being approved or denied: a second answer at the same moment finds nothing (SEC-059).
+    Answering,
     Approved(Granted),
     Denied,
 }
@@ -197,28 +199,41 @@ impl ControlPlane {
             return Err(err(ErrorCode::Forbidden, "sign in with your user account to approve this"));
         };
         let code = normalize_user_code(user_code);
+        // Taken out of waiting while the answer is made, so that it is made once.
         let (agent_name, purpose) = {
             let mut map = self.devices.map.lock().unwrap();
             DeviceLogins::prune(&mut map);
-            let pending = map.values().find(|p| p.user_code == code && matches!(p.state, State::Waiting));
-            pending.map(|p| (p.agent_name.clone(), p.purpose)).ok_or_else(|| err(ErrorCode::NotFound, "this login code is unknown or has expired"))?
+            let pending = map.values_mut().find(|p| p.user_code == code && matches!(p.state, State::Waiting));
+            let p = pending.ok_or_else(|| err(ErrorCode::NotFound, "this login code is unknown or has expired"))?;
+            p.state = State::Answering;
+            (p.agent_name.clone(), p.purpose)
         };
-        let state = match (approve, purpose) {
-            (false, _) => State::Denied,
+        let answered = match (approve, purpose) {
+            (false, _) => Ok(State::Denied),
             (true, Purpose::Enroll) => {
                 let opts = EnrollmentOptions { owner_user_id: Some(id.clone()), ..Default::default() };
-                State::Approved(Granted { purpose, secret: self.create_enrollment(who, opts)?, expires_at: None })
+                self.create_enrollment(who, opts).map(|secret| State::Approved(Granted { purpose, secret, expires_at: None }))
             }
-            (true, Purpose::Connect) => {
-                let (secret, expires_at) = self.connect_pass(who, self.cfg.users.session_max_age_secs as i64)?;
-                State::Approved(Granted { purpose, secret, expires_at: Some(expires_at) })
-            }
+            (true, Purpose::Connect) => self
+                .connect_pass(who, self.cfg.users.session_max_age_secs as i64)
+                .map(|(secret, expires_at)| State::Approved(Granted { purpose, secret, expires_at: Some(expires_at) })),
         };
         let mut map = self.devices.map.lock().unwrap();
-        if let Some(p) = map.values_mut().find(|p| p.user_code == code && matches!(p.state, State::Waiting)) {
-            p.state = state;
-        }
+        let p = map.values_mut().find(|p| p.user_code == code && matches!(p.state, State::Answering));
+        let answered = match (p, answered) {
+            (Some(p), Ok(state)) => {
+                p.state = state;
+                Ok(())
+            }
+            // It waits again, for another try.
+            (Some(p), Err(e)) => {
+                p.state = State::Waiting;
+                Err(e)
+            }
+            (None, answered) => answered.map(drop),
+        };
         drop(map);
+        answered?;
         let action = match (approve, purpose) {
             (true, Purpose::Enroll) => "device.approve",
             (false, Purpose::Enroll) => "device.deny",
@@ -235,7 +250,7 @@ impl ControlPlane {
         DeviceLogins::prune(&mut map);
         match map.get(&key).map(|p| &p.state) {
             None => DevicePoll::Gone,
-            Some(State::Waiting) => DevicePoll::Pending,
+            Some(State::Waiting | State::Answering) => DevicePoll::Pending,
             Some(State::Denied) => {
                 map.remove(&key);
                 DevicePoll::Denied
@@ -333,7 +348,6 @@ mod tests {
     /// (`max_agents_per_user`) until it expires. Ten rounds of two approvals released together; each
     /// must add exactly one. The controls: the login is approved, and the CLI gets its secret once.
     #[tokio::test]
-    #[ignore = "SEC candidate T06-32: a device login approved twice at once makes two enrollments, one never shown but counted"]
     async fn a_login_approved_twice_at_once_makes_one_enrollment() {
         use crate::authz::Role;
         let f = crate::control::tests::fixture();
