@@ -5,7 +5,7 @@ first. If this file and anything else disagree, this file is wrong: fix it befor
 
 ## Now
 
-- **Turn**: 1 of 10 closed (W1, authorization and tenancy). See `turns/T01/VERDICT.md`.
+- **Turn**: T02 in progress (W2). Step 2: the trust test author. T01 is closed (`turns/T01/VERDICT.md`).
 - **Next**: T02, workstream W2 (tunnel-to-tunnel isolation on the data plane), with the tests and
   fixes for SEC-006 to SEC-011 that T01's tests and review left open.
 - **Branch**: `claude/magicpipes-security-audit-d49c74`, in the worktree
