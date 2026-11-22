@@ -2,7 +2,7 @@
 
 - **Severity**: Low (one member can use up another person's terminals, and with enough visitors
   the server's; nothing is read)
-- **Status**: open (no test yet; T05's test author writes it)
+- **Status**: open (T05 fix list)
 - **Found**: T04, by the reviewer (candidate T04-R-1); the auditor read the path
 - **Breaks**: ISO-Q5 (a silent peer holds more than its own place) · `CLAUDE.md` "Bound everything" · ASVS 2.4.1 ·
   CWE-400
@@ -23,7 +23,11 @@ eight tries Carol can open no browser terminal to any machine.
 
 ## How to see it
 
-No test yet. An SSH server (russh, in the harness) as the tunnel's target that accepts any
+```bash
+cargo test --locked -p magicpipes-cli --test trust a_machine_that_never_opens_a_channel -- --ignored
+```
+
+Reproduced by the auditor on `ddc51d4`. As first written: No test yet. An SSH server (russh, in the harness) as the tunnel's target that accepts any
 certificate and ignores channel opens; Carol opens nine terminals, closing each WebSocket after
 two seconds; today the ninth gets `busy`. Control: a real `sshd` still gives a shell.
 

@@ -98,4 +98,34 @@
 
 ## Fix list
 
-Written by the auditor after the tests are triaged.
+Auditor, 2026-11-22, after reproducing every ignored test on `ddc51d4` (`trust -- --ignored
+--test-threads 1`: 4 pass, 16 fail as the table says; server unit `-- --ignored`: 4 fail).
+Highest severity first. Each test is `#[ignore]`d with its finding's id; a fix removes that line
+and changes nothing else in the test.
+
+| # | Finding | Severity | Test | Notes for the fixer |
+|---|---|---|---|---|
+| 1 | SEC-044 | Medium | `trust` `an_ingress_to_an_external_name_service_is_refused` | Refuse; no opt-in (that would be the owner's). README's Kubernetes section: what Services can make the gateway reach |
+| 2 | SEC-047 | Low (gate) | `cargo deny check` | `cargo update -p url`, lock file only. Say what else moved in `Cargo.lock` |
+| 3 | SEC-034 | Low | `trust` `a_machine_that_never_opens_a_channel_cannot_use_up_a_persons_terminals` | One deadline over everything `log_in` waits for; the slot is freed when the WebSocket closes first |
+| 4 | SEC-035 | Low | `trust` `a_streaming_response_from_a_private_tunnel_ends_with_the_visitors_access`, `…_ends_when_its_cookie_expires` | Data path. Private tunnels only; no task, timer or allocation for a response that ends at once (measure, and say how a keep-alive connection's next request is treated). Public tunnels turned private while a response streams: say what happens |
+| 5 | SEC-036 | Low | `trust` `a_proxy_header_without_a_client_address_matches_no_allow_list` | Listener path. v2 `LOCAL` keeps the proxy's address (the test's control). HTTP listeners behind a trusted proxy use the same function: say what an address-less connection is there |
+| 6 | SEC-037 | Low | `control/tests.rs` `the_rules_list_says_which_organization_a_github_rule_is_bound_to` | Show the binding (API field added, Tags page) and let an administrator unbind, audited; with a test for unbinding. A page changes: `CLAUDE.md` "UI rules" apply (look at it, real amounts of data, 320 px). Binding at creation from GitHub is the owner's: don't build it |
+| 7 | SEC-041 | Low | `trust` `magicpipes_connect_shows_no_terminal_controls_from_a_server` | At the place errors are printed and wherever a server's strings are printed (`add`'s `public_url`, hostnames); one helper. `--json` unchanged |
+| 8 | SEC-042 | Low | `trust` `a_web_terminal_starts_nothing_without_its_key_and_hands_its_program_no_secret` | Remove the agent's own secret variables only; list which. Check every place the agent starts a program |
+| 9 | SEC-046 | Low | `trust` `a_sign_in_in_flight_when_its_provider_goes_gives_nothing` | Check with the session's creation; a rule whose issuer has no provider matches nobody (a provider from the configuration file sharing the issuer still counts) |
+| 10 | SEC-038 | Info | `trust` `a_cookie_from_a_names_earlier_tunnel_names_nobody_on_the_next` | `a_released_name_hands_its_next_holder_nothing` (T01) must keep passing: it wants a 403 for a request that isn't a navigation and no success for one that is; neither needs the address |
+| 11 | SEC-039 | Info | `control/tests.rs` `removing_a_provider_again_ends_what_a_failed_removal_left` | Sessions first, or one transaction |
+| 12 | SEC-040 | Info | `trust` `a_hostile_server_cannot_write_lines_into_the_agents_log` | Also other server-sent text logged with `%` in the agent |
+| 13 | SEC-043 | Info | `trust` `the_agents_lock_files_are_its_users_alone_whatever_the_umask` | Through `platform.rs` |
+| 14 | SEC-045 | Info | `data/proxy.rs` `an_identity_header_with_underscores_is_dropped_in_every_spelling` | Data path, with SEC-035's measurement |
+
+Not on the list (their tests stay ignored): SEC-007's name half, SEC-009 (two tests), SEC-013,
+SEC-014: the owner's decisions. SEC-023: T06.
+
+The test author added `russh` (the workspace's version, already the server's dependency) as a
+dev-dependency of `magicpipes-cli` for the SEC-034 test: no new crate, license or source, so the
+auditor let it stand; it is listed for the owner.
+
+If the list is too long for one pass, do it in this order and report what is left; a finding
+left open goes to T06.

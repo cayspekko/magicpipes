@@ -5,7 +5,7 @@ first. If this file and anything else disagree, this file is wrong: fix it befor
 
 ## Now
 
-- **Turn**: T05 in progress (W5). Step 2: the trust test author (`turns/T05/ASSIGNMENT.md`). T01 to T04 are closed (`turns/T0N/VERDICT.md`).
+- **Turn**: T05 in progress (W5). Step 4: the fixer (tests triaged, fix list in `turns/T05/ASSIGNMENT.md`). T01 to T04 are closed (`turns/T0N/VERDICT.md`).
 - **Next**: T05, workstream W5 (the agent and its machine), with the tests and fixes T04's review
   left: SEC-034 to SEC-039, a test for the WebSocket part of SEC-032, and leads LR-25 to LR-29.
 - **One High finding is open**: SEC-013, which waits on the owner. SEC-012 is verified in Chrome
@@ -82,12 +82,20 @@ why).
 | SEC-031 | Low | GitHub organization and team rules match by name; a freed name gets the tag | ASVS 10.5.2 | T03, review (second pass) | verified (T04) once bound; left: SEC-037 | `github.rs` `two_organizations_with_one_name_are_told_apart` |
 | SEC-032 | Low | An open terminal, desktop or `connect` connection outlives the session or pass that opened it | ISO-I6 | T04, test (L19) | verified (T04); `needs-bench` on Linux; API-token `connect` connections now end after 5 to 15 minutes (for the owner) | `trust` `an_open_terminal_desktop_or_connection_ends_with_the_credential_that_opened_it` |
 | SEC-033 | Info | Without Fetch Metadata, a sibling's form still signs a visitor out of a tunnel | ISO-B3 | T04, test (LR-19) | verified (T04); `needs-bench` on Linux | `trust` `without_fetch_metadata_a_siblings_post_does_not_sign_a_visitor_out` |
-| SEC-034 | Low | A machine's sshd that never answers the channel request holds a browser terminal slot for good | ISO-Q5 | T04, review (T04-R-1) | open (T05) | none yet |
-| SEC-035 | Low | A streaming response from a private tunnel outlives revocation and the cookie's expiry | ISO-I6 | T04, review (T04-R-2) | open (T05) | none yet |
-| SEC-036 | Low | A trusted proxy's PROXY header with no address makes the client count as the proxy, for allow-lists and limits | CLAUDE.md client addresses | T04, review (T04-R-3) | open (T05) | none yet |
-| SEC-037 | Low | A GitHub rule binds to whichever organization of that name signs in first, and the Tags page doesn't show which | ISO-C3 | T04, review (T04-R-4, on SEC-031's fix) | open (T05) | none yet |
-| SEC-038 | Info | On a name's next private tunnel, the previous holder's worker reads who visited from the 403 | ISO-B5 | T04, review (T04-R-5, on SEC-027's fix) | open (T05) | none yet |
-| SEC-039 | Info | If ending a removed provider's sessions fails, removing it again does nothing | CLAUDE.md fail closed | T04, review (on SEC-030's fix) | open (T05) | none yet |
+| SEC-034 | Low | A machine's sshd that never answers the channel request holds a browser terminal slot for good | ISO-Q5 | T04, review (T04-R-1) | open (T05) | `trust` `a_machine_that_never_opens_a_channel_cannot_use_up_a_persons_terminals` |
+| SEC-035 | Low | A streaming response from a private tunnel outlives revocation and the cookie's expiry | ISO-I6 | T04, review (T04-R-2) | open (T05) | `trust` `a_streaming_response_from_a_private_tunnel_ends_with_the_visitors_access`, `…_ends_when_its_cookie_expires` |
+| SEC-036 | Low | A trusted proxy's PROXY header with no address makes the client count as the proxy, for allow-lists and limits | CLAUDE.md client addresses | T04, review (T04-R-3) | open (T05) | `trust` `a_proxy_header_without_a_client_address_matches_no_allow_list` |
+| SEC-037 | Low | A GitHub rule binds to whichever organization of that name signs in first, and the Tags page doesn't show which | ISO-C3 | T04, review (T04-R-4, on SEC-031's fix) | open (T05) | `control/tests.rs` `the_rules_list_says_which_organization_a_github_rule_is_bound_to` |
+| SEC-038 | Info | On a name's next private tunnel, the previous holder's worker reads who visited from the 403 | ISO-B5 | T04, review (T04-R-5, on SEC-027's fix) | open (T05) | `trust` `a_cookie_from_a_names_earlier_tunnel_names_nobody_on_the_next` |
+| SEC-039 | Info | If ending a removed provider's sessions fails, removing it again does nothing | CLAUDE.md fail closed | T04, review (on SEC-030's fix) | open (T05) | `control/tests.rs` `removing_a_provider_again_ends_what_a_failed_removal_left` |
+| SEC-040 | Info | A hostile server writes forged lines and escape sequences into the agent's log (debug level) | ISO-A6 | T05, test (LR-12) | open (T05) | `trust` `a_hostile_server_cannot_write_lines_into_the_agents_log` |
+| SEC-041 | Low | `magicpipes connect` writes a server's escape sequences to the terminal | ISO-A6 | T05, test (LR-28) | open (T05) | `trust` `magicpipes_connect_shows_no_terminal_controls_from_a_server` |
+| SEC-042 | Low | A web terminal's program inherits the agent's environment, tokens included | ISO-A3 | T05, test (L23) | open (T05) | `trust` `a_web_terminal_starts_nothing_without_its_key_and_hands_its_program_no_secret` |
+| SEC-043 | Info | The agent's lock files take the umask | ISO-A4 | T05, test | open (T05) | `trust` `the_agents_lock_files_are_its_users_alone_whatever_the_umask` |
+| SEC-044 | Medium | An Ingress to an `ExternalName` Service makes the shared gateway serve any DNS name its author chose | ISO-A5, S9 | T05, test (L24) | open (T05) | `trust` `an_ingress_to_an_external_name_service_is_refused` |
+| SEC-045 | Info | An identity header configured with `_` lets its `-` spelling through | ISO-I4 | T05, test (LR-27) | open (T05) | `data/proxy.rs` `an_identity_header_with_underscores_is_dropped_in_every_spelling` |
+| SEC-046 | Low | A sign-in in flight when its provider is removed still makes a session and gets the rule's tag | ISO-I6 | T05, test (LR-25) | open (T05) | `trust` `a_sign_in_in_flight_when_its_provider_goes_gives_nothing` |
+| SEC-047 | Low | `url` 2.5.8 has a published advisory (RUSTSEC-2026-0592); `cargo deny check` fails | CLAUDE.md dependencies | T05, gate | open (T05) | `cargo deny check` |
 
 ## Leads
 
@@ -117,7 +125,11 @@ From `AUDIT-PLAN.md`. Each ends as a finding, an exception, or dismissed with th
 | L20 | T04 | Holds as documented: the pass is in `~/.magicpipes/connect.json` (0600), every revocation ends it and its open connections (`every_revocation_…`), it opens nothing but `connect`. Expiry: SEC-032 |
 | L21 | T04 | Holds on ports, the gateway and the management host (`a_client_that_is_no_trusted_proxy_cannot_say_where_it_comes_from`, `one_client_cannot_hold_every_connection_of_a_port_or_the_gateway`) |
 | L22 | T04 | Holds: `destination` is ignored, malformed DER closes that desktop only (`a_desktop_goes_to_its_own_machine_whatever_the_page_asks`). No TPKT mutation corpus was run: T06 (L33) |
-| L23 to L27 | T05 | |
+| L23 | T05 | Finding SEC-042 |
+| L24 | T05 | Another namespace's Service can't be named (`an_ingress_publishes_only_services_of_its_own_namespace`); `ExternalName`: finding SEC-044; annotations become the gateway's own `add` flags, which the server checks (T01); `MAGICPIPES_INGRESS_NAMESPACE` not tested (`FakeKube` serves cluster-wide lists only) |
+| L25 | T05 | Not settled: no Windows machine. By reading, `open_beneath` refuses a link only in the last component on Windows and the pipe's ACL is the default: EXC-11 |
+| L26 | T05 | Holds: only a tunnel's owner forgets a kept SSH host key or RDP certificate, audited; a changed key is refused with a message (`a_terminal_refuses_a_machine_whose_host_key_changed_until_its_owner_forgets_it`). The `--local-https` pin is the agent's own, reset by its user (by reading) |
+| L27 | T05 | Holds: an upgrade only with the user's opt-in, only a signed, newer release from the agent's own source (`a_server_can_ask_for_an_upgrade_only_to_a_signed_newer_release_its_user_allowed`). `MAGICPIPES_TEST_RELEASE_KEY` is read only in debug builds, by reading; no release build was made to show it |
 | L28 to L34 | T06 | |
 | L35 to L39 | T07 | |
 | LR-01 (T01 review) | T03 | Finding SEC-024 |
@@ -129,7 +141,7 @@ From `AUDIT-PLAN.md`. Each ends as a finding, an exception, or dismissed with th
 | LR-09 (T02 tests) | T09 | A client that sends `x-magicpipes-probe` gets `x-magicpipes-probe-ack: <tunnel id> <nonce>` back, so anyone learns a public tunnel's id. Ids aren't secrets (T01); the reviewer did not take it up. Info |
 | LR-10 (T02 review, U-1) | T03 | Dismissed: nothing a member, machine or provider chooses made the load fail (`no_value_a_member_or_provider_chooses_stops_the_directory_loading`) |
 | LR-11 (T02 review, U-3) | T08 | Firefox and Safari were not tried for anything in `browser_keeps_tunnels_apart` |
-| LR-12 (T02 review, U-4) | T05 | `agent/forward.rs` logs the server-sent `peer` with `%` at debug level: a hostile server could put newlines in the agent's log |
+| LR-12 (T02 review, U-4) | T05: finding SEC-040 | `agent/forward.rs` logs the server-sent `peer` with `%` at debug level: a hostile server could put newlines in the agent's log |
 | LR-13 (T02 review) | T09 | `control/mod.rs:146-152`: `run_address` was inserted under `serving`'s doc comment, which now describes the wrong function. Refused registrations (the SEC-008 refusal) leave no audit entry |
 | LR-17 (T03 review) | T06 | SEC-022's fix: with the client table kept full, a blocked overflow bucket (an IPv4 /24 or IPv6 /48 hashed with others) is a password lock-out for 5 minutes, not a slow-down; about 34,000 random /24s block every bucket |
 | LR-18 (T03 review) | T09 | SEC-018's fix: many revocations in one second move an account's `sessions_valid_after` ahead of the clock; only the account itself or an administrator can do it. Info |
@@ -139,11 +151,11 @@ From `AUDIT-PLAN.md`. Each ends as a finding, an exception, or dismissed with th
 | LR-22 (T03 review, U-6) | T09 | `store/settings.rs:157-160` reads any unknown sign-in rule kind as an allowed domain; a `match` that fails closed would be safer for the next kind. Info |
 | LR-23 (T03 review, U-7) | T06 | If the settings reload fails after a provider is removed, the provider stays usable in memory until the next change |
 | LR-24 (T03 review, U-3) | owner | The self-removing worker also unregisters a private application's own service worker once, for a browser with no marker (one that signed in before this change, or a new one) |
-| LR-25 (T04 review, U-1) | T05 | A sign-in through a provider that is in flight when the provider is removed (waiting on the token endpoint) creates a session and rule matches after the removal ended the others. Settle with a `FakeOidc` whose token endpoint is held open |
+| LR-25 (T04 review, U-1) | T05: finding SEC-046 | A sign-in through a provider that is in flight when the provider is removed (waiting on the token endpoint) creates a session and rule matches after the removal ended the others. Settle with a `FakeOidc` whose token endpoint is held open |
 | LR-26 (T04 review, U-2) | T07 | `ssh_reports` (256 places, `try_send`) carries audit entries, host keys and refusals for the gateway, terminals and desktops; a burst drops audit lines silently |
-| LR-27 (T04 review, U-3) | T05 | Request trailers aren't filtered by `prepare_request`: does a chunked request's trailer `X-MagicPipes-User` reach the application? Also an identity header configured with `_` in its name |
-| LR-28 (T04 review, U-4) | T05 | `magicpipes connect` prints the server's error text raw (`connect.rs` `error_from`): a hostile server can put terminal escape sequences in it |
-| LR-29 (T04 review, U-5) | T05 | xterm.js OSC 8 links: a hostile machine prints a link whose text differs from its target; does the page's CSP stop a `javascript:` target? Not tried in a browser |
+| LR-27 (T04 review, U-3) | T05: trailers hold (`a_request_trailer_never_names_who_is_asking`: no request trailer reaches an application); the `_` name is finding SEC-045 | Request trailers aren't filtered by `prepare_request`: does a chunked request's trailer `X-MagicPipes-User` reach the application? Also an identity header configured with `_` in its name |
+| LR-28 (T04 review, U-4) | T05: finding SEC-041 | `magicpipes connect` prints the server's error text raw (`connect.rs` `error_from`): a hostile server can put terminal escape sequences in it |
+| LR-29 (T04 review, U-5) | T05: holds by reading the vendored xterm.js 6.0.0 (only `http:` and `https:` targets can be activated, after a dialog that shows the real target); not tried in a browser | xterm.js OSC 8 links: a hostile machine prints a link whose text differs from its target; does the page's CSP stop a `javascript:` target? Not tried in a browser |
 | LR-30 (T04, auditor) | T09 | Firefox is installed on this machine; Safari would need a system setting changed. The browser tests drive Chrome's DevTools protocol only. Can the four SEC-012 workers and SEC-013 and SEC-014 be run in Firefox (WebDriver BiDi) without a new dependency? |
 | LR-15 (T03 tests) | T06 | About 50 addresses asking for sign-in links to about 40 real accounts use up the server's 500 messages an hour, and then no sign-in link or invitation goes out for an hour (`control/email.rs:49-56`); not run |
 | LR-16 (T03 tests) | T09 | `pooled_connections_carry_only_their_own_tunnels_requests` failed once in a TLS connect while the whole suite ran, and passed alone and on the rerun: a flaky test, or a server that refuses a connection under load |

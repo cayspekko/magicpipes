@@ -1,7 +1,7 @@
 # SEC-038 On a name's next private tunnel, the previous holder's worker reads who visited from the 403
 
 - **Severity**: Info (an email address, once per visitor; part of SEC-012's remainder)
-- **Status**: open (no test yet; T05's test author writes it)
+- **Status**: open (T05 fix list)
 - **Found**: T04, by the reviewer (candidate T04-R-5, on SEC-027's fix)
 - **Breaks**: ISO-B5 · CWE-200
 - **Attacker**: T2 Mallory, who held the name publicly between Alice's private tunnel (which Carol
@@ -20,7 +20,11 @@ the cookie, so it happens once.
 
 ## How to see it
 
-No test yet. The `Reader` worker of `scripts/browser-isolation.mjs` with Mallory's second tunnel
+```bash
+cargo test --locked -p magicpipes-cli --test trust a_cookie_from_a_names_earlier_tunnel_names_nobody -- --ignored
+```
+
+Reproduced by the auditor on `ddc51d4`. As first written: No test yet. The `Reader` worker of `scripts/browser-isolation.mjs` with Mallory's second tunnel
 private and Carol not admitted: today it reads `signed in as carol@example.com`.
 
 ## What it should do

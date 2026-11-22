@@ -1,7 +1,7 @@
 # SEC-035 A streaming response from a private tunnel outlives revocation and the cookie's expiry
 
 - **Severity**: Low (needs a cookie held before the revocation; SEC-032's sibling for ordinary responses)
-- **Status**: open (no test yet; T05's test author writes it)
+- **Status**: open (T05 fix list)
 - **Found**: T04, by the reviewer (candidate T04-R-2); the auditor read the path
 - **Breaks**: ISO-I6 · ASVS 8.3.2, 7.4.1 · CWE-613
 - **Attacker**: someone who held a private tunnel's cookie briefly, or a visitor whose tag was removed
@@ -17,7 +17,11 @@ or the cookie's expiry, for as long as the application sends. WebSockets end (T0
 
 ## How to see it
 
-No test yet. An application on a private tunnel that writes a line every 200 ms; Carol reads it
+```bash
+cargo test --locked -p magicpipes-cli --test trust a_streaming_response_from_a_private_tunnel -- --ignored
+```
+
+Reproduced by the auditor on `ddc51d4`. As first written: No test yet. An application on a private tunnel that writes a line every 200 ms; Carol reads it
 with her cookie; an administrator removes her tag. Today the lines keep coming. Controls: her
 next request is refused; a public tunnel's stream goes on.
 

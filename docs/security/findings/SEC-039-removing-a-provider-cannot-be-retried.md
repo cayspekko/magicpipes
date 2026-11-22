@@ -1,7 +1,7 @@
 # SEC-039 If ending a removed provider's sessions fails, removing it again does nothing
 
 - **Severity**: Info (needs a database error or a crash at one moment)
-- **Status**: open (no test yet; T05's test author writes it)
+- **Status**: open (T05 fix list)
 - **Found**: T04, by the reviewer (a concern on SEC-030's fix)
 - **Breaks**: `CLAUDE.md` "Fail closed" · ISO-I6 · CWE-460
 - **Attacker**: none directly; a person the administrator meant to sign out stays signed in
@@ -17,7 +17,11 @@ and its rules' tags last their age. Lead LR-25 is the related case of a sign-in 
 
 ## How to see it
 
-No test yet. A unit test in `control/tests.rs` that removes a provider with the session-ending
+```bash
+cargo test --locked -p magicpipes-server --bin magicpipesd removing_a_provider_again -- --ignored
+```
+
+Reproduced by the auditor on `ddc51d4`. As first written: No test yet. A unit test in `control/tests.rs` that removes a provider with the session-ending
 step made to fail (or run as two calls), then checks what a second Remove ends.
 
 ## What it should do

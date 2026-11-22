@@ -2,7 +2,7 @@
 
 - **Severity**: Low (the remainder of SEC-031: the attacker must hold the name and sign in before
   any rightful member does)
-- **Status**: open (no test yet; T05's test author writes it)
+- **Status**: open (T05 fix list)
 - **Found**: T04, by the reviewer (candidate T04-R-4, on SEC-031's fix)
 - **Breaks**: `CLAUDE.md` "One access rule" (a tag reaches someone no administrator meant) ·
   ISO-C3 · ASVS 8.2.1 · CWE-639
@@ -21,7 +21,11 @@ administrator can't see why: the binding is in the audit log (`tag_rule.bind`) b
 
 ## How to see it
 
-No test yet. A rule for `acme`; organization `acme` with id 2 signs in first, then id 1: today
+```bash
+cargo test --locked -p magicpipes-server --bin magicpipesd the_rules_list_says_which_organization -- --ignored
+```
+
+Reproduced by the auditor on `ddc51d4`. As first written: No test yet. A rule for `acme`; organization `acme` with id 2 signs in first, then id 1: today
 id 2 gets the tag and id 1 doesn't, and the Tags page shows the same for both cases.
 
 ## What it should do

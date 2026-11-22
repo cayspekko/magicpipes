@@ -2,7 +2,7 @@
 
 - **Severity**: Low (needs a trusted proxy that sends such headers for relayed clients, and an
   allow-list that includes the proxy's own network)
-- **Status**: open (no test yet; T05's test author writes it)
+- **Status**: open (T05 fix list)
 - **Found**: T04, by the reviewer (candidate T04-R-3); the auditor read the path
 - **Breaks**: `CLAUDE.md` "Client addresses" (an allow-list decides on an address nobody stated) ·
   ISO-Q1 (clients share the proxy's per-client places) · ASVS 4.1.3 · CWE-348
@@ -22,7 +22,11 @@ connections of unknown origin.
 
 ## How to see it
 
-No test yet. `trusted_proxies = ["127.0.0.1"]`, a public TCP port that allows `127.0.0.0/8`;
+```bash
+cargo test --locked -p magicpipes-cli --test trust a_proxy_header_without_a_client_address -- --ignored
+```
+
+Reproduced by the auditor on `ddc51d4`. As first written: No test yet. `trusted_proxies = ["127.0.0.1"]`, a public TCP port that allows `127.0.0.0/8`;
 send `PROXY UNKNOWN\r\n` and then bytes: today they reach the application. Control:
 `PROXY TCP4 203.0.113.9 …` is refused, and a port open to everyone still takes the unknown one.
 
