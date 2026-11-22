@@ -4257,7 +4257,6 @@ async fn without_fetch_metadata_terminals_and_desktops_still_refuse_other_origin
 /// from, so it shouldn't. The controls: her own page's POST (its own `Origin`, no `Sec-Fetch-*`), and
 /// a client that sends neither header, sign out.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "T04 candidate T04-2: without Fetch Metadata, a sibling's form still signs a visitor out of a tunnel"]
 async fn without_fetch_metadata_a_siblings_post_does_not_sign_a_visitor_out() {
     let env = server().await;
     let cast = Cast::new(&env).await;

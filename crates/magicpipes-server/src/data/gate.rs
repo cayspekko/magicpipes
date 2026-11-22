@@ -259,7 +259,7 @@ pub(super) async fn reserved(dp: &DataPlane, req: Request<Incoming>, host: &str)
         (Method::POST, CALLBACK_PATH) => exchange(dp, req, host).await,
         // Signing out takes a POST from the tunnel's own page (SEC-021); anything else, from
         // another tunnel or site, a link or another method, gets a page with the button instead.
-        (Method::POST, LOGOUT_PATH) if from_own_page(req.headers()) => {
+        (Method::POST, LOGOUT_PATH) if from_own_page(&req) => {
             let mut resp = error_page(ErrorCode::Unauthenticated, "You are signed out of this tunnel.");
             *resp.status_mut() = StatusCode::OK;
             set_cookie(&mut resp, TUNNEL_COOKIE, "", 0);
@@ -274,9 +274,17 @@ pub(super) async fn reserved(dp: &DataPlane, req: Request<Incoming>, host: &str)
 }
 
 /// Whether a request comes from a page of the tunnel's own origin: a browser says so
-/// (`Sec-Fetch-Site: same-origin`); a client that isn't a browser says nothing.
-fn from_own_page(headers: &HeaderMap) -> bool {
-    headers.get("sec-fetch-site").is_none_or(|v| v.as_bytes().eq_ignore_ascii_case(b"same-origin"))
+/// (`Sec-Fetch-Site: same-origin`), or one without Fetch Metadata (Safari before 16.4) sends its
+/// page's `Origin`, which must be this one: another tunnel's, another site's or `null` (a
+/// sandboxed frame) isn't (SEC-033). A client that isn't a browser says neither.
+fn from_own_page<B>(req: &Request<B>) -> bool {
+    let headers = req.headers();
+    if let Some(site) = headers.get("sec-fetch-site") {
+        return site.as_bytes().eq_ignore_ascii_case(b"same-origin");
+    }
+    let Some(origin) = headers.get(header::ORIGIN) else { return true };
+    let authority = req.uri().authority().map(|a| a.as_str()).or_else(|| headers.get(header::HOST).and_then(|h| h.to_str().ok()));
+    authority.is_some_and(|a| origin.as_bytes().strip_prefix(b"https://").is_some_and(|o| o.eq_ignore_ascii_case(a.as_bytes())))
 }
 
 /// What `/.magicpipes/logout` shows to anything but a POST from the tunnel's own page: a button
@@ -295,7 +303,9 @@ fn logout_page(host: &str) -> Response<ProxyBody> {
     Response::builder()
         .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
         .header(header::CACHE_CONTROL, "no-store")
-        .header(header::REFERRER_POLICY, "no-referrer")
+        // Not `no-referrer`: with it, a browser sends `Origin: null` with the form, which
+        // `from_own_page` refuses when there's no Fetch Metadata to go by.
+        .header(header::REFERRER_POLICY, "same-origin")
         .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
         .header(
             header::CONTENT_SECURITY_POLICY,
@@ -565,6 +575,27 @@ mod tests {
         h.append(header::SET_COOKIE, HeaderValue::from_static("a=1; Domain=example.com"));
         keep_cookies_to_the_tunnel(&mut h, "app.t.example.com", &[], &Default::default());
         assert_eq!(h.get(header::SET_COOKIE).unwrap(), "a=1; Domain=example.com");
+    }
+
+    /// SEC-033. Without Fetch Metadata, a sign-out counts only from this tunnel's own origin, or
+    /// from a client that sends no `Origin`; with it, only `same-origin`.
+    #[test]
+    fn a_sign_out_comes_from_the_tunnels_own_page() {
+        let post = |headers: &[(&'static str, &'static str)]| {
+            let mut b = Request::builder().method(Method::POST).uri("/.magicpipes/logout").header(header::HOST, "wiki.t.test:8443");
+            for (k, v) in headers {
+                b = b.header(*k, *v);
+            }
+            from_own_page(&b.body(()).unwrap())
+        };
+        assert!(post(&[]), "not a browser");
+        assert!(post(&[("origin", "https://wiki.t.test:8443")]));
+        assert!(post(&[("origin", "https://WIKI.t.test:8443")]));
+        assert!(post(&[("sec-fetch-site", "same-origin"), ("origin", "https://wiki.t.test:8443")]));
+        for bad in ["https://evil.t.test:8443", "https://wiki.t.test", "http://wiki.t.test:8443", "null", "https://wiki.t.test:8443.evil.example", ""] {
+            assert!(!post(&[("origin", bad)]), "{bad:?}");
+        }
+        assert!(!post(&[("sec-fetch-site", "same-site"), ("origin", "https://wiki.t.test:8443")]), "Fetch Metadata decides when it's there");
     }
 
     #[test]

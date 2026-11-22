@@ -168,7 +168,9 @@ connections:
   one left, and a tunnel's own application keeps its storage after the first sign-in. A request
   for a service worker script (`Service-Worker`) from such a browser gets a worker that unregisters
   itself. `/.magicpipes/logout` clears the cookie only for a `POST` with `Sec-Fetch-Site:
-  same-origin` (or none); anything else gets a page with a sign-out button.
+  same-origin`, or without it, with the tunnel's own `Origin` or none (a browser without Fetch
+  Metadata, or a client that isn't a browser; SEC-033); anything else gets a page with a sign-out
+  button, whose `Referrer-Policy: same-origin` makes its form send its real `Origin`.
 * `certs/` belongs to the control plane. The `CertResolver` it fills is read by the TLS
   acceptors in the handshake; issuance never happens on the request path, and only for
   hostnames the control plane authorized.
