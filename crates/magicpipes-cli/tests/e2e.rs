@@ -3334,6 +3334,14 @@ async fn public_websockets_close_when_access_changes() {
     env.cli_ok(&["add", &port, "--name", "open", "--private", "--no-verify"]).await;
     assert!(closes_soon(&mut sock).await, "the WebSocket stayed open after the tunnel went private");
 
+    // An add never opens a private tunnel to anyone (SEC-003): back to public takes a remove.
+    let out = env.cli(&["add", &port, "--name", "open", "--public", "--json", "--probe-path", "/"]).await;
+    assert_eq!(out.status.code(), Some(6), "{}", String::from_utf8_lossy(&out.stdout));
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["error"]["code"], "public_not_allowed", "{v}");
+    assert_eq!(env.cli_json(&["list", "--json"]).await["tunnels"][0]["visibility"], "private");
+    env.cli_ok(&["remove", "open"]).await;
+
     // A change that keeps it public leaves connections alone.
     env.cli_ok(&["add", &port, "--name", "open", "--public", "--probe-path", "/"]).await;
     let mut sock = connect().await;
