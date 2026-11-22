@@ -283,6 +283,9 @@ impl Pty {
         cmd.cwd(&term.cwd);
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
+        for var in crate::platform::SECRET_VARS {
+            cmd.env_remove(var);
+        }
         let mut child = pair.slave.spawn_command(cmd)?;
         // Only the program may hold the pty's other end, so that reads see EOF when it exits.
         drop(pair.slave);

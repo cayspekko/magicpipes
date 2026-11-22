@@ -12,6 +12,12 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+/// The agent's own secrets that can be in its environment: an enrollment token and a person's API
+/// token (a container's `agent run`, `connect` and `probe` in scripts). A program the agent or the
+/// CLI starts for someone else (a web terminal's, the browser) gets the environment without them
+/// (SEC-042); the agent's own binary, started again, keeps them.
+pub const SECRET_VARS: [&str; 2] = ["MAGICPIPES_TOKEN", "MAGICPIPES_API_TOKEN"];
+
 /// Open options for files that only the current user may read (mode 0600 on Unix; files under
 /// the user profile are private by default on Windows).
 pub fn private_options() -> OpenOptions {
@@ -188,6 +194,9 @@ pub fn open_url(url: &str) {
     #[cfg(all(unix, not(target_os = "macos")))]
     let mut cmd = Command::new("xdg-open");
     cmd.arg(url).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    for var in SECRET_VARS {
+        cmd.env_remove(var);
+    }
     if let Ok(mut child) = cmd.spawn() {
         // Reap it in the background so it doesn't linger as a zombie.
         std::thread::spawn(move || child.wait());

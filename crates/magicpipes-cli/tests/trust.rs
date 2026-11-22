@@ -4994,7 +4994,6 @@ async fn web_terminal(env: &Env, host: &str, key: Option<&str>, want: &str) -> (
 /// before its program starts (the program would leave a file). The controls: the environment is
 /// printed (`TERM` is there); the key starts the program.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "SEC candidate T05-3: a web terminal's program inherits the agent's environment, tokens included"]
 async fn a_web_terminal_starts_nothing_without_its_key_and_hands_its_program_no_secret() {
     let env = Env::new(Tls::DevCa).await;
     env.login().await;
