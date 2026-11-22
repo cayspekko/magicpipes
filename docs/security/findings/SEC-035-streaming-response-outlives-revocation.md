@@ -1,7 +1,7 @@
 # SEC-035 A streaming response from a private tunnel outlives revocation and the cookie's expiry
 
 - **Severity**: Low (needs a cookie held before the revocation; SEC-032's sibling for ordinary responses)
-- **Status**: open (T05 fix list)
+- **Status**: verified (T05) for a revocation after the response began; what the fix left is SEC-048. `needs-bench` on Linux
 - **Found**: T04, by the reviewer (candidate T04-R-2); the auditor read the path
 - **Breaks**: ISO-I6 · ASVS 8.3.2, 7.4.1 · CWE-613
 - **Attacker**: someone who held a private tunnel's cookie briefly, or a visitor whose tag was removed
@@ -33,4 +33,8 @@ request that finishes at once: measured with `scripts/bench`, as a data-path cha
 
 ## Fix
 
+`573aed0`, `17528b6`: a private tunnel's response body checks, for each frame it passes on, the cookie's expiry and, when the route table changed, whether the visitor is still admitted; if not, the connection closes. No task or timer. A response that began while the tunnel was public runs to its end (for the owner).
+
 ## Verification
+
+T05: reviewer verified (`turns/T05/REVIEW.md`); the auditor reran the gates and this finding's test on `bbbe17e` (`turns/T05/VERDICT.md`). The benchmark's tunnels are public, so the per-frame check on private ones is unmeasured.

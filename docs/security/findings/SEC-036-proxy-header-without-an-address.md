@@ -2,7 +2,7 @@
 
 - **Severity**: Low (needs a trusted proxy that sends such headers for relayed clients, and an
   allow-list that includes the proxy's own network)
-- **Status**: open (T05 fix list)
+- **Status**: verified (T05)
 - **Found**: T04, by the reviewer (candidate T04-R-3); the auditor read the path
 - **Breaks**: `CLAUDE.md` "Client addresses" (an allow-list decides on an address nobody stated) ·
   ISO-Q1 (clients share the proxy's per-client places) · ASVS 4.1.3 · CWE-348
@@ -37,4 +37,8 @@ to every address) and doesn't count as the proxy for per-client limits.
 
 ## Fix
 
+`1355795`: a PROXY header that names no client (v1 `UNKNOWN`, v2 with no address family or a Unix address) gives the unknown client `[::]:0`, which matches only an allow-list open to every address and isn't a trusted proxy; v2 `LOCAL` keeps the proxy's address.
+
 ## Verification
+
+T05: reviewer verified (`turns/T05/REVIEW.md`); the auditor reran the gates and this finding's test on `bbbe17e` (`turns/T05/VERDICT.md`).

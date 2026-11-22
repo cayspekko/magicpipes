@@ -2,7 +2,7 @@
 
 - **Severity**: Low (the remainder of SEC-031: the attacker must hold the name and sign in before
   any rightful member does)
-- **Status**: open (T05 fix list)
+- **Status**: verified (T05); binding a rule when it is made is the owner's (unbinding lets the next sign-in bind it again)
 - **Found**: T04, by the reviewer (candidate T04-R-4, on SEC-031's fix)
 - **Breaks**: `CLAUDE.md` "One access rule" (a tag reaches someone no administrator meant) ·
   ISO-C3 · ASVS 8.2.1 · CWE-639
@@ -37,4 +37,8 @@ call to GitHub).
 
 ## Fix
 
+`ebe2725`, `54bdcc0`: the rules list (API `bound_ids`, the Tags page) shows what a GitHub rule is bound to, and an administrator can unbind it (`POST /tags/rules/{id}/unbind`, `DELETE /api/v1/tag-rules/{id}/binding`), audited as `tag_rule.unbind`. No schema change.
+
 ## Verification
+
+T05: reviewer verified (`turns/T05/REVIEW.md`); the auditor reran the gates and this finding's test on `bbbe17e` (`turns/T05/VERDICT.md`). The reviewer did not look at the page in a browser; the fixer did (light and dark, 1180, 1024 and 320 px), without real key presses.

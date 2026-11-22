@@ -42,25 +42,25 @@ really bounded as the documentation says, is the person told, and does a test ho
 |---|---|---|---|
 | EXC-01 | Public tunnels are anonymous: anyone with the address gets in, subject only to an allow-list on ports | T01 | proposed (T01), below |
 | EXC-02 | The server ends TLS, so its operator can read tunnel traffic, a writable terminal's key included. Nothing is end to end except SSH through the gateway | T08 | candidate |
-| EXC-03 | A writable web terminal (`--shell --write`) is a shell as the agent's user for whoever holds the link | T05 | candidate |
-| EXC-04 | Read-only web terminals are anonymous: anyone with the link holds a session and can start up to 60 programs a minute | T05 | candidate |
+| EXC-03 | A writable web terminal (`--shell --write`) is a shell as the agent's user for whoever holds the link | T05 | proposed (T05), below |
+| EXC-04 | Read-only web terminals are anonymous: anyone with the link holds a session and can start up to 60 programs a minute | T05 | proposed (T05), below |
 | EXC-05 | The admin token always works, takes no second factor and has no control in the UI | T03 | proposed (T03), below |
 | EXC-06 | That a private tunnel exists is visible: a sign-in redirect where an unknown name gets 404, and "no access" against "not found" once signed in | T01 | proposed (T01), below |
 | EXC-07 | With per-name ACME certificates, every tunnel hostname is in public certificate logs | T07 | candidate |
 | EXC-08 | A UDP allow-list is not authentication: a source address can be forged | T04 | proposed (T04), below |
-| EXC-09 | The agent reaches sockets and folders as its own user; file permissions don't carry through. `--allow-sensitive-socket` and `--allow-sensitive-root` lift the refusals | T05 | candidate |
-| EXC-10 | Trust on first use: `--local-https` certificates, RDP certificates, SSH host keys for the browser terminal | T04, T05 | proposed (T04) for RDP certificates and SSH host keys, below; `--local-https` in T05 |
-| EXC-11 | Windows: the IPC pipe's default ACL, state files under the profile's ACL, only the last path component protected against symlinks | T05 | candidate |
+| EXC-09 | The agent reaches sockets and folders as its own user; file permissions don't carry through. `--allow-sensitive-socket` and `--allow-sensitive-root` lift the refusals | T05 | proposed (T05), below |
+| EXC-10 | Trust on first use: `--local-https` certificates, RDP certificates, SSH host keys for the browser terminal | T04, T05 | proposed (T04, T05), below |
+| EXC-11 | Windows: the IPC pipe's default ACL, state files under the profile's ACL, only the last path component protected against symlinks | T05 | not proposable as written (T05): by reading, Windows is weaker than the documentation says (SEC-050, SEC-051), and nothing could be tested; for the owner |
 | EXC-12 | Browser RDP and VNC sessions are readable by the server; VNC also through `magicpipes connect`, since most VNC servers don't encrypt | T04 | proposed (T04), below |
 | EXC-13 | Tunnels and the management host share a registrable domain, so browsers treat them as one site, unless the base domain is on the Public Suffix List. `public.allow_cookie_domain` removes one of the mitigations | T02 | proposed (T02), below |
 | EXC-14 | Removal at the identity provider lags: up to `sso_recheck_secs` with a refresh token, up to `session_max_age_secs` without. No SCIM, no back-channel logout. API tokens and machines outlive it until the account is disabled | T03 | proposed (T03), below |
 | EXC-15 | No device posture: access is who you are and your tags, plus the network for ports | T08 | candidate |
-| EXC-16 | Where a machine's user opted in (`--upgrade --allow-remote`), the server can have it install a genuine newer release | T05 | candidate |
+| EXC-16 | Where a machine's user opted in (`--upgrade --allow-remote`), the server can have it install a genuine newer release | T05 | proposed (T05), below; SEC-054 is its open edge |
 | EXC-17 | Visitors of one tunnel share pooled connections to its application, so an application must not tie identity to a connection | T02 | proposed (T02), below |
 | EXC-18 | Four client addresses can hold one agent connection's 224 data streams, and 14 all four connections' | T06 | candidate |
 | EXC-19 | Plain HTTP to this machine is allowed for providers and webhooks, and debug builds trust `MAGICPIPES_TEST_RELEASE_KEY`, both for tests | T07 | candidate |
 | EXC-20 | A second factor is each person's choice; an administrator can't require it | T03 | proposed (T03), below |
-| EXC-21 | The agent-to-application leg is plain TCP unless the application speaks TLS (`--local-https`), including to another host on the LAN with `--host` | T05 | candidate |
+| EXC-21 | The agent-to-application leg is plain TCP unless the application speaks TLS (`--local-https`), including to another host on the LAN with `--host` | T05 | proposed (T05), below |
 | EXC-22 | Each agent connection may buffer up to 128 MiB on the server, 512 MiB at the default four | T06 | candidate |
 | EXC-24 | ASVS Level 2 requirements the product doesn't meet and no attack was traced for: no breached or common password check (6.2.4, 6.2.12), no inactivity timeout for sessions and tunnel cookies (7.3.1), unlimited concurrent sessions (7.1.2), no written key-management policy and no versioned algorithms (11.1, 11.2.2), no OCSP stapling or ECH (12.1.4, 12.1.5), no CSP reporting or COOP on the callback page (3.4.7, 3.4.8) (T02 and T03 reviews; lead LR-14) | T08 | candidate |
 | EXC-23 | Credentials are as wide as their user: an API token carries the whole role, a connect pass every tunnel its user may reach, an SSH key every SSH tunnel; none narrows to one tunnel or to read-only, and an API token can add an SSH key, a machine or another token (lead L02, T01) | T08 | candidate |
@@ -230,7 +230,7 @@ really bounded as the documentation says, is the person told, and does a test ho
 - **Look again**: T08 (one sentence on reflection in the README)
 
 ### EXC-10 Trust on first use: RDP certificates and SSH host keys for the browser terminal
-- **Status**: proposed (T04) for these two; `--local-https` certificates are T05's
+- **Status**: proposed (T04) for these two; `--local-https` certificates are the entry below (T05)
 - **What isn't met**: ASVS 12.3.2, 12.3.4 (the identity of an internal service is verified) on
   the first connection to a machine
 - **Why**: the machines are the user's own, behind the agent, with self-made keys; there is no
@@ -300,3 +300,101 @@ really bounded as the documentation says, is the person told, and does a test ho
 - **Compensating controls**: `Clear-Site-Data` once per browser and tunnel; the audit log shows
   a name's removals and registrations (SEC-007)
 - **Look again**: T08; T09 if another browser can be driven
+
+### EXC-03 A writable web terminal is a shell as the agent's user for whoever holds the link
+- **Status**: proposed (T05)
+- **What isn't met**: ASVS 6.x for that entry point (no account, no second factor, no lock-out
+  beyond the start rate): the key in the link is the only credential
+- **Why**: the feature is "share a terminal with a link"; the user turns it on per tunnel
+  (`--shell --write`)
+- **Who is exposed, to whom**: the agent's machine and everything its user can read or run, to
+  whoever holds the link: files, `config.json` (the agent's token), `SSH_AUTH_SOCK`, cloud
+  credentials in the environment. On Linux also the agent's own environment (SEC-053)
+- **Edges**: nothing starts without the key (no key, a wrong one and an empty one start no
+  program); the key is in the URL's fragment, never in a query string or a log; the handshake's
+  `Origin` must equal `Host`; programs started per minute and clients at once are bounded; since
+  SEC-042 the program's own environment has none of the agent's tokens
+- **Pinned by**: `trust` `a_web_terminal_starts_nothing_without_its_key_and_hands_its_program_no_secret`;
+  e2e `web_terminal`; `agent/shell/mod.rs` `origins`
+- **Told where**: README, "--write lets visitors type" ("share it like a password")
+- **Compensating controls**: a private tunnel in front of it (sign-in as well as the key);
+  the key is made by `secret` (190 bits: lead LR-33)
+- **Look again**: T08 (the README should say a key holder has everything the agent's user has)
+
+### EXC-04 Read-only web terminals are anonymous
+- **Status**: proposed (T05)
+- **What isn't met**: authentication for a session that starts a program on the user's machine
+- **Why**: a read-only terminal is for showing output (a log, a monitor) to anyone with the address
+- **Who is exposed, to whom**: the program's output, and the machine's capacity for up to 60
+  program starts a minute, to anyone who can reach the tunnel
+- **Edges**: input is discarded; `--max-clients` (5 by default) and 60 starts a minute bound it;
+  the program gets none of the agent's tokens (SEC-042); `Origin` must equal `Host`
+- **Pinned by**: e2e `web_terminal`; `trust` `a_web_terminal_starts_nothing_without_its_key_and_hands_its_program_no_secret`
+  (the environment a read-only terminal's program prints); `agent/shell/mod.rs` `origins`
+- **Told where**: README, web terminal section
+- **Compensating controls**: `--private`
+- **Look again**: T08
+
+### EXC-09 The agent reaches sockets and folders as its own user
+- **Status**: proposed (T05)
+- **What isn't met**: file permissions and socket ownership don't carry through a tunnel: a
+  visitor reads what the agent's user can read in a served folder, and talks to a Unix socket as
+  the agent's user
+- **Why**: the agent is one process of one user; that is what `--serve` and socket targets mean
+- **Who is exposed, to whom**: what the local user chose to publish, to the tunnel's visitors
+- **Edges**: nothing outside a served folder's root, and nothing hidden in it, is served (44
+  paths, 13 archive selections, a symlink swapped mid-request, on Unix); sensitive roots and
+  sockets (the home, `.ssh`, the Docker socket and the like) are refused unless the user passes
+  `--allow-sensitive-root` or `--allow-sensitive-socket`; a server can't name a path or a socket
+  (ISO-A1, ISO-R4)
+- **Pinned by**: `trust` `nothing_outside_a_served_folder_or_hidden_in_it_reaches_a_visitor`,
+  `a_hostile_server_reaches_only_the_targets_its_user_configured`; unit tests in `agent/serve/`
+  and `agent/unix.rs`. Not on Windows (SEC-050)
+- **Told where**: README, serving files and Unix sockets
+- **Compensating controls**: `--private`, `--no-list`
+- **Look again**: T08
+
+### EXC-10 (continued) Trust on first use: `--local-https` certificates
+- **Status**: proposed (T05)
+- **What isn't met**: ASVS 12.3.2 on the first connection to an application that speaks TLS
+  with a certificate no authority signed
+- **Why**: local applications use self-made certificates
+- **Who is exposed, to whom**: the tunnel's visitors, to whatever answers at the target on the
+  agent's own machine or network when the user runs `add`
+- **Edges**: the agent keeps the certificate's SHA-256 from its user's own `add`; a different
+  certificate later is refused and reported; only the local user sets it again; the server has
+  no part in it
+- **Pinned by**: by reading only (`agent/local_tls.rs`); **no test drives a changed local
+  certificate** (T06's test author adds one)
+- **Told where**: README, `--local-https`
+- **Look again**: T06 (the test), T08
+
+### EXC-16 With `--upgrade --allow-remote`, the server can have a machine install a newer release
+- **Status**: proposed (T05)
+- **What isn't met**: ISO-A1's "no message from the server makes the agent run anything", by
+  the user's own opt-in
+- **Why**: an administrator keeping a fleet of machines current
+- **Who is exposed, to whom**: a machine whose user opted in, to the server: it decides when
+  that machine upgrades
+- **Edges**: only with the opt-in; only a release whose manifest a trusted key signed; only
+  newer, for this platform, from the agent's own release source (never an address the server
+  sends); at most one ask a minute. Open edge: a server can keep the agent downloading and
+  rolling back (SEC-054)
+- **Pinned by**: `trust` `a_server_can_ask_for_an_upgrade_only_to_a_signed_newer_release_its_user_allowed`;
+  `core/upgrade.rs` `offers_say_whether_to_upgrade`. In debug builds only; that the test key is
+  unreachable in a release build is by reading (`cfg!(debug_assertions)`)
+- **Told where**: README, upgrades
+- **Look again**: T07 (the release keys and pipeline), T08
+
+### EXC-21 The agent-to-application leg is plain TCP unless the application speaks TLS
+- **Status**: proposed (T05)
+- **What isn't met**: ASVS 12.3.1, 12.3.3 between the agent and its target, on another host of
+  the LAN too when `--host` names one
+- **Why**: local applications mostly listen in plain HTTP on loopback
+- **Who is exposed, to whom**: the tunnel's traffic, to whoever can read or change packets
+  between the agent and its target: nobody on loopback, the LAN with `--host`
+- **Edges**: the agent dials only the target its user configured; `--local-https` is the
+  alternative (EXC-10)
+- **Pinned by**: `trust` `a_hostile_server_reaches_only_the_targets_its_user_configured`
+- **Told where**: README, `--local-https` as the alternative
+- **Look again**: T08

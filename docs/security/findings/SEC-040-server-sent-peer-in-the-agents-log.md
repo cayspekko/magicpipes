@@ -1,7 +1,7 @@
 # SEC-040 A hostile server writes forged lines and escape sequences into the agent's log
 
 - **Severity**: Info (only at debug level; the server is already trusted with the traffic)
-- **Status**: open
+- **Status**: verified (T05)
 - **Found**: T05, by test (candidate T05-1; lead LR-12 from T02's review)
 - **Breaks**: ISO-A6 (the agent bounds what it accepts from the server) · ASVS 16.4.1 · CWE-117
 - **Attacker**: T5, a hostile or compromised server; an agent logging at debug level
@@ -23,4 +23,8 @@ The agent logs a `peer` that parses as a socket address, and otherwise a value w
 
 ## Fix
 
+`5625daf`: the agent's log formats every field and message with control characters escaped.
+
 ## Verification
+
+T05: reviewer verified (`turns/T05/REVIEW.md`); the auditor reran the gates and this finding's test on `bbbe17e` (`turns/T05/VERDICT.md`).

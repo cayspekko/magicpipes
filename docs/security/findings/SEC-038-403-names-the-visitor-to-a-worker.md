@@ -1,7 +1,7 @@
 # SEC-038 On a name's next private tunnel, the previous holder's worker reads who visited from the 403
 
 - **Severity**: Info (an email address, once per visitor; part of SEC-012's remainder)
-- **Status**: open (T05 fix list)
+- **Status**: verified (T05); `needs-bench` on Linux (the refusal branch only)
 - **Found**: T04, by the reviewer (candidate T04-R-5, on SEC-027's fix)
 - **Breaks**: ISO-B5 · CWE-200
 - **Attacker**: T2 Mallory, who held the name publicly between Alice's private tunnel (which Carol
@@ -34,4 +34,8 @@ signed in (the sign-in, which replaces a worker), or the refusal doesn't carry t
 
 ## Fix
 
+`b4c249b`: a cookie from the name's earlier tunnel gets a refusal that names nobody.
+
 ## Verification
+
+T05: reviewer verified (`turns/T05/REVIEW.md`); the auditor reran the gates and this finding's test on `bbbe17e` (`turns/T05/VERDICT.md`).

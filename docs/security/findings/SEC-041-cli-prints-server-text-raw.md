@@ -1,7 +1,7 @@
 # SEC-041 `magicpipes connect` writes a server's escape sequences to the terminal
 
 - **Severity**: Low (a server the user chose can retitle the window, clear the screen and put its own text on a line of its own, such as an instruction to run a command)
-- **Status**: open
+- **Status**: verified (T05), but for one string: `magicpipes status` still prints the stored `agent_id` raw (`main.rs:1179`); on T06's fix list
 - **Found**: T05, by test (candidate T05-2; lead LR-28 from T04's review)
 - **Breaks**: ISO-A6 · ASVS 1.2.x (output encoding for the context: a terminal) · CWE-150
 - **Attacker**: T5, a hostile server the user points `connect --server` at, or the one they are enrolled with
@@ -23,4 +23,8 @@ Text from a server is shown with control characters removed or escaped, at the o
 
 ## Fix
 
+`452231f`: one helper escapes control characters and bidirectional overrides in everything the CLI prints from a server (errors, `login`, `add`, `list`, `status`, `remove`, `probe`). `--json` is unchanged.
+
 ## Verification
+
+T05: reviewer verified (`turns/T05/REVIEW.md`); the auditor reran the gates and this finding's test on `bbbe17e` (`turns/T05/VERDICT.md`).

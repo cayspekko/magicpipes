@@ -1,7 +1,7 @@
 # SEC-039 If ending a removed provider's sessions fails, removing it again does nothing
 
 - **Severity**: Info (needs a database error or a crash at one moment)
-- **Status**: open (T05 fix list)
+- **Status**: verified (T05)
 - **Found**: T04, by the reviewer (a concern on SEC-030's fix)
 - **Breaks**: `CLAUDE.md` "Fail closed" · ISO-I6 · CWE-460
 - **Attacker**: none directly; a person the administrator meant to sign out stays signed in
@@ -31,4 +31,8 @@ leaves the provider in place to remove again.
 
 ## Fix
 
+`58ad3a5`: Remove deletes the row if it is there and then ends every session and rule match whose source has no provider, so a repeated Remove finishes what a failed one left.
+
 ## Verification
+
+T05: reviewer verified (`turns/T05/REVIEW.md`); the auditor reran the gates and this finding's test on `bbbe17e` (`turns/T05/VERDICT.md`).

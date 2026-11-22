@@ -1,0 +1,24 @@
+# SEC-049 A hostile server chooses where the agent's `add` probe connects
+
+- **Severity**: Low (a TCP connection, a TLS hello and, to an HTTPS host, one GET with the user's probe path, to any host and port the agent's machine reaches; no token is sent)
+- **Status**: open (no test yet; T06's test author writes it)
+- **Found**: T05, by the reviewer (candidate T05-R-2); the auditor read the path
+- **Breaks**: ISO-A1 and `CLAUDE.md` "The server names a tunnel, never an address" · API Security API7, API10 · ASVS 13.2.4 · CWE-918
+- **Attacker**: T5, a hostile or compromised server, when a user runs `magicpipes add` for a public HTTP tunnel
+- **Where**: `crates/magicpipes-cli/src/agent/ops.rs:403` saves `TunnelInfo.public_url` as sent; `agent/probe.rs` `probe_once` parses it (`https::parse_server`) and connects there; `ops.rs:467` trusts a server-sent `authority_ca` for that connection
+
+## What happens
+
+After registering a tunnel the agent checks it from outside by requesting the tunnel's public address. That address comes from the server's answer and nothing ties it to the server or the name asked for, so a server can make the agent connect to `localhost:<port>` or any host on the agent's network; timing and errors tell it which ports are open.
+
+## How to see it
+
+No test yet. `HostileServer` answers `Register` with `public_url = https://localhost:<a bystander's port>`, and once with `authority_ca` set: the bystander must see no connection, and `add` must report `server_outdated` or a protocol error. Control: an honest answer is probed.
+
+## What it should do
+
+The agent probes only an address whose host is the hostname it was given under the server's base domain or a hostname it asked for itself, at the server's own port; anything else is refused before connecting.
+
+## Fix
+
+## Verification

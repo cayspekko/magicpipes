@@ -2,7 +2,7 @@
 
 - **Severity**: Low (one member can use up another person's terminals, and with enough visitors
   the server's; nothing is read)
-- **Status**: open (T05 fix list)
+- **Status**: verified (T05)
 - **Found**: T04, by the reviewer (candidate T04-R-1); the auditor read the path
 - **Breaks**: ISO-Q5 (a silent peer holds more than its own place) · `CLAUDE.md` "Bound everything" · ASVS 2.4.1 ·
   CWE-400
@@ -38,4 +38,8 @@ terminal that hasn't started frees its slot when its WebSocket closes or the dea
 
 ## Fix
 
+`4e2e67d`: everything a terminal's start waits for from the machine is under one 20-second deadline, and the WebSocket is read meanwhile, so a closed tab frees the slot. Access is checked once more before the terminal is ready.
+
 ## Verification
+
+T05: reviewer verified (`turns/T05/REVIEW.md`); the auditor reran the gates and this finding's test on `bbbe17e` (`turns/T05/VERDICT.md`).

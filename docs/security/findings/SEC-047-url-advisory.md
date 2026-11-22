@@ -1,7 +1,7 @@
 # SEC-047 The `url` crate (2.5.8) has a published advisory, and `cargo deny check` fails
 
 - **Severity**: Low (not reachable, by reading: only `lettre` uses the crate, for the operator's own mail server address, and nothing in the workspace calls `Url::origin()`; but the gate is the repository's rule)
-- **Status**: open
+- **Status**: verified (T05)
 - **Found**: T05, by the gate (`cargo deny check` on `ddc51d4`, 2026-11-22; the advisory was published after T04's run)
 - **Breaks**: `CLAUDE.md` "Dependencies: `cargo deny check` must pass" · ASVS V15 · Top 10:2025 A03 · CWE-1395
 - **Attacker**: none traced
@@ -23,4 +23,8 @@ cargo deny check          # advisories FAILED: RUSTSEC-2026-0592, url v2.5.8
 
 ## Fix
 
+`20a6876`: `Cargo.lock` only: `url` 2.5.9 and `form_urlencoded` 1.2.3. No new crate, license or source.
+
 ## Verification
+
+T05: `cargo deny check` passes, run by the auditor on `bbbe17e`.
