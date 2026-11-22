@@ -1,7 +1,7 @@
 # SEC-007 A machine's token still makes a private hostname public: remove, then add
 
 - **Severity**: Medium (SEC-003's outcome by another path; needs a stolen agent token)
-- **Status**: open
+- **Status**: open: the audit half is fixed and verified (T02); whether a private name must stay private is the owner's decision
 - **Found**: T01, by review (candidate T01-R-1); no test yet
 - **Breaks**: ISO-C1, scenario S5 · ASVS V8 (8.4.1) · CWE-285
 - **Attacker**: T4: a copy of a machine's agent token whose enrollment allows public tunnels
@@ -36,4 +36,8 @@ is fixed only as far as the audit entries, with the rest excepted or deferred by
 
 ## Fix
 
+`bb58d20`: `tunnel.create`, `tunnel.change` and `tunnel.remove` audit entries with the agent, the tunnel and the address of the agent's connection. The name half is not fixed: `a_private_name_stays_private_through_remove_and_add` stays ignored.
+
 ## Verification
+
+T02: reviewer verified the audit half; `an_agents_removals_and_new_tunnels_are_in_the_audit_log` passes for the auditor on `eb5e46c`.

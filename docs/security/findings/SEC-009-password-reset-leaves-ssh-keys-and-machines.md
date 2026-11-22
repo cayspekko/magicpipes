@@ -2,7 +2,7 @@
 
 - **Severity**: Medium (needs an earlier compromise of the account's session or API token; then
   access outlives the documented way to take the account back)
-- **Status**: open
+- **Status**: open: what a reset removes is the owner's decision; `agent.enroll` is now audited (T02)
 - **Found**: T01, by review (candidate T01-R-3); no test yet
 - **Breaks**: ISO-I7 · ASVS V6, V7 (credentials and sessions ended on recovery) · CWE-613
 - **Attacker**: whoever briefly held Alice's session or one of her API tokens
@@ -35,4 +35,8 @@ fixer proposes, and implements only what needs no decision.
 
 ## Fix
 
+`503cd92`: `agent.enroll` audit entry only. The test stays ignored.
+
 ## Verification
+
+Not verified.

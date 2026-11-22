@@ -5,9 +5,10 @@ first. If this file and anything else disagree, this file is wrong: fix it befor
 
 ## Now
 
-- **Turn**: T02 in progress (W2). Step 4: the fixer (tests triaged, fix list written). T01 is closed (`turns/T01/VERDICT.md`).
-- **Next**: T02, workstream W2 (tunnel-to-tunnel isolation on the data plane), with the tests and
-  fixes for SEC-006 to SEC-011 that T01's tests and review left open.
+- **Turn**: 2 of 10 closed (W1, W2). See `turns/T01/VERDICT.md`, `turns/T02/VERDICT.md`.
+- **Next**: T03, workstream W3 (identity, sessions and the management site), with the tests and
+  fixes T02 left: SEC-008, SEC-012 (what needs no decision), SEC-018 to SEC-021.
+- **Two High findings are open, both waiting on the owner**: SEC-012 and SEC-013 ("For the owner").
 - **Branch**: `claude/magicpipes-security-audit-d49c74`, in the worktree
   `.claude/worktrees/magicpipes-security-audit-d49c74`. The plan was committed on
   `claude/security-audit-sase-plan-4e61ec` (`2c5803b`, on top of release 0.2.0, `cb242fe`); the
@@ -27,7 +28,7 @@ first. If this file and anything else disagree, this file is wrong: fix it befor
 | Turn | Workstream | Base commit | Tests added | Findings opened | Fixed and verified | Verdict |
 |---|---|---|---|---|---|---|
 | T01 | W1 | `2c5803b` | 17 trust tests (cast, hostile agent, route matrix of 151 routes × 15 principals), 1 router unit test; the fixer added 4 unit tests | SEC-001 to SEC-011 | SEC-001 to SEC-005 | W1's boundaries hold after five fixes; six findings open (SEC-006 to SEC-011: three Medium, three Low; see `turns/T01/VERDICT.md`) |
-| T02 | W2 | | | | | |
+| T02 | W2 | `4b72d19` | 21 trust tests (`evil-app`, raw TLS and HTTP, a Chrome script), 3 unit tests for open findings, 2 in `tunnel_auth.rs`; the fixer added 1 e2e and 1 unit test | SEC-012 to SEC-021 | SEC-006, 010, 011, 015, 016, 017; SEC-007's audit half | Routing, pooling, message framing, cookies, codes and identity headers hold between tunnels. In a browser they don't stay apart: two High findings open (SEC-012, SEC-013), both needing the owner; see `turns/T02/VERDICT.md` |
 | T03 | W3 | | | | | |
 | T04 | W4 | | | | | |
 | T05 | W5 | | | | | |
@@ -51,18 +52,22 @@ why).
 | SEC-003 | Medium | A re-registration turns an existing private tunnel public | ISO-C1, S5 | T01, test | verified (T01); behaviour change for the owner to confirm | `trust` `a_machines_token_cannot_turn_a_private_tunnel_public` |
 | SEC-004 | Medium | The audit log doesn't record which tags an invitation gave | ISO-I8, S7 | T01, test | verified (T01) | `trust` `an_invitations_tags_are_in_the_audit_log` |
 | SEC-005 | Medium | Members can publish `login`, `auth`, `sso` and similar names under the base domain | S2, ISO-C1 | T01, test | verified (T01) | `trust` `a_member_cannot_publish_names_that_pass_for_the_product` |
-| SEC-006 | Low | A management session cookie sent to a tunnel host is passed on to the application | ISO-I7, I5 | T01, test | open (T02: data path) | `trust` `the_management_session_never_reaches_an_application` |
-| SEC-007 | Medium | A machine's token still makes a private hostname public: remove, then add | ISO-C1, S5 | T01, review | open (part is the owner's decision) | `trust` `an_agents_removals_and_new_tunnels_are_in_the_audit_log`, `a_private_name_stays_private_through_remove_and_add` |
-| SEC-008 | Medium | A registration empties a public port's allow-list in place | ISO-C2, S5 | T01, review | open | `control` `a_registration_never_empties_a_ports_allow_list`; `trust` `a_registration_never_opens_a_ports_allow_list` |
-| SEC-009 | Medium | "Reset password" leaves the SSH keys and machines an intruder added | ISO-I7 | T01, review | open (the gateway half is T04's) | `trust` `a_password_reset_ends_what_an_intruder_added` |
-| SEC-010 | Low | A failed directory reload keeps revoked access working | fail closed, ASVS 8.3.2 | T01, review | open | `control` `a_failed_directory_reload_keeps_no_revoked_access` |
-| SEC-011 | Low | Members still publish the management host's label and lookalike names | S2 | T01, review | open (lookalikes are the owner's) | `control` `the_management_hosts_label_is_not_a_tunnel_name` |
-| SEC-012 | High | A service worker left by a name's previous holder reads the next holder's private tunnel as its visitor | ISO-B5, R5, S8 | T02, test | open | `trust` `browser_keeps_tunnels_apart` (ISO-B5 line) |
-| SEC-013 | High | A page on one tunnel acts on another private tunnel as its visitor (requests, WebSockets, logout) | ISO-B3, S1 | T02, test | open (the edge rule is the owner's decision) | `trust` `browser_keeps_tunnels_apart` (ISO-B3 lines) |
-| SEC-014 | Medium | A page on one tunnel sets cookies for its siblings and pushes out the management session | ISO-B4 | T02, test | open (likely EXC-13) | `trust` `browser_keeps_tunnels_apart` (ISO-B4 lines) |
-| SEC-015 | Medium | A tunnel cookie issued in the same second as "sign out everywhere" keeps working | ISO-I6 | T02, test | open | `trust` `a_cookie_from_the_second_of_a_sign_out_ends_with_it` |
-| SEC-016 | Low | The pages MagicPipes serves on tunnel hosts send no HSTS | ISO-B7 | T02, test | open | `trust` `pages_magicpipes_serves_on_tunnel_hosts_send_hsts` |
-| SEC-017 | Low | An application's cookie for its own hostname reaches another member's hostname below it | ISO-I5, B4 | T02, test | open | `trust` `an_applications_cookie_never_reaches_a_hostname_below_its_own` |
+| SEC-006 | Low | A management session cookie sent to a tunnel host is passed on to the application | ISO-I7, I5 | T01, test | verified (T02); `needs-bench` on Linux | `trust` `the_management_session_never_reaches_an_application` |
+| SEC-007 | Medium | A machine's token still makes a private hostname public: remove, then add | ISO-C1, S5 | T01, review | open: audit half verified (T02); the name half is the owner's | `trust` `an_agents_removals_and_new_tunnels_are_in_the_audit_log`, `a_private_name_stays_private_through_remove_and_add` |
+| SEC-008 | Medium | A registration empties a public port's allow-list in place | ISO-C2, S5 | T01, review | open (T03): not fixed for `0.0.0.0/0` | `control` `a_registration_never_empties_a_ports_allow_list`; `trust` `a_registration_never_opens_a_ports_allow_list` |
+| SEC-009 | Medium | "Reset password" leaves the SSH keys and machines an intruder added | ISO-I7 | T01, review | open: the owner decides what a reset removes; `agent.enroll` audited (T02) | `trust` `a_password_reset_ends_what_an_intruder_added` |
+| SEC-010 | Low | A failed directory reload keeps revoked access working | fail closed, ASVS 8.3.2 | T01, review | verified (T02) | `control` `a_failed_directory_reload_keeps_no_revoked_access` |
+| SEC-011 | Low | Members still publish the management host's label and lookalike names | S2 | T01, review | verified (T02) for the management label; lookalikes are the owner's | `control` `the_management_hosts_label_is_not_a_tunnel_name` |
+| SEC-012 | High | A service worker left by a name's previous holder reads the next holder's private tunnel as its visitor | ISO-B5, R5, S8 | T02, test | open (T03 for mitigations; the names rule is the owner's): T02's fix was bypassed by the reviewer | `trust` `browser_keeps_tunnels_apart` (ISO-B5 line) |
+| SEC-013 | High | A page on one tunnel acts on another private tunnel as its visitor (requests, WebSockets, logout) | ISO-B3, S1 | T02, test | open: the owner decides the edge rule or an exception | `trust` `browser_keeps_tunnels_apart` (ISO-B3 lines) |
+| SEC-014 | Medium | A page on one tunnel sets cookies for its siblings and pushes out the management session | ISO-B4 | T02, test | excepted (EXC-13, proposed, awaiting the owner) | `trust` `browser_keeps_tunnels_apart` (ISO-B4 lines) |
+| SEC-015 | Medium | A tunnel cookie issued in the same second as "sign out everywhere" keeps working | ISO-I6 | T02, test | verified (T02); `needs-bench` on Linux | `trust` `a_cookie_from_the_second_of_a_sign_out_ends_with_it` |
+| SEC-016 | Low | The pages MagicPipes serves on tunnel hosts send no HSTS | ISO-B7 | T02, test | verified (T02); `needs-bench` on Linux | `trust` `pages_magicpipes_serves_on_tunnel_hosts_send_hsts` |
+| SEC-017 | Low | An application's cookie for its own hostname reaches another member's hostname below it | ISO-I5, B4 | T02, test | verified (T02) for `Set-Cookie`; `needs-bench` on Linux | `trust` `an_applications_cookie_never_reaches_a_hostname_below_its_own` |
+| SEC-018 | Low | A second revocation in the same second spares what was issued after the first | ISO-I6 | T02, review | open (T03) | none yet |
+| SEC-019 | Low | An application can set MagicPipes' own cookies on its tunnel host; the sign-in state cookie's value isn't checked | ISO-I5, B4, I2 | T02, review | open (T03) | none yet |
+| SEC-020 | Low | Forwarding headers a client sends, other than three, reach applications as sent | ISO-I4 | T02, review | open (T03) | none yet |
+| SEC-021 | Low | Any page signs a visitor out of a tunnel (`/.magicpipes/logout`, any method, any origin) | ISO-B3 | T02, test (L09) | open (T03) | `trust` `a_sibling_can_sign_a_visitor_out_of_a_tunnel` pins today's behaviour; T03 turns it round |
 
 ## Leads
 
@@ -92,8 +97,13 @@ From `AUDIT-PLAN.md`. Each ends as a finding, an exception, or dismissed with th
 | LR-03 (T01 review) | T03 | Email-domain tag rules give a tag to every account with a verified address at the domain: can a provider make an unverified address count as verified? Test with `FakeOidc` returning `email_verified: false` |
 | LR-04 (T01 review) | T02 | Confirmed; part of SEC-007 (`an_agents_removals_and_new_tunnels_are_in_the_audit_log`) |
 | LR-07 (T02 tests) | T03 | `data/gate.rs:154` puts `user.email` into the "no access" page without escaping (`error_page` doesn't escape `message`). Can a provider supply an address with markup? |
-| LR-08 (T02 tests) | T02 review | `X-Forwarded-Port`, `X-Forwarded-Prefix`, `X-Original-URL` and similar client headers pass to applications (`forwarded.rs` `rewrite`) |
-| LR-09 (T02 tests) | T02 review | A client that sends `x-magicpipes-probe` gets `x-magicpipes-probe-ack: <tunnel id> <nonce>` back, so anyone learns a public tunnel's id |
+| LR-08 (T02 tests) | T02 | Finding SEC-020 |
+| LR-09 (T02 tests) | T09 | A client that sends `x-magicpipes-probe` gets `x-magicpipes-probe-ack: <tunnel id> <nonce>` back, so anyone learns a public tunnel's id. Ids aren't secrets (T01); the reviewer did not take it up. Info |
+| LR-10 (T02 review, U-1) | T03 | SEC-010's fix denies every private tunnel while the directory can't be loaded. Can a value a member, provider or agent stores (a tag rule, an email, a hostname, an agent name) make `Directory::load` fail? |
+| LR-11 (T02 review, U-3) | T08 | Firefox and Safari were not tried for anything in `browser_keeps_tunnels_apart` |
+| LR-12 (T02 review, U-4) | T05 | `agent/forward.rs` logs the server-sent `peer` with `%` at debug level: a hostile server could put newlines in the agent's log |
+| LR-13 (T02 review) | T09 | `control/mod.rs:146-152`: `run_address` was inserted under `serving`'s doc comment, which now describes the wrong function. Refused registrations (the SEC-008 refusal) leave no audit entry |
+| LR-14 (T02 review, ASVS) | T07 | No OCSP stapling (12.1.4), no ECH (12.1.5), no CSP `report-to` (3.4.7), no COOP on the callback page (3.4.8), no inactivity timeout on the tunnel cookie (7.3.1), HSTS without `includeSubDomains` (3.4.1): decide each as a finding, an exception or n/a |
 | LR-05 (T01 review) | T09 | Inline `is_admin()` checks beside `authorize` (`mgmt/api.rs:446`, `control/tags.rs:217`, `:238`, `control/views.rs:284`, `mgmt/ui.rs:189`, `:419`, `:624`): each equals `authorize(Manage, Org)` today; Info |
 | LR-06 (SEC-001) | T03 | Were RUSTSEC-2026-0563 (quoted local part) or -0561 (bare LF) reachable in 0.2.0 through an address or text someone chooses? Decides whether 0.2.0 users need telling |
 
@@ -102,21 +112,55 @@ From `AUDIT-PLAN.md`. Each ends as a finding, an exception, or dismissed with th
 Decisions only the owner can make, added as they come up: exceptions to sign, proposals (new
 dependencies, design changes, wire or schema changes), fixes marked `needs-bench`.
 
-1. **SEC-003 changed what users can do (T01).** `magicpipes add --public` over an existing private
-   tunnel is now refused with `public_not_allowed`; the tunnel has to be removed and added again.
-   0.2.0 allowed it. Confirm, or say what should happen instead (for example only the owner's
-   session or an administrator may make a private tunnel public: a new feature).
-2. **SEC-007 (T01).** Should a name that was private stay private for new registrations until its
-   owner releases it? Without that, a stolen agent token can remove a private tunnel and publish
-   a public one under the same name. T02 adds audit entries whatever the answer.
-3. **SEC-005 / SEC-011 (T01).** Should administrators be able to add reserved names, or approve
-   names? A fixed list can't cover lookalikes (`login1`, `sso-corp`).
-4. **SEC-009 (T01).** What should "Reset password" do about SSH keys and machines: remove those
-   added recently, remove all, or show them for review?
-5. **EXC-01 and EXC-06 are proposed** (`EXCEPTIONS.md`). Two things in them need a word from you:
-   every member sees every public tunnel with its owner's email address, and any machine learns
-   that any name is taken. Neither is in the documentation.
-6. **EXC-23 (candidate, T08)**: credentials as wide as their user (lead L02).
+**The two that matter most (High, open until decided):**
+
+1. **SEC-012: what a name's next holder inherits (T02).** A service worker a public tunnel left
+   in a visitor's browser reads the next tunnel of that name as that visitor, a private one
+   included. No server-side measure found so far closes it; T02's was bypassed by the reviewer.
+   What closes it is a rule about names. Choose: (a) a released name stays with its account and
+   only an administrator hands it to someone else; (b) a name another owner held, or that was
+   public, can't become a private tunnel's without an administrator's word; (c) accept it as an
+   exception and tell people. The same rule would settle SEC-007 (below), the rest of SEC-017 (a
+   custom hostname under another owner's tunnel name) and ISO-R5.
+2. **SEC-013: a page on one tunnel acts on another as its visitor (T02).** Choose: (a) an edge
+   rule for private tunnels: refuse `POST`, `PUT`, `PATCH`, `DELETE` and WebSocket handshakes
+   whose `Sec-Fetch-Site` is `same-site` or `cross-site` (or whose `Origin` isn't the tunnel's
+   own), unless the tunnel opts in. It breaks a front end on one tunnel calling an API on
+   another, identity providers that post back into a private application (SAML POST binding,
+   `response_mode=form_post`) and WebSockets between tunnels; clients that aren't browsers are
+   unaffected. (b) An exception: application owners check `Origin` themselves (the README now
+   says so).
+
+**Behaviour that changed and needs your confirmation:**
+
+3. **SEC-003 (T01).** `magicpipes add --public` over an existing private tunnel is refused with
+   `public_not_allowed`; remove and add again. 0.2.0 allowed it.
+4. **SEC-008 (T02).** `magicpipes add --allow-any` over a port that has an allow-list is refused
+   with `invalid_request`; remove and add again (the new tunnel may get another port). T03 is
+   asked to extend this to any list that widens the stored one.
+5. **SEC-012's `Clear-Site-Data` (T02).** The sign-in redirect of a private tunnel now clears the
+   origin's cache and storage, so a private application loses local storage, IndexedDB and its
+   own service worker each time its visitor is sent to sign in. The reviewer bypassed it, so it
+   costs more than it buys as it stands. T03's fixer is asked to bound the cost or take it out.
+6. **SEC-010 (T02).** While the directory can't be reloaded after a change, nobody is admitted to
+   any private tunnel (retried every 5 s). Before, the old grants stayed.
+
+**Other decisions:**
+
+7. **SEC-007.** Should a name that was private stay private for new registrations until its
+   owner or an administrator releases it? (Part of 1.)
+8. **SEC-009.** What "Reset password" does about SSH keys, machines and unused enrollment tokens:
+   remove those added recently, remove all, or list them for review. The fixer suggests listing
+   them and always deleting unused enrollment tokens.
+9. **SEC-005 / SEC-011.** Should administrators be able to add reserved names, or approve names?
+10. **Exceptions proposed, for your signature** (`EXCEPTIONS.md`): EXC-01, EXC-06, EXC-13, EXC-17.
+    EXC-13 covers SEC-014 and shouldn't be signed before 1 and 2 are decided. In EXC-01 and
+    EXC-06: every member sees every public tunnel with its owner's email address, and any machine
+    learns that any name is taken; neither is documented.
+11. **`needs-bench` on static Linux**: SEC-006, SEC-012, SEC-015, SEC-016, SEC-017 (data path).
+    The macOS traffic suite showed no change outside the noise (`turns/T02/FIXES.md`); the
+    `memory` and `wan` suites and musl were not run. Nobody in the audit has run Lima.
+12. **EXC-23 (candidate, T08)**: credentials as wide as their user (lead L02).
 
 ## Not done or not checked
 
@@ -131,3 +175,12 @@ What a turn skipped and why (a browser test with no Chrome, a Windows path with 
   read `gateway.rs`, and did not sweep the scope for panics (T06 does).
 - T01: Windows clippy (CI's job) was not run; no Windows here. `scripts/bench` not run: no
   data-path file changed. `scripts/smoke-test.sh` not run.
+- T02: a name under a wildcard hostname (ISO-R1, L01); a provided certificate naming the
+  management host end to end (unit test only); ISO-I3 payloads through provider fields (T03);
+  ISO-B2 by a form navigation; framing and caching of the callback in a browser (headers only).
+- T02: the fixer's benchmark is macOS, traffic suite only. Static Linux, `memory` and `wan` were
+  not run. The benchmark's requests carry no cookies, so SEC-006's and SEC-017's per-request cost
+  isn't in it.
+- T02: only Chrome was used. The reviewer read `listen.rs`, `proxy_header.rs`, `data/pool.rs`
+  and `data/io.rs` lightly, and did not rerun clippy, `cargo deny` or e2e (the auditor did).
+  Windows clippy and `scripts/smoke-test.sh` not run.

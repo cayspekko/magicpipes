@@ -2,7 +2,7 @@
 
 - **Severity**: High (any page the visitor opens under the base domain; then requests to every
   private application the visitor may use, and reading from WebSockets that don't check `Origin`)
-- **Status**: open (ISO-B3 needs the owner's decision: an edge rule, or an exception)
+- **Status**: open (High): the edge rule or an exception is the owner's decision; the logout is SEC-021
 - **Found**: T02, by test (candidate T02-4; lead L05; with L09)
 - **Breaks**: ISO-B3, scenario S1 · ASVS V3 (cross-origin requests), V4 (WebSocket origin) ·
   CWE-352, CWE-1385
@@ -34,4 +34,8 @@ decision (the logout path; the documentation that today says nothing of this).
 
 ## Fix
 
+`964e8e2`: documentation only (README "What an application behind a tunnel still does itself").
+
 ## Verification
+
+Not verified.

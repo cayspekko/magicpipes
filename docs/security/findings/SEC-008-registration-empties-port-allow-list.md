@@ -2,7 +2,7 @@
 
 - **Severity**: Medium (the owner's own application answers the whole internet; needs a stolen
   agent token, or a re-registration that sends an empty list by mistake)
-- **Status**: open
+- **Status**: open: not fixed for a list that names everyone (`0.0.0.0/0`, `::/0`); T03
 - **Found**: T01, by review (candidate T01-R-2); no test yet
 - **Breaks**: ISO-C2 ("a reconnect can't change visibility, tags or checks": the allow-list is a
   port's equivalent), scenario S5, the edge of EXC-01 · ASVS V8, V2 (2.2.3) · CWE-285
@@ -38,4 +38,8 @@ change is listed for the owner as SEC-003's was.
 
 ## Fix
 
+`c0e7be3`: an empty list no longer replaces a stored one (kept on a reconnect, refused with a visibility). **Not enough**: the reviewer showed that `allow: ["0.0.0.0/0", "::/0"]` still replaces the stored list in place (`turns/T02/REVIEW.md`, T02-R-2).
+
 ## Verification
+
+Not verified. The two tests pass but send only the empty list.

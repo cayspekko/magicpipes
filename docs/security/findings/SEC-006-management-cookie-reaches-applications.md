@@ -1,8 +1,7 @@
 # SEC-006 A management session cookie sent to a tunnel host is passed on to the application
 
 - **Severity**: Low (defence in depth: a browser never sends this cookie to a tunnel host)
-- **Status**: open (assigned to T02: the fix is in `data/gate.rs`, the data path, which is T02's
-  scope and needs a benchmark)
+- **Status**: verified (T02); `needs-bench` on static Linux
 - **Found**: T01, by test (candidate T01-5)
 - **Breaks**: ISO-I7 ("Management session: never sent to or accepted by a tunnel"), ISO-I5 ·
   ASVS V7 · CWE-200
@@ -31,4 +30,8 @@ the pooled, upgraded and probe paths, public and private.
 
 ## Fix
 
+`5caadb7`: `strip_cookies` removes the management host's cookies (`MANAGEMENT_COOKIES` in `tunnel_auth.rs`) by exact name on every path through `proxy::proxy`.
+
 ## Verification
+
+T02: reviewer verified (`turns/T02/REVIEW.md`); the auditor reran the gates and this finding's test on `eb5e46c` (see `turns/T02/VERDICT.md`).

@@ -52,11 +52,11 @@ really bounded as the documentation says, is the person told, and does a test ho
 | EXC-10 | Trust on first use: `--local-https` certificates, RDP certificates, SSH host keys for the browser terminal | T04, T05 | candidate |
 | EXC-11 | Windows: the IPC pipe's default ACL, state files under the profile's ACL, only the last path component protected against symlinks | T05 | candidate |
 | EXC-12 | Browser RDP and VNC sessions are readable by the server; VNC also through `magicpipes connect`, since most VNC servers don't encrypt | T04 | candidate |
-| EXC-13 | Tunnels and the management host share a registrable domain, so browsers treat them as one site, unless the base domain is on the Public Suffix List. `public.allow_cookie_domain` removes one of the mitigations | T02 | candidate |
+| EXC-13 | Tunnels and the management host share a registrable domain, so browsers treat them as one site, unless the base domain is on the Public Suffix List. `public.allow_cookie_domain` removes one of the mitigations | T02 | proposed (T02), below |
 | EXC-14 | Removal at the identity provider lags: up to `sso_recheck_secs` with a refresh token, up to `session_max_age_secs` without. No SCIM, no back-channel logout. API tokens and machines outlive it until the account is disabled | T03 | candidate |
 | EXC-15 | No device posture: access is who you are and your tags, plus the network for ports | T08 | candidate |
 | EXC-16 | Where a machine's user opted in (`--upgrade --allow-remote`), the server can have it install a genuine newer release | T05 | candidate |
-| EXC-17 | Visitors of one tunnel share pooled connections to its application, so an application must not tie identity to a connection | T02 | candidate |
+| EXC-17 | Visitors of one tunnel share pooled connections to its application, so an application must not tie identity to a connection | T02 | proposed (T02), below |
 | EXC-18 | Four client addresses can hold one agent connection's 224 data streams, and 14 all four connections' | T06 | candidate |
 | EXC-19 | Plain HTTP to this machine is allowed for providers and webhooks, and debug builds trust `MAGICPIPES_TEST_RELEASE_KEY`, both for tests | T07 | candidate |
 | EXC-20 | A second factor is each person's choice; an administrator can't require it | T03 | candidate |
@@ -111,3 +111,50 @@ really bounded as the documentation says, is the person told, and does a test ho
   machines learn that any name is taken
 - **Compensating controls**: the audit entries; names needn't describe what is behind them
 - **Look again**: T08 (names per account or per namespace would end the registration channel)
+
+### EXC-13 Tunnels and the management host are one site to a browser
+- **Status**: proposed (T02). **Not ready to sign as it stands**: two High findings sit at its
+  edge (SEC-012, SEC-013) and need the owner's decisions first
+- **What isn't met**: ISO-B4 (SEC-014), and, until decided, ISO-B3 (SEC-013); ASVS 3.5.4 only in
+  a weakened form
+- **Why**: tunnels are subdomains of one base domain, which is what lets one wildcard record and
+  one wildcard certificate serve them. Browsers separate sites by registrable domain
+- **Who is exposed, to whom**: every visitor of any tunnel (Z0, Z1), and the applications behind
+  tunnels, to any page under the base domain (T3; T2 with a public tunnel of her own). Shown in
+  Chrome by `browser_keeps_tunnels_apart`: a script on one tunnel sets cookies that reach every
+  sibling and the management host; 300 of them push out the management session and the tunnel
+  cookies (sign in again; no access gained); `SameSite` cookies separate nothing between tunnels
+- **Edges**: a script on one tunnel cannot read a response from another tunnel or the management
+  host (ISO-B1), cannot change anything on the management host (ISO-B2: CSRF tokens, `__Host-`
+  cookies, `Sec-Fetch-Site`), cannot read or replace MagicPipes' own cookies; `Set-Cookie` headers
+  from applications never name a shared domain or a domain with another hostname below it
+  (SEC-017); 120 KB of cookies does not lock a visitor out of the management host. **Not inside
+  this exception**: acting on a sibling tunnel as its visitor (SEC-013) and a name's next holder
+  inheriting the origin (SEC-012). `public.allow_cookie_domain = true` gives up the `Set-Cookie`
+  edges, and the README's line for the option doesn't yet say it also skips SEC-017's check
+- **Pinned by**: `trust` `browser_keeps_tunnels_apart` (B1 and B2 lines; ignored while SEC-013
+  and SEC-014 show in it; T03 splits it), `our_cookies_never_reach_an_application_and_its_cookies_stay_on_its_host`,
+  `an_applications_cookie_never_reaches_a_hostname_below_its_own`
+- **Told where**: README "Choosing the names" and "What an application behind a tunnel still does
+  itself" (added in T02), the `[public] allow_cookie_domain` row; ARCHITECTURE.md "Cookies don't
+  cross tunnels"
+- **Compensating controls**: a base domain on the Public Suffix List separates tunnels from each
+  other and from the management host; a management host on another registrable domain keeps it
+  out of reach of tossed cookies and eviction
+- **Look again**: when the owner decides SEC-012 and SEC-013; T08
+
+### EXC-17 Visitors of one tunnel share pooled connections to its application
+- **Status**: proposed (T02)
+- **What isn't met**: nothing an invariant names; an application that ties identity to a TCP
+  connection (NTLM, "first request authenticates the connection") would mix visitors
+- **Why**: reusing connections to the application is most of the proxy's speed
+- **Who is exposed, to whom**: visitors of one tunnel to each other, only behind such an application
+- **Edges**: a connection is reused only for the same tunnel, tunnel version and agent run; one
+  visitor's request or response never lands in another's for the 26 framing disagreements tried;
+  an application that answers more than it was asked loses the connection
+- **Pinned by**: `trust` `pooled_connections_carry_only_their_own_tunnels_requests`,
+  `one_visitors_message_never_lands_in_anothers`
+- **Told where**: ARCHITECTURE.md "Upstream connection reuse". **Not in the README**, where an
+  application's owner would look: T03's fixer adds it
+- **Compensating controls**: `x-magicpipes-user` on every request names the visitor
+- **Look again**: T08

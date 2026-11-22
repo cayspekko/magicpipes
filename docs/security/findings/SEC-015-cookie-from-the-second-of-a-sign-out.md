@@ -1,7 +1,7 @@
 # SEC-015 A tunnel cookie issued in the same second as "sign out everywhere" keeps working
 
 - **Severity**: Medium (ISO-I6 broken; using it needs a stolen management session and a loop)
-- **Status**: open
+- **Status**: verified (T02); `needs-bench` on static Linux
 - **Found**: T02, by test (candidate T02-1)
 - **Breaks**: ISO-I6 · ASVS V7 (session termination) · CWE-613
 - **Attacker**: whoever holds a stolen management session, minting tunnel cookies in a loop
@@ -29,4 +29,8 @@ management sessions), and a sign-in right after the revocation still works.
 
 ## Fix
 
+`1bad952`: `outlives` is `issued > valid_after`, and everything is issued with `issued_after` (`max(now, valid_after + 1)`), on every path that compares with `sessions_valid_after`. A sign-in code minted before a revocation is now refused at the exchange. What it left: SEC-018.
+
 ## Verification
+
+T02: reviewer verified (`turns/T02/REVIEW.md`); the auditor reran the gates and this finding's test on `eb5e46c` (see `turns/T02/VERDICT.md`).

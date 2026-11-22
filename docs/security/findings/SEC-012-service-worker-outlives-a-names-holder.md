@@ -2,7 +2,7 @@
 
 - **Severity**: High (a member's account and one visit by the victim; then a private tunnel's
   content and the victim's sign-in to it)
-- **Status**: open
+- **Status**: open (High): the T02 fix is bypassed; T03 for what needs no decision, the names rule is the owner's
 - **Found**: T02, by test (candidate T02-6)
 - **Breaks**: ISO-B5, ISO-R5, pair P10, scenario S8 · ASVS V3, V7 · CWE-664 / CWE-384
 - **Attacker**: T2 Mallory: a member who may publish a public tunnel (the default), a victim who
@@ -43,4 +43,8 @@ and doesn't stop.
 
 ## Fix
 
+`282462c`: `/.magicpipes/` reserved on public tunnels too; requests with `Service-Worker` under it get 404; the sign-in redirect sends `Clear-Site-Data: "cache", "storage"`. **Bypassed** (`turns/T02/REVIEW.md`, T02-R-1): a worker that serves `/` from Cache Storage never asks the server, so the header never arrives; its page sets a state cookie of its own (the exchange checks only that one exists) and starts the sign-in itself. Cost of the header: a private application loses its browser storage at each sign-in.
+
 ## Verification
+
+Not verified: reproduced as still open by the reviewer in Chrome.

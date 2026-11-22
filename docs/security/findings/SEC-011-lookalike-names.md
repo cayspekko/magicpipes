@@ -1,7 +1,7 @@
 # SEC-011 Members still publish the management host's label and lookalikes of sign-in names
 
 - **Severity**: Low (what SEC-005 left: no access by itself)
-- **Status**: open
+- **Status**: verified (T02) for the management label; lookalikes are the owner's
 - **Found**: T01, by review (candidate T01-R-5); no test yet
 - **Breaks**: scenario S2 · CWE-451
 - **Attacker**: T2 Mallory: a member whose machine may publish
@@ -26,4 +26,8 @@ be listed; whether administrators can add reserved names or approve names is the
 
 ## Fix
 
+`d607876`: the management hostname's first label joins `SIGN_IN_NAMES` for new tunnels.
+
 ## Verification
+
+T02: reviewer verified (`turns/T02/REVIEW.md`); the auditor reran the gates and this finding's test on `eb5e46c` (see `turns/T02/VERDICT.md`).

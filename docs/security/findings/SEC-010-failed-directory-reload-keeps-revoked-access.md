@@ -1,7 +1,7 @@
 # SEC-010 When the directory can't be reloaded after a change, revoked access keeps working
 
 - **Severity**: Low (not triggered by an attacker; a database error at the wrong moment)
-- **Status**: open
+- **Status**: verified (T02)
 - **Found**: T01, by review (candidate T01-R-4); no test yet
 - **Breaks**: `CLAUDE.md` "Fail closed" · ASVS 8.3.2 · CWE-636
 - **Attacker**: someone whose access an administrator just removed, at a moment the read fails
@@ -27,4 +27,8 @@ nobody to private tunnels until a reload succeeds (and one is retried).
 
 ## Fix
 
+`ba3f31b`: on a failed reload `Directory::fail_closed` drops every tag so the published table grants nothing, and a retry runs on the control plane's 5-second tick. The change itself still reports success. Reviewer's concern, lead LR-10: if a stored value can make the load fail, every private tunnel denies everyone.
+
 ## Verification
+
+T02: reviewer verified (`turns/T02/REVIEW.md`); the auditor reran the gates and this finding's test on `eb5e46c` (see `turns/T02/VERDICT.md`).
