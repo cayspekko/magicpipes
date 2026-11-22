@@ -244,6 +244,8 @@ pub enum Reply {
     /// Writes a chunked response head, then this line as a chunk every 200 ms for as long as the
     /// connection takes it (an event stream, a log tail).
     Drip(String),
+    /// As [`Reply::Drip`], after saying nothing for this long (a long poll, a slow job).
+    LateDrip(Duration, String),
 }
 
 pub type Handler = Arc<dyn Fn(&Seen) -> Reply + Send + Sync>;
@@ -405,7 +407,14 @@ async fn evil_connection(mut tcp: tokio::net::TcpStream, conn: usize, handler: H
             s.body = buf.drain(..n).collect();
         }
         seen.lock().unwrap().push(s.clone());
-        match handler(&s) {
+        let reply = match handler(&s) {
+            Reply::LateDrip(wait, line) => {
+                tokio::time::sleep(wait).await;
+                Reply::Drip(line)
+            }
+            r => r,
+        };
+        match reply {
             Reply::Bytes(b) => {
                 if tcp.write_all(&b).await.is_err() {
                     return;
@@ -416,6 +425,7 @@ async fn evil_connection(mut tcp: tokio::net::TcpStream, conn: usize, handler: H
                 let _ = tcp.shutdown().await;
                 return;
             }
+            Reply::LateDrip(..) => unreachable!("made a Drip above"),
             Reply::Drip(line) => {
                 let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nTransfer-Encoding: chunked\r\n\r\n";
                 if tcp.write_all(head.as_bytes()).await.is_err() {

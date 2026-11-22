@@ -31,7 +31,7 @@ impl Drop for Fixture {
 
 impl Fixture {
     /// Stops this control plane, as a restart would, and keeps its data directory.
-    fn stop(mut self) -> std::path::PathBuf {
+    pub(crate) fn stop(mut self) -> std::path::PathBuf {
         std::mem::take(&mut self.dir)
     }
 }
@@ -43,7 +43,7 @@ pub(crate) fn fixture() -> Fixture {
 }
 
 /// A control plane over the database in `dir`, with extra configuration appended.
-fn fixture_in(dir: std::path::PathBuf, extra: &str) -> Fixture {
+pub(crate) fn fixture_in(dir: std::path::PathBuf, extra: &str) -> Fixture {
     fixture_with(dir, "mgmt.example.test", extra)
 }
 
@@ -1467,4 +1467,136 @@ async fn unbinding_a_github_rule_lets_the_next_sign_in_bind_it() {
     f.cp.match_tag_rules("https://github.com", &thief.id, &claims("acme#2"));
     let rebound = view(&f);
     assert_eq!((rebound.bound_ids.as_deref(), rebound.holders), (Some("1"), 1), "the rightful organization bound it, and the other no longer matches");
+}
+
+/// A control plane that starts with providers saved on the Settings page (`(id, issuer)`), each with
+/// its client secret, and `extra` configuration.
+pub(crate) fn with_saved_providers(providers: &[(&str, &str)], extra: &str) -> Fixture {
+    use crate::config::ProviderKind;
+    use crate::store::OidcProviderRow;
+    let f = fixture();
+    let secrets = f.dir.join("oidc-secrets");
+    std::fs::create_dir_all(&secrets).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&secrets, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    for (id, issuer) in providers {
+        let row = OidcProviderRow {
+            id: id.to_string(),
+            kind: ProviderKind::Oidc,
+            label: id.to_string(),
+            issuer: issuer.to_string(),
+            client_id: "c".into(),
+            link_by_email: true,
+            trust_email: false,
+            allow_unverified_admin: false,
+            scopes: Vec::new(),
+            auto_redirect: false,
+            sign_out: false,
+        };
+        assert!(f.cp.store.create_oidc_provider(&row).unwrap());
+        let path = secrets.join(id);
+        std::fs::write(&path, "s\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+    }
+    fixture_in(f.stop(), extra)
+}
+
+/// LR-23, SEC-039's neighbor, `CLAUDE.md` "Fail closed". When the settings can't be reloaded after
+/// a provider's row is deleted, the provider must not stay on offer in memory: not after the failed
+/// Remove, and not after the administrator removes it again once the database works (a second
+/// Remove finds no row, so it reloads nothing). The controls: both providers are on offer at
+/// first, a Remove with a working reload takes one off at once, and the failed one says so.
+#[tokio::test]
+#[ignore = "SEC candidate T06-33: a provider removed while the settings reload fails stays on offer until the next settings change"]
+async fn a_removed_provider_is_not_left_on_offer_when_the_settings_reload_fails() {
+    let f = with_saved_providers(&[("one", "https://one.example.test"), ("idp", "https://idp.example.test")], "");
+    let admin = Principal::AdminToken;
+    assert!(f.cp.oidc_provider("one").is_some() && f.cp.oidc_provider("idp").is_some(), "the control: both are on offer");
+    assert_eq!(f.cp.delete_oidc_provider(&admin, "one"), Ok(true));
+    assert!(f.cp.oidc_provider("one").is_none(), "the control: a provider removed with a working reload goes at once");
+    // From now on the database takes writes, but reading the sign-in rules (part of the reload) fails.
+    let db = rusqlite::Connection::open(f.dir.join("db.sqlite")).unwrap();
+    db.execute_batch("ALTER TABLE sign_in_rules RENAME TO sign_in_rules_unreadable").unwrap();
+    let failed = f.cp.delete_oidc_provider(&admin, "idp");
+    assert!(failed.is_err(), "the control: the reload failed and the Remove says so: {failed:?}");
+    assert!(!f.cp.store.has_provider("https://idp.example.test", &[]).unwrap(), "the control: the row is gone");
+    let after_failure = f.cp.oidc_provider("idp").is_some();
+    db.execute_batch("ALTER TABLE sign_in_rules_unreadable RENAME TO sign_in_rules").unwrap();
+    let again = f.cp.delete_oidc_provider(&admin, "idp");
+    let after_retry = f.cp.oidc_provider("idp").is_some();
+    assert!(
+        !after_failure && !after_retry,
+        "the removed provider is still on offer: after the failed Remove {after_failure}; after removing it again ({again:?}) {after_retry}"
+    );
+}
+
+/// L29, ISO-Q3. Each change one agent makes to its tunnels rebuilds the whole route table once
+/// (`publish`, under the registry lock), and an unchanged registration none
+/// (`registering_again_with_one_run_publishes_nothing`). Nothing else limits how often: this pins
+/// that a churn of register and unregister from one agent publishes once per change, with 200
+/// other tunnels in the table, and prints what it costs (not asserted).
+#[tokio::test]
+async fn one_agents_registration_churn_publishes_once_per_change() {
+    let f = fixture();
+    for i in 0..100 {
+        let other = f.agent(&format!("other-{i}"));
+        for j in 0..2 {
+            f.cp.register(&other, None, &http(&format!("o{i}-{j}"))).unwrap();
+        }
+    }
+    let steady = f.agent("steady");
+    let steady = f.cp.register(&steady, None, &http("steady")).unwrap();
+    let mallory = f.agent("mallory");
+    let mut last = f.data.lookup(&steady.hostname).unwrap();
+    let mut published = || {
+        let now = f.data.lookup(&steady.hostname).unwrap();
+        let new = !Arc::ptr_eq(&last, &now);
+        last = now;
+        usize::from(new)
+    };
+    let cycles = 100;
+    let started = std::time::Instant::now();
+    let mut publishes = 0;
+    for _ in 0..cycles {
+        let t = f.cp.register(&mallory, None, &http("churn")).unwrap();
+        publishes += published();
+        f.cp.unregister(&mallory, None, &t.id).unwrap();
+        publishes += published();
+    }
+    let per_cycle = started.elapsed() / cycles as u32;
+    let started = std::time::Instant::now();
+    for _ in 0..cycles {
+        f.cp.publish(&f.cp.state.lock().unwrap());
+    }
+    let per_publish = started.elapsed() / cycles as u32;
+    eprintln!("L29: {} tunnels; a register and unregister: {per_cycle:?}; one publish alone: {per_publish:?}", f.cp.state.lock().unwrap().tunnels.len());
+    assert_eq!(publishes, 2 * cycles, "one publish per change");
+}
+
+/// L34, ISO-Q6. Panics unwind, so a panic while the registry's lock is held poisons it. Later
+/// registrations, from this agent or any other, have to keep getting an answer, not panic in turn:
+/// otherwise one panic stops every agent's registrations, every management page that reads the
+/// registry and every publish until a restart. The control: a registration works before.
+#[tokio::test]
+#[ignore = "SEC candidate T06-35: a panic under a std lock that is .lock().unwrap()ed makes every later caller panic"]
+async fn a_panic_under_the_registry_lock_does_not_stop_every_registration() {
+    let f = fixture();
+    let a = f.agent("laptop");
+    f.cp.register(&a, None, &http("before")).expect("the control");
+    let cp = f.cp.clone();
+    let poisoned = std::thread::spawn(move || {
+        let _st = cp.state.lock().unwrap();
+        panic!("a deliberate panic while holding the registry's lock");
+    })
+    .join();
+    assert!(poisoned.is_err() && f.cp.state.is_poisoned(), "the control: the lock is poisoned");
+    let later = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f.cp.register(&a, None, &http("after")).is_ok()));
+    assert!(later.is_ok(), "after one panic under the registry's lock, every later registration panics");
 }

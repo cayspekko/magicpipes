@@ -559,4 +559,52 @@ mod tests {
         let a = Allowance::<u8>::new((1, Duration::ZERO));
         assert!(a.allow(1) && a.allow(1));
     }
+
+    /// LR-15, ISO-Q4. Asking for sign-in links takes no credentials, so a few client addresses must
+    /// not be able to use up what the whole server may send in an hour: after 50 IPv6 /64s (one /58)
+    /// ask 10 times each, the per-client limit, for links to 170 real accounts with confirmed
+    /// addresses, 3 each (the per-account limit), an administrator's invitation still goes to the
+    /// mail server. The mail server here refuses connections, so a message that gets past the budget
+    /// fails with `mail_failed`, and one that doesn't with `rate_limited`. The control: an invitation
+    /// before the flood gets as far as the mail server.
+    #[tokio::test]
+    #[ignore = "SEC candidate T06-31: 50 client addresses asking for sign-in links use up the server's 500 messages an hour"]
+    async fn a_few_addresses_cannot_use_up_the_servers_mail() {
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = closed.local_addr().unwrap().port();
+        drop(closed);
+        let dir = crate::control::tests::fixture().stop();
+        let smtp = format!("[smtp]\nhost = \"127.0.0.1\"\nport = {port}\ntls = \"none\"\nfrom = \"MagicPipes <mp@example.com>\"\n");
+        let f = crate::control::tests::fixture_in(dir, &smtp);
+        assert!(f.cp.mail_on(), "the control: mail is on");
+        let admin = Principal::AdminToken;
+        let before = f.cp.invite(&admin, "first@example.org", "", Role::Member, &[]).await;
+        assert!(matches!(&before, Err(e) if e.is(ErrorCode::MailFailed)), "the control: {before:?}");
+
+        let accounts: Vec<String> = (0..170).map(|i| format!("person{i}@example.com")).collect();
+        for a in &accounts {
+            let id = f.cp.store.create_user(a, "", Role::Member, "$argon2id$v=19$m=19456,t=2,p=1$c2FsdHNhbHQ$aGFzaGhhc2hoYXNoaGFzaA").unwrap().unwrap();
+            f.cp.store.mark_email_verified(&id).unwrap();
+        }
+        let mut waiting = f.cp.mail.waiting.lock().unwrap().take().unwrap();
+        let mut asked = 0;
+        for client in 0..50u32 {
+            let ip: IpAddr = format!("2001:db8:0:{client:x}::1").parse().unwrap();
+            for _ in 0..PER_CLIENT.0 {
+                let to = &accounts[asked % accounts.len()];
+                assert!(f.cp.request_sign_in_link(to, Some(ip)).is_ok(), "within the per-client limit");
+                asked += 1;
+                while let Ok(email) = waiting.try_recv() {
+                    f.cp.answer_sign_in_request(&email).await;
+                }
+            }
+        }
+        let sent = f.cp.mail.by_server.map.lock().unwrap().get(&()).map_or(0, |e| e.0);
+        let after = f.cp.invite(&admin, "second@example.org", "", Role::Member, &[]).await;
+        assert!(
+            !matches!(&after, Err(e) if e.is(ErrorCode::RateLimited)),
+            "after {asked} requests from 50 /64s, {sent} messages counted against the server's {} an hour, and an invitation answers {after:?}",
+            PER_SERVER.0
+        );
+    }
 }

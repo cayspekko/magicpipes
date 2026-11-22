@@ -833,4 +833,49 @@ mod tests {
         assert!(l.map.lock().unwrap().len() <= ACCOUNT_TRACKED);
         assert!(l.throttled("victim@b.c"), "{} failures for the victim were never counted", ACCOUNT_FAILURES * 3);
     }
+
+    /// ISO-Q4, L30. An account Eve has slowed down stays slowed down however many other accounts
+    /// fail once each meanwhile: filling the table must not make room by forgetting it. The
+    /// control: it is slowed down before.
+    #[test]
+    fn a_slowed_account_outlasts_a_flood_of_other_accounts() {
+        let l = AccountLimiter::default();
+        for _ in 0..ACCOUNT_FAILURES {
+            l.failed("victim@b.c");
+        }
+        assert!(l.throttled("victim@b.c"), "the control");
+        for i in 0..ACCOUNT_TRACKED + 10 {
+            l.failed(&format!("{i}@made-up.example"));
+        }
+        assert!(l.map.lock().unwrap().len() <= ACCOUNT_TRACKED);
+        assert!(l.throttled("victim@b.c"), "{} other accounts failing once each reset the victim's throttle", ACCOUNT_TRACKED + 10);
+    }
+
+    /// ISO-Q4, L30 (the account half of LR-17). While Eve keeps the table full of slowed-down
+    /// accounts and fails in the overflow bucket of an honest person's account, that account is
+    /// slowed down with the bucket (the control), and gets its attempt once the spacing is over:
+    /// slowed down, never locked out, as [`AccountLimiter`] promises. The spacing is shortened here.
+    #[test]
+    fn an_account_in_a_slowed_bucket_is_slowed_down_not_locked_out() {
+        let spacing = Duration::from_millis(50);
+        let l = AccountLimiter::new(ACCOUNT_FAILURES, ACCOUNT_WINDOW, spacing);
+        for i in 0..ACCOUNT_TRACKED {
+            for _ in 0..ACCOUNT_FAILURES {
+                l.failed(&format!("{i}@made-up.example"));
+            }
+        }
+        let honest = "honest@example.com";
+        let bucket = l.bucket(honest);
+        let eve: Vec<String> = (0..).map(|i| format!("{i}@overflow.example")).filter(|e| l.bucket(e) == bucket).take(ACCOUNT_FAILURES as usize).collect();
+        for e in &eve {
+            l.failed(e);
+        }
+        assert!(l.throttled(&eve[0]) && l.throttled(honest), "the control: the bucket is slowed down");
+        assert!(!l.map.lock().unwrap().contains_key(honest), "the control: the honest account isn't in the table");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while l.throttled(honest) && Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        assert!(!l.throttled(honest), "the honest account is still refused after the spacing: locked out, not slowed down");
+    }
 }

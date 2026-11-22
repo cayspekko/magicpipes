@@ -656,4 +656,62 @@ mod tests {
         assert_eq!(human_size(5 * 1024 * 1024), "5.0 MiB");
         assert_eq!(esc(r#"<a href="x">'&"#), "&lt;a href=&quot;x&quot;&gt;&#39;&amp;");
     }
+    /// LR-35, ISO-Q5, ISO-Q6. An archive of the deepest folder this system lets a served folder
+    /// hold (one-letter names, until a path is too long to make) is written on a thread with the
+    /// stack a blocking thread of the agent's runtime has (Tokio's 2 MiB), without overflowing it.
+    /// An overflow aborts the process, so the archive is written in a copy of this test binary; the
+    /// control: the archive holds the deepest folder.
+    #[test]
+    fn an_archive_of_the_deepest_folder_possible_fits_a_blocking_threads_stack() {
+        const CHILD: &str = "MAGICPIPES_TEST_DEEP_ARCHIVE";
+        if let Some(root) = std::env::var_os(CHILD) {
+            let root = PathBuf::from(root);
+            let written = std::thread::Builder::new()
+                .stack_size(2 << 20)
+                .spawn(move || {
+                    let mut tar = tar::Builder::new(Vec::new());
+                    archive::add(&mut tar, &root, &root.join("a"), Path::new("a"))
+                        .map(|()| tar.into_inner().is_ok_and(|b| b.windows(7).any(|w| w == b"deepest")))
+                })
+                .unwrap()
+                .join()
+                .unwrap();
+            assert!(matches!(written, Ok(true)), "{written:?}");
+            println!("ARCHIVED");
+            return;
+        }
+        let root = std::fs::canonicalize(std::env::temp_dir()).unwrap().join(format!("mpdeep{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let mut deepest = root.clone();
+        let mut depth = 0;
+        loop {
+            let next = deepest.join("a");
+            if std::fs::create_dir(&next).is_err() || std::fs::canonicalize(&next).is_err() {
+                break;
+            }
+            deepest = next;
+            depth += 1;
+        }
+        // The deepest place a file can still be made, and opened by its path.
+        let mut at = deepest.clone();
+        while (std::fs::write(at.join("f"), "deepest").is_err() || std::fs::canonicalize(at.join("f")).is_err()) && at != root {
+            at.pop();
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "agent::serve::tests::an_archive_of_the_deepest_folder_possible_fits_a_blocking_threads_stack", "--nocapture"])
+            .env(CHILD, &root)
+            .output()
+            .unwrap();
+        // Removed bottom up: a path this deep is too long to remove in one call.
+        let mut p = deepest;
+        while p != root {
+            let _ = std::fs::remove_dir_all(&p);
+            p.pop();
+        }
+        let _ = std::fs::remove_dir_all(&root);
+        let said = String::from_utf8_lossy(&out.stdout);
+        println!("depth {depth}: {:?}", out.status);
+        assert!(out.status.success() && said.contains("ARCHIVED"), "an archive {depth} folders deep: {:?}\n{}", out.status, String::from_utf8_lossy(&out.stderr));
+    }
 }

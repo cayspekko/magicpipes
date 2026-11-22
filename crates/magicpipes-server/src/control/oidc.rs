@@ -256,3 +256,66 @@ impl ControlPlane {
         self.store.user(&id).map_err(logged(SignInError::Internal))?.ok_or(SignInError::Internal)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::control::tests::with_saved_providers;
+
+    /// What `oidc_finish` does once the provider's token endpoint has answered (`provider.finish`),
+    /// in its order: an invitation's code accepts the invitation, otherwise the account rules find or
+    /// make the account; then the session.
+    fn finish_after_the_exchange(cp: &ControlPlane, provider: &Provider, invite: Option<&str>, person: &Person) -> Result<Login, SignInError> {
+        let source = Source::from(provider);
+        if let Some(invite) = invite {
+            let user = cp.accept_invitation_with(invite, &source, person)?;
+            return cp.sso_session(&source, &user, person, None);
+        }
+        let user = cp.sso_account(&source, person)?;
+        cp.sso_session(&source, &user, person, None)
+    }
+
+    fn person(subject: &str, email: &str) -> Person {
+        Person { subject: subject.into(), verified_email: Some(email.into()), vouched_for: true, name: subject.into(), claims: Default::default() }
+    }
+
+    /// LR-31, SEC-046's remainder, ISO-I6. A sign-in whose token exchange finishes after an
+    /// administrator removed its provider gives nothing (SEC-046's fix: no session, the control
+    /// here), and leaves nothing either: Pat's invitation is not spent on an account nobody can sign
+    /// in to, Sam gets no new account through the removed provider's `allowed_email_domains` rule,
+    /// and Kim's existing account gets no identity at the removed issuer. The control: through a
+    /// provider still there, the same three sign-ins work.
+    #[tokio::test]
+    #[ignore = "SEC candidate T06-34: a sign-in finishing after its provider was removed spends the invitation, makes the account or links the identity"]
+    async fn a_sign_in_finishing_after_its_provider_went_leaves_nothing_behind() {
+        use crate::store::NewInvitation;
+        let f = with_saved_providers(&[("one", "https://one.example.test"), ("idp", "https://idp.example.test")], "");
+        let admin = Principal::AdminToken;
+        f.cp.set_sign_in_rules(&admin, "", "example.com").unwrap();
+        for (id, removed) in [("one", false), ("idp", true)] {
+            // Held, as a sign-in waiting on the token endpoint holds it.
+            let provider = f.cp.oidc_provider(id).expect("the provider");
+            let (pat, sam, kim) = (format!("pat-{id}@example.org"), format!("sam-{id}@example.com"), format!("kim-{id}@example.org"));
+            let code = format!("mpi_an-invitation-code-for-pat-{id}");
+            let digest = secret::sha256_hex(&code);
+            let new = NewInvitation { token_hash: &digest, email: &pat, display_name: "Pat", role: Role::Member, tags: &[], created_by: "admin-token", ttl_secs: 3600 };
+            f.cp.store.create_invitation(&new).unwrap();
+            f.cp.store.create_user(&kim, "", Role::Member, "$argon2id$v=19$m=19456,t=2,p=1$c2FsdHNhbHQ$aGFzaGhhc2hoYXNoaGFzaA").unwrap().unwrap();
+            if removed {
+                assert_eq!(f.cp.delete_oidc_provider(&admin, id), Ok(true));
+            }
+            let invited = finish_after_the_exchange(&f.cp, &provider, Some(&digest), &person(&format!("pat-{id}"), &pat)).map(|_| ());
+            let created = finish_after_the_exchange(&f.cp, &provider, None, &person(&format!("sam-{id}"), &sam)).map(|_| ());
+            let linked = finish_after_the_exchange(&f.cp, &provider, None, &person(&format!("kim-{id}"), &kim)).map(|_| ());
+            let spent = f.cp.store.invitation_by_token(&digest).unwrap().is_none();
+            let made = f.cp.store.user_by_email(&sam).unwrap().is_some();
+            let identity = f.cp.store.identity_user(&provider.issuer, &format!("kim-{id}")).unwrap().is_some();
+            if removed {
+                assert!(invited.is_err() && created.is_err() && linked.is_err(), "the control (SEC-046): no session: {invited:?}, {created:?}, {linked:?}");
+                assert!(!spent && !made && !identity, "after the provider was removed: invitation spent {spent}, Sam's account made {made}, Kim's identity linked {identity}");
+            } else {
+                assert!(invited.is_ok() && created.is_ok() && linked.is_ok() && spent && made && identity, "the control: through {id}, still there, all three sign in");
+            }
+        }
+    }
+}

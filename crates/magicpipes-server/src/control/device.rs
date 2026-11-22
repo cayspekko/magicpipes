@@ -310,4 +310,56 @@ mod tests {
         }
         assert!(matches!(f.cp.poll_device_login(&device), DevicePoll::Pending), "the waiting login was pushed out ({refused} of the flood refused)");
     }
+
+    /// LR-21. A device login approved twice at once (two tabs, or a double click that sends the form
+    /// twice) makes one enrollment: the CLI is handed one secret, so a second enrollment would be a
+    /// token nobody ever sees that still counts against the person's machines
+    /// (`max_agents_per_user`) until it expires. Ten rounds of two approvals released together; each
+    /// must add exactly one. The controls: the login is approved, and the CLI gets its secret once.
+    #[tokio::test]
+    #[ignore = "SEC candidate T06-32: a device login approved twice at once makes two enrollments, one never shown but counted"]
+    async fn a_login_approved_twice_at_once_makes_one_enrollment() {
+        use crate::authz::Role;
+        let f = crate::control::tests::fixture();
+        let (ann, _) = f.cp.create_user(&Principal::AdminToken, "ann@example.com", "", Role::Member, Some("correct horse battery")).await.unwrap();
+        let who = Principal::User { id: ann.id.clone(), role: Role::Member, tags: vec![] };
+        let mut added = Vec::new();
+        for round in 0..10u8 {
+            let (device, code) = f.cp.start_device_login("laptop", IpAddr::from([198, 51, 100, round]), Purpose::Enroll).unwrap();
+            let before = f.cp.store.machines_of(&ann.id).unwrap();
+            let both = std::sync::Barrier::new(2);
+            let answers: Vec<bool> = std::thread::scope(|s| {
+                let approve = || {
+                    both.wait();
+                    f.cp.answer_device_login(&who, &code, true).is_ok()
+                };
+                let (one, two) = (s.spawn(approve), s.spawn(approve));
+                vec![one.join().unwrap(), two.join().unwrap()]
+            });
+            assert!(answers.contains(&true), "the control: approved ({answers:?})");
+            assert!(matches!(f.cp.poll_device_login(&device), DevicePoll::Approved(_)), "the control: the CLI gets its secret");
+            assert!(matches!(f.cp.poll_device_login(&device), DevicePoll::Gone), "the control: once");
+            added.push(f.cp.store.machines_of(&ann.id).unwrap() - before);
+        }
+        assert!(added.iter().all(|n| *n == 1), "enrollments each double approval added: {added:?}");
+    }
+
+    /// L34, ISO-Q6. A panic while the device logins' lock is held poisons it; later logins have to
+    /// keep getting an answer, not panic in turn. The control: a login starts before.
+    #[tokio::test]
+    #[ignore = "SEC candidate T06-35: a panic under a std lock that is .lock().unwrap()ed makes every later caller panic"]
+    async fn a_panic_under_the_device_logins_lock_does_not_stop_every_login() {
+        let f = crate::control::tests::fixture();
+        let client = IpAddr::from([198, 51, 100, 7]);
+        f.cp.start_device_login("laptop", client, Purpose::Enroll).expect("the control");
+        let cp = f.cp.clone();
+        let poisoned = std::thread::spawn(move || {
+            let _map = cp.devices.map.lock().unwrap();
+            panic!("a deliberate panic while holding the device logins' lock");
+        })
+        .join();
+        assert!(poisoned.is_err() && f.cp.devices.map.is_poisoned(), "the control: the lock is poisoned");
+        let later = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f.cp.start_device_login("laptop", client, Purpose::Enroll).is_ok()));
+        assert!(later.is_ok(), "after one panic under the lock, every later device login panics");
+    }
 }

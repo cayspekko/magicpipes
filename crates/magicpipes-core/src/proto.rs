@@ -696,3 +696,333 @@ mod tests {
         assert!(read_frame::<_, Request>(&mut r).await.is_err());
     }
 }
+
+/// Seeded mutation tests: whatever a peer sends, the readers answer `Ok` or `Err`, never panic.
+#[cfg(test)]
+mod mutation_tests {
+    use super::*;
+
+    /// SplitMix64: small, seeded and the same on every platform, so a failure names its case.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            if n == 0 { 0 } else { (self.next() % n as u64) as usize }
+        }
+    }
+
+    /// One of `seeds`, changed one to four times: flip a bit, set, insert, delete, duplicate, truncate,
+    /// splice in a token or a piece of another seed, or repeat a byte many times.
+    fn mutate(rng: &mut Rng, seeds: &[Vec<u8>], tokens: &[&[u8]]) -> Vec<u8> {
+        let mut v = seeds[rng.below(seeds.len())].clone();
+        for _ in 0..1 + rng.below(4) {
+            let at = rng.below(v.len() + 1);
+            match rng.below(10) {
+                0 if !v.is_empty() => {
+                    let i = rng.below(v.len());
+                    v[i] ^= 1 << rng.below(8);
+                }
+                1 if !v.is_empty() => {
+                    let i = rng.below(v.len());
+                    v[i] = rng.next() as u8;
+                }
+                2 => {
+                    for _ in 0..1 + rng.below(8) {
+                        v.insert(at, rng.next() as u8);
+                    }
+                }
+                3 => {
+                    let end = (at + 1 + rng.below(16)).min(v.len());
+                    v.drain(at.min(end)..end);
+                }
+                4 => {
+                    let end = (at + 1 + rng.below(32)).min(v.len());
+                    let piece = v[at.min(end)..end].to_vec();
+                    v.splice(at..at, piece);
+                }
+                5 => v.truncate(at),
+                6 => {
+                    let t = tokens[rng.below(tokens.len())];
+                    v.splice(at..at, t.iter().copied());
+                }
+                7 => {
+                    let o = &seeds[rng.below(seeds.len())];
+                    let s = rng.below(o.len() + 1);
+                    let e = s + rng.below(o.len() - s + 1);
+                    v.splice(at..at, o[s..e].iter().copied());
+                }
+                8 => {
+                    let b = rng.next() as u8;
+                    let n = 1 + rng.below(2048);
+                    v.splice(at..at, std::iter::repeat_n(b, n));
+                }
+                _ if !v.is_empty() => {
+                    let i = rng.below(v.len());
+                    v[i] = [0, 0xff, 0x7f, 0x80, b'"', b'\\', b'{', b'[', b':', b','][rng.below(10)];
+                }
+                _ => v.push(rng.next() as u8),
+            }
+        }
+        v
+    }
+
+    /// Runs one case; a panic names the seed, the case and the input.
+    fn case(seed: u64, i: usize, input: &[u8], f: impl FnOnce()) {
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).is_err() {
+            panic!("seed {seed:#x}, case {i}: panicked on {} bytes: \"{}\"", input.len(), input.escape_ascii());
+        }
+    }
+
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap()
+    }
+
+    /// What JSON can hold that a well-behaved peer never sends.
+    const TOKENS: &[&[u8]] = &[
+        b"18446744073709551616",
+        b"-9223372036854775809",
+        b"65536",
+        b"-1",
+        b"1e999",
+        b"-0.0",
+        b"null",
+        b"true",
+        b"\"\\ud800\"",
+        b"\"\\u0000\"",
+        b"\"op\":\"register\",",
+        b"\"kind\":\"from_the_future\",",
+        b"\"result\":\"tunnel\",",
+        b"[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[",
+        b"{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":",
+        b"\xff\xfe",
+        b"\xc0\x80",
+        b"\xed\xa0\x80",
+        b"\x00\x00\xff\xff",
+        b"\x00\x01\x00\x01",
+        b"\x7f\xff\xff\xff",
+    ];
+
+    fn register() -> RegisterTunnel {
+        RegisterTunnel {
+            id: Some("tn_1".into()),
+            name: Some("shop".into()),
+            target: "http://127.0.0.1:8080".into(),
+            kind: Kind::Tcp,
+            remote_port: Some(65_500),
+            allow: vec!["10.0.0.0/8".into(), "2001:db8::/32".into()],
+            visibility: Some(Visibility::Private),
+            tags: vec!["dev".into(), "ops".into()],
+            hostname: Some("shop.example.com".into()),
+            checks: Some(false),
+            check_path: Some("/health".into()),
+        }
+    }
+
+    fn tunnel() -> TunnelInfo {
+        TunnelInfo {
+            id: "tn_1".into(),
+            name: "shop".into(),
+            hostname: "shop.t.example.com".into(),
+            public_url: "https://shop.t.example.com".into(),
+            created: true,
+            kind: Kind::Vnc,
+            public_port: Some(65_501),
+            visibility: Some(Visibility::Private),
+            tags: vec!["dev".into(), "u:alice".into()],
+            access: vec!["dev".into()],
+            owner_tag: Some("u:alice".into()),
+            replicas: true,
+            authority: Some("exhub.internal".into()),
+            authority_ca: Some("-----BEGIN CERTIFICATE-----\nPEM\n-----END CERTIFICATE-----\n".into()),
+        }
+    }
+
+    fn requests() -> Vec<Request> {
+        vec![
+            Request::Ping,
+            Request::Register(register()),
+            Request::Register(RegisterTunnel { id: None, name: None, target: "x".into(), kind: Kind::Http, remote_port: None, allow: vec![], visibility: None, tags: vec![], hostname: None, checks: None, check_path: None }),
+            Request::Unregister { id: "tn_1".into() },
+            Request::CertStatus { hostname: "shop.t.example.com".into(), wait_ms: u64::MAX },
+            Request::Check { id: "tn_2".into() },
+        ]
+    }
+
+    fn responses() -> Vec<Response> {
+        vec![
+            Response::Pong,
+            Response::Tunnel(tunnel()),
+            Response::Ok,
+            Response::Cert(CertState::Pending),
+            Response::Cert(CertState::Failed { message: "rate limited".into() }),
+            Response::Error(ErrorBody { code: "local_unreachable".into(), message: "connection refused".into() }),
+        ]
+    }
+
+    fn opens() -> Vec<ServerOpen> {
+        vec![
+            ServerOpen::Data { tunnel_id: "tn_1".into(), peer: Some("203.0.113.9:4711".into()) },
+            ServerOpen::Datagram { tunnel_id: "tn_1".into(), peer: None },
+            ServerOpen::TunnelRemoved { tunnel_id: "tn_1".into() },
+            ServerOpen::Ping,
+            ServerOpen::Reconnect,
+            ServerOpen::Upgrade,
+        ]
+    }
+
+    fn unreachables() -> Vec<Unreachable> {
+        vec![
+            Unreachable { reason: UnreachableReason::Refused, detail: "connection refused by 127.0.0.1:8080".into() },
+            Unreachable { reason: UnreachableReason::CertificateChanged, detail: String::new() },
+        ]
+    }
+
+    /// Every message the peers exchange, as JSON.
+    fn bodies() -> Vec<Vec<u8>> {
+        let mut out: Vec<Vec<u8>> = Vec::new();
+        out.extend(requests().iter().map(|v| serde_json::to_vec(v).unwrap()));
+        out.extend(responses().iter().map(|v| serde_json::to_vec(v).unwrap()));
+        out.extend(opens().iter().map(|v| serde_json::to_vec(v).unwrap()));
+        out.extend(unreachables().iter().map(|v| serde_json::to_vec(v).unwrap()));
+        out
+    }
+
+    /// If `json` parses as `T`, what it parses to survives being written and read again.
+    fn stable<T: Serialize + DeserializeOwned + PartialEq + std::fmt::Debug>(json: &[u8]) {
+        if let Ok(v) = serde_json::from_slice::<T>(json) {
+            let again: T = serde_json::from_slice(&serde_json::to_vec(&v).unwrap()).unwrap();
+            assert_eq!(again, v);
+        }
+    }
+
+    /// ISO-Q6, L33
+    #[test]
+    fn every_message_survives_a_round_trip_through_a_frame() {
+        let rt = runtime();
+        rt.block_on(async {
+            for r in requests() {
+                let mut buf = Vec::new();
+                write_frame(&mut buf, &r).await.unwrap();
+                assert_eq!(read_frame::<_, Request>(&mut &buf[..]).await.unwrap(), r);
+            }
+            for r in responses() {
+                let mut buf = Vec::new();
+                write_frame(&mut buf, &r).await.unwrap();
+                assert_eq!(read_frame::<_, Response>(&mut &buf[..]).await.unwrap(), r);
+            }
+            for o in opens() {
+                let mut buf = Vec::new();
+                write_frame(&mut buf, &o).await.unwrap();
+                assert_eq!(read_frame::<_, ServerOpen>(&mut &buf[..]).await.unwrap(), o);
+            }
+            for u in unreachables() {
+                let mut buf = Vec::new();
+                write_frame(&mut buf, &u).await.unwrap();
+                assert_eq!(read_unreachable(&mut &buf[..]).await, Some(u));
+            }
+            for k in [Kind::Http, Kind::Tcp, Kind::Udp, Kind::Ssh, Kind::Rdp, Kind::Vnc] {
+                assert_eq!(Kind::parse(k.as_str()), Some(k));
+            }
+            for v in [Visibility::Public, Visibility::Private] {
+                assert_eq!(Visibility::parse(v.as_str()), Some(v));
+            }
+            for b in 0..=u8::MAX {
+                assert!(StreamStatus::from_byte(b).is_none_or(|s| s.byte() == b));
+            }
+        });
+    }
+
+    /// ISO-Q6, L33
+    #[test]
+    fn no_json_bytes_panic_the_message_parsers() {
+        let seeds = bodies();
+        for seed in [0x51u64, 0x6a09_e667_f3bc_c908, 0xdead_beef] {
+            let mut rng = Rng(seed);
+            for i in 0..1500 {
+                let input = mutate(&mut rng, &seeds, TOKENS);
+                case(seed, i, &input, || {
+                    stable::<Request>(&input);
+                    stable::<Response>(&input);
+                    stable::<ServerOpen>(&input);
+                    stable::<Unreachable>(&input);
+                    stable::<TunnelInfo>(&input);
+                    let _ = serde_json::from_slice::<serde_json::Value>(&input);
+                    let text = String::from_utf8_lossy(&input);
+                    let _ = (Kind::parse(&text), Visibility::parse(&text), valid_instance(&text));
+                    assert!(peer_protocol(Some(&text)) >= 1);
+                });
+            }
+        }
+        // Nesting far deeper than the frame limit allows is refused, not followed down the stack.
+        for open in ["[", "{\"op\":", "{\"result\":\"tunnel\",\"id\":", "{\"kind\":\"data\",\"tunnel_id\":"] {
+            let deep = open.repeat(MAX_FRAME / open.len());
+            assert!(serde_json::from_str::<Request>(&deep).is_err());
+            assert!(serde_json::from_str::<Response>(&deep).is_err());
+            assert!(serde_json::from_str::<ServerOpen>(&deep).is_err());
+            assert!(serde_json::from_str::<serde_json::Value>(&deep).is_err());
+        }
+    }
+
+    /// ISO-Q6, L33
+    #[test]
+    fn no_stream_bytes_panic_the_frame_and_datagram_readers() {
+        let rt = runtime();
+        let mut seeds: Vec<Vec<u8>> = Vec::new();
+        for body in bodies() {
+            let mut framed = (body.len() as u32).to_be_bytes().to_vec();
+            framed.extend_from_slice(&body);
+            seeds.push(framed);
+        }
+        let mut datagrams = Vec::new();
+        for d in [&b"one"[..], b"", b"\x00\x00\x00\x00three"] {
+            datagrams.extend_from_slice(&(d.len() as u16).to_be_bytes());
+            datagrams.extend_from_slice(d);
+        }
+        seeds.push(datagrams);
+        for seed in [0x33u64, 0xbb67_ae85_84ca_a73b] {
+            let mut rng = Rng(seed);
+            for i in 0..1500 {
+                let mut input = mutate(&mut rng, &seeds, TOKENS);
+                // Now and then a length prefix that is extreme, or one past the limit.
+                if input.len() >= 4 && rng.below(4) == 0 {
+                    let len = [u32::MAX, MAX_FRAME as u32, MAX_FRAME as u32 + 1, 0, rng.next() as u32][rng.below(5)];
+                    input[..4].copy_from_slice(&len.to_be_bytes());
+                }
+                case(seed, i, &input, || {
+                    rt.block_on(async {
+                        let mut r = &input[..];
+                        if let Ok(body) = read_frame_bytes(&mut r).await {
+                            assert!(body.len() <= MAX_FRAME);
+                            assert_eq!(&input[4..4 + body.len()], &body[..]);
+                            assert_eq!(r, &input[4 + body.len()..], "a frame never reads past itself");
+                        }
+                        let _ = read_frame::<_, Request>(&mut &input[..]).await;
+                        let _ = read_frame::<_, Response>(&mut &input[..]).await;
+                        let _ = read_frame::<_, ServerOpen>(&mut &input[..]).await;
+                        let _ = read_unreachable(&mut &input[..]).await;
+                        // Frame after frame, as the agent's and server's loops read them.
+                        let mut r = &input[..];
+                        while read_frame::<_, serde_json::Value>(&mut r).await.is_ok() {}
+                        let mut r = &input[..];
+                        let mut d = Vec::new();
+                        let mut at = 0;
+                        while let Ok(true) = read_datagram(&mut r, &mut d).await {
+                            let len = usize::from(u16::from_be_bytes([input[at], input[at + 1]]));
+                            assert_eq!((d.len(), &d[..]), (len, &input[at + 2..at + 2 + len]));
+                            at += 2 + len;
+                            assert_eq!(r.len(), input.len() - at);
+                        }
+                    })
+                });
+            }
+        }
+    }
+}

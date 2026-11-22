@@ -352,3 +352,249 @@ mod tests {
         assert_eq!((svc.spec.cluster_ip.as_deref(), svc.spec.ports[0].port), (Some("10.0.0.7"), 80));
     }
 }
+
+/// Seeded mutation tests: whatever the API server answers, the agent reads an object, skips it, or
+/// ends the watch, and never panics.
+#[cfg(test)]
+mod mutation_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// SplitMix64: small, seeded and the same on every platform, so a failure names its case.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            if n == 0 { 0 } else { (self.next() % n as u64) as usize }
+        }
+    }
+
+    /// One of `seeds`, changed one to four times: flip a bit, set, insert, delete, duplicate, truncate,
+    /// splice in a token or a piece of another seed, or repeat a byte many times.
+    fn mutate(rng: &mut Rng, seeds: &[Vec<u8>], tokens: &[&[u8]]) -> Vec<u8> {
+        let mut v = seeds[rng.below(seeds.len())].clone();
+        for _ in 0..1 + rng.below(4) {
+            let at = rng.below(v.len() + 1);
+            match rng.below(10) {
+                0 if !v.is_empty() => {
+                    let i = rng.below(v.len());
+                    v[i] ^= 1 << rng.below(8);
+                }
+                1 if !v.is_empty() => {
+                    let i = rng.below(v.len());
+                    v[i] = rng.next() as u8;
+                }
+                2 => {
+                    for _ in 0..1 + rng.below(8) {
+                        v.insert(at, rng.next() as u8);
+                    }
+                }
+                3 => {
+                    let end = (at + 1 + rng.below(16)).min(v.len());
+                    v.drain(at.min(end)..end);
+                }
+                4 => {
+                    let end = (at + 1 + rng.below(32)).min(v.len());
+                    let piece = v[at.min(end)..end].to_vec();
+                    v.splice(at..at, piece);
+                }
+                5 => v.truncate(at),
+                6 => {
+                    let t = tokens[rng.below(tokens.len())];
+                    v.splice(at..at, t.iter().copied());
+                }
+                7 => {
+                    let o = &seeds[rng.below(seeds.len())];
+                    let s = rng.below(o.len() + 1);
+                    let e = s + rng.below(o.len() - s + 1);
+                    v.splice(at..at, o[s..e].iter().copied());
+                }
+                8 => {
+                    let b = rng.next() as u8;
+                    let n = 1 + rng.below(2048);
+                    v.splice(at..at, std::iter::repeat_n(b, n));
+                }
+                _ if !v.is_empty() => {
+                    let i = rng.below(v.len());
+                    v[i] = INTERESTING[rng.below(INTERESTING.len())];
+                }
+                _ => v.push(rng.next() as u8),
+            }
+        }
+        v
+    }
+
+    /// Runs one case; a panic names the seed, the case and the input.
+    fn case(seed: u64, i: usize, input: &[u8], f: impl FnOnce()) {
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).is_err() {
+            panic!("seed {seed:#x}, case {i}: panicked on {} bytes: \"{}\"", input.len(), input.escape_ascii());
+        }
+    }
+
+
+    const INTERESTING: &[u8] = b"\n\r \"\\{}[]:,0-\x00\x7f\x80\xff";
+
+    const TOKENS: &[&[u8]] = &[
+        b"\n",
+        b"\n\n  \n",
+        b"65536",
+        b"-1",
+        b"1e999",
+        b"18446744073709551616",
+        b"null",
+        b"\"\\ud800\"",
+        b"\"\\u0000\"",
+        b"{\"type\":\"BOOKMARK\",\"object\":{\"metadata\":{\"resourceVersion\":\"9\"}}}\n",
+        b"\"port\":{\"number\":70000}",
+        b"\"annotations\":{\"a\":1}",
+        b"[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[",
+        b"{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":",
+        b"\xff\xfe",
+        b"\xed\xa0\x80",
+    ];
+
+    const INGRESS: &str = r#"{"apiVersion":"networking.k8s.io/v1","kind":"Ingress","metadata":{"name":"shop","namespace":"web","uid":"u1","resourceVersion":"7","annotations":{"magicpipes.io/visibility":"public"}},"spec":{"ingressClassName":"magicpipes","defaultBackend":{"service":{"name":"front","port":{"number":80}}},"rules":[{"host":"shop.t.example.com","http":{"paths":[{"path":"/","pathType":"Prefix","backend":{"service":{"name":"front","port":{"name":"http"}}}}]}}]}}"#;
+    const SERVICE: &str = r#"{"spec":{"type":"ClusterIP","clusterIP":"10.0.0.7","ports":[{"name":"http","port":80,"targetPort":8080}]}}"#;
+
+    fn seeds() -> Vec<Vec<u8>> {
+        vec![
+            INGRESS.as_bytes().to_vec(),
+            SERVICE.as_bytes().to_vec(),
+            format!(r#"{{"metadata":{{"resourceVersion":"12","continue":"abc"}},"items":[{INGRESS},{INGRESS}]}}"#).into_bytes(),
+            format!(r#"{{"metadata":{{"resourceVersion":"12"}},"items":[{SERVICE}]}}"#).into_bytes(),
+            format!("{{\"type\":\"ADDED\",\"object\":{INGRESS}}}\n{{\"type\":\"BOOKMARK\",\"object\":{{\"metadata\":{{\"resourceVersion\":\"8\"}}}}}}\n").into_bytes(),
+            format!("{{\"type\":\"DELETED\",\"object\":{INGRESS}}}\n\n{{\"type\":\"ERROR\",\"object\":{{\"code\":410}}}}\n").into_bytes(),
+        ]
+    }
+
+    /// ISO-Q6, L33
+    #[test]
+    fn no_api_server_json_panics_the_object_readers() {
+        let seeds = seeds();
+        for seed in [0x6b75u64, 0x9b05_688c_2b3e_6c1f, 8] {
+            let mut rng = Rng(seed);
+            for i in 0..2000 {
+                let input = mutate(&mut rng, &seeds, TOKENS);
+                case(seed, i, &input, || {
+                    let _ = serde_json::from_slice::<Ingress>(&input);
+                    let _ = serde_json::from_slice::<Service>(&input);
+                    let _ = serde_json::from_slice::<List<Ingress>>(&input);
+                    let _ = serde_json::from_slice::<List<Service>>(&input);
+                    for line in input.split(|b| *b == b'\n') {
+                        // What the Ingress watcher does with an event.
+                        if let Ok(ev) = serde_json::from_slice::<WatchEvent>(line) {
+                            let _ = ev.object["metadata"]["resourceVersion"].as_str();
+                            let _ = serde_json::from_value::<Ingress>(ev.object);
+                        }
+                    }
+                });
+            }
+        }
+    }
+
+    /// What [`Watch::next`] should give for `stream`: its whole lines, blank ones skipped, and a
+    /// broken one ends it.
+    fn events_in(stream: &[u8]) -> Vec<Result<(String, serde_json::Value), ()>> {
+        let mut out = Vec::new();
+        let Some(end) = stream.iter().rposition(|b| *b == b'\n') else { return out };
+        for line in stream[..end].split(|b| *b == b'\n') {
+            if line.iter().all(u8::is_ascii_whitespace) {
+                continue;
+            }
+            match serde_json::from_slice::<WatchEvent>(line) {
+                Ok(ev) => out.push(Ok((ev.kind, ev.object))),
+                Err(_) => {
+                    out.push(Err(()));
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    /// Serves `stream` as a chunked watch answer, in pieces cut at `cuts`, and reads it as the agent
+    /// does, until the end or the first error.
+    async fn watch_over(stream: &[u8], cuts: &[usize]) -> Vec<Result<(String, serde_json::Value), ()>> {
+        let (near, mut far) = tokio::io::duplex(64 * 1024);
+        let mut pieces = Vec::new();
+        let mut at = 0;
+        for &c in cuts.iter().chain([&stream.len()]) {
+            let c = c.clamp(at, stream.len());
+            pieces.push(&stream[at..c]);
+            at = c;
+        }
+        let api = async move {
+            let mut head = Vec::new();
+            let mut b = [0u8; 1024];
+            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                match far.read(&mut b).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => head.extend_from_slice(&b[..n]),
+                }
+            }
+            let _ = far.write_all(b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ntransfer-encoding: chunked\r\n\r\n").await;
+            for p in pieces.iter().filter(|p| !p.is_empty()) {
+                let _ = far.write_all(format!("{:x}\r\n", p.len()).as_bytes()).await;
+                let _ = far.write_all(p).await;
+                let _ = far.write_all(b"\r\n").await;
+            }
+            let _ = far.write_all(b"0\r\n\r\n").await;
+            let _ = far.shutdown().await;
+        };
+        let agent = async {
+            let (mut sender, conn) = hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(near)).await.unwrap();
+            tokio::spawn(conn);
+            let req = Request::get("/apis/networking.k8s.io/v1/ingresses?watch=1").header(http::header::HOST, "kube").body(Full::new(Bytes::new())).unwrap();
+            let resp = sender.send_request(req).await.unwrap();
+            let mut watch = Watch { body: resp.into_body(), buf: BytesMut::new() };
+            let mut out = Vec::new();
+            while out.len() < 64 {
+                match watch.next().await {
+                    Ok(Some(ev)) => out.push(Ok((ev.kind, ev.object))),
+                    Ok(None) => break,
+                    Err(_) => {
+                        out.push(Err(()));
+                        break;
+                    }
+                }
+            }
+            out
+        };
+        tokio::join!(api, agent).1
+    }
+
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap()
+    }
+
+    /// ISO-Q6, L33
+    #[test]
+    fn no_watch_stream_bytes_panic_the_event_reader_and_any_split_reads_the_same() {
+        let rt = runtime();
+        let seeds = seeds();
+        for seed in [0x3a7cu64, 0x5be0_cd19, 4] {
+            let mut rng = Rng(seed);
+            for i in 0..300 {
+                let input = if i % 4 == 0 { seeds[4 + rng.below(2)].clone() } else { mutate(&mut rng, &seeds, TOKENS) };
+                let mut cuts: Vec<usize> = (0..rng.below(6)).map(|_| rng.below(input.len() + 1)).collect();
+                cuts.sort_unstable();
+                case(seed, i, &input, || {
+                    let got = rt.block_on(watch_over(&input, &cuts));
+                    assert_eq!(got, events_in(&input), "cut at {cuts:?}");
+                });
+            }
+        }
+        // An event that never ends is refused once it is longer than one may be.
+        let endless = vec![b' '; MAX_EVENT + 2];
+        let cuts: Vec<usize> = (1..=17).map(|k| k * 64 * 1024).collect();
+        assert_eq!(rt.block_on(watch_over(&endless, &cuts)), [Err(())]);
+    }
+}

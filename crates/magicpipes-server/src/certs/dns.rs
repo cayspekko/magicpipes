@@ -545,3 +545,212 @@ mod tests {
         stop.cancel();
     }
 }
+
+/// Seeded mutation tests: whatever arrives on the DNS port, the responder answers within the size
+/// it may send, or not at all, without panicking.
+#[cfg(test)]
+mod mutation_tests {
+    use super::*;
+
+    /// SplitMix64: small, seeded and the same on every platform, so a failure names its case.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            if n == 0 { 0 } else { (self.next() % n as u64) as usize }
+        }
+    }
+
+    /// One of `seeds`, changed one to four times: flip a bit, set, insert, delete, duplicate, truncate,
+    /// splice in a token or a piece of another seed, or repeat a byte many times.
+    fn mutate(rng: &mut Rng, seeds: &[Vec<u8>], tokens: &[&[u8]]) -> Vec<u8> {
+        let mut v = seeds[rng.below(seeds.len())].clone();
+        for _ in 0..1 + rng.below(4) {
+            let at = rng.below(v.len() + 1);
+            match rng.below(10) {
+                0 if !v.is_empty() => {
+                    let i = rng.below(v.len());
+                    v[i] ^= 1 << rng.below(8);
+                }
+                1 if !v.is_empty() => {
+                    let i = rng.below(v.len());
+                    v[i] = rng.next() as u8;
+                }
+                2 => {
+                    for _ in 0..1 + rng.below(8) {
+                        v.insert(at, rng.next() as u8);
+                    }
+                }
+                3 => {
+                    let end = (at + 1 + rng.below(16)).min(v.len());
+                    v.drain(at.min(end)..end);
+                }
+                4 => {
+                    let end = (at + 1 + rng.below(32)).min(v.len());
+                    let piece = v[at.min(end)..end].to_vec();
+                    v.splice(at..at, piece);
+                }
+                5 => v.truncate(at),
+                6 => {
+                    let t = tokens[rng.below(tokens.len())];
+                    v.splice(at..at, t.iter().copied());
+                }
+                7 => {
+                    let o = &seeds[rng.below(seeds.len())];
+                    let s = rng.below(o.len() + 1);
+                    let e = s + rng.below(o.len() - s + 1);
+                    v.splice(at..at, o[s..e].iter().copied());
+                }
+                8 => {
+                    let b = rng.next() as u8;
+                    let n = 1 + rng.below(2048);
+                    v.splice(at..at, std::iter::repeat_n(b, n));
+                }
+                _ if !v.is_empty() => {
+                    let i = rng.below(v.len());
+                    v[i] = INTERESTING[rng.below(INTERESTING.len())];
+                }
+                _ => v.push(rng.next() as u8),
+            }
+        }
+        v
+    }
+
+    /// Runs one case; a panic names the seed, the case and the input.
+    fn case(seed: u64, i: usize, input: &[u8], f: impl FnOnce()) {
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).is_err() {
+            panic!("seed {seed:#x}, case {i}: panicked on {} bytes: \"{}\"", input.len(), input.escape_ascii());
+        }
+    }
+
+
+    const INTERESTING: &[u8] = b"\x00\x01\x02\x06\x10\x3f\x40\x80\xc0\xff._-aZ";
+
+    const TOKENS: &[&[u8]] = &[
+        b"\x0f_acme-challenge",
+        b"\x07example\x03com\x00",
+        b"\x04acme\x07example\x03com\x00",
+        b"\xc0\x0c",
+        b"\x3f",
+        b"\x40",
+        b"\x00\x10\x00\x01",
+        b"\x00\xff\x00\xff",
+        b"\x00\x06\x00\x01",
+        b"\x00\x02\x00\x01",
+        b"\xff\xff\xff\xff",
+        b"\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00",
+    ];
+
+    fn query(name: &str, qtype: u16, flags: u16) -> Vec<u8> {
+        let mut q = vec![0x12, 0x34];
+        q.extend_from_slice(&flags.to_be_bytes());
+        q.extend_from_slice(&[0, 1, 0, 0, 0, 0, 0, 0]);
+        q.extend_from_slice(&encode_name(name));
+        q.extend_from_slice(&qtype.to_be_bytes());
+        q.extend_from_slice(&CLASS_IN.to_be_bytes());
+        q
+    }
+
+    fn seeds() -> Vec<Vec<u8>> {
+        vec![
+            query("_acme-challenge.example.com", TYPE_TXT, 0x0100),
+            query("_ACME-Challenge.Sonasora.com", TYPE_ANY, 0),
+            query("example.com.acme.example.com", TYPE_TXT, 0x0100),
+            query("acme.example.com", TYPE_NS, 0),
+            query("acme.example.com", TYPE_SOA, 0),
+            query("_acme-challenge.example.com", TYPE_SOA, 0),
+            query("nothing.acme.example.com", 1, 0),
+            query("example.org", TYPE_TXT, 0x0100),
+            query(&format!("{}.acme.example.com", vec!["a".repeat(63); 3].join(".")), TYPE_TXT, 0),
+        ]
+    }
+
+    fn responder() -> DnsChallenges {
+        let ch = DnsChallenges::new(&["example.com".into(), "sonasora.com".into()], Some("acme.example.com"), "mp.example.com");
+        for i in 0..4 {
+            assert!(ch.publish("example.com", &format!("{i}{}", "x".repeat(200))));
+        }
+        assert!(ch.publish("sonasora.com", "short"));
+        ch
+    }
+
+    /// ISO-Q6, L33
+    #[test]
+    fn no_query_bytes_panic_the_dns_responder() {
+        let ch = responder();
+        let seeds = seeds();
+        for seed in [0xd45u64, 0x6a09_e667_bb67_ae85, 13] {
+            let mut rng = Rng(seed);
+            for i in 0..3000 {
+                let mut input = mutate(&mut rng, &seeds, TOKENS);
+                // What each transport reads at most.
+                let (read, limit) = if rng.below(2) == 0 { (MAX_UDP, MAX_UDP) } else { (MAX_TCP_QUERY, u16::MAX as usize) };
+                input.truncate(read);
+                case(seed, i, &input, || {
+                    let Some(a) = ch.respond(&input, limit) else { return };
+                    assert!(a.len() >= 12 && a.len() <= limit, "{} bytes", a.len());
+                    assert!(a.len() <= limit.max(input.len()), "never more than allowed");
+                    assert_eq!(&a[..2], &input[..2], "the query's id");
+                    assert!(a[2] & 0x80 != 0, "an answer");
+                    assert_eq!(a[2] & 0x78, input[2] & 0x78, "the query's opcode");
+                });
+            }
+        }
+    }
+
+    /// ISO-Q6, L33
+    #[test]
+    fn no_tcp_stream_bytes_panic_a_dns_connection() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let seeds: Vec<Vec<u8>> = seeds()
+            .into_iter()
+            .map(|q| [&(q.len() as u16).to_be_bytes()[..], &q, &(q.len() as u16).to_be_bytes()[..], &q].concat())
+            .collect();
+        rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            for seed in [0x7cu64, 0x3c6e_f372] {
+                let mut rng = Rng(seed);
+                for i in 0..150 {
+                    let mut input = mutate(&mut rng, &seeds, TOKENS);
+                    if input.len() >= 2 && rng.below(3) == 0 {
+                        let len = [0u16, 1, 11, 12, MAX_TCP_QUERY as u16, MAX_TCP_QUERY as u16 + 1, u16::MAX][rng.below(7)];
+                        input[..2].copy_from_slice(&len.to_be_bytes());
+                    }
+                    let mut client = TcpStream::connect(addr).await.unwrap();
+                    let (server, peer) = listener.accept().await.unwrap();
+                    let ch = responder();
+                    let sent = input.clone();
+                    let writer = async move {
+                        let _ = client.write_all(&sent).await;
+                        let _ = client.shutdown().await;
+                        let mut answers = Vec::new();
+                        let _ = tokio::time::timeout(Duration::from_secs(5), client.read_to_end(&mut answers)).await;
+                        answers
+                    };
+                    let served = std::panic::AssertUnwindSafe(tcp_connection(server, peer, &ch));
+                    let (answers, done) = tokio::join!(writer, futures_util::FutureExt::catch_unwind(served));
+                    if done.is_err() {
+                        panic!("seed {seed:#x}, case {i}: panicked on {} bytes: \"{}\"", input.len(), input.escape_ascii());
+                    }
+                    // Each answer is length-prefixed and whole.
+                    let mut a = &answers[..];
+                    while a.len() >= 2 {
+                        let n = usize::from(u16::from_be_bytes([a[0], a[1]]));
+                        assert!(a.len() >= 2 + n && n >= 12, "seed {seed:#x}, case {i}");
+                        a = &a[2 + n..];
+                    }
+                    assert!(a.is_empty(), "seed {seed:#x}, case {i}");
+                }
+            }
+        });
+    }
+}

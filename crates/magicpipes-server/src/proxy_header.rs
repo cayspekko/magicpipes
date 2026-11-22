@@ -150,3 +150,225 @@ mod tests {
         assert_eq!(parse(&unix).await.0.unwrap(), Some(UNKNOWN_CLIENT));
     }
 }
+
+/// Seeded mutation and property tests: whatever a trusted proxy (or anyone it relays) sends as a
+/// PROXY header, the reader answers or refuses without panicking, and never reads past it.
+#[cfg(test)]
+mod mutation_tests {
+    use super::*;
+    use magicpipes_core::cidr::Cidr;
+
+    /// SplitMix64: small, seeded and the same on every platform, so a failure names its case.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            if n == 0 { 0 } else { (self.next() % n as u64) as usize }
+        }
+    }
+
+    /// One of `seeds`, changed one to four times: flip a bit, set, insert, delete, duplicate, truncate,
+    /// splice in a token or a piece of another seed, or repeat a byte many times.
+    fn mutate(rng: &mut Rng, seeds: &[Vec<u8>], tokens: &[&[u8]]) -> Vec<u8> {
+        let mut v = seeds[rng.below(seeds.len())].clone();
+        for _ in 0..1 + rng.below(4) {
+            let at = rng.below(v.len() + 1);
+            match rng.below(10) {
+                0 if !v.is_empty() => {
+                    let i = rng.below(v.len());
+                    v[i] ^= 1 << rng.below(8);
+                }
+                1 if !v.is_empty() => {
+                    let i = rng.below(v.len());
+                    v[i] = rng.next() as u8;
+                }
+                2 => {
+                    for _ in 0..1 + rng.below(8) {
+                        v.insert(at, rng.next() as u8);
+                    }
+                }
+                3 => {
+                    let end = (at + 1 + rng.below(16)).min(v.len());
+                    v.drain(at.min(end)..end);
+                }
+                4 => {
+                    let end = (at + 1 + rng.below(32)).min(v.len());
+                    let piece = v[at.min(end)..end].to_vec();
+                    v.splice(at..at, piece);
+                }
+                5 => v.truncate(at),
+                6 => {
+                    let t = tokens[rng.below(tokens.len())];
+                    v.splice(at..at, t.iter().copied());
+                }
+                7 => {
+                    let o = &seeds[rng.below(seeds.len())];
+                    let s = rng.below(o.len() + 1);
+                    let e = s + rng.below(o.len() - s + 1);
+                    v.splice(at..at, o[s..e].iter().copied());
+                }
+                8 => {
+                    let b = rng.next() as u8;
+                    let n = 1 + rng.below(2048);
+                    v.splice(at..at, std::iter::repeat_n(b, n));
+                }
+                _ if !v.is_empty() => {
+                    let i = rng.below(v.len());
+                    v[i] = INTERESTING[rng.below(INTERESTING.len())];
+                }
+                _ => v.push(rng.next() as u8),
+            }
+        }
+        v
+    }
+
+    /// Runs one case; a panic names the seed, the case and the input.
+    fn case(seed: u64, i: usize, input: &[u8], f: impl FnOnce()) {
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).is_err() {
+            panic!("seed {seed:#x}, case {i}: panicked on {} bytes: \"{}\"", input.len(), input.escape_ascii());
+        }
+    }
+
+
+    const INTERESTING: &[u8] = b" \r\n:.0123456789\x00\x01\x02\x11\x12\x20\x21\x31\xff";
+
+    const TOKENS: &[&[u8]] = &[
+        b"PROXY ",
+        b"TCP4 ",
+        b"TCP6 ",
+        b"UNKNOWN",
+        b"\r\n",
+        b"65536",
+        b"-1",
+        b"99999999999999999999",
+        b"::ffff:1.2.3.4",
+        b"\r\n\r\n\0\r\nQUIT\n",
+        b"\x21\x11\x00\x0c",
+        b"\x21\x21\x00\x24",
+        b"\x20\x00\x00\x00",
+        b"\x21\x11\xff\xff",
+        b"\x21\x11\x00\x00",
+        b"\x21\x21\x00\x0c",
+        b"\x21\x41\x00\x0c",
+        b"\x31\x11\x00\x0c",
+    ];
+
+    fn v1(src: SocketAddr) -> Vec<u8> {
+        let family = if src.is_ipv4() { "TCP4" } else { "TCP6" };
+        let dst = if src.is_ipv4() { "10.0.0.1" } else { "2001:db8::1" };
+        format!("PROXY {family} {} {dst} {} 65500\r\n", src.ip(), src.port()).into_bytes()
+    }
+
+    fn v2(src: SocketAddr) -> Vec<u8> {
+        let mut h = V2_SIGNATURE.to_vec();
+        match src {
+            SocketAddr::V4(a) => {
+                h.extend([0x21, 0x11, 0, 12]);
+                h.extend(a.ip().octets());
+                h.extend([10, 0, 0, 1]);
+            }
+            SocketAddr::V6(a) => {
+                h.extend([0x21, 0x21, 0, 36]);
+                h.extend(a.ip().octets());
+                h.extend(Ipv6Addr::LOCALHOST.octets());
+            }
+        }
+        h.extend(src.port().to_be_bytes());
+        h.extend(65_500u16.to_be_bytes());
+        h
+    }
+
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap()
+    }
+
+    /// ISO-Q6, L33
+    #[test]
+    fn no_proxy_header_bytes_panic_the_parser() {
+        let rt = runtime();
+        let mut seeds: Vec<Vec<u8>> = vec![
+            b"PROXY TCP4 203.0.113.9 10.0.0.1 51234 65500\r\nSSH-2.0".to_vec(),
+            b"PROXY TCP6 2001:db8::5 2001:db8::1 4000 65500\r\n".to_vec(),
+            b"PROXY UNKNOWN\r\n".to_vec(),
+            b"PROXY UNKNOWN ffff:f...f:ffff ffff:f...f:ffff 65535 65535\r\n".to_vec(),
+            v2("198.51.100.7:8080".parse().unwrap()),
+            v2("[2001:db8::7]:443".parse().unwrap()),
+            [&V2_SIGNATURE[..], &[0x20, 0x00, 0, 0]].concat(),
+            [&V2_SIGNATURE[..], &[0x21, 0x00, 0, 0]].concat(),
+            [&V2_SIGNATURE[..], &[0x21, 0x31, 0, 216], &[0u8; 216]].concat(),
+        ];
+        // TLVs after the addresses, as HAProxy sends them.
+        let mut tlv = v2("198.51.100.7:8080".parse().unwrap());
+        tlv[15] += 7;
+        tlv.extend([0x04, 0x00, 0x04, 1, 2, 3, 4]);
+        seeds.push(tlv);
+        let trusted = TrustedProxies::new(vec![Cidr::parse("172.16.0.0/12").unwrap()]);
+        let proxy: SocketAddr = "172.20.0.2:40000".parse().unwrap();
+        let direct: SocketAddr = "203.0.113.50:40000".parse().unwrap();
+        for seed in [0x9001u64, 0x5be0_cd19_137e_2179, 3] {
+            let mut rng = Rng(seed);
+            for i in 0..3000 {
+                let input = mutate(&mut rng, &seeds, TOKENS);
+                case(seed, i, &input, || {
+                    rt.block_on(async {
+                        let mut r = &input[..];
+                        let res = read(&mut r).await;
+                        let used = input.len() - r.len();
+                        if res.is_ok() {
+                            if input.starts_with(&V2_SIGNATURE) {
+                                assert_eq!(used, 16 + usize::from(u16::from_be_bytes([input[14], input[15]])), "a v2 header is read exactly");
+                            } else {
+                                assert!(used <= V1_MAX && input[..used].ends_with(b"\r\n"), "a v1 header is one short line");
+                                assert!(!input[..used - 2].windows(2).any(|w| w == b"\r\n"), "it ends at the first CRLF");
+                            }
+                        }
+                        assert!(used <= 16 + usize::from(u16::MAX), "nothing past the longest header is read");
+                        let mut r = &input[..];
+                        match client_addr(&mut r, proxy, &trusted).await {
+                            Ok(addr) => assert_eq!(Some(addr), res.as_ref().ok().map(|a| a.unwrap_or(proxy))),
+                            Err(_) => assert!(res.is_err()),
+                        }
+                        let mut r = &input[..];
+                        assert_eq!(client_addr(&mut r, direct, &trusted).await.unwrap(), direct, "nobody else's header is read");
+                        assert_eq!(r.len(), input.len());
+                    })
+                });
+            }
+        }
+    }
+
+    /// ISO-Q6, L33
+    #[test]
+    fn every_client_address_survives_both_header_versions() {
+        let rt = runtime();
+        for seed in [0x1u64, 0x243f_6a88_85a3_08d3] {
+            let mut rng = Rng(seed);
+            for i in 0..3000 {
+                let port = rng.next() as u16;
+                let src = if rng.below(2) == 0 {
+                    SocketAddr::new(Ipv4Addr::from(rng.next() as u32).into(), port)
+                } else {
+                    SocketAddr::new(Ipv6Addr::from((u128::from(rng.next()) << 64) | u128::from(rng.next())).into(), port)
+                };
+                for header in [v1(src), v2(src)] {
+                    let input = [&header[..], b"after"].concat();
+                    case(seed, i, &input, || {
+                        rt.block_on(async {
+                            let mut r = &input[..];
+                            assert_eq!(read(&mut r).await.unwrap(), Some(src));
+                            assert_eq!(r, b"after");
+                        })
+                    });
+                }
+            }
+        }
+    }
+}

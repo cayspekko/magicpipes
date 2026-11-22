@@ -180,3 +180,158 @@ mod tests {
         assert_eq!(h.get(FORWARDED_FOR).unwrap(), "1.1.1.1, 203.0.113.9, 172.20.0.2");
     }
 }
+
+/// Seeded mutation tests: whatever a client or proxy puts in forwarding headers, the client address
+/// is the peer or a trusted proxy's claim, and the rewrite never panics.
+#[cfg(test)]
+mod mutation_tests {
+    use super::*;
+    use http::HeaderValue;
+
+    /// SplitMix64: small, seeded and the same on every platform, so a failure names its case.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            if n == 0 { 0 } else { (self.next() % n as u64) as usize }
+        }
+    }
+
+    /// One of `seeds`, changed one to four times: flip a bit, set, insert, delete, duplicate, truncate,
+    /// splice in a token or a piece of another seed, or repeat a byte many times.
+    fn mutate(rng: &mut Rng, seeds: &[Vec<u8>], tokens: &[&[u8]]) -> Vec<u8> {
+        let mut v = seeds[rng.below(seeds.len())].clone();
+        for _ in 0..1 + rng.below(4) {
+            let at = rng.below(v.len() + 1);
+            match rng.below(10) {
+                0 if !v.is_empty() => {
+                    let i = rng.below(v.len());
+                    v[i] ^= 1 << rng.below(8);
+                }
+                1 if !v.is_empty() => {
+                    let i = rng.below(v.len());
+                    v[i] = rng.next() as u8;
+                }
+                2 => {
+                    for _ in 0..1 + rng.below(8) {
+                        v.insert(at, rng.next() as u8);
+                    }
+                }
+                3 => {
+                    let end = (at + 1 + rng.below(16)).min(v.len());
+                    v.drain(at.min(end)..end);
+                }
+                4 => {
+                    let end = (at + 1 + rng.below(32)).min(v.len());
+                    let piece = v[at.min(end)..end].to_vec();
+                    v.splice(at..at, piece);
+                }
+                5 => v.truncate(at),
+                6 => {
+                    let t = tokens[rng.below(tokens.len())];
+                    v.splice(at..at, t.iter().copied());
+                }
+                7 => {
+                    let o = &seeds[rng.below(seeds.len())];
+                    let s = rng.below(o.len() + 1);
+                    let e = s + rng.below(o.len() - s + 1);
+                    v.splice(at..at, o[s..e].iter().copied());
+                }
+                8 => {
+                    let b = rng.next() as u8;
+                    let n = 1 + rng.below(2048);
+                    v.splice(at..at, std::iter::repeat_n(b, n));
+                }
+                _ if !v.is_empty() => {
+                    let i = rng.below(v.len());
+                    v[i] = INTERESTING[rng.below(INTERESTING.len())];
+                }
+                _ => v.push(rng.next() as u8),
+            }
+        }
+        v
+    }
+
+    /// Runs one case; a panic names the seed, the case and the input.
+    fn case(seed: u64, i: usize, input: &[u8], f: impl FnOnce()) {
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).is_err() {
+            panic!("seed {seed:#x}, case {i}: panicked on {} bytes: \"{}\"", input.len(), input.escape_ascii());
+        }
+    }
+
+
+    const INTERESTING: &[u8] = b",:[]. \t0123456789abcdef\x00\x7f\x80\xff";
+
+    const TOKENS: &[&[u8]] = &[
+        b", ",
+        b",,,,",
+        b"[2001:db8::1]:80",
+        b"::ffff:172.20.0.3",
+        b"172.20.0.9",
+        b"unknown",
+        b"1.2.3.4:65536",
+        b"[::1]:99999999999",
+        b"fe80::1%eth0",
+        b"_hidden",
+        b"\xc3\xa9",
+    ];
+
+    fn headers(values: &[Vec<u8>]) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        for v in values {
+            if let Ok(v) = HeaderValue::from_bytes(v) {
+                h.append(FORWARDED_FOR, v);
+            }
+        }
+        h.insert("x-real-ip", HeaderValue::from_static("1.1.1.1"));
+        h
+    }
+
+    /// ISO-Q6, L33
+    #[test]
+    fn no_forwarded_for_header_panics_or_names_an_untrusted_client() {
+        let seeds: Vec<Vec<u8>> = ["1.1.1.1, 203.0.113.9", "203.0.113.9:4711, 172.20.0.3", "[2001:db8::1]:80", "unknown", "172.20.0.4, 172.20.0.5"]
+            .iter()
+            .map(|s| s.as_bytes().to_vec())
+            .collect();
+        let t = TrustedProxies::new(vec![Cidr::parse("172.16.0.0/12").unwrap()]);
+        let peers: [IpAddr; 4] = ["172.20.0.2".parse().unwrap(), "::ffff:172.20.0.2".parse().unwrap(), "203.0.113.50".parse().unwrap(), "2001:db8::50".parse().unwrap()];
+        for seed in [0xf0u64, 0x1347_2b3c_a63d_1e83, 11] {
+            let mut rng = Rng(seed);
+            for i in 0..2000 {
+                let lines: Vec<Vec<u8>> = (0..1 + rng.below(3)).map(|_| mutate(&mut rng, &seeds, TOKENS)).collect();
+                let peer = peers[rng.below(peers.len())];
+                case(seed, i, &lines.concat(), || {
+                    let h = headers(&lines);
+                    let entries = forwarded_for(&h);
+                    let client = t.client_ip(peer, &h);
+                    if t.trusts(peer.to_canonical()) {
+                        assert!(client == peer.to_canonical() || entries.iter().any(|e| parse_entry(e) == Some(client)), "{client} came from somewhere");
+                    } else {
+                        assert_eq!(client, peer.to_canonical(), "an untrusted peer is the client");
+                    }
+                    assert_eq!(client_key(client_key(client)), client_key(client));
+                    let mut h2 = h.clone();
+                    t.rewrite(peer, &mut h2);
+                    let chain: Vec<_> = h2.get_all(FORWARDED_FOR).iter().map(|v| v.to_str().unwrap().to_string()).collect();
+                    if t.trusts(peer.to_canonical()) {
+                        let mut expected = entries.clone();
+                        expected.push(peer.to_canonical().to_string());
+                        assert_eq!(chain, [expected.join(", ")]);
+                    } else {
+                        assert_eq!(chain, [peer.to_canonical().to_string()]);
+                        assert!(h2.get("x-real-ip").is_none());
+                    }
+                });
+            }
+        }
+    }
+}

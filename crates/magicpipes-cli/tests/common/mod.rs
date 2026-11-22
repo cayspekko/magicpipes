@@ -1868,6 +1868,8 @@ impl FakeKube {
 pub struct FakeRelease {
     pub url: String,
     pub key: String,
+    /// Binaries it has served (requests under `/bin/`).
+    pub downloads: Arc<std::sync::atomic::AtomicUsize>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -1908,12 +1910,17 @@ impl FakeRelease {
         served.push(("/release.json".into(), Bytes::from(shown)));
         served.push(("/release.json.sig".into(), Bytes::from(signature)));
         let served = Arc::new(served);
+        let downloads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = downloads.clone();
         let task = tokio::spawn(async move {
             loop {
                 let Ok((tcp, _)) = listener.accept().await else { return };
-                let served = served.clone();
+                let (served, counted) = (served.clone(), counted.clone());
                 tokio::spawn(async move {
                     let svc = hyper::service::service_fn(move |req: Request<Incoming>| {
+                        if req.uri().path().starts_with("/bin/") {
+                            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        }
                         let found = served.iter().find(|(p, _)| p == req.uri().path()).map(|(_, b)| b.clone());
                         async move {
                             let mut resp = Response::new(Full::new(found.clone().unwrap_or_default()));
@@ -1927,7 +1934,7 @@ impl FakeRelease {
                 });
             }
         });
-        FakeRelease { url, key, task }
+        FakeRelease { url, key, downloads, task }
     }
 
     /// The environment a process needs to read and trust this release.

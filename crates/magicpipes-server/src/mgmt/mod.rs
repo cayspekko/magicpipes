@@ -545,6 +545,72 @@ mod tests {
         assert!(l.over_limit(Some(blocked)), "{MAX_TRACKED} other addresses failing once each unblocked it");
     }
 
+    /// The table full of blocked clients: 10,000 addresses failing ten times each.
+    fn full_of_blocked_clients() -> FailureLimiter {
+        let l = FailureLimiter::default();
+        for i in 0..MAX_TRACKED as u32 {
+            for _ in 0..MAX_FAILURES {
+                l.reject(Some(IpAddr::from((0x0a00_0000 + i).to_be_bytes())));
+            }
+        }
+        l
+    }
+
+    fn same_24(a: IpAddr, b: IpAddr) -> bool {
+        matches!((a, b), (IpAddr::V4(a), IpAddr::V4(b)) if u32::from(a) >> 8 == u32::from(b) >> 8)
+    }
+
+    /// ISO-Q4, L30, LR-17. While Eve keeps the client table full of blocked clients, failures from
+    /// her other networks are counted in overflow buckets, and she stays blocked there (the
+    /// control). An innocent client that has never failed, in another network whose /24 happens to
+    /// hash to the same bucket, must not be refused its password sign-in for the rest of the
+    /// bucket's 5 minutes: at most slowed down, as `AccountLimiter` does for accounts, never locked
+    /// out by failures it didn't make. A second control: an innocent client whose bucket isn't
+    /// blocked gets in.
+    #[test]
+    #[ignore = "SEC candidate T06-30: a blocked overflow bucket locks an innocent client out of password sign-in for 5 minutes"]
+    fn a_client_that_never_failed_is_not_locked_out_by_its_overflow_bucket() {
+        let l = full_of_blocked_clients();
+        let innocent: IpAddr = "198.51.100.20".parse().unwrap();
+        let bucket = l.bucket(innocent);
+        // Eve's networks (one address in each of ten /24s) that share the innocent client's bucket.
+        let eve: Vec<IpAddr> = (0u32..)
+            .map(|n| IpAddr::from((0xc000_0000 + (n << 8) + 1).to_be_bytes()))
+            .filter(|ip| l.bucket(*ip) == bucket && !same_24(*ip, innocent))
+            .take(MAX_FAILURES as usize)
+            .collect();
+        for ip in &eve {
+            l.reject(Some(*ip));
+        }
+        assert!(eve.iter().all(|ip| l.over_limit(Some(*ip))), "the control: Eve's networks are blocked in their bucket");
+        assert!(l.reject(Some(eve[0])), "the control: Eve stays blocked");
+        let elsewhere = (1u8..=254).map(|n| IpAddr::from([203, 0, 113, n])).find(|ip| l.bucket(*ip) != bucket).unwrap();
+        assert!(!l.over_limit(Some(elsewhere)), "the control: a client in a bucket that isn't blocked may try");
+        assert!(l.map.lock().unwrap().len() <= MAX_TRACKED);
+        assert!(!l.over_limit(Some(innocent)), "a client that never failed is refused its password sign-in because other networks share its bucket");
+    }
+
+    /// L34, ISO-Q6. Panics unwind, so a panic while the client limiter's lock is held poisons it.
+    /// Every later credential check then has to keep answering (failing closed is fine), not panic
+    /// in turn: otherwise one panic stops every password, token and code check until a restart.
+    /// The control: the limiter answers before.
+    #[test]
+    #[ignore = "SEC candidate T06-35: a panic under a std lock that is .lock().unwrap()ed makes every later caller panic"]
+    fn a_panic_under_the_client_limiters_lock_does_not_stop_every_check() {
+        let l = std::sync::Arc::new(FailureLimiter::default());
+        let ip: IpAddr = "203.0.113.9".parse().unwrap();
+        assert!(!l.reject(Some(ip)) && !l.over_limit(Some(ip)), "the control");
+        let held = l.clone();
+        let poisoned = std::thread::spawn(move || {
+            let _map = held.map.lock().unwrap();
+            panic!("a deliberate panic while holding the limiter's lock");
+        })
+        .join();
+        assert!(poisoned.is_err() && l.map.is_poisoned(), "the control: the lock is poisoned");
+        let later = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (l.over_limit(Some(ip)), l.reject(Some(ip)))));
+        assert!(later.is_ok(), "after one panic under the lock, every later credential check panics");
+    }
+
     #[test]
     fn limiter_memory_is_bounded() {
         let l = FailureLimiter::default();

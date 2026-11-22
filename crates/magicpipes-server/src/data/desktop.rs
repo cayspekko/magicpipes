@@ -506,3 +506,290 @@ mod tests {
         assert!(key_fingerprint(b"not a certificate").is_none());
     }
 }
+
+/// Seeded mutation tests: what the page and the machine send (RDCleanPath, the X.224 answer, the
+/// machine's certificate) is read or refused, never a panic.
+#[cfg(test)]
+mod mutation_tests {
+    use super::*;
+    use tokio_tungstenite::tungstenite::protocol::Role;
+
+    /// SplitMix64: small, seeded and the same on every platform, so a failure names its case.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            if n == 0 { 0 } else { (self.next() % n as u64) as usize }
+        }
+    }
+
+    /// One of `seeds`, changed one to four times: flip a bit, set, insert, delete, duplicate, truncate,
+    /// splice in a token or a piece of another seed, or repeat a byte many times.
+    fn mutate(rng: &mut Rng, seeds: &[Vec<u8>], tokens: &[&[u8]]) -> Vec<u8> {
+        let mut v = seeds[rng.below(seeds.len())].clone();
+        for _ in 0..1 + rng.below(4) {
+            let at = rng.below(v.len() + 1);
+            match rng.below(10) {
+                0 if !v.is_empty() => {
+                    let i = rng.below(v.len());
+                    v[i] ^= 1 << rng.below(8);
+                }
+                1 if !v.is_empty() => {
+                    let i = rng.below(v.len());
+                    v[i] = rng.next() as u8;
+                }
+                2 => {
+                    for _ in 0..1 + rng.below(8) {
+                        v.insert(at, rng.next() as u8);
+                    }
+                }
+                3 => {
+                    let end = (at + 1 + rng.below(16)).min(v.len());
+                    v.drain(at.min(end)..end);
+                }
+                4 => {
+                    let end = (at + 1 + rng.below(32)).min(v.len());
+                    let piece = v[at.min(end)..end].to_vec();
+                    v.splice(at..at, piece);
+                }
+                5 => v.truncate(at),
+                6 => {
+                    let t = tokens[rng.below(tokens.len())];
+                    v.splice(at..at, t.iter().copied());
+                }
+                7 => {
+                    let o = &seeds[rng.below(seeds.len())];
+                    let s = rng.below(o.len() + 1);
+                    let e = s + rng.below(o.len() - s + 1);
+                    v.splice(at..at, o[s..e].iter().copied());
+                }
+                8 => {
+                    let b = rng.next() as u8;
+                    let n = 1 + rng.below(2048);
+                    v.splice(at..at, std::iter::repeat_n(b, n));
+                }
+                _ if !v.is_empty() => {
+                    let i = rng.below(v.len());
+                    v[i] = INTERESTING[rng.below(INTERESTING.len())];
+                }
+                _ => v.push(rng.next() as u8),
+            }
+        }
+        v
+    }
+
+    /// Runs one case; a panic names the seed, the case and the input.
+    fn case(seed: u64, i: usize, input: &[u8], f: impl FnOnce()) {
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).is_err() {
+            panic!("seed {seed:#x}, case {i}: panicked on {} bytes: \"{}\"", input.len(), input.escape_ascii());
+        }
+    }
+
+
+    const INTERESTING: &[u8] = b"\x00\x01\x02\x03\x04\x08\x0b\x0e\x13\x1f\x30\x80\x81\x82\x84\xa0\xd0\xe0\xff";
+
+    const TOKENS: &[&[u8]] = &[
+        b"\x03\x00\x00\x13",
+        b"\x03\x00\xff\xff",
+        b"\x03\x00\x04\x00",
+        b"\x03\x00\x04\x01",
+        b"\x0e\xd0\x00\x00",
+        b"\x02\x1f\x08\x00\x02\x00\x00\x00",
+        b"\x03\x00\x08\x00\x05\x00\x00\x00",
+        b"\x30\x80",
+        b"\x30\x84\xff\xff\xff\xff",
+        b"\x30\x89\x01\x00\x00\x00\x00\x00\x00\x00\x00",
+        b"\xa0\x03\x02\x01\x01",
+        b"\xa0\x03\x02\x01\x02",
+        b"\x04\x82\xff\xff",
+        b"\x0c\x00",
+        b"\x02\x09\x00\xff\xff\xff\xff\xff\xff\xff\xff",
+    ];
+
+    /// A Connection Confirm with the RDP negotiation response or failure, as Windows sends them.
+    fn confirm(neg: [u8; 8]) -> Vec<u8> {
+        let mut x224 = vec![3, 0, 0, 19, 14, 0xd0, 0, 0, 0x12, 0x34, 0];
+        x224.extend_from_slice(&neg);
+        x224
+    }
+
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap()
+    }
+
+    /// ISO-Q6, L33
+    #[test]
+    fn no_machine_bytes_panic_the_x224_reader() {
+        let rt = runtime();
+        let seeds = vec![
+            confirm([2, 0x1f, 8, 0, 2, 0, 0, 0]),
+            confirm([2, 0, 8, 0, 1, 0, 0, 0]),
+            confirm([3, 0, 8, 0, 5, 0, 0, 0]),
+            [&confirm([2, 0, 8, 0, 0, 0, 0, 0])[..], b"next"].concat(),
+            vec![3, 0, 0, 11, 6, 0xd0, 0, 0, 0, 0, 0],
+        ];
+        for seed in [0x4d50u64, 0x9b05_688c, 21] {
+            let mut rng = Rng(seed);
+            for i in 0..3000 {
+                let input = mutate(&mut rng, &seeds, TOKENS);
+                case(seed, i, &input, || {
+                    let _ = negotiated(&input);
+                    rt.block_on(async {
+                        let mut r = &input[..];
+                        if let Ok(packet) = read_tpkt(&mut r).await {
+                            let len = usize::from(u16::from_be_bytes([input[2], input[3]]));
+                            assert!(packet[0] == 3 && (11..=MAX_X224).contains(&len) && packet.len() == len);
+                            assert_eq!(&packet[..], &input[..len]);
+                            assert_eq!(r, &input[len..], "nothing after the packet is read");
+                            let _ = negotiated(&packet);
+                        }
+                    });
+                });
+            }
+        }
+    }
+
+    /// ISO-Q6, L33
+    #[test]
+    fn no_certificate_bytes_panic_the_key_fingerprint() {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let mut params = rcgen::CertificateParams::new(vec!["pc".into(), "pc.example.com".into()]).unwrap();
+        params.distinguished_name.push(rcgen::DnType::CommonName, "pc");
+        let cert = params.self_signed(&key).unwrap();
+        let ca = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap().self_signed(&rcgen::KeyPair::generate().unwrap()).unwrap();
+        let seeds = vec![cert.der().to_vec(), ca.der().to_vec()];
+        let fp = key_fingerprint(&seeds[0]).unwrap();
+        for seed in [0xce87u64, 0x510e_527f, 34] {
+            let mut rng = Rng(seed);
+            for i in 0..2000 {
+                let input = mutate(&mut rng, &seeds, TOKENS);
+                case(seed, i, &input, || {
+                    if let Some(f) = key_fingerprint(&input) {
+                        assert!(f.starts_with("SHA256:") && f.len() == 7 + 43, "{f}");
+                    }
+                });
+            }
+        }
+        assert_eq!(key_fingerprint(&seeds[0]).unwrap(), fp);
+    }
+
+    fn request(x224: &[u8], blob: Option<&str>) -> Vec<u8> {
+        RDCleanPathPdu::new_request(x224.to_vec(), "pc.example.com:3389".into(), "token".into(), blob.map(str::to_string)).unwrap().to_der().unwrap()
+    }
+
+    /// What `read_request` does with the bytes it has gathered, without the WebSocket.
+    fn parse_request(buf: &[u8]) -> Option<RDCleanPath> {
+        match RDCleanPathPdu::detect(buf) {
+            DetectionResult::Detected { total_length, .. } if total_length == buf.len() => RDCleanPathPdu::from_der(buf).ok()?.into_enum().ok(),
+            _ => None,
+        }
+    }
+
+    /// ISO-Q6, L33
+    #[test]
+    fn no_page_bytes_panic_the_rdcleanpath_parser() {
+        let x224 = b"\x03\x00\x00\x13\x0e\xe0\x00\x00\x00\x00\x00\x01\x00\x08\x00\x0b\x00\x00\x00";
+        let seeds = vec![
+            request(x224, None),
+            request(x224, Some("blob")),
+            request(&[0u8; 300], None),
+            RDCleanPathPdu::new_http_error(404).to_der().unwrap(),
+            RDCleanPathPdu::new_response("pc".into(), x224.to_vec(), [vec![0x30, 0x03, 0x02, 0x01, 0x01]]).unwrap().to_der().unwrap(),
+        ];
+        let Some(RDCleanPath::Request { x224_connection_request, preconnection_blob: None, .. }) = parse_request(&seeds[0]) else { panic!("a request") };
+        assert_eq!(x224_connection_request.as_bytes(), x224, "a request reads back");
+        for seed in [0xdc1du64, 0x1f83_d9ab, 55] {
+            let mut rng = Rng(seed);
+            for i in 0..3000 {
+                let input = mutate(&mut rng, &seeds, TOKENS);
+                case(seed, i, &input, || {
+                    let _ = parse_request(&input);
+                    // Every prefix, as the bytes arrive.
+                    for end in (0..input.len()).step_by(1 + input.len() / 8) {
+                        let _ = RDCleanPathPdu::detect(&input[..end]);
+                    }
+                });
+            }
+        }
+    }
+
+    /// Sends `messages` from the page, then closes, and reads the request as the server does.
+    async fn through_a_websocket(messages: Vec<Vec<u8>>) -> Option<RDCleanPath> {
+        let (near, far) = tokio::io::duplex(64 * 1024);
+        let mut page = WebSocketStream::from_raw_socket(near, Role::Client, None).await;
+        let mut server = WebSocketStream::from_raw_socket(far, Role::Server, None).await;
+        let send = async move {
+            for m in messages {
+                if page.send(Message::Binary(m.into())).await.is_err() {
+                    return;
+                }
+            }
+            let _ = page.close(None).await;
+        };
+        let read = async {
+            let r = read_request(&mut server).await;
+            let _ = server.close(None).await;
+            r
+        };
+        tokio::join!(send, read).1
+    }
+
+    /// ISO-Q6, L33
+    #[test]
+    fn no_websocket_messages_panic_the_rdcleanpath_reader() {
+        let rt = runtime();
+        let x224 = b"\x03\x00\x00\x13\x0e\xe0\x00\x00\x00\x00\x00\x01\x00\x08\x00\x0b\x00\x00\x00";
+        let seeds = vec![request(x224, None), request(x224, Some("blob")), RDCleanPathPdu::new_http_error(404).to_der().unwrap()];
+        for seed in [0x5eedu64, 77] {
+            let mut rng = Rng(seed);
+            for i in 0..300 {
+                let input = mutate(&mut rng, &seeds, TOKENS);
+                let cut = rng.below(input.len() + 1);
+                let messages = vec![input[..cut].to_vec(), input[cut..].to_vec()];
+                case(seed, i, &input, || {
+                    rt.block_on(async {
+                        let first = parse_request(&messages[0]);
+                        let got = through_a_websocket(messages).await;
+                        if got.is_some() {
+                            assert!(got == first || got == parse_request(&input), "a request is all that was sent, or the first message");
+                        }
+                    })
+                });
+            }
+        }
+        // More than a request can be is refused, not gathered.
+        let big = vec![vec![0x30, 0x84, 0, 1, 0, 0]].into_iter().chain(std::iter::repeat_n(vec![0u8; 4096], 8)).collect();
+        assert!(rt.block_on(through_a_websocket(big)).is_none());
+    }
+
+    /// The page's client may send its request in more than one WebSocket message; any split reads
+    /// as the whole request.
+    ///
+    /// ISO-Q6, L33
+    #[test]
+    #[ignore = "SEC candidate T06-50: a request split across WebSocket messages is refused once its header is in (desktop.rs read_request)"]
+    fn a_request_split_anywhere_reads_as_the_whole_request() {
+        let rt = runtime();
+        let x224 = b"\x03\x00\x00\x13\x0e\xe0\x00\x00\x00\x00\x00\x01\x00\x08\x00\x0b\x00\x00\x00";
+        let whole = request(x224, None);
+        let expected = parse_request(&whole);
+        assert!(expected.is_some());
+        assert_eq!(rt.block_on(through_a_websocket(vec![whole.clone()])), expected, "the control: in one message");
+        let mut refused = Vec::new();
+        for cut in 1..whole.len() {
+            let got = rt.block_on(through_a_websocket(vec![whole[..cut].to_vec(), whole[cut..].to_vec()]));
+            if got != expected {
+                refused.push(cut);
+            }
+        }
+        assert!(refused.is_empty(), "split after byte {refused:?} of {}: refused", whole.len());
+    }
+}
