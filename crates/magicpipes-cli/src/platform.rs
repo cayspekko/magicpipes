@@ -28,6 +28,20 @@ pub fn private_options() -> OpenOptions {
     o
 }
 
+/// Opens (creating it) a lock file under the home, for writing and locking: 0600 whatever the
+/// umask, and made so if an older version left it open to others (SEC-043).
+pub fn open_lock(path: &Path) -> io::Result<File> {
+    let file = private_options().create(true).truncate(false).write(true).open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if file.metadata()?.permissions().mode() & 0o077 != 0 {
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+    }
+    Ok(file)
+}
+
 /// Creates `dir` (and parents) accessible only by the current user.
 pub fn create_private_dir(dir: &Path) -> io::Result<()> {
     #[cfg(unix)]

@@ -81,7 +81,7 @@ pub async fn ensure_agent() -> Result<bool, ErrorInfo> {
 /// `agent::run`). One we started can get there late, after we connected to another agent that has
 /// since been stopped, or gave up; it then exits instead of running when nobody wants it.
 fn wait_for_agent() -> std::io::Result<std::fs::File> {
-    let file = std::fs::File::options().create(true).truncate(false).write(true).open(state::start_lock_path())?;
+    let file = crate::platform::open_lock(&state::start_lock_path())?;
     // Blocks only while a starting agent looks, for a moment.
     file.lock_shared()?;
     Ok(file)
@@ -89,7 +89,7 @@ fn wait_for_agent() -> std::io::Result<std::fs::File> {
 
 /// Whether no agent holds its lock, so that one started now would run. Taken for a moment to see.
 fn lock_is_free() -> bool {
-    match std::fs::File::options().create(true).truncate(false).write(true).open(state::lock_path()) {
+    match crate::platform::open_lock(&state::lock_path()) {
         Ok(lock) => lock.try_lock().is_ok(),
         // Then the agent can't take it either, and says why when it's started.
         Err(_) => true,

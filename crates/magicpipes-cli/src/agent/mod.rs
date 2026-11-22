@@ -89,7 +89,7 @@ pub fn run(detached: bool) -> anyhow::Result<Start> {
         #[cfg(unix)]
         Some(j) => j.lock.try_clone()?,
         _ => {
-            let lock = File::options().create(true).truncate(false).write(true).open(state::lock_path())?;
+            let lock = crate::platform::open_lock(&state::lock_path())?;
             match lock.try_lock() {
                 Ok(()) => {}
                 Err(std::fs::TryLockError::WouldBlock) => return Ok(Start::AlreadyRunning),
@@ -130,7 +130,7 @@ pub fn run(detached: bool) -> anyhow::Result<Start> {
 /// Whether a command is waiting for an agent: each holds a shared lock on `agent-start.lock` while
 /// it does (`client::ensure_agent`). If that can't be told, start anyway.
 fn awaited() -> bool {
-    match File::options().create(true).truncate(false).write(true).open(state::start_lock_path()) {
+    match crate::platform::open_lock(&state::start_lock_path()) {
         // Taken only when nobody holds it, and let go at once.
         Ok(file) => !matches!(file.try_lock(), Ok(())),
         Err(_) => true,

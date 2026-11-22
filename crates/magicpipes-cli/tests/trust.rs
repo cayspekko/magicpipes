@@ -5201,7 +5201,6 @@ async fn only_the_agents_own_user_can_read_its_state_or_inherit_its_descriptors(
 /// too: under umask 000, `agent.lock` and `agent-start.lock` are made 0666. The home around them is
 /// 0700, so nobody else reaches them while it stays so.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "SEC candidate T05-4: the agent's lock files take the umask (0666 under umask 000)"]
 async fn the_agents_lock_files_are_its_users_alone_whatever_the_umask() {
     let (_, locks) = agent_state_under_umask_000().await;
     assert!(locks.is_empty(), "{}", locks.join("\n"));
