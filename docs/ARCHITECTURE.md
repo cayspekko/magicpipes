@@ -610,8 +610,12 @@ domain `D` and `*.D` from the ACME CA:
   that could rewrite a zone. The cost is port 53 on the internet, so the responder is narrow:
   authoritative answers for those names only (`REFUSED` for anything else, no recursion), one question
   per query, no compression pointers followed in what it reads, answers under 512 bytes (truncated
-  with TC past that, never seen in practice), a global rate limit, 32 TCP connections of 8 queries
-  with 10 s timeouts, and at most 4 values per domain, each served for at most 15 minutes. Values
+  with TC past that, never seen in practice), a rate limit of 200 answers a second (burst 400) of which
+  each source address (IPv6 by /64, 4,096 remembered at once) may use an eighth and only queries for a
+  name with a challenge waiting the last quarter of the burst, so a flood from anywhere, forged
+  sources included, leaves the certificate authority its answer (SEC-065); 32 TCP connections of 8
+  queries with 10 s timeouts, 8 for one source address, the oldest giving way to a newcomer when
+  they run out; and at most 4 values per domain, each served for at most 15 minutes. Values
   live in memory only (`DnsChallenges`), published by an order and withdrawn by a guard however the
   order ends, as HTTP-01 tokens are. Hand-written rather than a DNS crate: it parses one question and
   writes four record types.

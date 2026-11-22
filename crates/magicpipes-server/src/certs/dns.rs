@@ -5,18 +5,22 @@
 //! with the zone delegated here.
 //!
 //! It's on the internet, so it's deliberately narrow: one question per query, no recursion, no
-//! compression to follow in what it reads, answers that stay small (amplification), a rate limit,
-//! bounded TCP connections, and nothing it reads goes anywhere but into its answer.
+//! compression to follow in what it reads, answers that stay small (amplification), a rate limit
+//! with a share per source, bounded TCP connections, and nothing it reads goes anywhere but into its
+//! answer. A query for a name with a challenge waiting is answered first (SEC-065): it may use the
+//! part of the rate that other queries can't, so a flood of anything else, from forged sources
+//! too, doesn't keep a certificate authority's resolvers from their answer.
 
-use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::collections::{BTreeMap, HashMap};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
+
+use crate::forwarded::client_key;
 
 const TYPE_NS: u16 = 2;
 const TYPE_SOA: u16 = 6;
@@ -34,13 +38,23 @@ const RCODE_REFUSED: u16 = 5;
 const MAX_UDP: usize = 512;
 /// The largest query read over TCP.
 const MAX_TCP_QUERY: usize = 1024;
-/// TCP connections served at once, queries on each, and how long one waits for the next.
+/// TCP connections served at once (of which one source address, IPv6 by /64, holds at most a
+/// quarter), queries on each, and how long one waits for the next. When the connections run out,
+/// the oldest gives way to the newcomer: the newcomer's own oldest if its source holds its quarter.
 const MAX_TCP_CONNECTIONS: usize = 32;
+const MAX_TCP_PER_SOURCE: usize = MAX_TCP_CONNECTIONS / 4;
 const MAX_TCP_QUERIES: usize = 8;
 const TCP_IDLE: Duration = Duration::from_secs(10);
-/// Answers per second over both transports, with a burst: far more than ACME validation needs.
+/// Answers per second over both transports, with a burst: far more than ACME validation needs. Only
+/// queries for a name with a challenge waiting may use the last `RESERVED` of the burst, and any
+/// other query is also held to its source's share (IPv6 by /64), kept for at most `MAX_SOURCES`
+/// sources at once; a new source past that gets only challenge answers until room is made.
 const RATE: f64 = 200.0;
 const BURST: f64 = 400.0;
+const RESERVED: f64 = BURST / 4.0;
+const SOURCE_RATE: f64 = RATE / 8.0;
+const SOURCE_BURST: f64 = BURST / 8.0;
+const MAX_SOURCES: usize = 4096;
 /// Values per domain (a certificate for `D` and `*.D` needs two), and how long one is served if
 /// the order that published it never withdraws it.
 const MAX_VALUES: usize = 4;
@@ -56,7 +70,19 @@ pub struct DnsChallenges {
     zone: Option<String>,
     nameserver: String,
     values: Mutex<HashMap<String, Vec<(String, Instant)>>>,
-    bucket: Mutex<(f64, Instant)>,
+    rate: Mutex<Rate>,
+}
+
+/// The responder's token bucket and each source's.
+struct Rate {
+    all: (f64, Instant),
+    sources: HashMap<IpAddr, (f64, Instant)>,
+}
+
+/// Fills `bucket` for the time since it was last used, up to `burst`.
+fn refill(bucket: &mut (f64, Instant), now: Instant, rate: f64, burst: f64) {
+    bucket.0 = (bucket.0 + now.saturating_duration_since(bucket.1).as_secs_f64() * rate).min(burst);
+    bucket.1 = now;
 }
 
 /// What a query's name is to this responder.
@@ -78,7 +104,7 @@ impl DnsChallenges {
             zone: zone.map(str::to_ascii_lowercase),
             nameserver: nameserver.to_ascii_lowercase(),
             values: Mutex::new(HashMap::new()),
-            bucket: Mutex::new((BURST, Instant::now())),
+            rate: Mutex::new(Rate { all: (BURST, Instant::now()), sources: HashMap::new() }),
         }
     }
 
@@ -139,18 +165,50 @@ impl DnsChallenges {
         }
     }
 
-    /// One more answer, if the rate allows it.
-    fn allow(&self) -> bool {
-        let mut b = self.bucket.lock().unwrap_or_else(|e| e.into_inner());
-        let now = Instant::now();
-        b.0 = (b.0 + now.duration_since(b.1).as_secs_f64() * RATE).min(BURST);
-        b.1 = now;
-        if b.0 >= 1.0 {
-            b.0 -= 1.0;
-            true
-        } else {
-            false
+    /// True if `packet` asks for a name with a challenge waiting.
+    fn for_a_live_challenge(&self, packet: &[u8]) -> bool {
+        match read_name(packet, 12).map(|(name, _)| self.classify(&name)) {
+            Some(Name::Challenge { domain, .. }) => {
+                let values = self.values.lock().unwrap_or_else(|e| e.into_inner());
+                values.get(&self.domains[domain]).is_some_and(|l| l.iter().any(|(_, at)| at.elapsed() < VALUE_LIFETIME))
+            }
+            _ => false,
         }
+    }
+
+    /// One more answer to `packet` from `source`, if the rate allows it: a query for a live challenge
+    /// needs one token of the whole, any other one of its source's and one beyond `RESERVED`.
+    fn allow(&self, source: IpAddr, packet: &[u8]) -> bool {
+        let challenge = self.for_a_live_challenge(packet);
+        let mut rate = self.rate.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        refill(&mut rate.all, now, RATE, BURST);
+        if challenge {
+            if rate.all.0 < 1.0 {
+                return false;
+            }
+            rate.all.0 -= 1.0;
+            return true;
+        }
+        if rate.all.0 < RESERVED + 1.0 {
+            return false;
+        }
+        let key = client_key(source);
+        if !rate.sources.contains_key(&key) && rate.sources.len() >= MAX_SOURCES {
+            // Forget the sources whose share has filled up again: they hold nothing back.
+            rate.sources.retain(|_, b| b.0 + now.saturating_duration_since(b.1).as_secs_f64() * SOURCE_RATE < SOURCE_BURST);
+            if rate.sources.len() >= MAX_SOURCES {
+                return false;
+            }
+        }
+        let share = rate.sources.entry(key).or_insert((SOURCE_BURST, now));
+        refill(share, now, SOURCE_RATE, SOURCE_BURST);
+        if share.0 < 1.0 {
+            return false;
+        }
+        share.0 -= 1.0;
+        rate.all.0 -= 1.0;
+        true
     }
 
     /// The answer to `packet`, at most `limit` bytes (truncated past that); `None` to send nothing.
@@ -321,7 +379,7 @@ pub async fn serve_udp(socket: UdpSocket, ch: Arc<DnsChallenges>, stop: Cancella
                 }
             },
         };
-        if !ch.allow() {
+        if !ch.allow(peer.ip(), &buf[..n]) {
             continue;
         }
         if let Some(answer) = ch.respond(&buf[..n], MAX_UDP) {
@@ -330,9 +388,38 @@ pub async fn serve_udp(socket: UdpSocket, ch: Arc<DnsChallenges>, stop: Cancella
     }
 }
 
+/// The TCP connections being served, oldest first, with their source and what tells one to give way.
+#[derive(Default)]
+struct Connections {
+    open: BTreeMap<u64, (IpAddr, CancellationToken)>,
+    next: u64,
+}
+
+impl Connections {
+    /// Room for a connection from `source`, made by asking the oldest to give way if needed: the
+    /// source's own oldest if it holds its share, otherwise the oldest of all if every place is taken.
+    fn admit(&mut self, source: IpAddr) -> (u64, CancellationToken) {
+        let key = client_key(source);
+        let oldest = if self.open.values().filter(|(k, _)| *k == key).count() >= MAX_TCP_PER_SOURCE {
+            self.open.iter().find(|(_, (k, _))| *k == key).map(|(seq, _)| *seq)
+        } else if self.open.len() >= MAX_TCP_CONNECTIONS {
+            self.open.keys().next().copied()
+        } else {
+            None
+        };
+        if let Some((_, gave_way)) = oldest.and_then(|seq| self.open.remove(&seq)) {
+            gave_way.cancel();
+        }
+        let (seq, gave_way) = (self.next, CancellationToken::new());
+        self.next += 1;
+        self.open.insert(seq, (key, gave_way.clone()));
+        (seq, gave_way)
+    }
+}
+
 /// Answers DNS over TCP until `stop`: a few queries per connection, a few connections at once.
 pub async fn serve_tcp(listener: TcpListener, ch: Arc<DnsChallenges>, stop: CancellationToken) {
-    let slots = Arc::new(Semaphore::new(MAX_TCP_CONNECTIONS));
+    let conns = Arc::new(Mutex::new(Connections::default()));
     loop {
         let (stream, peer) = tokio::select! {
             _ = stop.cancelled() => return,
@@ -345,14 +432,15 @@ pub async fn serve_tcp(listener: TcpListener, ch: Arc<DnsChallenges>, stop: Canc
                 }
             },
         };
-        let Ok(slot) = slots.clone().try_acquire_owned() else { continue };
-        let (ch, stop) = (ch.clone(), stop.clone());
+        let (seq, gave_way) = conns.lock().unwrap_or_else(|e| e.into_inner()).admit(peer.ip());
+        let (ch, stop, conns) = (ch.clone(), stop.clone(), conns.clone());
         tokio::spawn(async move {
-            let _slot = slot;
             tokio::select! {
                 _ = stop.cancelled() => {}
+                _ = gave_way.cancelled() => tracing::debug!(%peer, "dns: a TCP connection gave way to a newer one"),
                 _ = tcp_connection(stream, peer, &ch) => {}
             }
+            conns.lock().unwrap_or_else(|e| e.into_inner()).open.remove(&seq);
         });
     }
 }
@@ -369,7 +457,7 @@ async fn tcp_connection(mut stream: TcpStream, peer: SocketAddr, ch: &DnsChallen
         if n > MAX_TCP_QUERY || !matches!(tokio::time::timeout(TCP_IDLE, stream.read_exact(&mut buf[..n])).await, Ok(Ok(_))) {
             return;
         }
-        if !ch.allow() {
+        if !ch.allow(peer.ip(), &buf[..n]) {
             return;
         }
         let Some(answer) = ch.respond(&buf[..n], u16::MAX as usize) else { return };
@@ -559,12 +647,30 @@ mod tests {
         Some(txts(&buf[..n], q.len() - 12))
     }
 
+    /// SEC-065: a source's other queries stop at its share, and another source's still pass; when
+    /// every source together has used all but the reserve, only a live challenge is answered.
+    #[test]
+    fn each_source_has_a_share_and_challenges_keep_a_reserve() {
+        let ch = responder();
+        ch.publish("example.com", "live-challenge");
+        let (junk, live) = (query("example.org", TYPE_TXT), query("_acme-challenge.example.com", TYPE_TXT));
+        let eve: IpAddr = "203.0.113.1".parse().unwrap();
+        let passed = (0..100).filter(|_| ch.allow(eve, &junk)).count();
+        assert_eq!(passed, SOURCE_BURST as usize, "one source's share");
+        assert!(ch.allow("198.51.100.1".parse().unwrap(), &junk), "another source's");
+        let mut n = 2u32;
+        while ch.allow(IpAddr::from([10, 0, (n >> 8) as u8, n as u8]), &junk) {
+            n += 1;
+        }
+        assert!(n < 400, "everyone together stops short of the burst");
+        assert!(ch.allow(eve, &live), "a live challenge is still answered, even from Eve's address");
+    }
+
     /// SEC-065, ISO-Q1: one source's burst of queries (twice the burst, for names that aren't this
     /// server's, never reading the refusals) must not leave a certificate authority's resolver,
     /// asking from another socket for a name with a live challenge, without an answer. Controls:
     /// the resolver is answered before, and again once the flood has passed.
     #[tokio::test]
-    #[ignore = "SEC-065: one global rate for every source"]
     async fn one_sources_flood_of_udp_queries_leaves_a_resolver_its_answer() {
         let ch = Arc::new(responder());
         ch.publish("example.com", "live-challenge");
@@ -592,7 +698,6 @@ mod tests {
     /// SEC-065, ISO-Q1: `MAX_TCP_CONNECTIONS` idle connections from one address must not shut
     /// another client out of DNS over TCP. Controls: answered before, and once they close.
     #[tokio::test]
-    #[ignore = "SEC-065: TCP connections have no share per client"]
     async fn one_address_with_every_idle_tcp_connection_leaves_another_client_its_answer() {
         let ch = Arc::new(responder());
         ch.publish("example.com", "live-challenge");
