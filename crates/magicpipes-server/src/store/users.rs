@@ -648,16 +648,46 @@ impl Store {
         })
     }
 
-    /// Drops entries older than `before`, and the oldest beyond [`MAX_AUDIT_ROWS`]. Also drops
-    /// expired sessions.
+    /// Drops entries older than `before`, and beyond [`MAX_AUDIT_ROWS`] the oldest of whoever wrote
+    /// the most: each actor keeps its newest `share` entries, the largest share that brings the log
+    /// within the limit ([`audit_share`]). So what one actor writes, a machine registering tunnels
+    /// in a loop or anonymous failed sign-ins, never pushes out what others wrote while it holds more
+    /// than they do (SEC-066). Also drops expired sessions.
     pub fn prune(&self, audit_before: i64) -> anyhow::Result<()> {
         self.with(|c| {
             c.execute("DELETE FROM audit_log WHERE at < ?1", [audit_before])?;
-            c.execute("DELETE FROM audit_log WHERE id <= (SELECT MAX(id) FROM audit_log) - ?1", [MAX_AUDIT_ROWS])?;
+            prune_audit(c, MAX_AUDIT_ROWS)?;
             c.execute("DELETE FROM sessions WHERE expires_at < ?1", [unix_now()])
         })?;
         self.prune_email()
     }
+}
+
+/// Brings the audit log within `max` entries, each actor keeping its newest [`audit_share`].
+fn prune_audit(c: &rusqlite::Connection, max: i64) -> rusqlite::Result<()> {
+    let counts = c.prepare("SELECT COUNT(*) FROM audit_log GROUP BY actor")?.query_map([], |r| r.get::<_, i64>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    if let Some(share) = audit_share(counts, max) {
+        c.execute(
+            "DELETE FROM audit_log WHERE id IN (SELECT id FROM (SELECT id, ROW_NUMBER() OVER (PARTITION BY actor ORDER BY id DESC) AS n FROM audit_log) WHERE n > ?1)",
+            [share],
+        )?;
+    }
+    Ok(())
+}
+
+/// The most entries each actor may keep so that, with `counts` entries per actor, at most `max` are
+/// kept in all (each keeping `min(count, share)`); `None` if all of them fit. Never below 1.
+fn audit_share(mut counts: Vec<i64>, max: i64) -> Option<i64> {
+    counts.sort_unstable();
+    let mut left = max;
+    for (i, &n) in counts.iter().enumerate() {
+        let actors = (counts.len() - i) as i64;
+        if n.saturating_mul(actors) > left {
+            return Some((left / actors).max(1));
+        }
+        left -= n;
+    }
+    None
 }
 
 
@@ -707,6 +737,32 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("mp-store-{}", secret::random_string(8)));
         std::fs::create_dir_all(&dir).unwrap();
         (Store::open(&dir.join("db.sqlite")).unwrap(), dir)
+    }
+
+    /// SEC-066: each actor keeps the largest equal share that fits; one that writes little loses
+    /// nothing while another holds more.
+    #[test]
+    fn the_audit_log_is_pruned_from_whoever_wrote_the_most() {
+        assert_eq!(audit_share(vec![10, 20, 30], 100), None, "all fit");
+        assert_eq!(audit_share(vec![], 100), None);
+        assert_eq!(audit_share(vec![1, 101_000], 100_000), Some(99_999), "the machine gives way, the administrator's one stays");
+        assert_eq!(audit_share(vec![50, 50, 50], 120), Some(40));
+        assert_eq!(audit_share(vec![5, 1_000, 1_000], 1_000), Some(497));
+        assert_eq!(audit_share(vec![3; 10], 5), Some(1), "never below one");
+
+        let (s, dir) = store();
+        s.audit("admin-token", "user.create", "u1", "").unwrap();
+        for i in 0..30 {
+            s.audit("agent:mallory", "tunnel.create", &i.to_string(), "").unwrap();
+        }
+        s.audit("user:ann", "session.login", "u1", "").unwrap();
+        s.with(|c| prune_audit(c, 12)).unwrap();
+        let left = s.audit_entries(100).unwrap();
+        assert_eq!(left.len(), 12);
+        assert!(left.iter().any(|a| a.action == "user.create") && left.iter().any(|a| a.action == "session.login"));
+        let theirs: Vec<_> = left.iter().filter(|a| a.actor == "agent:mallory").map(|a| a.resource.as_str()).collect();
+        assert_eq!(theirs.first(), Some(&"29"), "the machine keeps its newest");
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]

@@ -1305,7 +1305,10 @@ minutes, doubling after each further failure up to a day (`agent/upgrades.rs`, S
 * Roles: `admin` and `member`, checked only through `authz::authorize`. Users can't change their
   own role or status. The audit log (bounded: 90 days by default, at most 100,000 rows) records
   sign-ins, failed sign-ins, account changes, tunnel deletions, agent revocations and
-  enrollment tokens.
+  enrollment tokens. Past 100,000 rows the hourly prune takes from whoever wrote the most: each
+  actor (a machine, a person, anonymous failed sign-ins together) keeps its newest rows up to the
+  largest equal share that fits, so a machine registering tunnels in a loop pushes out only its
+  own rows (SEC-066). Between prunes the table grows with what is written.
 * The management UI, API and agent endpoint answer only for `management.hostname`: its TLS
   listener has no certificate for other names and returns 421 for another `Host`. Tunnels share
   the parent domain, so serving the UI under a tunnel's name would hand its cookie to that
