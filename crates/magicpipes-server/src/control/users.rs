@@ -44,30 +44,79 @@ fn argon2() -> Argon2<'static> {
     Argon2::new(Algorithm::Argon2id, Version::V0x13, Params::new(19 * 1024, 2, 1, None).expect("valid Argon2 parameters"))
 }
 
-/// Failed password logins per account (by email), or wrong sign-in codes (by account id).
+/// Failed password logins per account (by email), or wrong sign-in codes (by account id). Each entry
+/// is `(failures, since, next allowed attempt)`.
+///
+/// The table holds [`ACCOUNT_TRACKED`] accounts. When it is full, room is made by forgetting an
+/// account that isn't being slowed down; one that is stays until its window ends. If every entry
+/// is being slowed down, the failures of accounts that don't fit are counted together, in one of
+/// [`OVERFLOW_BUCKETS`] buckets chosen by a keyed hash of the account (SEC-022), and every account
+/// in a bucket that is slowed down shares its one attempt per spacing. A full table never means
+/// "not counted"; what it costs honest people is in [`Self::throttled`].
 pub(super) struct AccountLimiter {
     map: Mutex<HashMap<String, (u32, Instant, Instant)>>,
+    overflow: Mutex<Vec<(u32, Instant, Instant)>>,
+    hasher: std::collections::hash_map::RandomState,
     failures: u32,
     window: Duration,
     spacing: Duration,
 }
 
+/// Buckets for the accounts that don't fit in a full table of slowed-down ones.
+const OVERFLOW_BUCKETS: usize = 4096;
+
 impl Default for AccountLimiter {
     /// For passwords.
     fn default() -> Self {
-        Self { map: Mutex::default(), failures: ACCOUNT_FAILURES, window: ACCOUNT_WINDOW, spacing: ACCOUNT_SPACING }
+        Self::new(ACCOUNT_FAILURES, ACCOUNT_WINDOW, ACCOUNT_SPACING)
     }
 }
 
 impl AccountLimiter {
-    /// For codes from an authenticator app.
-    pub(super) fn for_codes() -> Self {
-        Self { map: Mutex::default(), failures: CODE_FAILURES, window: CODE_WINDOW, spacing: CODE_WINDOW }
+    fn new(failures: u32, window: Duration, spacing: Duration) -> Self {
+        let now = Instant::now();
+        let overflow = Mutex::new(vec![(0, now, now); OVERFLOW_BUCKETS]);
+        Self { map: Mutex::default(), overflow, hasher: Default::default(), failures, window, spacing }
     }
 
+    /// For codes from an authenticator app.
+    pub(super) fn for_codes() -> Self {
+        Self::new(CODE_FAILURES, CODE_WINDOW, CODE_WINDOW)
+    }
+
+    fn bucket(&self, email: &str) -> usize {
+        use std::hash::BuildHasher;
+        (self.hasher.hash_one(email) % OVERFLOW_BUCKETS as u64) as usize
+    }
+
+    fn slowed(&self, (n, since, next): &(u32, Instant, Instant)) -> bool {
+        *n >= self.failures && since.elapsed() < self.window && Instant::now() < *next
+    }
+
+    /// Whether `email` must wait before its next attempt. An account in the table answers for
+    /// itself; one that isn't answers by its overflow bucket. While an attack keeps the table full
+    /// of slowed-down accounts and fails often enough in a bucket (about one failure every
+    /// [`ACCOUNT_SPACING`] in each of 4,096 buckets, after the 100,000 that keep the table full, all
+    /// Argon2 hashes, from enough addresses to pass the per-client limiter), an honest person whose
+    /// account isn't in the table shares that bucket's one attempt per spacing with the attacker:
+    /// slowed down, as an account under attack is today, never locked out.
     pub(super) fn throttled(&self, email: &str) -> bool {
-        let map = self.map.lock().unwrap();
-        map.get(email).is_some_and(|(n, since, next)| *n >= self.failures && since.elapsed() < self.window && Instant::now() < *next)
+        if let Some(e) = self.map.lock().unwrap().get(email) {
+            return self.slowed(e);
+        }
+        let bucket = self.bucket(email);
+        self.overflow.lock().unwrap().get(bucket).is_some_and(|e| self.slowed(e))
+    }
+
+    fn count(&self, e: &mut (u32, Instant, Instant)) {
+        let now = Instant::now();
+        if e.1.elapsed() >= self.window {
+            *e = (0, now, now);
+        }
+        e.0 = e.0.saturating_add(1);
+        if e.0 >= self.failures {
+            e.2 = now + self.spacing;
+        }
     }
 
     pub(super) fn failed(&self, email: &str) {
@@ -82,19 +131,21 @@ impl AccountLimiter {
                     Some(k) => {
                         map.remove(&k);
                     }
-                    None => return,
+                    // No room: counted with the others that don't fit.
+                    None => {
+                        drop(map);
+                        let bucket = self.bucket(email);
+                        if let Some(e) = self.overflow.lock().unwrap().get_mut(bucket) {
+                            self.count(e);
+                        }
+                        return;
+                    }
                 }
             }
         }
         let now = Instant::now();
         let e = map.entry(email.to_string()).or_insert((0, now, now));
-        if e.1.elapsed() >= self.window {
-            *e = (0, now, now);
-        }
-        e.0 = e.0.saturating_add(1);
-        if e.0 >= self.failures {
-            e.2 = now + self.spacing;
-        }
+        self.count(e);
     }
 
     pub(super) fn succeeded(&self, email: &str) {
@@ -762,7 +813,6 @@ mod tests {
     /// failures: otherwise the victim's password can then be guessed without the account ever
     /// being slowed down. The control: the victim is slowed down in a table with room.
     #[test]
-    #[ignore = "SEC candidate T03-1: a table full of throttled accounts stops counting anyone else's failures"]
     fn a_full_table_of_throttled_accounts_still_slows_down_the_next() {
         let l = AccountLimiter::default();
         for _ in 0..ACCOUNT_FAILURES {

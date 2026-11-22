@@ -22,6 +22,7 @@ mod email;
 mod extract;
 mod health;
 mod html;
+pub(crate) use html::esc;
 mod icons;
 mod machine;
 mod notify;
@@ -365,22 +366,60 @@ const MAX_FAILURES: u32 = 10;
 const FAILURE_WINDOW: Duration = Duration::from_secs(300);
 const MAX_TRACKED: usize = 10_000;
 
+/// Buckets for the clients that don't fit in a full table of blocked ones.
+const OVERFLOW_BUCKETS: usize = 4096;
+
 /// Failed credential checks per client. Admin and API tokens carry at least 192 bits, so for
 /// them this sheds load from guessing rather than protecting the secret: callers check them
 /// first, and valid ones are accepted even from a blocked address, so nobody can lock an admin
 /// out. Passwords are guessable, so a blocked client's password logins are refused before they
 /// are hashed (`over_limit`).
+///
+/// As the per-account limiter does (`control::users::AccountLimiter`), a full table makes room by
+/// forgetting a client that isn't blocked, never one that is (SEC-022). If every entry is blocked,
+/// a client that doesn't fit is counted in one of [`OVERFLOW_BUCKETS`] buckets, chosen by a keyed
+/// hash of its network (IPv4 /24, IPv6 /48), so an attacker's own addresses share few buckets. What
+/// that costs honest people: while the table stays full of blocked clients (100,000 failures every
+/// 5 minutes), a client whose bucket is blocked can't sign in with a password for the rest of the
+/// bucket's 5 minutes; tokens, sessions and other networks' buckets are unaffected.
 #[derive(Default)]
 struct FailureLimiter {
     map: Mutex<HashMap<IpAddr, (u32, Instant)>>,
+    overflow: Mutex<HashMap<usize, (u32, Instant)>>,
+    hasher: std::collections::hash_map::RandomState,
+}
+
+/// Whether a client entry is blocked.
+fn blocked((n, since): &(u32, Instant)) -> bool {
+    *n >= MAX_FAILURES && since.elapsed() < FAILURE_WINDOW
+}
+
+/// Counts a failure; `true` when the client was already over the limit.
+fn count(e: &mut (u32, Instant)) -> bool {
+    if e.1.elapsed() >= FAILURE_WINDOW {
+        *e = (0, Instant::now());
+    }
+    e.0 = e.0.saturating_add(1);
+    e.0 > MAX_FAILURES
 }
 
 impl FailureLimiter {
+    fn bucket(&self, ip: IpAddr) -> usize {
+        use std::hash::BuildHasher;
+        let network = match ip {
+            IpAddr::V4(v4) => u128::from(u32::from(v4) & 0xffff_ff00),
+            IpAddr::V6(v6) => u128::from(v6) & !((1u128 << 80) - 1),
+        };
+        (self.hasher.hash_one(network) % OVERFLOW_BUCKETS as u64) as usize
+    }
+
     /// Is the client over the limit? Records nothing.
     fn over_limit(&self, ip: Option<IpAddr>) -> bool {
         let Some(ip) = ip.map(client_key) else { return false };
-        let map = self.map.lock().unwrap();
-        map.get(&ip).is_some_and(|(n, since)| *n >= MAX_FAILURES && since.elapsed() < FAILURE_WINDOW)
+        if let Some(e) = self.map.lock().unwrap().get(&ip) {
+            return blocked(e);
+        }
+        self.overflow.lock().unwrap().get(&self.bucket(ip)).is_some_and(blocked)
     }
 
     /// Records a failed attempt; `true` when the client was already over the limit.
@@ -390,16 +429,21 @@ impl FailureLimiter {
         if map.len() >= MAX_TRACKED && !map.contains_key(&ip) {
             map.retain(|_, (_, since)| since.elapsed() < FAILURE_WINDOW);
             if map.len() >= MAX_TRACKED {
-                let oldest = map.iter().min_by_key(|(_, (_, since))| *since).map(|(k, _)| *k);
-                oldest.map(|k| map.remove(&k));
+                let oldest = map.iter().filter(|(_, e)| !blocked(e)).min_by_key(|(_, (_, since))| *since).map(|(k, _)| *k);
+                match oldest {
+                    Some(k) => {
+                        map.remove(&k);
+                    }
+                    None => {
+                        drop(map);
+                        let mut overflow = self.overflow.lock().unwrap();
+                        let bucket = self.bucket(ip);
+                        return count(overflow.entry(bucket).or_insert((0, Instant::now())));
+                    }
+                }
             }
         }
-        let e = map.entry(ip).or_insert((0, Instant::now()));
-        if e.1.elapsed() >= FAILURE_WINDOW {
-            *e = (0, Instant::now());
-        }
-        e.0 = e.0.saturating_add(1);
-        e.0 > MAX_FAILURES
+        count(map.entry(ip).or_insert((0, Instant::now())))
     }
 }
 
@@ -486,7 +530,6 @@ mod tests {
     /// other addresses fail meanwhile: filling the table must not make room by forgetting it. The
     /// control: it is blocked before.
     #[test]
-    #[ignore = "SEC candidate T03-2: failures from 10,000 other addresses unblock a blocked client"]
     fn a_flood_of_other_addresses_does_not_unblock_a_client() {
         let l = FailureLimiter::default();
         let blocked: IpAddr = "203.0.113.9".parse().unwrap();

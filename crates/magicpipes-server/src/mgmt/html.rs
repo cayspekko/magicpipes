@@ -15,7 +15,7 @@ dialog{max-height:calc(100% - 48px);padding:20px 22px;border:1px solid var(--lin
 dialog.ask{width:min(460px,calc(100% - 32px))}.ask p{margin:0;overflow-wrap:anywhere}
 .dialog-foot{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:8px;margin-top:18px;padding-top:14px;border-top:1px solid var(--line)}"#;
 
-pub(super) fn esc(s: &str) -> String {
+pub(crate) fn esc(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
         match c {
