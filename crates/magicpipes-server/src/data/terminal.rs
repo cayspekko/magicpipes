@@ -239,7 +239,7 @@ where
         let _ = channel.window_change(cols, rows, 0, 0).await;
     }
     tracing::info!(user = %o.user_id, tunnel = %o.tunnel_id, %login, client = %o.client, "browser terminal opened");
-    let _ = dp.ssh_reports.try_send(Report::Terminal { user_id: o.user_id.clone(), tunnel_id: o.tunnel_id.clone(), login, client: o.client });
+    dp.report(Report::Terminal { user_id: o.user_id.clone(), tunnel_id: o.tunnel_id.clone(), login, client: o.client });
     let last = pump(&dp, &mut ws, &mut channel, &o).await;
     let _ = handle.disconnect(Disconnect::ByApplication, "", "").await;
     if let Some(msg) = last {
@@ -279,7 +279,7 @@ async fn log_in(dp: &DataPlane, o: &Opening, login: &str, (cols, rows): (u32, u3
                 && *kept != shown
             {
                 tracing::warn!(tunnel = %o.tunnel_id, %kept, %shown, "browser terminal refused a changed host key");
-                let _ = dp.ssh_reports.try_send(Report::KeyRefused { tunnel_id: o.tunnel_id.clone() });
+                dp.report(Report::KeyRefused { tunnel_id: o.tunnel_id.clone() });
                 return Err(refusal(
                     ErrorCode::Forbidden,
                     format!(
@@ -312,7 +312,7 @@ async fn log_in(dp: &DataPlane, o: &Opening, login: &str, (cols, rows): (u32, u3
     if route.host_key.is_none()
         && let Some(fingerprint) = seen.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
     {
-        let _ = dp.ssh_reports.try_send(Report::HostKey { tunnel_id: route.tunnel_id.clone(), fingerprint });
+        dp.report(Report::HostKey { tunnel_id: route.tunnel_id.clone(), fingerprint });
     }
     let failed = |e: russh::Error| {
         tracing::debug!(tunnel = %o.tunnel_id, error = %e, "browser terminal: no shell");

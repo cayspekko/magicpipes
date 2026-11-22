@@ -997,7 +997,10 @@ tunnel, never an address.
 * **Threads:** the handshake is a management request, answered on the control threads (it reads only
   the published table); the connection runs on the traffic threads.
 * **Audit:** approvals (`connect.approve`, `connect.deny`), and use through the gateway's report
-  queue (`tunnel.connect`, once a minute at most per person and tunnel, dropped when the queue is full).
+  queue (`tunnel.connect`, once a minute at most per person and tunnel, dropped when the queue of 256 is full; the gateway,
+  terminals and desktops report the same way). Dropped reports are counted, and every 10 s the
+  count goes to the log (a warning) and the audit log (`audit.dropped`), so a loss is never silent
+  (SEC-070).
 * **What it costs** (`scripts/bench --suite connect`: the same HTTP application through a public TCP
   port and through `connect`, three runs). Static Linux in a VM, port against `connect`: small requests
   16 at a time, 102,600 a second against 75,300; new connections 23,000 against 6,750, since each makes

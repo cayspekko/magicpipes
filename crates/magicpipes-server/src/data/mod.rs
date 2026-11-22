@@ -311,8 +311,10 @@ pub struct DataPlane {
     /// The threads that carry traffic. `None` only in unit tests without a runtime.
     traffic: Option<tokio::runtime::Handle>,
     /// What the SSH gateway reports to the control plane, which is free to write it down. Traffic
-    /// doesn't wait for this: when it's full, reports are dropped.
+    /// doesn't wait for this: when it's full, reports are dropped and counted in
+    /// `ssh_reports_dropped`, which the control plane writes down (SEC-070).
     ssh_reports: mpsc::Sender<ssh::Report>,
+    ssh_reports_dropped: std::sync::atomic::AtomicU64,
     ssh_reports_rx: Mutex<Option<mpsc::Receiver<ssh::Report>>>,
     /// The fingerprint of the SSH gateway's host key, once it has one.
     ssh_fingerprint: std::sync::OnceLock<String>,
@@ -355,6 +357,7 @@ impl DataPlane {
             pool: pool::Pool::default(),
             traffic,
             ssh_reports,
+            ssh_reports_dropped: std::sync::atomic::AtomicU64::new(0),
             ssh_reports_rx: Mutex::new(Some(ssh_reports_rx)),
             ssh_fingerprint: std::sync::OnceLock::new(),
             ssh_ca: std::sync::OnceLock::new(),
@@ -382,6 +385,18 @@ impl DataPlane {
             });
         }
         dp
+    }
+
+    /// Hands a report to the control plane without waiting; one that doesn't fit is counted.
+    pub(crate) fn report(&self, report: ssh::Report) {
+        if self.ssh_reports.try_send(report).is_err() {
+            self.ssh_reports_dropped.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// How many reports didn't fit since the last call.
+    pub fn dropped_reports(&self) -> u64 {
+        self.ssh_reports_dropped.swap(0, std::sync::atomic::Ordering::Relaxed)
     }
 
     /// The SSH gateway's reports, for the control plane; `None` after the first call.

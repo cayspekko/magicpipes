@@ -392,7 +392,7 @@ impl Handler for Client {
             };
             reply.accept().await;
             let report = Report::Connected { user_id: who.key.user_id.clone(), key_id: who.key.id.clone(), tunnel_id: route.tunnel_id.clone(), client: peer.ip() };
-            let _ = dp.ssh_reports.try_send(report);
+            dp.report(report);
             let id = channel.id();
             tokio::select! {
                 _ = super::io::bridge(channel.into_stream(), stream, None, stop.child_token(), route.stats.clone()) => {}
@@ -516,6 +516,29 @@ mod tests {
         stop.cancel();
         assert_eq!(written(), queued, "the control: what was queued is written");
         assert_eq!(written(), 300, "{} of 300 people's connections left no audit entry, and nothing says so", 300 - written());
+    }
+
+    /// SEC-070: reports that don't fit the queue are counted, and the count reaches the log and
+    /// the audit log once the control threads catch up; the data plane never waits.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reports_that_dont_fit_are_counted_and_the_count_written_down() {
+        let f = crate::control::tests::fixture();
+        let client: std::net::IpAddr = "203.0.113.5".parse().unwrap();
+        for i in 0..300 {
+            f.data.report(Report::Connect { user_id: format!("us_{i}"), tunnel_id: "tn_x".into(), client });
+        }
+        let stop = CancellationToken::new();
+        f.cp.start(stop.clone());
+        let entries = || f.cp.audit_entries(&crate::authz::Principal::AdminToken, 1000).unwrap();
+        let until = std::time::Instant::now() + Duration::from_secs(20);
+        while !entries().iter().any(|a| a.action == "audit.dropped") && std::time::Instant::now() < until {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        stop.cancel();
+        let entries = entries();
+        assert_eq!(entries.iter().filter(|a| a.action == "tunnel.connect").count(), REPORT_QUEUE);
+        let dropped: Vec<_> = entries.iter().filter(|a| a.action == "audit.dropped").map(|a| a.detail.as_str()).collect();
+        assert_eq!(dropped, [format!("{} connection reports not recorded", 300 - REPORT_QUEUE)], "the loss is written down once");
     }
 
     #[test]

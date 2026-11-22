@@ -171,7 +171,7 @@ impl DataPlane {
         let Opened { person, found, client, stream, _slot } = o;
         let tunnel_id = found.route.tunnel_id.clone();
         tracing::debug!(user = %person.user_id, tunnel = %tunnel_id, %client, "connect: opened");
-        let _ = self.ssh_reports.try_send(Report::Connect { user_id: person.user_id.clone(), tunnel_id: tunnel_id.clone(), client });
+        self.report(Report::Connect { user_id: person.user_id.clone(), tunnel_id: tunnel_id.clone(), client });
         let idle = match found.kind {
             Kind::Udp => Some(self.settings.ports.udp_idle_timeout),
             _ => self.settings.ports.tcp_idle_timeout,

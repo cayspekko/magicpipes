@@ -261,7 +261,7 @@ where
         return;
     }
     tracing::info!(user = %o.user_id, tunnel = %o.tunnel_id, client = %o.client, "remote desktop opened");
-    let _ = dp.ssh_reports.try_send(Report::Desktop { user_id: o.user_id.clone(), tunnel_id: o.tunnel_id.clone(), client: o.client, kind: Kind::Rdp });
+    dp.report(Report::Desktop { user_id: o.user_id.clone(), tunnel_id: o.tunnel_id.clone(), client: o.client, kind: Kind::Rdp });
     pump(&dp, ws, tls, &o, Kind::Rdp).await;
 }
 
@@ -297,12 +297,12 @@ async fn reach(dp: &DataPlane, o: &Opening, x224_request: &[u8]) -> Result<Reach
     match &route.host_key {
         Some(kept) if *kept != shown => {
             tracing::warn!(tunnel = %o.tunnel_id, %kept, %shown, "remote desktop refused a changed certificate");
-            let _ = dp.ssh_reports.try_send(Report::KeyRefused { tunnel_id: o.tunnel_id.clone() });
+            dp.report(Report::KeyRefused { tunnel_id: o.tunnel_id.clone() });
             Err(Refusal::CertificateChanged)
         }
         Some(_) => Ok(Reached::Tls(tls, x224)),
         None => {
-            let _ = dp.ssh_reports.try_send(Report::HostKey { tunnel_id: route.tunnel_id.clone(), fingerprint: shown });
+            dp.report(Report::HostKey { tunnel_id: route.tunnel_id.clone(), fingerprint: shown });
             Ok(Reached::Tls(tls, x224))
         }
     }
@@ -421,7 +421,7 @@ where
         return;
     }
     tracing::info!(user = %o.user_id, tunnel = %o.tunnel_id, client = %o.client, "remote desktop opened");
-    let _ = dp.ssh_reports.try_send(Report::Desktop { user_id: o.user_id.clone(), tunnel_id: o.tunnel_id.clone(), client: o.client, kind: Kind::Vnc });
+    dp.report(Report::Desktop { user_id: o.user_id.clone(), tunnel_id: o.tunnel_id.clone(), client: o.client, kind: Kind::Vnc });
     pump(&dp, ws, stream, &o, Kind::Vnc).await;
 }
 

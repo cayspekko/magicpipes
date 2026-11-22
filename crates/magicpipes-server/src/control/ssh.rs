@@ -25,6 +25,8 @@ const MAX_KEY_CHARS: usize = 4096;
 /// One person connecting again and again, as scripts and `rsync` loops do, is one line in the audit
 /// log and one write for this long.
 const REPORT_EVERY: Duration = Duration::from_secs(60);
+/// How often the reports the data plane dropped are counted into the log.
+const DROPPED_EVERY: Duration = Duration::from_secs(10);
 
 /// Pairs of person and machine remembered for that; a sweep drops what has expired.
 const MAX_REMEMBERED: usize = 10_000;
@@ -150,9 +152,11 @@ impl ControlPlane {
         let me = self.clone();
         tokio::spawn(async move {
             let mut seen: HashMap<(String, String), Instant> = HashMap::new();
+            let mut tick = tokio::time::interval(DROPPED_EVERY);
             loop {
                 tokio::select! {
                     _ = shutdown.cancelled() => return,
+                    _ = tick.tick() => me.write_down_dropped_reports(),
                     report = reports.recv() => match report {
                         Some(Report::Connected { user_id, key_id, tunnel_id, client }) => {
                             if me.first_in_a_while(&mut seen, &key_id, &tunnel_id) {
@@ -182,6 +186,17 @@ impl ControlPlane {
                 }
             }
         });
+    }
+
+    /// Writes down how many reports the data plane couldn't queue since last time, if any: a line
+    /// in the log and an audit entry, since connections went unrecorded (SEC-070). A host key not
+    /// kept is reported again at the machine's next terminal or desktop, as is a refused one.
+    pub(super) fn write_down_dropped_reports(&self) {
+        let dropped = self.data.dropped_reports();
+        if dropped > 0 {
+            tracing::warn!(dropped, "connections through the gateway, terminals, desktops or connect went unrecorded: the audit log fell behind");
+            self.audit_as(Principal::Anonymous.actor(), "audit.dropped", "reports", &format!("{dropped} connection reports not recorded"));
+        }
     }
 
     /// Whether `who` reaching `tunnel` is worth writing down: not if they did within [`REPORT_EVERY`].
