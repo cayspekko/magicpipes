@@ -5830,7 +5830,6 @@ async fn env_wait(what: &str, within: Duration, f: impl Fn() -> bool) {
 /// break followed by a fake line reaches stdout without them. The control: the id's words are
 /// shown.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "SEC-041 (open for this string): status prints the stored agent_id raw"]
 async fn magicpipes_status_shows_no_terminal_controls_from_a_stored_agent_id() {
     let dir = scratch("status");
     let s = hostile::HostileServer::start(&dir, false).await;
