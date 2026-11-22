@@ -226,14 +226,15 @@ rule is one tunnel, since a tunnel sends a whole hostname to one backend:
   `magicpipes.io/name` annotation.
 * **One path, `/`** (or none), whose backend is a Service in the Ingress's namespace, by port number
   or name. The agent reaches it at its cluster IP, or a headless one at `<service>.<namespace>.svc`,
-  and checks the Service again every minute.
+  and checks the Service again every minute. An `ExternalName` Service is refused, since its name
+  is an alias for any host its author chose.
 * **Annotations:** `magicpipes.io/visibility` (`public` or `private`; without it, the machine's
   default), `magicpipes.io/tags` (a comma-separated list, which makes it private),
   `magicpipes.io/check-path`, and `magicpipes.io/checks: off`.
 * **What can't be served** is logged, once each time the Ingress changes: several paths for one host,
-  wildcard hosts, a host with more than one label before the base domain, a missing Service or port.
-  It doesn't hold up the agent's readiness, since it never could be served. `spec.tls` is ignored:
-  MagicPipes gets the certificates.
+  wildcard hosts, a host with more than one label before the base domain, a missing Service or port,
+  an `ExternalName` Service. It doesn't hold up the agent's readiness, since it never could be
+  served. `spec.tls` is ignored: MagicPipes gets the certificates.
 * **Status.** Once a rule's tunnel works, the Ingress's `status.loadBalancer.ingress` lists its
   public hostname, which `kubectl get ingress` shows as its address.
 
@@ -301,7 +302,10 @@ and RoleBinding there instead.
 
 Anyone who can create an Ingress of the class in a watched namespace can publish that namespace's
 Services through this machine, as with any ingress controller: limit who can, with the namespace or
-RBAC. Whether a tunnel may be public is still the machine's to decide: one enrolled without public
+RBAC. What such a Service reaches is Kubernetes' to say: its pods, or for a Service without a
+selector, whatever addresses its author put in its EndpointSlices (Kubernetes refuses loopback and
+link-local ones there). The gateway reaches those as any pod would, so a network policy on the
+gateway's pod is what limits them. Whether a tunnel may be public is still the machine's to decide: one enrolled without public
 tunnels refuses a public one, and its rule is logged as not served.
 
 ## Replicas

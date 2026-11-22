@@ -5291,7 +5291,6 @@ async fn an_ingress_publishes_only_services_of_its_own_namespace() {
 /// `ExternalName` case: the gateway tries `ext.web.svc`, which the cluster's DNS answers with the
 /// name the Service's author wrote (`secret.team-b.svc.cluster.local` here).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "SEC candidate T05-5: an Ingress to an ExternalName Service is served, at the name its author chose"]
 async fn an_ingress_to_an_external_name_service_is_refused() {
     let (_, external) = ingress_world().await;
     assert!(external.is_empty(), "{}", external.join("\n"));

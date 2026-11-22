@@ -315,6 +315,9 @@ pub struct Service {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct ServiceSpec {
+    /// `ClusterIP` when absent.
+    #[serde(default, rename = "type")]
+    pub kind: Option<String>,
     #[serde(default, rename = "clusterIP")]
     pub cluster_ip: Option<String>,
     #[serde(default)]

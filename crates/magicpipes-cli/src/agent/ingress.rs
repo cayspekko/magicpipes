@@ -164,8 +164,13 @@ fn wants(ing: &Ingress, base_domain: &str) -> Vec<Result<Want, (String, String)>
 }
 
 /// The `add` arguments for a rule, once its Service is known: its cluster IP, or for a headless
-/// one, its name in the cluster's DNS.
+/// one, its name in the cluster's DNS. An `ExternalName` Service (or a type this doesn't know) is
+/// refused: its name in the cluster's DNS is an alias for whatever host its author chose.
 fn words(ing: &Ingress, want: &Want, svc: &Service) -> Result<Vec<String>, String> {
+    match svc.spec.kind.as_deref() {
+        None | Some("ClusterIP" | "NodePort" | "LoadBalancer") => {}
+        Some(kind) => return Err(format!("service {} is of type {kind}; only Services with endpoints in the cluster are served", want.service)),
+    }
     let port = match &want.port {
         Port::Number(n) => *n,
         Port::Name(name) => svc.spec.ports.iter().find(|p| p.name.as_deref() == Some(name)).map(|p| p.port).ok_or_else(|| format!("service {} has no port named {name}", want.service))?,
@@ -495,6 +500,14 @@ mod tests {
         assert_eq!(words(&ing, &first, &headless).unwrap()[2], "front.web.svc");
         let unnamed: Service = serde_json::from_str(r#"{"spec":{"clusterIP":"10.0.0.7","ports":[{"port":80}]}}"#).unwrap();
         assert!(words(&ing, &first, &unnamed).unwrap_err().contains("no port named http"));
+        // An ExternalName Service is an alias for any host its author names: refused, as is a type
+        // this doesn't know. The other types are reached at their cluster IP.
+        let external: Service = serde_json::from_str(r#"{"spec":{"type":"ExternalName","externalName":"db.other.svc.cluster.local","ports":[{"name":"http","port":80}]}}"#).unwrap();
+        assert!(words(&ing, &first, &external).unwrap_err().contains("of type ExternalName"));
+        let odd: Service = serde_json::from_str(r#"{"spec":{"type":"Tunnel","clusterIP":"10.0.0.7","ports":[{"name":"http","port":80}]}}"#).unwrap();
+        assert!(words(&ing, &first, &odd).is_err());
+        let balanced: Service = serde_json::from_str(r#"{"spec":{"type":"LoadBalancer","clusterIP":"10.0.0.7","ports":[{"name":"http","port":80}]}}"#).unwrap();
+        assert_eq!(words(&ing, &first, &balanced).unwrap()[2], "10.0.0.7");
         // The words are an `add` that checks out.
         let d = crate::declared::declare(words(&ing, &first, &svc).unwrap()).unwrap();
         assert_eq!((d.label.as_str(), d.req.port, d.req.host.as_deref(), d.req.no_check), ("shop", Some(80), Some("10.0.0.7"), true));

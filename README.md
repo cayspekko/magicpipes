@@ -1484,6 +1484,9 @@ docker run -d -v magicpipes-agent:/data -e MAGICPIPES_SERVER=https://mp.example.
 
 * **`MAGICPIPES_INGRESS_CLASS=magicpipes`** serves the cluster's Ingress objects of that class as
   tunnels, one per host, as they come and go, and writes each one's public hostname to its status.
+  A backend is a Service in the Ingress's own namespace, reached at its cluster IP (a headless one
+  by its name); `ExternalName` Services are refused. Whoever may create Services there decides what
+  they reach, endpoints they write themselves included, so limit that with RBAC and network policy.
 
 These are read only by `agent run` in the foreground. [docs/KUBERNETES.md](docs/KUBERNETES.md) has a
 gateway Deployment, a sidecar, and replicas: several copies of one machine serving side by side,
