@@ -222,6 +222,12 @@ impl Drop for ClientSlot {
 
 const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// What hyper may buffer for one connection: a request's head must fit, and an answer waits here,
+/// copied, for a client that reads slowly. hyper's default (about 400 KiB) for every visitor who
+/// doesn't read was the largest part of what one agent connection could make the server hold
+/// (SEC-082); data waits in the stream instead, where its window applies.
+const CONN_BUFFER: usize = magicpipes_core::mux::COPY_BUFFER;
+
 /// Refusals that anyone can cause as often as they like, counted, so the log gets a line for them
 /// at most once an interval, with how many there were (SEC-074): a flood doesn't set the log's
 /// volume, and nothing goes unsaid. Lock-free, for the traffic threads.
@@ -629,7 +635,7 @@ where
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
 {
     let mut builder = hyper::server::conn::http1::Builder::new();
-    builder.timer(TokioTimer::new()).header_read_timeout(header_timeout).keep_alive(true);
+    builder.timer(TokioTimer::new()).header_read_timeout(header_timeout).keep_alive(true).max_buf_size(CONN_BUFFER);
     let activity = Activity::new();
     let first = Arc::new(tokio::sync::Notify::new());
     let (seen, gave_way) = (Arc::new(AtomicBool::new(false)), waiting.gave_way.clone());

@@ -254,7 +254,8 @@ its own (`agent/session.rs` "lanes"; `control/sessions.rs` `Link`; `data::AgentL
   because there are more connections, and a connection coming back on one wakes a request waiting
   on another, which then picks again.
 * **Cost:** each connection holds a 64 KiB write batch and TLS buffers at each end and pings every
-  15 s, and may buffer up to 128 MiB of receive window on the server (see the known costs below).
+  15 s, and may buffer up to 128 MiB of receive window on the server, and about 56 MiB above it
+  (see the known costs below).
 * **Measured** (2026-11-10, traffic suite against one connection, 3 rounds). Static Linux, 4-vCPU
   VM: 4 downloads at once +47%, 4 raw-port streams +102%, small requests during downloads 1.91 ms
   to 0.28 ms, 400 requests in flight served in full at 117k/s where one connection turned away a
@@ -1489,9 +1490,13 @@ minutes, doubling after each further failure up to a day (`agent/upgrades.rs`, S
 * Four client addresses (or /64s) can hold one agent connection's 224 data streams, and 14 all of
   an agent's at 4 connections, which `body_idle_timeout_secs` and `tcp_idle_timeout_secs` can only
   shorten.
-* Each agent connection may buffer up to 128 MiB of yamux receive window, so an agent up to
-  `agents.max_connections` times that (512 MiB at the default 4): more connections carry more
-  users, and buffer more for them. UDP flow queues are bounded by datagram count (64 per flow), not
+* Each agent connection may buffer up to 128 MiB of yamux receive window, and above it, for each
+  of its 224 public streams whose visitor reads slowly, up to 256 KiB more: hyper's read-ahead on
+  the stream and the answer waiting for the visitor (64 KiB each, `COPY_BUFFER`, plus a piece on its
+  way) and TLS's 64 KiB. About 184 MiB a connection in all, so an agent up to
+  `agents.max_connections` times that (about 736 MiB at the default 4): more connections carry more
+  users, and buffer more for them. Measured with 225 visitors who read nothing (SEC-082, macOS): the
+  server grew by 136-155 MiB, from over 300 MiB with hyper's default buffers (about 400 KiB each way). UDP flow queues are bounded by datagram count (64 per flow), not
   bytes.
 * Windows IPC relies on `first_pipe_instance` and the default pipe ACL. Another local user who
   creates the pipe name first could receive the CLI's requests; an explicit owner-only ACL and

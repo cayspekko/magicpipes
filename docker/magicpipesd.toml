@@ -86,7 +86,8 @@ acme_directory = "letsencrypt-staging"   # switch to "letsencrypt" once it works
 # listen = "0.0.0.0:2222"
 
 # Connections one agent may hold at once (1 to 8; agents ask for 4). Each carries up to 224 streams
-# and may have up to 128 MiB of data on its way here.
+# and may have up to 128 MiB of data on its way here, plus up to 256 KiB a stream waiting for
+# visitors who read slowly.
 # [agents]
 # max_connections = 4
 

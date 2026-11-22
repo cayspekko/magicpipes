@@ -6224,7 +6224,6 @@ async fn firehose() -> (u16, std::sync::Arc<std::sync::atomic::AtomicU64>) {
 /// for one connection (plus 32 MiB for everything else 224 requests cost). Prints the numbers. The
 /// controls: a visitor who reads gets the body, and the flood took at least 200 streams.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "SEC candidate T08-4: one agent connection and 224 visitors who don't read make the server hold over 300 MiB"]
 async fn one_agent_connection_makes_the_server_hold_no_more_than_its_receive_window() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let env = server().await;

@@ -154,7 +154,7 @@ async fn proxy(dp: &Arc<DataPlane>, conn: &ConnInfo, mut req: Request<Incoming>)
     // both get a connection of their own. Everything else shares pooled ones.
     let (resp, reuse) = if upgrade || probe.is_some() {
         let upstream = open_upstream(dp, &route, &agent, client).await?;
-        let (mut sender, conn) = hyper::client::conn::http1::handshake::<_, Progress<Incoming>>(TokioIo::new(upstream))
+        let (mut sender, conn) = upstream_http().handshake::<_, Progress<Incoming>>(TokioIo::new(upstream))
             .await
             .map_err(|_| upstream_error(&route, UpstreamStatus::Closed))?;
         tokio::spawn(async move {
@@ -422,6 +422,16 @@ async fn send_shared(
     }
 }
 
+/// HTTP/1.1 to the agent's application over a stream. hyper reads ahead as far as its buffer goes,
+/// above the stream's receive window, and its default buffer (about 400 KiB) times the 224 streams of
+/// an agent connection let one agent make the server hold far more than its window (SEC-082). A
+/// response's head must fit in it too.
+pub(crate) fn upstream_http() -> hyper::client::conn::http1::Builder {
+    let mut builder = hyper::client::conn::http1::Builder::new();
+    builder.max_buf_size(magicpipes_core::mux::COPY_BUFFER);
+    builder
+}
+
 /// A new HTTP/1.1 connection over a shared stream, for the pool; `None` when the session has no
 /// stream to spare. When its streams are used up, idle pooled ones on it are closed to make room.
 async fn connect_shared(dp: &DataPlane, route: &Route, session: &MuxHandle) -> Result<Option<SendRequest<Progress<Incoming>>>, Response<ProxyBody>> {
@@ -438,7 +448,7 @@ async fn connect_shared(dp: &DataPlane, route: &Route, session: &MuxHandle) -> R
     proto::write_frame(&mut stream, &ServerOpen::Data { tunnel_id: route.tunnel_id.clone(), peer: None })
         .await
         .map_err(|_| fail())?;
-    let (sender, conn) = hyper::client::conn::http1::handshake::<_, Progress<Incoming>>(TokioIo::new(StatusPrefixed::new(stream)))
+    let (sender, conn) = upstream_http().handshake::<_, Progress<Incoming>>(TokioIo::new(StatusPrefixed::new(stream)))
         .await
         .map_err(|_| upstream_error(route, UpstreamStatus::Closed))?;
     tokio::spawn(async move {
