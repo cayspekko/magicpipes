@@ -1,10 +1,10 @@
 //! Shared accept loop: connection limit, optional TLS, HTTP/1.1 with upgrades, graceful shutdown.
 
 use std::convert::Infallible;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -104,11 +104,13 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Tracked<S> {
 }
 
 /// A connection's service, noting when its first request starts ([`Notify::notify_one`] keeps the
-/// note for a waiter that comes later). After that, a request costs one relaxed load.
+/// note for a waiter that comes later) and leaving the connections that may give way ([`Waiting`]).
+/// After that, a request costs one relaxed load.
 struct FirstRequest<S> {
     inner: S,
     started: Arc<tokio::sync::Notify>,
-    seen: std::sync::atomic::AtomicBool,
+    seen: Arc<AtomicBool>,
+    waiting: Mutex<Option<Ticket>>,
 }
 
 impl<S, R> Service<R> for FirstRequest<S>
@@ -123,6 +125,7 @@ where
         if !self.seen.load(Ordering::Relaxed) {
             self.seen.store(true, Ordering::Relaxed);
             self.started.notify_one();
+            drop(self.waiting.lock().unwrap_or_else(PoisonError::into_inner).take());
         }
         self.inner.call(req)
     }
@@ -161,6 +164,49 @@ impl Drop for ClientSlot {
 }
 
 const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long a connection that has had to make room waits for the place given up (SEC-064, SEC-069).
+const MAKING_ROOM: Duration = Duration::from_secs(1);
+
+/// A listener's (or a side's) connections that hold a place without having sent a request yet:
+/// still in their PROXY header or TLS handshake, or waiting for their first request. When the places
+/// run out, the one that has waited longest gives way to the newcomer, so a few addresses holding
+/// connections that say nothing can't keep everyone else out (SEC-064, SEC-069): honest clients
+/// say hello and ask at once, and the documented limits stay as they are. At most one entry per
+/// place, so the map is bounded by `max_connections`.
+#[derive(Default)]
+struct Waiting {
+    list: Mutex<BTreeMap<u64, CancellationToken>>,
+    next: AtomicU64,
+}
+
+/// A connection's entry in [`Waiting`], left on drop; `gave_way` is cancelled if it must give way.
+struct Ticket {
+    waiting: Arc<Waiting>,
+    seq: u64,
+    gave_way: CancellationToken,
+}
+
+impl Waiting {
+    fn enter(self: &Arc<Self>) -> Ticket {
+        let seq = self.next.fetch_add(1, Ordering::Relaxed);
+        let gave_way = CancellationToken::new();
+        self.list.lock().unwrap_or_else(PoisonError::into_inner).insert(seq, gave_way.clone());
+        Ticket { waiting: self.clone(), seq, gave_way }
+    }
+
+    /// Asks the connection that has waited longest to give up its place; false if none is waiting.
+    fn make_room(&self) -> bool {
+        let oldest = self.list.lock().unwrap_or_else(PoisonError::into_inner).pop_first();
+        oldest.map(|(_, gave_way)| gave_way.cancel()).is_some()
+    }
+}
+
+impl Drop for Ticket {
+    fn drop(&mut self) {
+        self.waiting.list.lock().unwrap_or_else(PoisonError::into_inner).remove(&self.seq);
+    }
+}
 
 /// How a listener stops. `shutdown` ends its accept loop; each connection then finishes the request
 /// under way, and one accepted a moment before gets its first request answered, since at a handover
@@ -216,25 +262,33 @@ pub async fn serve<F, S, B>(
 {
     let counts = Counts::new(&opts);
     let make_service = Arc::new(make_service);
-    while let Some((tcp, peer, permit)) = accept(&listener, &counts, &opts, &stop.shutdown).await {
+    while let Some((tcp, peer, permit, ticket)) = accept(&listener, &counts, &opts, &stop.shutdown).await {
         let make_service = make_service.clone();
         let tls = tls.clone();
         let stop = stop.clone();
         let opts = opts.clone();
         let counts = counts.clone();
         tracker.spawn(async move {
-            let Some((tcp, peer, limits)) = admit(tcp, peer, permit, &opts, &counts).await else { return };
+            let Some((tcp, peer, limits)) = gave_way_or(&ticket, admit(tcp, peer, permit, &opts, &counts)).await else { return };
             let (header_timeout, idle_timeout) = (opts.header_read_timeout, opts.idle_timeout);
             match tls {
                 Some(acceptor) => {
-                    let Some(stream) = handshake(&acceptor, tcp, peer).await else { return };
+                    let Some(stream) = gave_way_or(&ticket, handshake(&acceptor, tcp, peer)).await else { return };
                     let sni = stream.get_ref().1.server_name().map(str::to_ascii_lowercase);
                     let svc = make_service(ConnInfo { peer, sni, limits: limits.clone() });
-                    serve_conn(stream, svc, header_timeout, idle_timeout, stop).await
+                    serve_conn(stream, svc, header_timeout, idle_timeout, stop, ticket).await
                 }
-                None => serve_conn(tcp, make_service(ConnInfo { peer, sni: None, limits: limits.clone() }), header_timeout, idle_timeout, stop).await,
+                None => serve_conn(tcp, make_service(ConnInfo { peer, sni: None, limits: limits.clone() }), header_timeout, idle_timeout, stop, ticket).await,
             }
         });
+    }
+}
+
+/// `work`'s result, or `None` once the connection has had to give way.
+async fn gave_way_or<T>(ticket: &Ticket, work: impl Future<Output = Option<T>>) -> Option<T> {
+    tokio::select! {
+        r = work => r,
+        _ = ticket.gave_way.cancelled() => None,
     }
 }
 
@@ -252,7 +306,9 @@ pub struct Site<F> {
 /// (PROXY header and handshake included); then it takes a place on its side, `opts`' counts for
 /// the tunnels or the site's own, and is dropped if that side is full. So the two sides never share
 /// a count: a client with every place it may have on tunnels (a whole office behind one address)
-/// still reaches the management host, and the reverse.
+/// still reaches the management host, and the reverse. In every count a connection that hasn't sent
+/// a request yet gives way to a newcomer when the places run out ([`Waiting`]), so connections that
+/// never finish their handshake can't keep the management host from answering either.
 pub async fn serve_with_site<F, S, B, G, T, C>(
     listener: TcpListener,
     tls: TlsAcceptor,
@@ -280,7 +336,7 @@ pub async fn serve_with_site<F, S, B, G, T, C>(
     let site_counts = Counts::new(&site.opts);
     let make_service = Arc::new(make_service);
     let site = Arc::new(site);
-    while let Some((tcp, peer, permit)) = accept(&listener, &setting_up, &opts, &stop.shutdown).await {
+    while let Some((tcp, peer, permit, ticket)) = accept(&listener, &setting_up, &opts, &stop.shutdown).await {
         let make_service = make_service.clone();
         let site = site.clone();
         let tls = tls.clone();
@@ -288,31 +344,44 @@ pub async fn serve_with_site<F, S, B, G, T, C>(
         let opts = opts.clone();
         let (setting_up, tunnels, site_counts) = (setting_up.clone(), tunnels.clone(), site_counts.clone());
         tracker.spawn(async move {
-            let Some((tcp, peer, pending)) = admit(tcp, peer, permit, &opts, &setting_up).await else { return };
-            let Some(stream) = handshake(&tls, tcp, peer).await else { return };
+            let handshaken = async {
+                let (tcp, peer, pending) = admit(tcp, peer, permit, &opts, &setting_up).await?;
+                Some((handshake(&tls, tcp, peer).await?, peer, pending))
+            };
+            let Some((stream, peer, pending)) = gave_way_or(&ticket, handshaken).await else { return };
             let sni = stream.get_ref().1.server_name().map(str::to_ascii_lowercase);
             let to_site = sni.as_deref() == Some(site.host.as_str());
-            let Some(limits) = (if to_site { place(peer, &site.opts, &site_counts) } else { place(peer, &opts, &tunnels) }) else { return };
+            let (side_opts, counts) = if to_site { (&site.opts, &site_counts) } else { (&opts, &tunnels) };
+            let Some((limits, ticket)) = place(peer, side_opts, counts).await else { return };
             drop(pending);
             let info = ConnInfo { peer, sni, limits: limits.clone() };
             if to_site {
-                serve_conn(stream, (site.make_service)(info), site.opts.header_read_timeout, site.opts.idle_timeout, stop).await
+                serve_conn(stream, (site.make_service)(info), site.opts.header_read_timeout, site.opts.idle_timeout, stop, ticket).await
             } else {
-                serve_conn(stream, make_service(info), opts.header_read_timeout, opts.idle_timeout, stop).await
+                serve_conn(stream, make_service(info), opts.header_read_timeout, opts.idle_timeout, stop, ticket).await
             }
         });
     }
 }
 
-/// A place among `counts` for an established connection, without waiting: a listener of the
-/// side's own would have left it in the kernel's queue instead. `None` drops it.
-fn place(peer: SocketAddr, opts: &ListenOpts, counts: &Counts) -> Option<Arc<ConnLimits>> {
-    let Ok(permit) = counts.permits.clone().try_acquire_owned() else {
-        tracing::debug!(listener = opts.name, %peer, "too many connections");
-        return None;
+/// A place among `counts` for an established connection, with its entry among those waiting for a
+/// first request. When every place is taken, the one that has waited longest without a request gives
+/// way; otherwise there is no waiting (a listener of the side's own would have left it in the
+/// kernel's queue instead), and `None` drops it.
+async fn place(peer: SocketAddr, opts: &ListenOpts, counts: &Counts) -> Option<(Arc<ConnLimits>, Ticket)> {
+    let permit = match counts.permits.clone().try_acquire_owned() {
+        Ok(permit) => permit,
+        Err(_) if counts.waiting.make_room() => {
+            tracing::debug!(listener = opts.name, "too many connections; the oldest that sent nothing gave way");
+            tokio::time::timeout(MAKING_ROOM, counts.permits.clone().acquire_owned()).await.ok()?.ok()?
+        }
+        Err(_) => {
+            tracing::debug!(listener = opts.name, %peer, "too many connections");
+            return None;
+        }
     };
     let slot = client_slot(peer, opts, counts)?;
-    Some(Arc::new(ConnLimits { _permit: permit, _slot: slot }))
+    Some((Arc::new(ConnLimits { _permit: permit, _slot: slot }), counts.waiting.enter()))
 }
 
 /// A listener's (or a site's) open connections, in all and per client.
@@ -320,21 +389,21 @@ fn place(peer: SocketAddr, opts: &ListenOpts, counts: &Counts) -> Option<Arc<Con
 struct Counts {
     permits: Arc<Semaphore>,
     per_client: Arc<PerClient>,
+    waiting: Arc<Waiting>,
 }
 
 impl Counts {
     fn new(opts: &ListenOpts) -> Self {
-        Self { permits: Arc::new(Semaphore::new(opts.max_connections)), per_client: Arc::default() }
+        Self { permits: Arc::new(Semaphore::new(opts.max_connections)), per_client: Arc::default(), waiting: Arc::default() }
     }
 }
 
-/// The next connection, once there's room for it; `None` at shutdown.
-async fn accept(listener: &TcpListener, counts: &Counts, opts: &ListenOpts, shutdown: &CancellationToken) -> Option<(TcpStream, SocketAddr, OwnedSemaphorePermit)> {
+/// The next connection, once there's room for it, with its entry among those that may give way;
+/// `None` at shutdown. When every place is taken, the connection that has waited longest without a
+/// request gives way; when none has, the newcomer waits for a place, as it would in the kernel's
+/// queue.
+async fn accept(listener: &TcpListener, counts: &Counts, opts: &ListenOpts, shutdown: &CancellationToken) -> Option<(TcpStream, SocketAddr, OwnedSemaphorePermit, Ticket)> {
     loop {
-        let permit = tokio::select! {
-            _ = shutdown.cancelled() => return None,
-            p = counts.permits.clone().acquire_owned() => p.expect("semaphore never closed"),
-        };
         let (tcp, peer) = tokio::select! {
             _ = shutdown.cancelled() => return None,
             r = listener.accept() => match r {
@@ -346,12 +415,24 @@ async fn accept(listener: &TcpListener, counts: &Counts, opts: &ListenOpts, shut
                 }
             },
         };
+        let permit = match counts.permits.clone().try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(_) => {
+                if counts.waiting.make_room() {
+                    tracing::debug!(listener = opts.name, "too many connections; the oldest that sent nothing gave way");
+                }
+                tokio::select! {
+                    _ = shutdown.cancelled() => return None,
+                    p = counts.permits.clone().acquire_owned() => p.expect("semaphore never closed"),
+                }
+            }
+        };
         let _ = tcp.set_nodelay(true);
         // For agents' sessions, see `SEND_QUEUE`. A public client's connection has one request at a
         // time, but it has no use for megabytes of kernel memory for a slow reader either.
         #[cfg(target_os = "linux")]
         let _ = socket2::SockRef::from(&tcp).set_tcp_notsent_lowat(magicpipes_core::mux::SEND_QUEUE);
-        return Some((tcp, peer, permit));
+        return Some((tcp, peer, permit, counts.waiting.enter()));
     }
 }
 
@@ -398,7 +479,9 @@ async fn handshake(acceptor: &TlsAcceptor, tcp: TcpStream, peer: SocketAddr) -> 
     }
 }
 
-async fn serve_conn<I, S, B>(io: I, svc: S, header_timeout: Duration, idle_timeout: Option<Duration>, stop: Stop)
+/// Serves HTTP on `io`. Until the first request, `waiting` may ask it to give way: it then closes
+/// (or, if a request began at that moment, finishes it first).
+async fn serve_conn<I, S, B>(io: I, svc: S, header_timeout: Duration, idle_timeout: Option<Duration>, stop: Stop, waiting: Ticket)
 where
     I: AsyncRead + AsyncWrite + Send + Unpin + 'static,
     S: Service<Request<Incoming>, Response = Response<B>, Error = Infallible> + Send + 'static,
@@ -411,7 +494,8 @@ where
     builder.timer(TokioTimer::new()).header_read_timeout(header_timeout).keep_alive(true);
     let activity = Activity::new();
     let first = Arc::new(tokio::sync::Notify::new());
-    let svc = FirstRequest { inner: svc, started: first.clone(), seen: std::sync::atomic::AtomicBool::new(false) };
+    let (seen, gave_way) = (Arc::new(AtomicBool::new(false)), waiting.gave_way.clone());
+    let svc = FirstRequest { inner: svc, started: first.clone(), seen: seen.clone(), waiting: Mutex::new(Some(waiting)) };
     let conn = builder.serve_connection(TokioIo::new(activity.track(io)), svc).with_upgrades();
     tokio::pin!(conn);
     let stalled = async {
@@ -428,6 +512,13 @@ where
         }
         // Dropping the connection closes it, and ends the request it was in the middle of.
         _ = stalled => tracing::debug!("closing a stalled connection"),
+        // Another connection needed its place before it sent a request ([`Waiting`]).
+        _ = gave_way.cancelled() => {
+            if seen.load(Ordering::Relaxed) {
+                conn.as_mut().graceful_shutdown();
+                let _ = conn.await;
+            }
+        }
         // The request under way finishes, then the connection closes. How long that may take is
         // the caller's: 15 seconds at shutdown, `upgrades.drain_secs` at a handover. At a handover,
         // a connection accepted a moment before gets its first request answered: closing it before
@@ -670,7 +761,6 @@ mod tests {
     /// fifth connection asking for the management host (`Site`) must still be answered. Controls:
     /// the site answers before the four connect, and again once they close.
     #[tokio::test]
-    #[ignore = "SEC-064: connections still in their handshake share one count with the management host"]
     async fn connections_that_never_finish_their_handshake_leave_the_site_its_places() {
         use http_body_util::{BodyExt, Full};
         use rustls_pki_types::pem::PemObject;
@@ -747,7 +837,6 @@ mod tests {
     /// request, which the listener keeps for `header_read_timeout`. A third client's request must
     /// still be answered. Control: it is answered before, and once they close.
     #[tokio::test]
-    #[ignore = "SEC candidate T07-1: max_connections / max_per_client addresses hold every place"]
     async fn a_few_addresses_cannot_hold_every_established_connection() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -775,6 +864,37 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!(ask("198.51.100.9").await, Some(true), "control: once they close");
         assert_eq!(during, Some(true), "two addresses held every connection of the listener");
+    }
+
+    /// SEC-064, SEC-069: only a connection that hasn't sent a request gives way. Two that have had an
+    /// answer and stay open keep their places; a third connection waits for one.
+    #[tokio::test]
+    async fn a_connection_that_has_asked_keeps_its_place() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let make = |_: ConnInfo| hyper::service::service_fn(|_: Request<Incoming>| async { Ok::<_, Infallible>(Response::new(Empty::<bytes::Bytes>::new())) });
+        tokio::spawn(serve(listener, None, ListenOpts { max_connections: 2, ..opts(4) }, Stop::default(), TaskTracker::new(), make));
+        async fn ask(s: &mut tokio::net::TcpStream) -> Option<bool> {
+            s.write_all(b"GET / HTTP/1.1\r\nhost: x\r\n\r\n").await.ok()?;
+            let mut buf = [0u8; 1024];
+            let n = tokio::time::timeout(Duration::from_millis(500), s.read(&mut buf)).await.ok()?.ok()?;
+            Some(buf[..n].starts_with(b"HTTP/1.1 200"))
+        }
+        let mut kept = Vec::new();
+        for _ in 0..2 {
+            let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+            assert_eq!(ask(&mut s).await, Some(true));
+            kept.push(s);
+        }
+        let mut third = tokio::net::TcpStream::connect(addr).await.unwrap();
+        assert_eq!(ask(&mut third).await, None, "the third waits for a place");
+        for s in &mut kept {
+            assert_eq!(ask(s).await, Some(true), "a connection that has asked keeps its place");
+        }
+        drop(kept);
+        let mut buf = [0u8; 64];
+        let n = tokio::time::timeout(Duration::from_secs(2), third.read(&mut buf)).await.unwrap().unwrap();
+        assert!(buf[..n].starts_with(b"HTTP/1.1 200"), "and is answered once one closes");
     }
 
     #[tokio::test]
