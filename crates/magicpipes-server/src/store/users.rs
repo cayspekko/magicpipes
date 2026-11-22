@@ -6,6 +6,11 @@ use rusqlite::{OptionalExtension, params};
 use super::Store;
 use crate::authz::Role;
 
+/// The new `sessions_valid_after` of a revocation at `?1`: that second, or a second after the last
+/// revocation if that is later. What was issued after a first revocation counts from the second
+/// after it (`tunnel_auth::issued_after`), so a second revocation in the same second must move
+/// past it too (SEC-018).
+const REVOKED: &str = "MAX(?1, sessions_valid_after + 1)";
 /// The one organization until there are more.
 pub const DEFAULT_ORG: &str = "org_default";
 /// Identity issuer for accounts that log in with a password; the subject is the email.
@@ -301,7 +306,7 @@ impl Store {
             return Ok(false);
         }
         let now = unix_now();
-        tx.execute("UPDATE users SET sessions_valid_after = ?1, vouched_at = ?1 WHERE id = ?2", params![now, user_id])?;
+        tx.execute(&format!("UPDATE users SET sessions_valid_after = {REVOKED}, vouched_at = ?1 WHERE id = ?2"), params![now, user_id])?;
         tx.execute("DELETE FROM email_tokens WHERE user_id = ?1", [user_id])?;
         tx.execute("DELETE FROM sessions WHERE user_id = ?1", [user_id])?;
         tx.commit()?;
@@ -361,7 +366,7 @@ impl Store {
         };
         let now = unix_now();
         for (u, _) in &idle {
-            tx.execute("UPDATE users SET disabled_at = ?1, disabled_reason = ?2, sessions_valid_after = ?1 WHERE id = ?3", params![now, IDLE, u.id])?;
+            tx.execute(&format!("UPDATE users SET disabled_at = ?1, disabled_reason = ?2, sessions_valid_after = {REVOKED} WHERE id = ?3"), params![now, IDLE, u.id])?;
             tx.execute("DELETE FROM invitations WHERE created_by = ?1", [&u.id])?;
             tx.execute("DELETE FROM email_tokens WHERE user_id = ?1", [&u.id])?;
             tx.execute("DELETE FROM sessions WHERE user_id = ?1", [&u.id])?;
@@ -378,7 +383,7 @@ impl Store {
     /// links that would start another.
     pub fn end_sessions(&self, user_id: &str) -> anyhow::Result<()> {
         self.with(|c| {
-            c.execute("UPDATE users SET sessions_valid_after = ?1 WHERE id = ?2", params![unix_now(), user_id])?;
+            c.execute(&format!("UPDATE users SET sessions_valid_after = {REVOKED} WHERE id = ?2"), params![unix_now(), user_id])?;
             c.execute("DELETE FROM email_tokens WHERE user_id = ?1", [user_id])?;
             c.execute("DELETE FROM sessions WHERE user_id = ?1", [user_id])
         })?;
@@ -744,7 +749,6 @@ mod tests {
     /// with the second. The control: it outlives the first, as a sign-in right after one must.
     /// The test repeats until both revocations fall in one second (they almost always do at once).
     #[test]
-    #[ignore = "SEC-018 (open): a second revocation in the same second spares what the first let through"]
     fn a_second_revocation_in_one_second_ends_what_was_issued_after_the_first() {
         use crate::tunnel_auth::{issued_after, outlives};
         let (s, dir) = store();
