@@ -213,6 +213,12 @@ impl ControlPlane {
     fn sso_account(&self, source: &Source, person: &Person) -> Result<UserRow, SignInError> {
         let email = person.verified_email.as_deref().and_then(normalize_email);
         let refused = || SignInError::NotAllowed(email.clone());
+        // Nothing is written for a sign-in whose provider went while it was under way (SEC-061); the
+        // writes below check again, each in its own transaction.
+        if !self.store.has_provider(source.issuer, &self.fixed_issuers()).map_err(logged(SignInError::Internal))? {
+            tracing::info!(source = %source.name, "a sign-in finished after its provider was removed");
+            return Err(SignInError::Refused);
+        }
         let known = self.store.identity_user(source.issuer, &person.subject).map_err(logged(SignInError::Internal))?;
         if let Some(user) = known {
             // Going without a sign-in disabled it, and this is one.
@@ -229,7 +235,7 @@ impl ControlPlane {
                 tracing::warn!(source = %source.name, "refused a sign-in: an unverified address can't take over an administrator's account without allow_unverified_admin");
                 return Err(refused());
             }
-            if !self.store.link_identity(&user.id, source.issuer, &person.subject).map_err(logged(SignInError::Internal))? {
+            if !self.store.link_identity_through(&user.id, source.issuer, &person.subject, &self.fixed_issuers()).map_err(logged(SignInError::Internal))? {
                 return Err(refused());
             }
             self.audit_as(&user.id, "user.link", &user.id, &format!("{}{unverified}", source.name));
@@ -250,7 +256,11 @@ impl ControlPlane {
             return Err(refused());
         };
         let name = clean_name(&person.name, 100);
-        let id = self.store.create_sso_user(address, &name, role, source.issuer, &person.subject).map_err(logged(SignInError::Internal))?.ok_or_else(refused)?;
+        let id = self
+            .store
+            .create_sso_user_through(address, &name, role, source.issuer, &person.subject, &self.fixed_issuers())
+            .map_err(logged(SignInError::Internal))?
+            .ok_or_else(refused)?;
         self.audit_as(&id, "user.create", &id, &format!("{} {}{unverified}", source.name, role.as_str()));
         self.refresh();
         self.store.user(&id).map_err(logged(SignInError::Internal))?.ok_or(SignInError::Internal)
@@ -286,7 +296,6 @@ mod tests {
     /// and Kim's existing account gets no identity at the removed issuer. The control: through a
     /// provider still there, the same three sign-ins work.
     #[tokio::test]
-    #[ignore = "SEC candidate T06-34: a sign-in finishing after its provider was removed spends the invitation, makes the account or links the identity"]
     async fn a_sign_in_finishing_after_its_provider_went_leaves_nothing_behind() {
         use crate::store::NewInvitation;
         let f = with_saved_providers(&[("one", "https://one.example.test"), ("idp", "https://idp.example.test")], "");

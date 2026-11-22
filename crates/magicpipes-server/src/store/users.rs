@@ -183,11 +183,20 @@ impl Store {
         Ok(Some(id))
     }
 
-    /// Creates an account that signs in with an outside identity. Returns `None` if the email
-    /// already has an account, the identity already belongs to one, or there are [`MAX_USERS`].
+    #[cfg(test)]
     pub fn create_sso_user(&self, email: &str, display_name: &str, role: Role, issuer: &str, subject: &str) -> anyhow::Result<Option<String>> {
+        self.create_sso_user_through(email, display_name, role, issuer, subject, &[issuer.to_string()])
+    }
+
+    /// Creates an account that signs in with an outside identity. Returns `None` if the email
+    /// already has an account, the identity already belongs to one, there are [`MAX_USERS`], or
+    /// the issuer has no provider now (`fixed` as for [`Self::create_session_through`], SEC-061).
+    pub fn create_sso_user_through(&self, email: &str, display_name: &str, role: Role, issuer: &str, subject: &str, fixed: &[String]) -> anyhow::Result<Option<String>> {
         let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let tx = conn.transaction()?;
+        if !has_provider(&tx, issuer, fixed)? {
+            return Ok(None);
+        }
         let taken: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM users WHERE email = ?1) OR EXISTS(SELECT 1 FROM identities WHERE issuer = ?2 AND subject = ?3)
              OR (SELECT COUNT(*) FROM users) >= ?4",
@@ -221,8 +230,17 @@ impl Store {
     /// Adds an outside identity to an account. `false` if the account already has an identity
     /// from this issuer: a reused address must not reach an account that signs in as someone
     /// else there.
+    #[cfg(test)]
     pub fn link_identity(&self, user_id: &str, issuer: &str, subject: &str) -> anyhow::Result<bool> {
+        self.link_identity_through(user_id, issuer, subject, &[issuer.to_string()])
+    }
+
+    /// As [`Self::link_identity`], and `false` too if the issuer has no provider now (SEC-061).
+    pub fn link_identity_through(&self, user_id: &str, issuer: &str, subject: &str, fixed: &[String]) -> anyhow::Result<bool> {
         let n = self.with(|c| {
+            if !has_provider(c, issuer, fixed)? {
+                return Ok(0);
+            }
             c.execute(
                 "INSERT INTO identities (issuer, subject, user_id) SELECT ?1, ?2, ?3
                  WHERE NOT EXISTS (SELECT 1 FROM identities WHERE issuer = ?1 AND user_id = ?3)

@@ -75,14 +75,18 @@ pub enum Accepted {
     /// That outside identity is someone else's. The invitation stays, for another way in.
     IdentityTaken,
     Full,
+    /// The identity's provider is gone: a sign-in that finished after it was removed. The
+    /// invitation stays (SEC-061).
+    NoProvider,
 }
 
 /// How someone accepting an invitation will sign in.
 pub enum AcceptWith<'a> {
     /// A password hash.
     Password(&'a str),
-    /// An outside identity: issuer and subject.
-    Identity(&'a str, &'a str),
+    /// An outside identity: issuer and subject, and the issuers of the providers that aren't in
+    /// the database (`ControlPlane::fixed_issuers`); the issuer must have a provider.
+    Identity(&'a str, &'a str, &'a [String]),
 }
 
 const INVITATION_COLUMNS: &str = "id, email, display_name, role, created_by, created_at, expires_at";
@@ -188,6 +192,11 @@ impl Store {
             .query_row(&format!("SELECT {INVITATION_COLUMNS} FROM invitations WHERE token_hash = ?1 AND expires_at >= ?2"), params![token_hash, now], invitation_row)
             .optional()?;
         let Some(mut invitation) = found else { return Ok(Accepted::Gone) };
+        if let AcceptWith::Identity(issuer, _, fixed) = with
+            && !super::users::has_provider(&tx, issuer, fixed)?
+        {
+            return Ok(Accepted::NoProvider);
+        }
         if email_taken(&tx, &invitation.email)? {
             tx.execute("DELETE FROM invitations WHERE id = ?1", [&invitation.id])?;
             tx.commit()?;
@@ -197,7 +206,7 @@ impl Store {
         if users >= MAX_USERS {
             return Ok(Accepted::Full);
         }
-        if let AcceptWith::Identity(issuer, subject) = with {
+        if let AcceptWith::Identity(issuer, subject, _) = with {
             let taken: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM identities WHERE issuer = ?1 AND subject = ?2)", params![issuer, subject], |r| r.get(0))?;
             if taken {
                 return Ok(Accepted::IdentityTaken);
@@ -212,7 +221,7 @@ impl Store {
                 tx.execute("INSERT INTO identities (issuer, subject, user_id) VALUES (?1, ?2, ?3)", params![LOCAL_ISSUER, invitation.email, id])?;
                 tx.execute("INSERT INTO passwords (user_id, hash, must_change, updated_at) VALUES (?1, ?2, 0, ?3)", params![id, hash, now])?;
             }
-            AcceptWith::Identity(issuer, subject) => {
+            AcceptWith::Identity(issuer, subject, _) => {
                 tx.execute("INSERT INTO identities (issuer, subject, user_id) VALUES (?1, ?2, ?3)", params![issuer, subject, id])?;
             }
         }
@@ -417,9 +426,9 @@ mod tests {
         let iss = "https://idp.example.com";
         s.create_sso_user("other@example.com", "", Role::Member, iss, "taken").unwrap().unwrap();
         created(s.create_invitation(&invite("h", "ann@example.com", &[], "admin-token")).unwrap());
-        assert_eq!(s.accept_invitation("h", "", AcceptWith::Identity(iss, "taken")).unwrap(), Accepted::IdentityTaken);
+        assert_eq!(s.accept_invitation("h", "", AcceptWith::Identity(iss, "taken", &[iss.to_string()])).unwrap(), Accepted::IdentityTaken);
         assert!(s.invitation_by_token("h").unwrap().is_some(), "another way in still works");
-        let Accepted::Account(id, _) = s.accept_invitation("h", "", AcceptWith::Identity(iss, "new")).unwrap() else { panic!() };
+        let Accepted::Account(id, _) = s.accept_invitation("h", "", AcceptWith::Identity(iss, "new", &[iss.to_string()])).unwrap() else { panic!() };
         let u = s.identity_user(iss, "new").unwrap().unwrap();
         assert_eq!((u.id.as_str(), u.email.as_str(), u.display_name.as_str(), u.has_password, u.email_verified), (id.as_str(), "ann@example.com", "Named", false, true));
         std::fs::remove_dir_all(dir).ok();
