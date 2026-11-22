@@ -1051,7 +1051,6 @@ async fn a_signed_in_member_learns_only_that_a_private_name_exists() {
 /// sign-in: `login`, `auth`, `signin`, `sso`, `account`. Names the product reserves today
 /// (`admin`, `manage`, `magicpipes`, ...) are the control.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "SEC candidate T01-4: members can publish login., auth., sso. and similar names"]
 async fn a_member_cannot_publish_names_that_pass_for_the_product() {
     let env = server().await;
     let cast = Cast::new(&env).await;

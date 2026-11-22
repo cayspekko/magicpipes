@@ -1061,3 +1061,40 @@ async fn tags_a_sign_in_gets_through_rules_are_in_the_audit_log() {
     f.cp.match_tag_rules(issuer, &pat.id, &crate::oidc::Claims::default());
     assert_eq!(entries(), 2, "losing them is in the log too");
 }
+
+/// Names that pass for the product's sign-in are refused to new tunnels (SEC-005); a tunnel that
+/// held one before the upgrade keeps it, through a reconnect and a re-add by name.
+#[tokio::test]
+async fn sign_in_names_are_refused_to_new_tunnels_only() {
+    use magicpipes_core::proto::{Kind, Visibility};
+    let f = fixture();
+    let a = f.agent("a");
+    for name in ["login", "auth", "sign-in", "sso", "accounts", "id", "oauth"] {
+        assert!(f.cp.register(&a, None, &http(name)).unwrap_err().is(ErrorCode::InvalidName), "{name}");
+    }
+    // One registered by an earlier version.
+    let row = crate::store::TunnelRow {
+        id: secret::new_id("tn"),
+        name: "login".into(),
+        hostname: "login.t.example.test".into(),
+        agent_id: a.clone(),
+        target: "http://127.0.0.1:3000".into(),
+        created_at: magicpipes_core::unix_now(),
+        kind: Kind::Http,
+        public_port: None,
+        allow: vec![],
+        visibility: Visibility::Public,
+        tags: vec![],
+        checks: true,
+        check_path: "/".into(),
+    };
+    f.cp.store.insert_tunnel(&row).unwrap();
+    let f = fixture_in(f.stop(), "");
+    let again = f.cp.register(&a, None, &RegisterTunnel { id: Some(row.id.clone()), ..http("login") }).unwrap();
+    assert_eq!((again.id.as_str(), again.created), (row.id.as_str(), false));
+    assert_eq!(f.cp.register(&a, None, &http("login")).unwrap().id, row.id, "a re-add by name");
+    assert!(f.data.lookup("login.t.example.test").is_some());
+    // Once removed, it can't come back.
+    f.cp.unregister(&a, &row.id).unwrap();
+    assert!(f.cp.register(&a, None, &http("login")).unwrap_err().is(ErrorCode::InvalidName));
+}

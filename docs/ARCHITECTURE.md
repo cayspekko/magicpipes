@@ -1290,7 +1290,8 @@ compromised server can do is have an opted-in machine install a genuine newer re
   session of the agent that owns the tunnel, and the agent only dials targets from its own table.
   The server can name a tunnel, never an address.
 * Hostname ownership: names are unique, tied to one agent, validated (DNS label rules, reserved
-  names, management hostname). Another agent cannot register or query them. A custom hostname
+  names, management hostname; new tunnels also can't take names that pass for a sign-in page,
+  `SIGN_IN_NAMES` in `control/registry.rs`, which existing ones keep). Another agent cannot register or query them. A custom hostname
   (`add --hostname`) must first be registered by an administrator for one user's machines or one
   service agent (`control/hostnames.rs`, checked with `authorize` on `Resource::Hostname`; a
   personal agent asks as its owner, without an administrator's role). It is an exact name, not

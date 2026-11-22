@@ -18,6 +18,14 @@ use crate::store::TunnelRow;
 /// A tunnel's visibility and tags.
 type Access = (Visibility, Vec<String>);
 
+/// Names a new tunnel can't take, besides those `names::validate` refuses: a page at
+/// `login.<base domain>` would pass for the product's own sign-in, on the management host's site.
+/// Only new tunnels are refused, so a tunnel that held one before keeps it.
+const SIGN_IN_NAMES: &[&str] = &[
+    "login", "log-in", "logon", "auth", "signin", "sign-in", "signon", "sign-on", "sso", "account", "accounts",
+    "id", "idp", "identity", "oauth", "oidc", "saml",
+];
+
 /// A private TCP or UDP tunnel's public port: none, so nothing that applies to one.
 fn private_port(allow: &[String], remote_port: Option<u16>) -> Result<Option<u16>, ErrorBody> {
     if remote_port.is_some() || !allow.is_empty() {
@@ -263,12 +271,15 @@ impl ControlPlane {
                 .as_deref()
                 .and_then(|h| h.split('.').next())
                 .and_then(|l| names::validate(l).ok())
-                .filter(|n| !taken(n))
+                .filter(|n| !taken(n) && !SIGN_IN_NAMES.contains(&n.as_str()))
                 .into_iter()
                 .chain((0..10).map(names::random))
                 .find(|n| !taken(n))
                 .ok_or_else(|| err(ErrorCode::Internal, "could not allocate a tunnel name"))?,
         };
+        if SIGN_IN_NAMES.contains(&name.as_str()) {
+            return Err(err(ErrorCode::InvalidName, format!("'{name}' is reserved")));
+        }
         let hostname = custom.clone().unwrap_or_else(|| self.cfg.hostname_for(&name));
         if hostname == self.cfg.management.hostname {
             return Err(err(ErrorCode::InvalidName, format!("'{name}' is reserved")));
