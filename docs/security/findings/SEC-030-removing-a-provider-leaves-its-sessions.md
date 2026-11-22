@@ -2,7 +2,7 @@
 
 - **Severity**: Low (up to `session_max_age_secs`, 12 hours by default, after an administrator
   believes that way in is shut)
-- **Status**: open
+- **Status**: verified (T04); what the fix left is SEC-039 and lead LR-25
 - **Found**: T03, by review (second pass, candidate T03-R-5); no test yet
 - **Breaks**: ISO-I6 · ASVS 7.4.1, 7.4.3 · CWE-613
 - **Attacker**: a provider that turned out hostile or mistaken (Z7), or T2 who got in through it
@@ -28,4 +28,8 @@ how long. The fixer says which needs no decision.
 
 ## Fix
 
+`36aec40`: removing a provider forgets its rules' matches and, for each person signed in through it, ends those sessions and everything they issued (tunnel cookies, codes, passes); their other sessions stay. `end_sso_session` does the same for one session. A provider removed from the configuration file still leaves its sessions until they expire (for the owner).
+
 ## Verification
+
+T04: reviewer verified (`turns/T04/REVIEW.md`); the auditor reran the gates and this finding's test on `8765a58` (`turns/T04/VERDICT.md`).

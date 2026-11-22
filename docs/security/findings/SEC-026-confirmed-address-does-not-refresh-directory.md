@@ -1,7 +1,7 @@
 # SEC-026 A single sign-on that confirms an account's address doesn't reload the directory
 
 - **Severity**: Info (fails closed: an email-domain rule's tag arrives late, never early)
-- **Status**: open (T04): fixed for single sign-on (T03); the emailed confirmation link (`control/email.rs` `confirm_address`) still doesn't refresh
+- **Status**: verified (T04)
 - **Found**: T03, by test (while settling lead LR-03)
 - **Breaks**: `CLAUDE.md` "After any change to users, tags, roles or agents, call
   `ControlPlane::refresh`" · CWE-696
@@ -29,3 +29,5 @@ The directory is refreshed when the address is confirmed.
 ## Verification
 
 Reviewer: verified with a concern (T03-R-3: the sibling `confirm_address`).
+
+T04, `4997ea1`: `confirm_address` refreshes after `mark_email_verified`. T04: reviewer verified (`turns/T04/REVIEW.md`); the auditor reran the gates and this finding's test on `8765a58` (`turns/T04/VERDICT.md`).

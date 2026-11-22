@@ -2,7 +2,7 @@
 
 - **Severity**: High (a member's account and one visit by the victim; then a private tunnel's
   content and the victim's sign-in to it)
-- **Status**: open (High until the rest is tried): in Chrome two workers now gain nothing (T03, reviewer verified with a concern). Still to settle: a worker that relays navigations (untested, T04), SEC-027, other browsers; the cached page showing once and the names rule are the owner's
+- **Status**: verified (T04) in Chrome: none of the four workers tried (one that fetches, one that serves a cached page, one that relays navigations, one that reads with an earlier tunnel's cookie) reads a private tunnel or finishes a sign-in. Not tried: Firefox and Safari. What remains is Low and the owner's: the previous holder's cached page shows once, one tab hangs once, and SEC-038 (EXC-25 proposed, or a rule about names)
 - **Found**: T02, by test (candidate T02-6)
 - **Breaks**: ISO-B5, ISO-R5, pair P10, scenario S8 · ASVS V3, V7 · CWE-664 / CWE-384
 - **Attacker**: T2 Mallory: a member who may publish a public tunnel (the default), a victim who
@@ -73,3 +73,5 @@ T03: `225bb99`: the state cookie is an HMAC the exchange checks (SEC-019); the s
 Not verified: reproduced as still open by the reviewer in Chrome.
 
 T03: `browser_a_names_previous_holder_gains_nothing_from_its_service_worker` (workers `Plain` and `Cached`) passes for the auditor in Chrome on `50b2ffd`. Reviewer: verified with a concern (SEC-027). Not settled: the `Relay` worker (the fixer saw the navigation hang), Firefox, Safari, browsers without Fetch Metadata.
+
+T04: the relaying worker gains nothing (`browser_a_relaying_worker_does_not_keep_the_visitor_out`: the first navigation never completes, the second visit works), and SEC-027 is fixed and verified, so a cookie from the name's earlier tunnel no longer skips these measures (`browser_a_cookie_from_the_names_earlier_tunnel_gives_a_worker_nothing`). The auditor ran all four Chrome tests on `8765a58`. The evidence is Chrome's only: a browser that ignores `Clear-Site-Data` and sends no Fetch Metadata was not tried, and the server-side parts that don't depend on the browser are the tunnel-bound cookie and code (SEC-027) and the server-made state cookie (SEC-019).

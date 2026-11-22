@@ -1,7 +1,7 @@
 # SEC-028 Underscore spellings of forwarding and identity headers reach applications
 
 - **Severity**: Low (depends on an application server that reads `_` and `-` as the same)
-- **Status**: open
+- **Status**: verified (T04); `needs-bench` on Linux
 - **Found**: T03, by review (candidate T03-R-2 and its U-2; what SEC-020's fix left); no test yet
 - **Breaks**: ISO-I4 · ASVS 4.1.3 · CWE-348
 - **Attacker**: T1 Eve on a public tunnel, or a signed-in visitor of a private one
@@ -29,4 +29,8 @@ does by default. The fixer says which and why.
 
 ## Fix
 
+`81f6638`: a client's header whose name, with `_` read as `-`, is a forwarding header, an `x-magicpipes-*` header or a configured identity header is dropped, from every peer. Other names with `_` pass (`api_key`).
+
 ## Verification
+
+T04: reviewer verified (`turns/T04/REVIEW.md`); the auditor reran the gates and this finding's test on `8765a58` (`turns/T04/VERDICT.md`). Left as leads: an identity header configured with `_` in its own name, and request trailers (LR-27).

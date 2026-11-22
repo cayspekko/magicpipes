@@ -2,7 +2,7 @@
 
 - **Severity**: Medium (SEC-012's outcome under narrower conditions: the visitor must still hold
   a cookie from an earlier private tunnel on the name, by default for up to 12 hours)
-- **Status**: open
+- **Status**: verified (T04)
 - **Found**: T03, by review (candidate T03-R-1); lead L11 said the cookie names a hostname and a
   user, not a tunnel; no test yet
 - **Breaks**: ISO-B5, ISO-R5, pair P10, scenario S8 · ASVS 7.2.1, 3.5.4 · CWE-664
@@ -34,4 +34,8 @@ not signed in. Tokens issued before the change may simply stop working once (a s
 
 ## Fix
 
+`0dd204c`, `45585ce`: a code and a cookie are bound to `host/tunnel id` (`tunnel_auth::tunnel_scope`); the gate checks them against the route's tunnel id. A cookie made by 0.2.0 no longer verifies: its visitor signs in again once. A cookie from the name's earlier tunnel still says who asks, only to refuse someone the new tunnel doesn't admit (SEC-038 is what that leaves).
+
 ## Verification
+
+T04: reviewer verified (`turns/T04/REVIEW.md`); the auditor reran the gates and this finding's test on `8765a58` (`turns/T04/VERDICT.md`). The Chrome test `browser_a_cookie_from_the_names_earlier_tunnel_gives_a_worker_nothing` passes. `needs-bench` on Linux.

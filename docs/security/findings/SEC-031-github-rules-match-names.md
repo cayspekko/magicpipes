@@ -1,7 +1,7 @@
 # SEC-031 GitHub organization and team rules match by name, and GitHub frees a renamed organization's name
 
 - **Severity**: Low (needs a rule that names an organization since renamed or deleted)
-- **Status**: open
+- **Status**: verified (T04) for a rule once bound; what binding to the first match leaves is SEC-037
 - **Found**: T03, by review (second pass, candidate T03-R-6); no test yet
 - **Breaks**: ISO-I8's neighbour: who a tag reaches · ASVS V10 (claims that identify) · CWE-290
 - **Attacker**: T1 or T2 with a GitHub account, who registers the freed organization name (and a team in it)
@@ -26,4 +26,8 @@ beside the name is an additive schema change; anything more is a proposal.
 
 ## Fix
 
+`840a56d`: claims carry GitHub's numeric ids (`acme#1`, `acme/platform#1/7`); a rule binds to the ids of the first organization or team it matches and matches only those afterwards (`tag_rule.bind` in the audit log). Migration 18 adds `tag_rules.bound_ids`, at the end of `MIGRATIONS`; 0.2.0 ignores the column.
+
 ## Verification
+
+T04: reviewer verified (`turns/T04/REVIEW.md`); the auditor reran the gates and this finding's test on `8765a58` (`turns/T04/VERDICT.md`).

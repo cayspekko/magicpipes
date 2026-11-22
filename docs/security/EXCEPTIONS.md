@@ -47,11 +47,11 @@ really bounded as the documentation says, is the person told, and does a test ho
 | EXC-05 | The admin token always works, takes no second factor and has no control in the UI | T03 | proposed (T03), below |
 | EXC-06 | That a private tunnel exists is visible: a sign-in redirect where an unknown name gets 404, and "no access" against "not found" once signed in | T01 | proposed (T01), below |
 | EXC-07 | With per-name ACME certificates, every tunnel hostname is in public certificate logs | T07 | candidate |
-| EXC-08 | A UDP allow-list is not authentication: a source address can be forged | T04 | candidate |
+| EXC-08 | A UDP allow-list is not authentication: a source address can be forged | T04 | proposed (T04), below |
 | EXC-09 | The agent reaches sockets and folders as its own user; file permissions don't carry through. `--allow-sensitive-socket` and `--allow-sensitive-root` lift the refusals | T05 | candidate |
-| EXC-10 | Trust on first use: `--local-https` certificates, RDP certificates, SSH host keys for the browser terminal | T04, T05 | candidate |
+| EXC-10 | Trust on first use: `--local-https` certificates, RDP certificates, SSH host keys for the browser terminal | T04, T05 | proposed (T04) for RDP certificates and SSH host keys, below; `--local-https` in T05 |
 | EXC-11 | Windows: the IPC pipe's default ACL, state files under the profile's ACL, only the last path component protected against symlinks | T05 | candidate |
-| EXC-12 | Browser RDP and VNC sessions are readable by the server; VNC also through `magicpipes connect`, since most VNC servers don't encrypt | T04 | candidate |
+| EXC-12 | Browser RDP and VNC sessions are readable by the server; VNC also through `magicpipes connect`, since most VNC servers don't encrypt | T04 | proposed (T04), below |
 | EXC-13 | Tunnels and the management host share a registrable domain, so browsers treat them as one site, unless the base domain is on the Public Suffix List. `public.allow_cookie_domain` removes one of the mitigations | T02 | proposed (T02), below |
 | EXC-14 | Removal at the identity provider lags: up to `sso_recheck_secs` with a refresh token, up to `session_max_age_secs` without. No SCIM, no back-channel logout. API tokens and machines outlive it until the account is disabled | T03 | proposed (T03), below |
 | EXC-15 | No device posture: access is who you are and your tags, plus the network for ports | T08 | candidate |
@@ -64,6 +64,7 @@ really bounded as the documentation says, is the person told, and does a test ho
 | EXC-22 | Each agent connection may buffer up to 128 MiB on the server, 512 MiB at the default four | T06 | candidate |
 | EXC-24 | ASVS Level 2 requirements the product doesn't meet and no attack was traced for: no breached or common password check (6.2.4, 6.2.12), no inactivity timeout for sessions and tunnel cookies (7.3.1), unlimited concurrent sessions (7.1.2), no written key-management policy and no versioned algorithms (11.1, 11.2.2), no OCSP stapling or ECH (12.1.4, 12.1.5), no CSP reporting or COOP on the callback page (3.4.7, 3.4.8) (T02 and T03 reviews; lead LR-14) | T08 | candidate |
 | EXC-23 | Credentials are as wide as their user: an API token carries the whole role, a connect pass every tunnel its user may reach, an SSH key every SSH tunnel; none narrows to one tunnel or to read-only, and an API token can add an SSH key, a machine or another token (lead L02, T01) | T08 | candidate |
+| EXC-25 | What a name's previous holder left in a browser shows once: its cached page at the tunnel's address, one tab that never loads, the visitor's address in a refusal (SEC-012's remainder, SEC-038) | T04 | proposed (T04), below; the alternative is a rule about names |
 
 ## Proposed and decided
 
@@ -205,3 +206,97 @@ really bounded as the documentation says, is the person told, and does a test ho
 - **Told where**: README (sign-in codes); nothing says an administrator can't require them
 - **Compensating controls**: accounts for single sign-on only (no password to learn)
 - **Look again**: T08 proposal: a setting that requires sign-in codes for password accounts or for administrators
+
+### EXC-08 A UDP allow-list is not authentication
+- **Status**: proposed (T04)
+- **What isn't met**: ASVS 8.1.3 for UDP ports: the network attribute an allow-list decides on
+  (the source address) is whatever the sender wrote
+- **Why**: UDP has no handshake; nothing at this layer proves a datagram's source
+- **Who is exposed, to whom**: an application on a public UDP port with an allow-list, to anyone
+  who can send packets with a forged source address the list admits. They can send to it; the
+  replies go to the forged address, so they read nothing unless they are on the path
+- **Edges**: a datagram from an address outside the list never reaches the agent; flows are
+  bounded per port and per client address (`flows_per_client`), so one address can't take every
+  flow; a registration can't empty or widen an administrator's list (SEC-008). Not stated in the
+  README and found by the reviewer: a forged source makes the application's replies go to that
+  address (reflection, bounded by the same flow limits), and uses that address's share of flows
+- **Pinned by**: `trust` `a_public_tunnel_admits_anyone_and_an_allow_list_still_applies`,
+  `a_registration_never_opens_a_ports_allow_list`, `a_registration_never_widens_a_ports_allow_list`,
+  `one_client_cannot_hold_every_connection_of_a_port_or_the_gateway`. Not pinned: a forged
+  source end to end (the harness has one address, loopback)
+- **Told where**: README, "UDP allow-lists aren't authentication". The reflection isn't said
+- **Compensating controls**: `magicpipes connect` for UDP that needs to know who is asking; TCP
+  allow-lists, which a handshake backs (but see SEC-036 behind a proxy)
+- **Look again**: T08 (one sentence on reflection in the README)
+
+### EXC-10 Trust on first use: RDP certificates and SSH host keys for the browser terminal
+- **Status**: proposed (T04) for these two; `--local-https` certificates are T05's
+- **What isn't met**: ASVS 12.3.2, 12.3.4 (the identity of an internal service is verified) on
+  the first connection to a machine
+- **Why**: the machines are the user's own, behind the agent, with self-made keys; there is no
+  authority to check them against
+- **Who is exposed, to whom**: the first person to open a terminal or desktop on a tunnel, to
+  whoever answers at the agent's target that first time (someone on the agent's network when
+  `--host` names another machine, or the tunnel's owner). For RDP the key is kept before the
+  person has authenticated; for SSH after the certificate was accepted
+- **Edges**: the key is kept per tunnel id, not per name, so a name's next tunnel starts again;
+  a changed key is refused with a message that says so, and reported; only the tunnel's manager
+  forgets a key, and that is in the audit log; the SSH certificate offered to an impostor is for
+  that session's key only, lasts 360 seconds and permits a terminal only (ISO-I9)
+- **Pinned by**: `data/desktop.rs` `a_machine_is_known_by_its_key`; e2e `rdp_desktops`; `trust`
+  `a_terminal_certificate_names_its_person_only_and_permits_a_terminal_only`,
+  `a_released_port_or_name_hands_its_next_holder_nothing`. Not pinned end to end: a changed SSH
+  host key refused in the browser terminal (T05's test author adds it)
+- **Told where**: README, the browser terminal and desktop sections ("known by its key")
+- **Compensating controls**: an alert on a changed key; the audit entry when one is forgotten
+- **Look again**: T05 (`--local-https`), T08
+
+### EXC-12 Browser RDP and VNC sessions are readable by the server
+- **Status**: proposed (T04)
+- **What isn't met**: ASVS 11.7.1, 12.3.1, 12.3.3 (the server, zone Z5, is trusted with the
+  session's content); VNC also in transit between the agent and the VNC server, and through
+  `magicpipes connect`, since most VNC servers don't encrypt
+- **Why**: the server does the RDP TLS step and the VNC handshake for the browser; a browser
+  can't speak either protocol
+- **Who is exposed, to whom**: whoever uses a browser desktop, to the server's operator and to
+  anyone who controls the server; for VNC, also to a host on the agent's network when `--host`
+  names another machine. VNC has no kept server identity, so such a host can stand in for the
+  VNC server and receive its challenge response
+- **Edges**: a desktop goes to its own tunnel's machine whatever the page asks; only the kinds
+  `/desktop` serves; a session ends with access, the credential and now the session's expiry
+  (SEC-032); the RDP certificate is kept on first use (EXC-10)
+- **Pinned by**: `trust` `a_desktop_goes_to_its_own_machine_whatever_the_page_asks`,
+  `each_entry_point_reaches_only_its_own_kinds`,
+  `every_revocation_ends_open_connect_ssh_terminal_desktop_and_port_sessions`; e2e `rdp_desktops`,
+  `vnc_desktops`
+- **Told where**: README, "The server can read browser sessions" and "The server can read VNC
+  sessions". That VNC keeps no server identity isn't said
+- **Compensating controls**: SSH through the gateway, or `magicpipes connect` with the native
+  RDP client, is end to end from the server's view
+- **Look again**: T08 (with EXC-02)
+
+### EXC-25 What a name's previous holder left in a browser shows once
+- **Status**: proposed (T04). The alternative is a rule about who may take a released name
+  (ledger, "For the owner" 1); with such a rule this exception isn't needed
+- **What isn't met**: ISO-R5 and ISO-B5 in full: a service worker a public tunnel registered
+  stays in a visitor's browser when the name passes to another owner's private tunnel
+- **Why**: a browser keeps a worker for an origin, and the server can remove it only when that
+  browser next asks the server something; tunnels' names can be released and taken again
+- **Who is exposed, to whom**: a visitor who opened the previous holder's public tunnel, at
+  their first visit to the next tunnel of that name, to the previous holder: (a) the worker's own
+  cached page is shown once under the tunnel's address (a fake form is possible); (b) with a
+  worker that relays navigations, the first tab never finishes loading; (c) if the visitor holds
+  a cookie from an earlier tunnel of the name and may not use the new one, the refusal page names
+  their address, which the worker can read (SEC-038, on T05's fix list)
+- **Edges**: the worker reads nothing of the private application and can't finish a sign-in:
+  codes and cookies are bound to the tunnel (SEC-027), the state cookie is the server's
+  (SEC-019), the sign-in clears the origin's storage and the server replaces the worker on the
+  first request for its script. Shown in Chrome only; Firefox and Safari were not tried
+- **Pinned by**: `trust` `browser_a_names_previous_holder_gains_nothing_from_its_service_worker`,
+  `browser_a_relaying_worker_does_not_keep_the_visitor_out`,
+  `browser_a_cookie_from_the_names_earlier_tunnel_gives_a_worker_nothing`,
+  `a_cookie_or_code_from_a_names_earlier_tunnel_is_no_use_on_the_next`
+- **Told where**: ARCHITECTURE.md "Private tunnels". Not in the README
+- **Compensating controls**: `Clear-Site-Data` once per browser and tunnel; the audit log shows
+  a name's removals and registrations (SEC-007)
+- **Look again**: T08; T09 if another browser can be driven

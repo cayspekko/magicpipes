@@ -5,13 +5,12 @@ first. If this file and anything else disagree, this file is wrong: fix it befor
 
 ## Now
 
-- **Turn**: T04 in progress (W4). Step 4: the fixer (tests triaged, fix list written). T01 to T03 are closed (`turns/T0N/VERDICT.md`).
-- **Next**: T04, workstream W4 (ports, SSH, terminals, desktops), with the tests and fixes T03
-  left: SEC-027, SEC-028, SEC-030, SEC-031, SEC-026's sibling, SEC-029, SEC-024's remainder, a
-  relaying worker for SEC-012, and SEC-009's SSH half.
-- **Two High findings are open**: SEC-013 waits on the owner. SEC-012 is mitigated in Chrome for
-  the two workers tested; a third kind of worker and SEC-027 are T04's, and what then remains is
-  the owner's rule about names ("For the owner").
+- **Turn**: T04 is closed (`turns/T04/VERDICT.md`). T01 to T04 are closed.
+- **Next**: T05, workstream W5 (the agent and its machine), with the tests and fixes T04's review
+  left: SEC-034 to SEC-039, a test for the WebSocket part of SEC-032, and leads LR-25 to LR-29.
+- **One High finding is open**: SEC-013, which waits on the owner. SEC-012 is verified in Chrome
+  since T04 (four kinds of worker gain nothing); Firefox and Safari were not tried, and what
+  remains of it is Low and proposed as EXC-25 ("For the owner" 1).
 - **Branch**: `claude/magicpipes-security-audit-d49c74`, in the worktree
   `.claude/worktrees/magicpipes-security-audit-d49c74`. The plan was committed on
   `claude/security-audit-sase-plan-4e61ec` (`2c5803b`, on top of release 0.2.0, `cb242fe`); the
@@ -33,7 +32,7 @@ first. If this file and anything else disagree, this file is wrong: fix it befor
 | T01 | W1 | `2c5803b` | 17 trust tests (cast, hostile agent, route matrix of 151 routes × 15 principals), 1 router unit test; the fixer added 4 unit tests | SEC-001 to SEC-011 | SEC-001 to SEC-005 | W1's boundaries hold after five fixes; six findings open (SEC-006 to SEC-011: three Medium, three Low; see `turns/T01/VERDICT.md`) |
 | T02 | W2 | `4b72d19` | 21 trust tests (`evil-app`, raw TLS and HTTP, a Chrome script), 3 unit tests for open findings, 2 in `tunnel_auth.rs`; the fixer added 1 e2e and 1 unit test | SEC-012 to SEC-021 | SEC-006, 010, 011, 015, 016, 017; SEC-007's audit half | Routing, pooling, message framing, cookies, codes and identity headers hold between tunnels. In a browser they don't stay apart: two High findings open (SEC-012, SEC-013), both needing the owner; see `turns/T02/VERDICT.md` |
 | T03 | W3 | `a0acd18` | 4 Chrome tests (the T02 one split), 7 trust tests for open findings, 7 end-to-end and 11 unit tests for W3; the fixer added 5 | SEC-022 to SEC-031 | SEC-008, 018, 019, 020, 021, 022, 024, 025 | Sign-in, providers, proxy sign-in, sessions and the management site hold; the sign-in limiters didn't when full (SEC-022, fixed). SEC-012 mitigated, not closed. The first review skipped the scope's code; a second reviewer read it. See `turns/T03/VERDICT.md` |
-| T04 | W4 | | | | | |
+| T04 | W4 | `eb9f7af` | 11 trust tests for W4, 2 Chrome tests and 6 trust tests for open findings, 3 unit tests; the fixer added 8 unit tests | SEC-032 to SEC-039 | SEC-024 (invitations), 026, 027, 028, 029, 030, 031, 032, 033; SEC-012 in Chrome | Each entry point reaches only its own kinds, every revocation ends what is open, a released port or name hands over nothing, the terminal's certificate is narrow and brief. Open connections outlived their credential's expiry (SEC-032, fixed). The review left six Low and Info findings for T05 (`turns/T04/VERDICT.md`) |
 | T05 | W5 | | | | | |
 | T06 | W6 | | | | | |
 | T07 | W7 | | | | | |
@@ -61,7 +60,7 @@ why).
 | SEC-009 | Medium | "Reset password" leaves the SSH keys and machines an intruder added | ISO-I7 | T01, review | open: the owner decides what a reset removes; `agent.enroll` audited (T02) | `trust` `a_password_reset_ends_what_an_intruder_added`, `a_password_reset_ends_an_ssh_key_an_intruder_added` |
 | SEC-010 | Low | A failed directory reload keeps revoked access working | fail closed, ASVS 8.3.2 | T01, review | verified (T02) | `control` `a_failed_directory_reload_keeps_no_revoked_access` |
 | SEC-011 | Low | Members still publish the management host's label and lookalike names | S2 | T01, review | verified (T02) for the management label; lookalikes are the owner's | `control` `the_management_hosts_label_is_not_a_tunnel_name` |
-| SEC-012 | High | A service worker left by a name's previous holder reads the next holder's private tunnel as its visitor | ISO-B5, R5, S8 | T02, test | open: two workers gain nothing in Chrome (T03); a relaying worker and SEC-027 in T04; the names rule is the owner's | `trust` `browser_a_names_previous_holder_gains_nothing_from_its_service_worker`, `browser_a_relaying_worker_does_not_keep_the_visitor_out` |
+| SEC-012 | High | A service worker left by a name's previous holder reads the next holder's private tunnel as its visitor | ISO-B5, R5, S8 | T02, test | verified (T04) in Chrome; Firefox and Safari not tried; the remainder is Low: EXC-25 proposed, or the owner's rule about names; `needs-bench` on Linux | `trust` `browser_a_names_previous_holder_gains_nothing_from_its_service_worker`, `browser_a_relaying_worker_does_not_keep_the_visitor_out` |
 | SEC-013 | High | A page on one tunnel acts on another private tunnel as its visitor (requests, WebSockets, logout) | ISO-B3, S1 | T02, test | open: the owner decides the edge rule or an exception | `trust` `browser_a_sibling_cannot_act_on_another_tunnel` |
 | SEC-014 | Medium | A page on one tunnel sets cookies for its siblings and pushes out the management session | ISO-B4 | T02, test | excepted (EXC-13, proposed, awaiting the owner) | `trust` `browser_a_sibling_cannot_plant_or_push_out_cookies` |
 | SEC-015 | Medium | A tunnel cookie issued in the same second as "sign out everywhere" keeps working | ISO-I6 | T02, test | verified (T02); `needs-bench` on Linux | `trust` `a_cookie_from_the_second_of_a_sign_out_ends_with_it` |
@@ -73,16 +72,22 @@ why).
 | SEC-021 | Low | Any page signs a visitor out of a tunnel (`/.magicpipes/logout`, any method, any origin) | ISO-B3 | T02, test (L09) | verified (T03); `needs-bench` on Linux | `trust` `only_the_tunnels_own_page_signs_its_visitor_out` |
 | SEC-022 | Medium | A full sign-in limiter table stops limiting: new accounts aren't counted, blocked clients are let back in | ISO-Q4 | T03, test | verified (T03) | `control/users.rs` `a_full_table_of_throttled_accounts_still_slows_down_the_next`; `mgmt/mod.rs` `a_flood_of_other_addresses_does_not_unblock_a_client` |
 | SEC-023 | Low | Many addresses push someone's waiting device login out of the table | ISO-Q4 | T03, test | open (T06, with L30; may be an exception) | `control/device.rs` `a_waiting_login_outlasts_clients_with_many_addresses` |
-| SEC-024 | Info | Audit entries for what a provider sign-in changes name `anonymous` as the actor | ASVS V16 | T03, test (LR-01) | verified (T03) for sign-on entries; `invitation.accept` through a provider in T04; the server's own actions are the owner's | `control/tests.rs` `tags_a_rule_gives_are_logged_with_their_source_as_the_actor`, `an_invitation_accepted_through_a_provider_is_logged_as_its_person` |
+| SEC-024 | Info | Audit entries for what a provider sign-in changes name `anonymous` as the actor | ASVS V16 | T03, test (LR-01) | verified (T03, T04); the server's own actions are the owner's | `control/tests.rs` `tags_a_rule_gives_are_logged_with_their_source_as_the_actor`, `an_invitation_accepted_through_a_provider_is_logged_as_its_person` |
 | SEC-025 | Low | The tunnel error page doesn't escape its message | ASVS V1 | T03, reading (LR-07) | verified (T03); `needs-bench` on Linux | `data/proxy.rs` unit test of `error_page` |
-| SEC-026 | Info | A sign-on that confirms an address doesn't reload the directory (fails closed) | CLAUDE.md refresh rule | T03, test (LR-03) | open (T04): the emailed confirmation link still doesn't refresh | e2e `a_confirmed_address_gets_its_domains_tag_at_once`; `trust` `an_address_confirmed_by_its_emailed_link_gets_its_domain_tag_at_once` |
-| SEC-027 | Medium | A tunnel cookie is bound to the hostname, not the tunnel: one from a name's earlier private tunnel skips SEC-012's measures | ISO-B5, R5 | T03, review | open (T04) | `trust` `a_cookie_or_code_from_a_names_earlier_tunnel_is_no_use_on_the_next`, `browser_a_cookie_from_the_names_earlier_tunnel_gives_a_worker_nothing` |
-| SEC-028 | Low | Underscore spellings of forwarding and identity headers reach applications | ISO-I4 | T03, review | open (T04) | `trust` `underscore_spellings_of_forwarding_and_identity_headers_never_reach_an_application` |
-| SEC-029 | Info | Recovery codes are 80-bit secrets stored as unsalted SHA-256 | ASVS 6.5.2 | T03, review | open (T04) | `totp.rs` `a_new_recovery_code_carries_at_least_112_bits` |
-| SEC-030 | Low | Removing a sign-in provider leaves the sessions it gave and its rules' tags | ISO-I6 | T03, review (second pass) | open (T04) | `trust` `removing_a_provider_ends_what_it_alone_vouched_for` |
-| SEC-031 | Low | GitHub organization and team rules match by name; a freed name gets the tag | ASVS 10.5.2 | T03, review (second pass) | open (T04) | `github.rs` `two_organizations_with_one_name_are_told_apart` |
-| SEC-032 | Low | An open terminal, desktop or `connect` connection outlives the session or pass that opened it | ISO-I6 | T04, test (L19) | open | `trust` `an_open_terminal_desktop_or_connection_ends_with_the_credential_that_opened_it` |
-| SEC-033 | Info | Without Fetch Metadata, a sibling's form still signs a visitor out of a tunnel | ISO-B3 | T04, test (LR-19) | open | `trust` `without_fetch_metadata_a_siblings_post_does_not_sign_a_visitor_out` |
+| SEC-026 | Info | A sign-on that confirms an address doesn't reload the directory (fails closed) | CLAUDE.md refresh rule | T03, test (LR-03) | verified (T04) | e2e `a_confirmed_address_gets_its_domains_tag_at_once`; `trust` `an_address_confirmed_by_its_emailed_link_gets_its_domain_tag_at_once` |
+| SEC-027 | Medium | A tunnel cookie is bound to the hostname, not the tunnel: one from a name's earlier private tunnel skips SEC-012's measures | ISO-B5, R5 | T03, review | verified (T04); `needs-bench` on Linux; 0.2.0's tunnel cookies stop working once | `trust` `a_cookie_or_code_from_a_names_earlier_tunnel_is_no_use_on_the_next`, `browser_a_cookie_from_the_names_earlier_tunnel_gives_a_worker_nothing` |
+| SEC-028 | Low | Underscore spellings of forwarding and identity headers reach applications | ISO-I4 | T03, review | verified (T04); `needs-bench` on Linux | `trust` `underscore_spellings_of_forwarding_and_identity_headers_never_reach_an_application` |
+| SEC-029 | Info | Recovery codes are 80-bit secrets stored as unsalted SHA-256 | ASVS 6.5.2 | T03, review | verified (T04): 120 bits; the owner decides whether that will do | `totp.rs` `a_new_recovery_code_carries_at_least_112_bits` |
+| SEC-030 | Low | Removing a sign-in provider leaves the sessions it gave and its rules' tags | ISO-I6 | T03, review (second pass) | verified (T04); left: SEC-039, LR-25 | `trust` `removing_a_provider_ends_what_it_alone_vouched_for` |
+| SEC-031 | Low | GitHub organization and team rules match by name; a freed name gets the tag | ASVS 10.5.2 | T03, review (second pass) | verified (T04) once bound; left: SEC-037 | `github.rs` `two_organizations_with_one_name_are_told_apart` |
+| SEC-032 | Low | An open terminal, desktop or `connect` connection outlives the session or pass that opened it | ISO-I6 | T04, test (L19) | verified (T04); `needs-bench` on Linux; API-token `connect` connections now end after 5 to 15 minutes (for the owner) | `trust` `an_open_terminal_desktop_or_connection_ends_with_the_credential_that_opened_it` |
+| SEC-033 | Info | Without Fetch Metadata, a sibling's form still signs a visitor out of a tunnel | ISO-B3 | T04, test (LR-19) | verified (T04); `needs-bench` on Linux | `trust` `without_fetch_metadata_a_siblings_post_does_not_sign_a_visitor_out` |
+| SEC-034 | Low | A machine's sshd that never answers the channel request holds a browser terminal slot for good | ISO-Q5 | T04, review (T04-R-1) | open (T05) | none yet |
+| SEC-035 | Low | A streaming response from a private tunnel outlives revocation and the cookie's expiry | ISO-I6 | T04, review (T04-R-2) | open (T05) | none yet |
+| SEC-036 | Low | A trusted proxy's PROXY header with no address makes the client count as the proxy, for allow-lists and limits | CLAUDE.md client addresses | T04, review (T04-R-3) | open (T05) | none yet |
+| SEC-037 | Low | A GitHub rule binds to whichever organization of that name signs in first, and the Tags page doesn't show which | ISO-C3 | T04, review (T04-R-4, on SEC-031's fix) | open (T05) | none yet |
+| SEC-038 | Info | On a name's next private tunnel, the previous holder's worker reads who visited from the 403 | ISO-B5 | T04, review (T04-R-5, on SEC-027's fix) | open (T05) | none yet |
+| SEC-039 | Info | If ending a removed provider's sessions fails, removing it again does nothing | CLAUDE.md fail closed | T04, review (on SEC-030's fix) | open (T05) | none yet |
 
 ## Leads
 
@@ -134,6 +139,12 @@ From `AUDIT-PLAN.md`. Each ends as a finding, an exception, or dismissed with th
 | LR-22 (T03 review, U-6) | T09 | `store/settings.rs:157-160` reads any unknown sign-in rule kind as an allowed domain; a `match` that fails closed would be safer for the next kind. Info |
 | LR-23 (T03 review, U-7) | T06 | If the settings reload fails after a provider is removed, the provider stays usable in memory until the next change |
 | LR-24 (T03 review, U-3) | owner | The self-removing worker also unregisters a private application's own service worker once, for a browser with no marker (one that signed in before this change, or a new one) |
+| LR-25 (T04 review, U-1) | T05 | A sign-in through a provider that is in flight when the provider is removed (waiting on the token endpoint) creates a session and rule matches after the removal ended the others. Settle with a `FakeOidc` whose token endpoint is held open |
+| LR-26 (T04 review, U-2) | T07 | `ssh_reports` (256 places, `try_send`) carries audit entries, host keys and refusals for the gateway, terminals and desktops; a burst drops audit lines silently |
+| LR-27 (T04 review, U-3) | T05 | Request trailers aren't filtered by `prepare_request`: does a chunked request's trailer `X-MagicPipes-User` reach the application? Also an identity header configured with `_` in its name |
+| LR-28 (T04 review, U-4) | T05 | `magicpipes connect` prints the server's error text raw (`connect.rs` `error_from`): a hostile server can put terminal escape sequences in it |
+| LR-29 (T04 review, U-5) | T05 | xterm.js OSC 8 links: a hostile machine prints a link whose text differs from its target; does the page's CSP stop a `javascript:` target? Not tried in a browser |
+| LR-30 (T04, auditor) | T09 | Firefox is installed on this machine; Safari would need a system setting changed. The browser tests drive Chrome's DevTools protocol only. Can the four SEC-012 workers and SEC-013 and SEC-014 be run in Firefox (WebDriver BiDi) without a new dependency? |
 | LR-15 (T03 tests) | T06 | About 50 addresses asking for sign-in links to about 40 real accounts use up the server's 500 messages an hour, and then no sign-in link or invitation goes out for an hour (`control/email.rs:49-56`); not run |
 | LR-16 (T03 tests) | T09 | `pooled_connections_carry_only_their_own_tunnels_requests` failed once in a TLS connect while the whole suite ran, and passed alone and on the rerun: a flaky test, or a server that refuses a connection under load |
 | LR-14 (T02 review, ASVS) | T08 (EXC-24 candidate) | No OCSP stapling (12.1.4), no ECH (12.1.5), no CSP `report-to` (3.4.7), no COOP on the callback page (3.4.8), no inactivity timeout on the tunnel cookie (7.3.1), HSTS without `includeSubDomains` (3.4.1): decide each as a finding, an exception or n/a |
@@ -145,20 +156,18 @@ From `AUDIT-PLAN.md`. Each ends as a finding, an exception, or dismissed with th
 Decisions only the owner can make, added as they come up: exceptions to sign, proposals (new
 dependencies, design changes, wire or schema changes), fixes marked `needs-bench`.
 
-**The two that matter most (High, open until decided):**
+**The two that matter most (SEC-013 is High and open until decided; SEC-012 was High):**
 
-1. **SEC-012: what a name's next holder inherits (T02, T03).** A service worker a public tunnel
-   left in a visitor's browser can act at the next tunnel of that name. Since T03 the two workers
-   tested in Chrome can no longer finish a sign-in or read a private application: the server
-   replaces the worker on the visitor's first visit. What is left without a decision: the
-   previous holder's cached page shows once at the tunnel's address (a fake sign-in form is
-   possible), the replacement depends on the browser's update check, only Chrome was tried, a
-   worker that relays navigations is not settled (T04), and SEC-027 (T04). What closes it is a
-   rule about names. Choose: (a) a released name stays with its account and only an
-   administrator hands it to someone else; (b) a name another owner held, or that was public,
-   can't become a private tunnel's without an administrator's word; (c) accept the remainder as
-   an exception and tell people. The same rule would settle SEC-007, the rest of SEC-017 and
-   ISO-R5.
+1. **SEC-012: what a name's next holder inherits (T02 to T04).** Verified in Chrome since T04:
+   a service worker a public tunnel left in a visitor's browser reads nothing of the next
+   tunnel of that name and can't finish a sign-in there, for the four kinds of worker tried.
+   **The evidence is Chrome's only; Firefox and Safari were not tried** (lead LR-30). What is
+   left is Low: the previous holder's cached page shows once at the tunnel's address (a fake
+   form is possible), one tab may hang once, and a refusal page can name the visitor (SEC-038,
+   T05). Choose: (a) a released name stays with its account and only an administrator hands it
+   to someone else; (b) a name another owner held, or that was public, can't become a private
+   tunnel's without an administrator's word; (c) sign EXC-25 and tell people. A rule about names
+   would also settle SEC-007, the rest of SEC-017 and ISO-R5.
 2. **SEC-013: a page on one tunnel acts on another as its visitor (T02).** Choose: (a) an edge
    rule for private tunnels: refuse `POST`, `PUT`, `PATCH`, `DELETE` and WebSocket handshakes
    whose `Sec-Fetch-Site` is `same-site` or `cross-site` (or whose `Origin` isn't the tunnel's
@@ -193,6 +202,29 @@ dependencies, design changes, wire or schema changes), fixes marked `needs-bench
 6. **SEC-010 (T02).** While the directory can't be reloaded after a change, nobody is admitted to
    any private tunnel (retried every 5 s). Before, the old grants stayed.
 
+6a. **SEC-032 (T04): API tokens and `magicpipes connect`.** An open terminal, desktop or
+   `connect` connection now ends when the session or pass that opened it expires. For a
+   connection opened with an API token that is its short pass: **the connection is cut 5 to 15
+   minutes after it opens**, where 0.2.0 let it run. A script holding a long database or SSH
+   connection through `connect` with a token will see it. Choose: (a) keep it; (b) a longer pass
+   for API tokens; (c) have open connections follow the token instead of the pass (the token's
+   state published to the data plane: a design change). The auditor suggests (c), and (b) until
+   then. Browser sign-ins are not affected in practice: their pass lasts as long as the sign-in.
+6b. **SEC-027 (T04).** A tunnel cookie made by 0.2.0 no longer works: every visitor of a private
+   tunnel signs in once more after the upgrade (automatic while signed in to the management
+   host), and again if both versions run during an upgrade without downtime.
+6c. **SEC-030 (T04).** Removing a sign-in provider signs out whoever signed in through it and
+   ends their tunnel cookies and connect passes; their other sessions stay, with open terminals
+   and desktops closed once.
+6d. **SEC-031 (T04).** GitHub rules now hold to an organization's or team's numeric id, bound at
+   the first sign-in that matches. An organization deleted and made again under the same name no
+   longer matches until an administrator makes the rule again. See SEC-037 for what binding at
+   first sign-in leaves.
+6e. **SEC-028, SEC-033 (T04).** Headers spelt with `_` in place of `-` that would read as a
+   forwarding or identity header are dropped. An application's own sign-out form posted from a
+   page with `Referrer-Policy: no-referrer`, in a browser without Fetch Metadata, gets the page
+   with the button.
+
 **Other decisions:**
 
 7. **SEC-007.** Should a name that was private stay private for new registrations until its
@@ -205,13 +237,23 @@ dependencies, design changes, wire or schema changes), fixes marked `needs-bench
     `user.disable`), which the audit log shows as `anonymous`.
 9b. **A required second factor** (L17, EXC-05, EXC-20): a setting that requires sign-in codes
     for password accounts or for administrators, and one that turns the admin token off.
+9c. **SEC-029 (T04).** New recovery codes carry 120 bits, where `CLAUDE.md` asks 192 for secrets
+    kept as digests; 192 bits would be 39 symbols to type. Accept 120, or ask for more.
+9d. **SEC-030's sibling.** A provider removed from the configuration file still leaves its
+    sessions until they expire; ending them at start-up is possible.
 10. **Exceptions proposed, for your signature** (`EXCEPTIONS.md`): EXC-01, EXC-05, EXC-06,
-    EXC-13, EXC-14, EXC-17, EXC-20.
+    EXC-08, EXC-10 (RDP certificates and SSH host keys), EXC-12, EXC-13, EXC-14, EXC-17, EXC-20,
+    EXC-25 (if no rule about names).
     EXC-13 covers SEC-014 and shouldn't be signed before 1 and 2 are decided. In EXC-01 and
     EXC-06: every member sees every public tunnel with its owner's email address, and any machine
     learns that any name is taken; neither is documented.
-11. **`needs-bench` on static Linux**: SEC-006, SEC-012, SEC-015, SEC-016, SEC-017 (T02) and
-    SEC-019, SEC-020, SEC-021, SEC-025 (T03): all data path. macOS, traffic suite: T02's run
+11. **`needs-bench` on static Linux**: SEC-006, SEC-012, SEC-015, SEC-016, SEC-017 (T02),
+    SEC-019, SEC-020, SEC-021, SEC-025 (T03) and SEC-027, SEC-028, SEC-032, SEC-033 (T04): all
+    data path. T04 on macOS (3 alternating rounds, traffic, connect and memory suites): two
+    figures were worse without overlap (`memory_server_after_all_of_it` +10%,
+    `connect_download_4` -3%); the fixer ran both again and neither came back. A private
+    tunnel's requests aren't in any suite, so the gate's added string per request is unmeasured.
+    Earlier turns: macOS, traffic suite: T02's run
     showed nothing outside the noise. T03's fixer measured `upload_1gib` 14% worse (±13%) and
     did not re-run; the auditor re-ran the same two builds (`scripts/bench/compare.sh base new`,
     3 rounds): `upload_1gib` +4% worse with the runs overlapping, small requests within 1%,
@@ -251,3 +293,10 @@ What a turn skipped and why (a browser test with no Chrome, a Windows path with 
 - T02: only Chrome was used. The reviewer read `listen.rs`, `proxy_header.rs`, `data/pool.rs`
   and `data/io.rs` lightly, and did not rerun clippy, `cargo deny` or e2e (the auditor did).
   Windows clippy and `scripts/smoke-test.sh` not run.
+- T04: Firefox and Safari for every browser test (lead LR-30); a forged UDP source end to end
+  (one address in the harness); the gateway's limit of 32 authenticated connections per client;
+  a mutation corpus for the RDP framing parser (T06, L33); the WebSocket part of SEC-032's fix
+  has no test (T05). The reviewer did not read the vendored browser clients' code (xterm.js,
+  noVNC, IronRDP's web client): T07 looks at their versions and sources.
+- T04: static-Linux benchmarks (the Lima VM's port was in use by another program, and the VM is
+  the owner's), Windows clippy and `scripts/smoke-test.sh` not run.

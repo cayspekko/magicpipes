@@ -1,7 +1,7 @@
 # SEC-032 An open terminal, desktop or `connect` connection outlives the session or pass that opened it
 
 - **Severity**: Low (needs an earlier theft of a session or pass; every revocation still ends it)
-- **Status**: open
+- **Status**: verified (T04); `needs-bench` on Linux. A consequence for API tokens is the owner's to confirm; the same gap for ordinary streaming responses is SEC-035
 - **Found**: T04, by test (candidate T04-1; lead L19)
 - **Breaks**: ISO-I6 · ASVS V7 (7.3.2, absolute lifetime) · CWE-613
 - **Attacker**: someone who held a session or pass briefly and opened a terminal, desktop or connection
@@ -30,4 +30,8 @@ threads.
 
 ## Fix
 
+`54ed7b6`: one timer per open terminal, desktop and `connect` connection, at the session's or pass's expiry; and a WebSocket to a private tunnel ends at its tunnel cookie's expiry. **Consequence**: a `magicpipes connect` connection opened with an API token ends with its short pass, 5 to 15 minutes after it opened; 0.2.0 let it run. The alternatives (a longer pass, or following the token instead of the pass) are the owner's.
+
 ## Verification
+
+T04: reviewer verified (`turns/T04/REVIEW.md`); the auditor reran the gates and this finding's test on `8765a58` (`turns/T04/VERDICT.md`). The WebSocket part has no test (T05's test author).
