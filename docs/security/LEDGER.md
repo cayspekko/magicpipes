@@ -5,7 +5,7 @@ first. If this file and anything else disagree, this file is wrong: fix it befor
 
 ## Now
 
-- **Turn**: 3 of 10 closed (W1, W2, W3). See `turns/T0N/VERDICT.md`.
+- **Turn**: T04 in progress (W4). Step 2: the trust test author. T01 to T03 are closed (`turns/T0N/VERDICT.md`).
 - **Next**: T04, workstream W4 (ports, SSH, terminals, desktops), with the tests and fixes T03
   left: SEC-027, SEC-028, SEC-030, SEC-031, SEC-026's sibling, SEC-029, SEC-024's remainder, a
   relaying worker for SEC-012, and SEC-009's SSH half.
