@@ -6600,7 +6600,6 @@ async fn a_provider_that_never_answers_holds_up_no_password_sign_in_or_tunnel() 
 /// ISO-Q5. An identity provider that never answers holds up only its own sign-ins, not another
 /// provider's (see [`a_stalled_provider`]).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "SEC candidate T08-3: one stalled provider holds the server's 16 sign-in exchanges; other providers' sign-ins are refused as busy"]
 async fn a_provider_that_never_answers_holds_up_no_other_providers_sign_in() {
     let s = a_stalled_provider().await;
     assert!(s.before.4, "the control: idp2 signs Bob in before");

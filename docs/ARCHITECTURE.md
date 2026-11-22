@@ -1240,7 +1240,8 @@ minutes, doubling after each further failure up to a day (`agent/upgrades.rs`, S
     (`azp` too when there are several), expiry and nonce. Metadata is fetched on first use and
     kept for an hour, at most once a minute while it's in hand (every 5 s while it isn't). Each
     request to a provider has 4 s and 256 KiB, redirects aren't followed, at most 16 code
-    exchanges run at once, and a failed exchange counts against the client's failure limit, which
+    exchanges run at once and 8 with any one provider (so one that stops answering holds only its
+    own sign-ins), and a failed exchange counts against the client's failure limit, which
     is checked before the next one. Providers must be HTTPS (plain HTTP to this machine only, for
     tests). GitHub (`github.rs`) is the same flow without the OpenID Connect parts: there's no ID
     token, so who someone is comes from its API over TLS with the token the code buys, which isn't

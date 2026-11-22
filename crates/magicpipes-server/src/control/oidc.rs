@@ -15,7 +15,8 @@
 //! didn't vouch for doesn't reach an administrator's account, new or existing, unless it also has
 //! `allow_unverified_admin`.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use magicpipes_core::secret;
@@ -29,6 +30,44 @@ use crate::store::UserRow;
 
 /// Code exchanges under way at once; more wait for a retry rather than pile up on the provider.
 pub(super) const MAX_EXCHANGES: usize = 16;
+/// Those one provider may have: a provider that stops answering holds only its own sign-ins, and
+/// the other half stays for everyone else's (SEC-081).
+const MAX_EXCHANGES_PER_PROVIDER: usize = MAX_EXCHANGES / 2;
+
+/// Code exchanges under way per provider; an entry per provider with one under way, so bounded by
+/// the providers configured.
+#[derive(Default)]
+pub(super) struct PerProvider(Mutex<HashMap<String, usize>>);
+
+/// A provider's place among the exchanges under way, given back on drop.
+pub(super) struct ProviderPlace<'a> {
+    of: &'a PerProvider,
+    provider: String,
+}
+
+impl PerProvider {
+    fn take(&self, provider: &str) -> Option<ProviderPlace<'_>> {
+        let mut map = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let n = map.entry(provider.to_string()).or_insert(0);
+        if *n >= MAX_EXCHANGES_PER_PROVIDER {
+            return None;
+        }
+        *n += 1;
+        Some(ProviderPlace { of: self, provider: provider.to_string() })
+    }
+}
+
+impl Drop for ProviderPlace<'_> {
+    fn drop(&mut self) {
+        let mut map = self.of.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(n) = map.get_mut(&self.provider) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                map.remove(&self.provider);
+            }
+        }
+    }
+}
 /// Fits in the management listener's request deadline, so the browser gets a page, not a timeout.
 const FINISH_TIMEOUT: Duration = Duration::from_secs(12);
 
@@ -144,6 +183,7 @@ impl ControlPlane {
         if provider.kind.is_oidc() && iss.is_some_and(|i| i != provider.issuer) {
             return Err(SignInError::Refused);
         }
+        let _place = self.oidc_per_provider.take(&provider.id).ok_or(SignInError::Busy)?;
         let _permit = self.oidc_exchanges.try_acquire().map_err(|_| SignInError::Busy)?;
         let wanted = self.wanted_claims(&provider.issuer);
         let (person, tokens) = match tokio::time::timeout(FINISH_TIMEOUT, provider.finish(attempt, code, redirect_uri, &wanted)).await {

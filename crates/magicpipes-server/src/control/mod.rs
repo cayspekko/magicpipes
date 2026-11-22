@@ -104,6 +104,8 @@ pub struct ControlPlane {
     settings_lock: Mutex<()>,
     /// Bounds code exchanges under way with providers.
     oidc_exchanges: Semaphore,
+    /// Each provider's share of them ([`oidc::ProviderPlace`]).
+    oidc_per_provider: oidc::PerProvider,
     proxy_auth: Option<crate::proxy_auth::ProxyAuth>,
     mail: email::MailState,
     /// What tunnels and machines did lately ([`history`]). Never locked while taking `state`.
@@ -355,6 +357,7 @@ impl ControlPlane {
             sign_in,
             settings_lock: Mutex::new(()),
             oidc_exchanges: Semaphore::new(oidc::MAX_EXCHANGES),
+            oidc_per_provider: oidc::PerProvider::default(),
             proxy_auth,
             mail: email::MailState::default(),
             history: Mutex::new(history::History::new(unix_now())),
