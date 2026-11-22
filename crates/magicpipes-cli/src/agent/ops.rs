@@ -276,7 +276,7 @@ impl Agent {
         {
             return Err(ErrorInfo::new(
                 ErrorCode::InvalidRequest,
-                format!("tunnel '{}' is private, so it has no public port to allow anyone in; add --public to open one instead", t.name),
+                format!("tunnel '{}' is private, so it has no public port to allow anyone in; to open one, remove it and add it again with --public", t.name),
             ));
         }
         let allow = match &existing {

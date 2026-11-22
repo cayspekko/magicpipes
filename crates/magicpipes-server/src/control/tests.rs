@@ -643,10 +643,14 @@ async fn a_private_port_tunnel_has_no_port() {
     let closed = f.cp.register(&agent, None, &private("db")).unwrap();
     assert_eq!((closed.id.as_str(), closed.public_port, closed.public_url.as_str()), (open.id.as_str(), None, "magicpipes connect db"));
     assert!(f.data.lookup_port(Kind::Tcp, port).is_none());
-    // The range's one port is free for another tunnel; made public again, this one gets it back.
+    // A registration can't make it public again: the machine removes it and adds it anew.
     let_go(port).await;
-    assert_eq!(f.cp.register(&agent, None, &public_port("db")).unwrap().public_port, Some(port));
-    f.cp.register(&agent, None, &private("db")).unwrap();
+    assert!(f.cp.register(&agent, None, &public_port("db")).unwrap_err().is(ErrorCode::PublicNotAllowed));
+    assert!(f.data.lookup_port(Kind::Tcp, port).is_none());
+    // The range's one port is free for another tunnel.
+    let other = f.cp.register(&agent, None, &public_port("db1")).unwrap();
+    assert_eq!(other.public_port, Some(port));
+    f.cp.unregister(&agent, &other.id).unwrap();
     let_go(port).await;
 
     // Nothing that applies to a public port goes with a private one.

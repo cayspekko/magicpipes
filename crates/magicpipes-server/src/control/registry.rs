@@ -193,7 +193,17 @@ impl ControlPlane {
                     format!("tunnel '{}' is served at {}; remove it first to move it to {h}", row.name, row.hostname),
                 ));
             }
-            (row.visibility, row.tags) = self.requested_access(&st, agent_id, conn, req, Some(&row))?;
+            let (visibility, tags) = self.requested_access(&st, agent_id, conn, req, Some(&row))?;
+            // A registration never widens a private tunnel to anyone: whoever holds a copy of the
+            // machine's token could, and the people it's shared with trust its hostname as private.
+            // Public to private narrows, so it stays allowed in place.
+            if row.visibility == Visibility::Private && visibility == Visibility::Public {
+                return Err(err(
+                    ErrorCode::PublicNotAllowed,
+                    format!("tunnel '{}' is private; to make it public, remove it first (`magicpipes remove {}`) and add it again", row.name, row.name),
+                ));
+            }
+            (row.visibility, row.tags) = (visibility, tags);
             if row.kind != req.kind {
                 return Err(err(
                     ErrorCode::KindMismatch,
@@ -212,7 +222,7 @@ impl ControlPlane {
                 row.public_port = match (row.visibility, req.remote_port, row.public_port) {
                     (Visibility::Private, ..) => private_port(&row.allow, req.remote_port)?,
                     (Visibility::Public, Some(p), current) if current != Some(p) => Some(self.claim_port(&st, &who, row.kind, p)?),
-                    // It was private: it needs a port now.
+                    // It has none yet: it needs one now.
                     (Visibility::Public, None, None) => {
                         self.room_for_a_port(&st, agent_id)?;
                         Some(self.allocate_port(&st, row.kind, range()?)?)

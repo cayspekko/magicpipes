@@ -232,6 +232,9 @@ An email typed in by an admin is not verified.
     members_can_publish` is true (the default). The setting is also checked whenever a
     member's machine registers a tunnel, so turning it off applies to machines enrolled before;
     their existing public tunnels stay until removed.
+  - A registration may make a public tunnel private, never a private one public
+    (`public_not_allowed`): the machine removes it and registers it again. Otherwise a copy of
+    the machine's token could open a tunnel its owner's colleagues trust as private to anyone.
 - **Tags.** A tunnel of a personal agent gets its owner's personal tag (the owner, not whoever
   created the enrollment token), plus the tags given with `--tag`, each of which the publisher
   must hold. Nothing else is added: `magicpipes add 3000` is for its owner alone.

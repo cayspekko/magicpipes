@@ -800,6 +800,11 @@ magicpipes add 3000 --tag user:k8p4x2m9qa     # you, and that one person (their 
 magicpipes add 3000 --public                  # anyone; refused if the enrollment doesn't allow it
 ```
 
+`--private` or `--tag` over a public tunnel makes it private at once. The other way round is
+refused (`public_not_allowed`): an `add` never opens a private tunnel to anyone, so that a copy of
+the machine's token can't either. Remove it (`magicpipes remove <name>`) and add it again with
+`--public`.
+
 A private tunnel of a service agent carries only the tags given with `--tag` (from the agent's
 own): without one, nobody can open it.
 

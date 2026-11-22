@@ -521,7 +521,6 @@ async fn a_tunnels_tags_come_only_from_what_its_publisher_holds() {
 /// Alice's agent token (her laptop's `config.json`) re-registering her private `wiki` as public
 /// would open it to everyone (EXC-01) without Alice or an administrator doing anything.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "SEC candidate T01-2: an agent token turns its machine's private tunnel public"]
 async fn a_machines_token_cannot_turn_a_private_tunnel_public() {
     let env = server().await;
     let cast = Cast::new(&env).await;
