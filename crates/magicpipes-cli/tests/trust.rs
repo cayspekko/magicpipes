@@ -4168,7 +4168,6 @@ async fn removing_a_provider_ends_what_it_alone_vouched_for() {
 /// link, gets `team:b` from an email-domain rule and opens Bob's `ci` straight away. The control:
 /// after an unrelated change, which reloads the directory, the rule's tag is there.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "SEC-026 (open): an address confirmed by the emailed link gets its email-domain tag only at the next change"]
 async fn an_address_confirmed_by_its_emailed_link_gets_its_domain_tag_at_once() {
     let smtp = common::FakeSmtp::start().await;
     let env = Env::with_settings(Tls::DevCa, "trusted_proxies = [\"127.0.0.1/32\"]", &smtp.config()).await;

@@ -520,6 +520,8 @@ impl ControlPlane {
         }
         self.store.mark_email_verified(id).map_err(internal)?;
         self.audit(who, "user.email_verified", id, "email link");
+        // An email-domain rule's tag counts from now, not from the next change (SEC-026).
+        self.refresh();
         Ok(true)
     }
 
