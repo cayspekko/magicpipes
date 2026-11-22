@@ -327,8 +327,9 @@ The methods ship in this order, each usable on its own.
   - **Keeping them.** The key is AES-256-GCM-encrypted under the key derived from `session-key`,
     with the account bound in (`Signer::encrypt_for`), so a copy of the database alone can't make
     codes, and someone who can write to it can't move a key to another account. Recovery codes are
-    16 characters of Crockford's base 32 (80 bits), kept as SHA-256 digests, and read however
-    they're typed. A key that can't be read fails closed.
+    24 characters of Crockford's base 32 (120 bits; codes made by 0.2.0 and earlier have 16, 80 bits,
+    and keep working until used or replaced), kept as SHA-256 digests, and read however they're
+    typed. A key that can't be read fails closed.
   - **Signing in.** A right password for an account with codes starts no session. It gives a
     signed note (`__Host-mp_code`, five minutes, `SameSite=Strict`) and goes to `/login/code`,
     where an app code or a recovery code finishes it. The note doesn't count after a password

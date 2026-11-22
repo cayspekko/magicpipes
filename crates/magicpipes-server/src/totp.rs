@@ -11,9 +11,12 @@ const STEP_SECS: i64 = 30;
 const KEY_BYTES: usize = 20;
 /// Recovery codes made at once. Each works once.
 pub const RECOVERY_CODES: usize = 10;
-/// Characters of a recovery code: 16 from 32 is 80 bits, too many to try from a copy of the
-/// database's digests.
-const RECOVERY_CHARS: usize = 16;
+/// Characters of a recovery code: 24 from 32 is 120 bits, too many to try from a copy of the
+/// database's unsalted digests (SEC-029).
+const RECOVERY_CHARS: usize = 24;
+/// Characters of the codes made by 0.2.0 and earlier (80 bits), which people may still hold: they
+/// keep working until used or replaced.
+const OLD_RECOVERY_CHARS: usize = 16;
 /// Crockford's base 32: no i, l, o or u, so nothing is mistaken for something else.
 const RECOVERY_ALPHABET: &[u8; 32] = b"0123456789abcdefghjkmnpqrstvwxyz";
 
@@ -104,7 +107,7 @@ pub fn is_app_code(code: &str) -> bool {
     six_digits(code).is_some()
 }
 
-/// New recovery codes, as shown: `xxxx-xxxx-xxxx-xxxx`.
+/// New recovery codes, as shown: six groups of four, `xxxx-xxxx-xxxx-xxxx-xxxx-xxxx`.
 pub fn new_recovery_codes() -> Vec<String> {
     (0..RECOVERY_CODES)
         .map(|_| {
@@ -117,7 +120,8 @@ pub fn new_recovery_codes() -> Vec<String> {
 }
 
 /// The digest a recovery code is kept as, however it was typed (case, dashes, spaces, and the
-/// letters Crockford's alphabet leaves out for the digits they look like). `None` if it can't be one.
+/// letters Crockford's alphabet leaves out for the digits they look like). `None` if it can't be one:
+/// a code is [`RECOVERY_CHARS`] symbols, or [`OLD_RECOVERY_CHARS`] for one made before.
 pub fn recovery_digest(typed: &str) -> Option<String> {
     let mut code = String::with_capacity(RECOVERY_CHARS);
     for c in typed.chars().filter(|c| !c.is_whitespace() && *c != '-') {
@@ -131,7 +135,7 @@ pub fn recovery_digest(typed: &str) -> Option<String> {
         }
         code.push(c);
     }
-    (code.len() == RECOVERY_CHARS).then(|| secret::sha256_hex(&code))
+    (code.len() == RECOVERY_CHARS || code.len() == OLD_RECOVERY_CHARS).then(|| secret::sha256_hex(&code))
 }
 
 /// `text` as a QR code in an SVG of its own, dark modules on a light ground whatever the page's
@@ -165,7 +169,6 @@ mod tests {
     /// fix instead, a salted slow hash; this test is for the first.) The control: codes people hold
     /// now, of 16 symbols, still read as codes.
     #[test]
-    #[ignore = "SEC-029 (open): recovery codes are 80-bit secrets stored as unsalted SHA-256"]
     fn a_new_recovery_code_carries_at_least_112_bits() {
         assert!(recovery_digest("abcd-efgh-jkmn-pqrs").is_some(), "the control: a code of 16 symbols people hold now");
         for code in new_recovery_codes() {
@@ -211,13 +214,15 @@ mod tests {
     fn recovery_codes_read_however_they_are_typed() {
         let codes = new_recovery_codes();
         assert_eq!(codes.len(), RECOVERY_CODES);
-        assert!(codes.iter().all(|c| c.len() == 19 && c.split('-').count() == 4), "{codes:?}");
+        assert!(codes.iter().all(|c| c.len() == 29 && c.split('-').count() == 6), "{codes:?}");
         assert_ne!(codes[0], codes[1]);
         let digest = recovery_digest(&codes[0]).unwrap();
         assert_eq!(recovery_digest(&codes[0].to_uppercase()), Some(digest.clone()));
         assert_eq!(recovery_digest(&format!(" {} ", codes[0].replace('-', " "))), Some(digest));
         assert_eq!(recovery_digest("0000-1111-2222-3333"), recovery_digest("oOoO-iIlL-2222-3333"), "letters read as the digits they look like");
-        for bad in ["", "abcd-efgh", "abcd-efgh-jkmn-pqrs-tvwx", "abcd-efgh-jkmn-pqru", "äbcd-efgh-jkmn-pqrs"] {
+        let old = "abcd-efgh-jkmn-pqrs";
+        assert_eq!(recovery_digest(old), Some(secret::sha256_hex("abcdefghjkmnpqrs")), "a code made before still reads");
+        for bad in ["", "abcd-efgh", "abcd-efgh-jkmn-pqrs-tvwx", "abcd-efgh-jkmn-pqrs-tvwx-yz01-2", "abcd-efgh-jkmn-pqru", "äbcd-efgh-jkmn-pqrs"] {
             assert!(recovery_digest(bad).is_none(), "{bad}");
         }
     }
