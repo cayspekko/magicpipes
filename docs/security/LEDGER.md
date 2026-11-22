@@ -5,11 +5,21 @@ first. If this file and anything else disagree, this file is wrong: fix it befor
 
 ## Now
 
-- **Turn**: 0 of 10. The plan is written; nothing has been tested, changed or reviewed.
-- **Next**: T01, workstream W1 (authorization and tenancy).
-- **Branch**: `claude/security-audit-sase-plan-4e61ec`, based on `cb242fe` (release 0.2.0).
-- **Gates at the base**: not run by the audit yet. T01 begins by running them and recording the
-  result here, so later failures can be told from earlier ones.
+- **Turn**: T01 in progress (W1, authorization and tenancy). Step 2: the trust test author.
+- **Next**: T02, workstream W2.
+- **Branch**: `claude/magicpipes-security-audit-d49c74`, in the worktree
+  `.claude/worktrees/magicpipes-security-audit-d49c74`. The plan was committed on
+  `claude/security-audit-sase-plan-4e61ec` (`2c5803b`, on top of release 0.2.0, `cb242fe`); the
+  audit session was opened on this branch, which was at `cb242fe`, so the auditor fast-forwarded
+  it to `2c5803b` on 2026-11-21 and the audit's commits are made here. The plan's branch is
+  untouched.
+- **Gates at the base** (`2c5803b`, run by the auditor 2026-11-21, macOS, Rust 1.99.1):
+  - `cargo clippy --locked --workspace --all-targets -- -D warnings`: passes.
+  - `cargo test --locked --workspace`: passes (core 229, server 58, CLI unit 40, `e2e` 83 passed
+    and 8 ignored).
+  - `cargo deny check`: **fails**. `advisories FAILED` with six RUSTSEC advisories, all against
+    `lettre 0.11.23` (bans, licenses and sources pass). Registered as SEC-001.
+  - Chrome and Node 26 are on this machine, so the ignored browser tests can run.
 
 ## Turns
 
@@ -35,6 +45,7 @@ why).
 
 | Id | Severity | Title | Breaks | Found | Status | Test |
 |---|---|---|---|---|---|---|
+| SEC-001 | Medium | `lettre 0.11.23` has six published advisories; `cargo deny check` fails | ASVS V15, A03 | T01, base gates | open | `cargo deny check` |
 
 ## Leads
 
