@@ -5,7 +5,7 @@ first. If this file and anything else disagree, this file is wrong: fix it befor
 
 ## Now
 
-- **Turn**: 2 of 10 closed (W1, W2). See `turns/T01/VERDICT.md`, `turns/T02/VERDICT.md`.
+- **Turn**: T03 in progress (W3). Step 2: the trust test author. T01 and T02 are closed (`turns/T01/VERDICT.md`, `turns/T02/VERDICT.md`).
 - **Next**: T03, workstream W3 (identity, sessions and the management site), with the tests and
   fixes T02 left: SEC-008, SEC-012 (what needs no decision), SEC-018 to SEC-021.
 - **Two High findings are open, both waiting on the owner**: SEC-012 and SEC-013 ("For the owner").
