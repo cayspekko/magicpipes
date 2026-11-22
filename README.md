@@ -845,7 +845,8 @@ exact name, or those under a wildcard that have no registration of their own.
   comes back to the same address. Signed in without a shared tag: an "access denied" page. API
   clients and scripts get `401 unauthenticated` or `403 forbidden` instead.
 * The application receives `X-MagicPipes-User` (email) and `X-MagicPipes-User-Id` on every
-  request; clients can't forge them. It never sees MagicPipes' own cookie.
+  request; clients can't forge them. It never sees MagicPipes' own cookies: the tunnel's, or the
+  management host's session, even from a client that sends it there.
 * Taking a tag away, disabling a user or "Sign out everywhere" takes effect on the next request,
   and closes open WebSockets.
 * `https://<tunnel>/.magicpipes/` is reserved on private tunnels (`/.magicpipes/logout` signs out

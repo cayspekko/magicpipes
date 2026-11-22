@@ -13,7 +13,7 @@ use crate::tunnel_auth::{cookie, safe_path};
 
 /// `__Host-`, like the session cookie: content on a tunnel subdomain can't set or shadow it.
 /// `SameSite=Lax`: the way back from the provider is a navigation from another site.
-const ATTEMPT_COOKIE: &str = "__Host-mp_oidc";
+const ATTEMPT_COOKIE: &str = crate::tunnel_auth::OIDC_COOKIE;
 
 pub(super) fn attempt_cookie(value: &str, max_age: i64) -> HeaderValue {
     HeaderValue::from_str(&format!("{ATTEMPT_COOKIE}={value}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age={max_age}")).expect("cookie is ASCII")

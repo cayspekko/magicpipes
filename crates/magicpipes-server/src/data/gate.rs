@@ -22,7 +22,7 @@ use magicpipes_core::{secret, unix_now, url};
 use super::proxy::{ProxyBody, error_page};
 use super::{DataPlane, Route, RouteTable, TunnelUser};
 use crate::authz::{self, Action, Principal, Resource};
-use crate::tunnel_auth::{CALLBACK_PATH, CALLBACK_SCRIPT_PATH, LOGOUT_PATH, RESERVED_PREFIX, STATE_COOKIE, TUNNEL_COOKIE, cookie, outlives, safe_path, token_safe};
+use crate::tunnel_auth::{CALLBACK_PATH, CALLBACK_SCRIPT_PATH, LOGOUT_PATH, MANAGEMENT_COOKIES, RESERVED_PREFIX, STATE_COOKIE, TUNNEL_COOKIE, cookie, outlives, safe_path, token_safe};
 
 /// Largest body the code exchange accepts.
 const MAX_EXCHANGE_BODY: usize = 4096;
@@ -34,11 +34,13 @@ fn state_cookie(nonce: &str) -> String {
     format!("{STATE_COOKIE}{nonce}")
 }
 
-/// Removes MagicPipes' own cookies before a request reaches the tunnel's application. A request
-/// without any keeps its headers as they came. Works on bytes: another cookie that isn't valid
-/// text must not hide ours.
+/// Removes MagicPipes' own cookies before a request reaches the tunnel's application: the tunnel's,
+/// its sign-in attempts', and the management host's, which a browser keeps there but another client
+/// may send anyway. A request without any keeps its headers as they came. Works on bytes: another
+/// cookie that isn't valid text must not hide ours.
 pub(super) fn strip_cookies(headers: &mut HeaderMap) {
-    let ours = |kv: &[u8]| (kv.starts_with(TUNNEL_COOKIE.as_bytes()) && kv.get(TUNNEL_COOKIE.len()) == Some(&b'=')) || kv.starts_with(STATE_COOKIE.as_bytes());
+    let named = |kv: &[u8], name: &str| kv.starts_with(name.as_bytes()) && kv.get(name.len()) == Some(&b'=');
+    let ours = |kv: &[u8]| named(kv, TUNNEL_COOKIE) || kv.starts_with(STATE_COOKIE.as_bytes()) || MANAGEMENT_COOKIES.iter().any(|n| named(kv, n));
     let cookies = |h: &HeaderMap| -> Vec<Vec<u8>> {
         h.get_all(header::COOKIE).iter().flat_map(|v| v.as_bytes().split(|b| *b == b';')).map(|kv| kv.trim_ascii().to_vec()).collect()
     };
@@ -325,6 +327,11 @@ mod tests {
         odd.insert(header::COOKIE, HeaderValue::from_bytes(b"caf\xc3\xa9=1; __Host-mp_tunnel=secret").unwrap());
         strip_cookies(&mut odd);
         assert_eq!(odd.get(header::COOKIE).unwrap().as_bytes(), b"caf\xc3\xa9=1");
+        // The management host's, too (SEC-006); a lookalike stays.
+        let mut mgmt = HeaderMap::new();
+        mgmt.insert(header::COOKIE, HeaderValue::from_static("__Host-mp_session=s; a=1; __Host-mp_code=c; __Host-mp_oidc=o; __Host-mp_sessionx=2"));
+        strip_cookies(&mut mgmt);
+        assert_eq!(mgmt.get(header::COOKIE).unwrap(), "a=1; __Host-mp_sessionx=2");
         // Without any of ours, a request's cookies are left exactly as they came.
         let mut theirs = HeaderMap::new();
         theirs.append(header::COOKIE, HeaderValue::from_static("a=1"));

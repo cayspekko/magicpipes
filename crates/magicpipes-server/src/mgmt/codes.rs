@@ -20,7 +20,7 @@ use crate::tunnel_auth::{cookie, safe_path};
 
 /// The note a right password gives, until a code finishes the sign-in. `__Host-`, like the session
 /// cookie; `Strict`, since only our own form sends it back.
-const CODE_COOKIE: &str = "__Host-mp_code";
+const CODE_COOKIE: &str = crate::tunnel_auth::CODE_COOKIE;
 const CODE_COOKIE_SECS: i64 = 5 * 60;
 
 fn code_cookie(value: &str, max_age: i64) -> HeaderValue {

@@ -980,7 +980,6 @@ async fn each_credential_does_only_its_own_job() {
 /// off before the request goes to the application, as the tunnel cookie is: an application never
 /// holds a credential for the management host.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "SEC candidate T01-5: the management session cookie is passed on to tunnel applications"]
 async fn the_management_session_never_reaches_an_application() {
     let env = server().await;
     let cast = Cast::new(&env).await;

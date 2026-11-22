@@ -357,7 +357,7 @@ impl hyper::service::Service<http::Request<Incoming>> for Requests {
 /// `__Host-`: browsers only accept it from this exact host, Secure, with `Path=/` and no
 /// `Domain`, so content on a tunnel subdomain cannot set or shadow it. Sessions live in the
 /// database (`control::users`).
-pub const SESSION_COOKIE: &str = "__Host-mp_session";
+pub const SESSION_COOKIE: &str = crate::tunnel_auth::SESSION_COOKIE;
 
 // ---- brute-force limiter -----------------------------------------------------------------
 

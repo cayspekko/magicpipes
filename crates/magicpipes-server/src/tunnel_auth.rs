@@ -31,6 +31,12 @@ use sha2::Sha256;
 pub const TUNNEL_COOKIE: &str = "__Host-mp_tunnel";
 /// Prefix of the per-attempt state cookies, `__Host-mp_state_<nonce>`.
 pub const STATE_COOKIE: &str = "__Host-mp_state_";
+/// The management host's cookies. Browsers keep them there (`__Host-`), and a tunnel's application
+/// never gets one from a client that sends it anyway ([`MANAGEMENT_COOKIES`]).
+pub const SESSION_COOKIE: &str = "__Host-mp_session";
+pub const CODE_COOKIE: &str = "__Host-mp_code";
+pub const OIDC_COOKIE: &str = "__Host-mp_oidc";
+pub const MANAGEMENT_COOKIES: [&str; 3] = [SESSION_COOKIE, CODE_COOKIE, OIDC_COOKIE];
 /// Paths on every private tunnel host that MagicPipes answers itself.
 pub const RESERVED_PREFIX: &str = "/.magicpipes/";
 pub const CALLBACK_PATH: &str = "/.magicpipes/callback";
