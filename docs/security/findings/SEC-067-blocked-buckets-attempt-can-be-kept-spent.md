@@ -1,7 +1,7 @@
 # SEC-067 Spending a blocked bucket's one attempt as it opens keeps clients that never failed locked out
 
 - **Severity**: Low (SEC-057's remainder, at about ten times the attacker's cost)
-- **Status**: open (no test yet; T07's test author writes it)
+- **Status**: open (T07 fix list)
 - **Found**: T06, by the reviewer (candidate T06-R-1, on SEC-057's fix)
 - **Breaks**: ISO-Q4 · ASVS 2.4.1 · CWE-400
 - **Attacker**: T1 Eve, with the client table kept full of blocked clients and, for each bucket she targets, more than 16 addresses the bucket doesn't remember (an IPv6 /32 covers all 4,096 buckets)
@@ -13,7 +13,11 @@ SEC-057's fix lets one client that never failed through a blocked bucket every 3
 
 ## How to see it
 
-No test yet. A unit test in `mgmt/mod.rs`: with the table full and a bucket blocked, a fresh address fails as soon as the bucket lets one through, repeatedly; an innocent address checked at a fixed offset after each must sometimes get in.
+```bash
+cargo test --locked -p magicpipes-server --bin magicpipesd an_attempt_spent_as_it_opens -- --ignored
+```
+
+Reproduced by the auditor on `b8199ab`. As first written: No test yet. A unit test in `mgmt/mod.rs`: with the table full and a bucket blocked, a fresh address fails as soon as the bucket lets one through, repeatedly; an innocent address checked at a fixed offset after each must sometimes get in.
 
 ## What it should do
 

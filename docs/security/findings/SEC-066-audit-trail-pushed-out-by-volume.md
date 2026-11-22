@@ -1,7 +1,7 @@
 # SEC-066 A member's machine can push every earlier entry out of the audit log
 
 - **Severity**: Medium (one tenant destroys the record of what others, or an intruder using an account, did)
-- **Status**: open (no test yet; T07's test author writes it)
+- **Status**: open (T07 fix list)
 - **Found**: T06, by the reviewer (candidate T06-R-4; with lead L29); the auditor read the lines
 - **Breaks**: ASVS 16.4.2 (logs protected from modification), 16.4.3 · ISO-Q3 · CWE-779, CWE-400
 - **Attacker**: T2 Mallory with one enrolled machine: registration churn is not rate-limited (about 600 audit rows a second on one connection). T1 Eve with about 10,000 addresses through failed passwords, more slowly
@@ -13,7 +13,11 @@ About 50,000 register and unregister cycles take minutes; at the next hourly pru
 
 ## How to see it
 
-No test yet. A server unit test with a test-sized limit: write one administrator's entry, run the limit's worth of register and unregister calls for one agent, call `prune()`, and expect the administrator's entry to remain.
+```bash
+cargo test --locked -p magicpipes-server --bin magicpipesd one_machines_registrations_cannot_push -- --ignored
+```
+
+Reproduced by the auditor on `b8199ab`. As first written: No test yet. A server unit test with a test-sized limit: write one administrator's entry, run the limit's worth of register and unregister calls for one agent, call `prune()`, and expect the administrator's entry to remain.
 
 ## What it should do
 

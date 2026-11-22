@@ -1,0 +1,26 @@
+# SEC-072 A webhook's error text tells an administrator which ports behind the server are open
+
+- **Severity**: Low (an administrator, or someone with an administrator's session, maps TCP ports on any host the server reaches; EXC-19 already lets them send requests there)
+- **Status**: open
+- **Found**: T07, by test (candidate T07-21; lead L36)
+- **Breaks**: API Security API7 · Proactive Controls C10 · ASVS 15.3.x · CWE-918, CWE-209
+- **Attacker**: an administrator's session
+- **Where**: `crates/magicpipes-server/src/oidc.rs:900`, `:903` (the error names the step that failed), `control/notify.rs:240`, `:576-590` (`test_webhook` returns it to the page and the API, and the last delivery's text is kept and shown); `allowed_url` (`oidc.rs:58-61`) lets HTTPS go to any address. Provider discovery and the GitHub check share the same `send`
+
+## What happens
+
+A delivery to an open port that doesn't speak TLS says "TLS with 127.0.0.1:P: received corrupt message"; to a closed one, "connecting to 127.0.0.1:P: Connection refused".
+
+## How to see it
+
+```bash
+cargo test --locked -p magicpipes-server --bin magicpipesd a_failed_webhook_does_not_tell -- --ignored
+```
+
+## What it should do
+
+What the page and the API show for a delivery that didn't reach a receiver is one text whatever the stage (the detail goes to the server's log). Timing still differs; refusing private and loopback addresses for HTTPS is the owner's (it would break receivers on an internal network).
+
+## Fix
+
+## Verification

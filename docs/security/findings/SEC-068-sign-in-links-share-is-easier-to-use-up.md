@@ -1,7 +1,7 @@
 # SEC-068 The sign-in links' own share of the mail is used up by thirty addresses
 
 - **Severity**: Low (nobody gets an emailed sign-in link for up to an hour; where emailed links are the only way in, that is a lock-out. SEC-058's fix made invitations safe and this easier)
-- **Status**: open (no test yet; T07's test author writes it)
+- **Status**: open (T07 fix list)
 - **Found**: T06, by the reviewer (a concern on SEC-058's fix)
 - **Breaks**: ISO-Q4 · ASVS 2.4.1 · CWE-770
 - **Attacker**: T1 Eve with 30 addresses and the addresses of 25 real accounts
@@ -13,7 +13,11 @@ Thirty addresses asking ten times each, for 25 accounts, use the hour's 300 sign
 
 ## How to see it
 
-No test yet. A unit test in `control/email.rs`: after 30 addresses used the links' share, an account that had no link this hour asks from a new address and must get one.
+```bash
+cargo test --locked -p magicpipes-server --bin magicpipesd an_account_with_no_link_this_hour -- --ignored
+```
+
+Reproduced by the auditor on `b8199ab`. As first written: No test yet. A unit test in `control/email.rs`: after 30 addresses used the links' share, an account that had no link this hour asks from a new address and must get one.
 
 ## What it should do
 

@@ -132,4 +132,32 @@ Files in `docs/security/findings/`; each one's "How to see it" says what the tes
 
 ## Fix list
 
-Written by the auditor after the tests are triaged.
+Auditor, 2026-11-22, after reproducing every ignored test on `b8199ab` (server unit `-- --ignored`:
+10 fail; core: 1 fails; `trust -- --ignored`: the two SEC-049 tests and the owner's fail as the
+table says; `cargo deny check` passes). Highest severity first. Each test is `#[ignore]`d with
+its finding's or candidate's id; a fix removes that line and changes nothing else in the test.
+
+| # | Finding | Severity | Test | Notes for the fixer |
+|---|---|---|---|---|
+| 1 | SEC-064 | Medium | `listen.rs` `connections_that_never_finish_their_handshake_leave_the_site_its_places` | The accept path of every connection: measure with `scripts/bench`. One way that changes no documented number: when the places for connections that haven't finished their handshake run out, the one that has waited longest gives way to the new one (honest clients say hello at once). Another: read the hello's server name first and count the management host apart from there. Say what an attacker can still do |
+| 2 | SEC-069 | Medium | `listen.rs` `a_few_addresses_cannot_hold_every_established_connection` | The same shape after the handshake: a connection that hasn't sent a request gives way first. If neither this nor SEC-064 can be had without a cost on the accept path or a change of documented limits, stop, say why in FIXES.md, and the auditor proposes an exception instead |
+| 3 | SEC-065 | Medium | `certs/dns.rs` `one_sources_flood_of_udp_queries_leaves_a_resolver_its_answer`, `one_address_with_every_idle_tcp_connection_leaves_another_client_its_answer` | A fixed-size table; a query for a name with a live challenge is answered first. The documented total rate stays |
+| 4 | SEC-066 | Medium | `control/tests.rs` `one_machines_registrations_cannot_push_an_administrators_entry_out_of_the_audit_log` | Pruning by actor within the documented 100,000 (no schema change if it can be avoided; if one is needed, a new entry at the end of `MIGRATIONS` with its test). A rate for one machine's registrations is a new documented limit: propose it, or build it only if existing behaviour (`magicpipes add` in a loop, the e2e tests) is untouched and say the number |
+| 5 | SEC-049 (the base domain) | Low | `trust` `a_hostile_server_cannot_make_an_ip_address_the_tunnels_hostname` | `login` refuses a base domain that could make an IP address a hostname under it. `the_add_probe_connects_only_at_the_servers_own_port` stays ignored: the owner's wire change |
+| 6 | SEC-067 | Low | `mgmt/mod.rs` `an_attempt_spent_as_it_opens_does_not_keep_an_innocent_client_out` | SEC-022's and SEC-057's tests keep passing |
+| 7 | SEC-068 | Low | `control/email.rs` `an_account_with_no_link_this_hour_gets_one_after_thirty_addresses_used_the_share` | Within the server's 500 an hour; an allowance is spent only for a message that is sent |
+| 8 | SEC-070 | Low | `data/ssh.rs` `a_burst_of_reports_while_the_control_threads_are_busy_loses_no_audit_entry` | Read the test: if "loses no entry" can't hold without the data plane waiting, the fix is the count and the record of the loss, and the test's assertion is the auditor's to change with the test author in T09: say so rather than changing it |
+| 9 | SEC-071 | Low | core `release.rs` `a_tenth_release_candidate_is_newer_than_the_ninth` | Old agents compare as before: say what an old agent does with a new pre-release |
+| 10 | SEC-072 | Low | `control/notify.rs` `a_failed_webhook_does_not_tell_an_open_port_from_a_closed_one` | The same for provider discovery and the GitHub check where their errors are shown to a person |
+| 11 | SEC-074 | Low | none: add a unit test | Rate-limited refusal lines with a count; a mail server's reply escaped |
+| 12 | SEC-076 | Low | none (documentation) | `docs/KUBERNETES.md` and the compose file's comments; say that no cluster was available to try the manifests |
+| 13 | SEC-048 (rest) | Info | none (no test can reach the window): by reading | Subscribe before the route lookup; measure with #1 |
+| 14 | SEC-073 | Info | none: add a unit test | A warning at start-up and beside the field; no refusal |
+| 15 | README | Info | none | EXC-07: say in the README that with per-name ACME certificates every tunnel's hostname, private ones too, is published in certificate transparency logs, and what avoids it (a wildcard certificate) |
+
+Not on the list: SEC-075 (CI and release pipeline: proposals for the owner; a workflow can't be
+tested here), SEC-055 (EXC-18), SEC-062's registry lock, SEC-049's port, SEC-007's name half,
+SEC-009, SEC-013, SEC-014, SEC-050 and SEC-051's Windows half.
+
+If the list is too long for one pass, do it in this order and report what is left; a finding
+left open goes to T08's fix pass or to the owner.

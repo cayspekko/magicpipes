@@ -30,3 +30,5 @@ The agent probes only an address whose host is the hostname it was given under t
 ## Verification
 
 T06: reviewer: partly fixed (`turns/T06/REVIEW.md`). The test passes (it uses another host); nothing tests a foreign port.
+
+T07: tests for the rest: `trust` `a_hostile_server_cannot_make_an_ip_address_the_tunnels_hostname` (the all-digit base domain; on T07's fix list) and `the_add_probe_connects_only_at_the_servers_own_port` (the port; stays ignored until the owner decides the wire change).

@@ -33,3 +33,5 @@ T06, `7c51bb3`: a full device-login table makes room from the network that holds
 ## Verification
 
 T06: reviewer verified (`turns/T06/REVIEW.md`); the auditor reran the gates and this finding's test on `3bd4470` (`turns/T06/VERDICT.md`).
+
+T07: the documented edge is pinned by `control/device.rs` `a_thousand_networks_holding_one_login_each_can_push_out_anyones` (passes): with 1,000 networks (an IPv6 /38) holding one login each, newcomers push out an arbitrary login, the victim's after hundreds to a few thousand. Listed under EXC-26 (proposed).
