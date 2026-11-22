@@ -5,7 +5,10 @@
 //! A rule names a sign-in source (a provider's or the proxy's issuer), a claim and a value: whoever
 //! that source says has the value in that claim (equal to it, or in it if it's a list) gets the
 //! tag. Matching is exact, except GitHub's organization and team names, which GitHub compares
-//! without case and which are lowercased on both sides. At each single sign-on through a source,
+//! without case and which are lowercased on both sides. GitHub frees a renamed or deleted
+//! organization's name for anyone to take, so a GitHub rule holds to the numeric ids of the
+//! organization (and team) it first matched, and never matches another that has the name since
+//! (SEC-031). At each single sign-on through a source,
 //! what the person matched among its rules replaces what they matched before (`store::rules`); a
 //! match counts for `session_max_age_secs`, so someone who stops signing in through that source,
 //! or is taken out of the group, loses the tag by then at the latest. An email-domain rule, from
@@ -68,9 +71,28 @@ pub struct TagRuleView {
     pub created_at: String,
 }
 
-/// Does a sign-in's claims meet the rule?
-fn meets(rule: &TagRuleRow, claims: &Claims) -> bool {
-    claims.get(&rule.claim).is_some_and(|values| values.contains(&rule.value))
+/// How a sign-in's claims meet a rule.
+#[derive(Debug, PartialEq, Eq)]
+enum Meets<'a> {
+    No,
+    Yes,
+    /// A GitHub rule bound to no ids yet matched these, which it holds to from now on.
+    Binding(&'a str),
+}
+
+/// Does a sign-in's claims meet the rule? A GitHub organization or team rule compares the name and
+/// then the ids it holds to, if any.
+fn meets<'a>(rule: &TagRuleRow, claims: &'a Claims) -> Meets<'a> {
+    let Some(values) = claims.get(&rule.claim) else { return Meets::No };
+    if rule.claim != crate::github::ORG && rule.claim != crate::github::TEAM {
+        return if values.contains(&rule.value) { Meets::Yes } else { Meets::No };
+    }
+    let Some((_, ids)) = values.iter().filter_map(|v| crate::github::name_and_ids(v)).find(|(name, _)| *name == rule.value) else { return Meets::No };
+    match rule.bound_ids.as_deref() {
+        None => Meets::Binding(ids),
+        Some(bound) if bound == ids => Meets::Yes,
+        Some(_) => Meets::No,
+    }
 }
 
 fn bad(why: &str) -> ErrorBody {
@@ -207,19 +229,48 @@ impl ControlPlane {
     /// A change is in the audit log (`user.rule_tags`), with the tags the source's rules give the
     /// person from now on, as a direct assignment's `user.tags` is.
     pub(super) fn match_tag_rules(&self, issuer: &str, user_id: &str, claims: &Claims) {
-        let (matched, mut tags): (Vec<String>, Vec<String>) = {
+        let found: Vec<(String, String, Option<String>)> = {
             let st = self.state.lock().unwrap();
             let rules: Vec<&TagRuleRow> = st.dir.rules().iter().filter(|r| r.issuer == issuer).collect();
             if rules.is_empty() {
                 return;
             }
-            rules.into_iter().filter(|r| meets(r, claims)).map(|r| (r.id.clone(), r.tag.clone())).unzip()
+            rules
+                .into_iter()
+                .filter_map(|r| match meets(r, claims) {
+                    Meets::No => None,
+                    Meets::Yes => Some((r.id.clone(), r.tag.clone(), None)),
+                    Meets::Binding(ids) => Some((r.id.clone(), r.tag.clone(), Some(ids.to_string()))),
+                })
+                .collect()
         };
+        let (mut matched, mut tags, mut bound) = (Vec::new(), Vec::new(), false);
+        for (id, tag, binding) in found {
+            if let Some(ids) = binding {
+                // The first sign-in it matches binds it. Another may have bound it first, to other
+                // ids; then it isn't this one's. One that can't be bound doesn't match.
+                match self.store.bind_tag_rule(&id, &ids).or_log().flatten() {
+                    Some(now) if now == ids => {
+                        self.audit_as(user_id, "tag_rule.bind", &id, &format!("{issuer}: ids {ids}"));
+                        bound = true;
+                    }
+                    _ => {
+                        bound = true;
+                        continue;
+                    }
+                }
+            }
+            matched.push(id);
+            tags.push(tag);
+        }
         if self.store.set_rule_matches(user_id, issuer, &matched).or_log() == Some(true) {
             tags.sort();
             tags.dedup();
             // Their own sign-in gave them (SEC-024); the source is in the detail.
             self.audit_as(user_id, "user.rule_tags", user_id, &format!("{issuer}: {}", tags.join(" ")));
+            self.refresh();
+        } else if bound {
+            // The rules hold to their ids from now on.
             self.refresh();
         }
     }
@@ -242,16 +293,46 @@ mod tests {
     }
 
     fn rule(claim: &str, value: &str) -> TagRuleRow {
-        TagRuleRow { id: "tr_1".into(), issuer: "i".into(), claim: claim.into(), value: value.into(), tag: "team:eng".into(), created_by: None, created_at: 0 }
+        TagRuleRow {
+            id: "tr_1".into(),
+            issuer: "i".into(),
+            claim: claim.into(),
+            value: value.into(),
+            tag: "team:eng".into(),
+            created_by: None,
+            created_at: 0,
+            bound_ids: None,
+        }
     }
 
     #[test]
     fn a_rule_matches_a_value_or_one_in_a_list_exactly() {
         let claims: Claims = [("groups".to_string(), vec!["eng".to_string(), "ops".to_string()]), ("hd".to_string(), vec!["example.com".to_string()])].into_iter().collect();
-        assert!(meets(&rule("groups", "eng"), &claims));
-        assert!(meets(&rule("hd", "example.com"), &claims));
+        assert_eq!(meets(&rule("groups", "eng"), &claims), Meets::Yes);
+        assert_eq!(meets(&rule("hd", "example.com"), &claims), Meets::Yes);
         for (claim, value) in [("groups", "Eng"), ("groups", "en"), ("groups", "eng "), ("roles", "eng"), ("hd", "Example.com")] {
-            assert!(!meets(&rule(claim, value), &claims), "{claim}={value}");
+            assert_eq!(meets(&rule(claim, value), &claims), Meets::No, "{claim}={value}");
+        }
+    }
+
+    /// SEC-031: a GitHub rule binds to the ids it first matches, and then matches only those, so an
+    /// organization that took the name since (and its team of that name) doesn't match.
+    #[test]
+    fn a_github_rule_holds_to_the_organization_it_first_matched() {
+        let claims = |org: &str, team: &str| -> Claims {
+            [(crate::github::ORG.to_string(), vec![org.to_string()]), (crate::github::TEAM.to_string(), vec![team.to_string()])].into_iter().collect()
+        };
+        let first = claims("acme#1", "acme/platform#1/7");
+        let taken = claims("acme#2", "acme/platform#2/9");
+        let (org, team) = (rule(crate::github::ORG, "acme"), rule(crate::github::TEAM, "acme/platform"));
+        assert_eq!(meets(&org, &first), Meets::Binding("1"));
+        assert_eq!(meets(&team, &first), Meets::Binding("1/7"));
+        let org = TagRuleRow { bound_ids: Some("1".into()), ..org };
+        let team = TagRuleRow { bound_ids: Some("1/7".into()), ..team };
+        assert_eq!((meets(&org, &first), meets(&team, &first)), (Meets::Yes, Meets::Yes));
+        assert_eq!((meets(&org, &taken), meets(&team, &taken)), (Meets::No, Meets::No), "the name's next holder");
+        for other in ["acme", "acme#", "acmex#1", "#1"] {
+            assert_eq!(meets(&org, &claims(other, "")), Meets::No, "{other}");
         }
     }
 

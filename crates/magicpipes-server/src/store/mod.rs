@@ -490,6 +490,13 @@ const MIGRATIONS: &[&str] = &[
     r#"
     ALTER TABLE agents ADD COLUMN replicas INTEGER NOT NULL DEFAULT 0;
     "#,
+    // 18: a GitHub organization or team rule holds to the numeric ids it first matched
+    // (`organization id`, or `organization id/team id`), since GitHub frees a renamed
+    // organization's name for anyone (SEC-031). NULL: not matched yet. A release before this one
+    // ignores the column and matches by name, as it always did.
+    r#"
+    ALTER TABLE tag_rules ADD COLUMN bound_ids TEXT;
+    "#,
 ];
 
 fn migrate(conn: &mut Connection) -> anyhow::Result<()> {
@@ -1061,6 +1068,38 @@ mod tests {
         store.set_rule_matches(&user, "https://b", &ids(&["tr_b"])).unwrap();
         assert!(store.delete_tag_rule("tr_b").unwrap());
         assert!(store.rule_matches(0).unwrap().is_empty(), "its matches went with it");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// Migration 18 (SEC-031): rules from before hold to no ids, and bind once, to the first.
+    #[test]
+    fn rules_from_before_github_ids_bind_to_the_first_they_match() {
+        let dir = std::env::temp_dir().join(format!("mp-store-{}", secret::random_string(8)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("db.sqlite");
+        let mut c = Connection::open(&path).unwrap();
+        c.execute_batch("PRAGMA foreign_keys = ON").unwrap();
+        for (i, sql) in MIGRATIONS.iter().enumerate().take(17) {
+            let tx = c.transaction().unwrap();
+            tx.execute_batch(sql).unwrap();
+            tx.pragma_update(None, "user_version", i as i64 + 1).unwrap();
+            tx.commit().unwrap();
+        }
+        c.execute("INSERT INTO tags (org_id, name, created_at) VALUES ('org_default', 'team:eng', 0)", []).unwrap();
+        c.execute(
+            "INSERT INTO tag_rules (id, issuer, claim, value, tag, created_at) VALUES ('tr_a', 'https://github.com', 'github:org', 'acme', 'team:eng', 0)",
+            [],
+        )
+        .unwrap();
+        drop(c);
+
+        let store = Store::open(&path).unwrap();
+        let rules = store.tag_rules().unwrap();
+        assert_eq!((rules.len(), rules[0].value.as_str(), rules[0].bound_ids.as_deref()), (1, "acme", None), "kept, and bound to nothing yet");
+        assert_eq!(store.bind_tag_rule("tr_a", "1").unwrap().as_deref(), Some("1"));
+        assert_eq!(store.bind_tag_rule("tr_a", "2").unwrap().as_deref(), Some("1"), "the first binding stays");
+        assert_eq!(store.tag_rules().unwrap()[0].bound_ids.as_deref(), Some("1"));
+        assert_eq!(store.bind_tag_rule("tr_gone", "1").unwrap(), None);
         std::fs::remove_dir_all(dir).ok();
     }
 

@@ -827,7 +827,7 @@ fn rules_section(user: &UiUser, app: &AppState, tags: &[TagView], attempt: Optio
 <label for="rc">Claim</label><input id="rc" name="claim" placeholder="groups" maxlength="200" spellcheck="false" autocomplete="off" value="{claim}">
 <label for="rv">Value</label><input id="rv" name="value" placeholder="engineering" maxlength="256" spellcheck="false" autocomplete="off" required value="{value}"{invalid}{focus}>
 <button class="btn primary">Add rule</button></form>
-<p class="note">From a provider or the proxy, the claim is one its sign-ins carry, such as <code>groups</code>, and someone matches when it is the value or lists it, exactly. From GitHub, it's <code>github:org</code> (<code>acme</code>) or <code>github:team</code> (<code>acme/platform</code>). From any sign-in, leave the claim empty and enter a domain: everyone with a confirmed address there gets the tag at once. Otherwise it comes at each person's next sign-in, and lasts {hours} hours unless they sign in that way again.</p></div>"#,
+<p class="note">From a provider or the proxy, the claim is one its sign-ins carry, such as <code>groups</code>, and someone matches when it is the value or lists it, exactly. From GitHub, it's <code>github:org</code> (<code>acme</code>) or <code>github:team</code> (<code>acme/platform</code>), and the rule holds to the organization it first matches, not to another that takes the name. From any sign-in, leave the claim empty and enter a domain: everyone with a confirmed address there gets the tag at once. Otherwise it comes at each person's next sign-in, and lasts {hours} hours unless they sign in that way again.</p></div>"#,
             alert = form_alert(error),
             csrf = user.csrf_field(),
             claim = esc(typed(|f| &f.claim)),

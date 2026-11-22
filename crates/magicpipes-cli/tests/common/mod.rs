@@ -1218,7 +1218,7 @@ impl FakeOidc {
                                     } else if path.ends_with("/teams") {
                                         let page: usize = query.get("page").and_then(|n| n.parse().ok()).unwrap_or(1);
                                         let teams: Vec<Value> = if page == 1 {
-                                            p.teams.iter().filter_map(|t| t.split_once('/')).map(|(o, t)| serde_json::json!({ "slug": t, "name": t, "organization": { "login": o } })).collect()
+                                            p.teams.iter().filter_map(|t| t.split_once('/')).map(|(o, t)| serde_json::json!({ "slug": t, "name": t, "id": 7, "organization": { "login": o, "id": 1 } })).collect()
                                         } else {
                                             Vec::new()
                                         };

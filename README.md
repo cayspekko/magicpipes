@@ -340,9 +340,10 @@ gives them one again.
     With plain proxy headers, set `groups_header` (comma-separated); with a signed token, its claims
     count.
   * **GitHub's organizations and teams**: the claims `github:org` (`acme`) and `github:team`
-    (`acme/platform`), compared without case. Sign-ins ask GitHub to read organizations
-    (`read:org`) only once such a rule exists, and an organization that restricts OAuth apps has to
-    allow yours.
+    (`acme/platform`), compared without case. A rule holds to the organization it first matches,
+    by GitHub's id, so one that takes the name after a rename or deletion doesn't match; to follow
+    a rename, make the rule again. Sign-ins ask GitHub to read organizations (`read:org`) only
+    once such a rule exists, and an organization that restricts OAuth apps has to allow yours.
   * **A confirmed address's domain**, from any sign-in: everyone whose address is shown to be theirs
     at `example.com` gets the tag at once.
 

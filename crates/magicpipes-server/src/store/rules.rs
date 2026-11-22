@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 
 use magicpipes_core::unix_now;
-use rusqlite::params;
+use rusqlite::{OptionalExtension, params};
 
 use super::Store;
 use super::users::DEFAULT_ORG;
@@ -26,6 +26,9 @@ pub struct TagRuleRow {
     pub tag: String,
     pub created_by: Option<String>,
     pub created_at: i64,
+    /// For a GitHub organization or team rule, the ids it first matched (migration 18), which it
+    /// holds to from then on. `None` until then, and for every other rule.
+    pub bound_ids: Option<String>,
 }
 
 pub struct NewRule<'a> {
@@ -51,9 +54,20 @@ pub enum NotAdded {
 impl Store {
     pub fn tag_rules(&self) -> anyhow::Result<Vec<TagRuleRow>> {
         self.with(|c| {
-            let mut st = c.prepare("SELECT id, issuer, claim, value, tag, created_by, created_at FROM tag_rules WHERE org_id = ?1 ORDER BY tag, issuer, claim, value")?;
+            let mut st = c.prepare(
+                "SELECT id, issuer, claim, value, tag, created_by, created_at, bound_ids FROM tag_rules WHERE org_id = ?1 ORDER BY tag, issuer, claim, value",
+            )?;
             let rows = st.query_map([DEFAULT_ORG], |r| {
-                Ok(TagRuleRow { id: r.get(0)?, issuer: r.get(1)?, claim: r.get(2)?, value: r.get(3)?, tag: r.get(4)?, created_by: r.get(5)?, created_at: r.get(6)? })
+                Ok(TagRuleRow {
+                    id: r.get(0)?,
+                    issuer: r.get(1)?,
+                    claim: r.get(2)?,
+                    value: r.get(3)?,
+                    tag: r.get(4)?,
+                    created_by: r.get(5)?,
+                    created_at: r.get(6)?,
+                    bound_ids: r.get(7)?,
+                })
             })?;
             rows.collect()
         })
@@ -81,6 +95,19 @@ impl Store {
         )?;
         tx.commit()?;
         Ok(if n == 1 { Ok(()) } else { Err(NotAdded::Exists) })
+    }
+
+    /// Binds a rule that holds to no ids yet to `ids`, and returns the ids it holds to now: `ids`,
+    /// or those another sign-in bound it to first. `None` if the rule is gone.
+    pub fn bind_tag_rule(&self, id: &str, ids: &str) -> anyhow::Result<Option<String>> {
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction()?;
+        tx.execute("UPDATE tag_rules SET bound_ids = ?3 WHERE org_id = ?1 AND id = ?2 AND bound_ids IS NULL", params![DEFAULT_ORG, id, ids])?;
+        let bound: Option<Option<String>> = tx
+            .query_row("SELECT bound_ids FROM tag_rules WHERE org_id = ?1 AND id = ?2", params![DEFAULT_ORG, id], |r| r.get(0))
+            .optional()?;
+        tx.commit()?;
+        Ok(bound.flatten())
     }
 
     /// `false` if it was already gone. Its matches go with it.

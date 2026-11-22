@@ -195,7 +195,11 @@ An email typed in by an admin is not verified.
   the cascade. Claims kept from a sign-in are strings or lists of strings, at most 64 names, 256
   values each, 256 bytes a value.
 - **Matching is exact**: `claim == value`, or `value ∈ claim` when the claim is a list. GitHub's
-  `github:org` and `github:team` are lowercased on both sides, as GitHub compares them. The
+  `github:org` and `github:team` are lowercased on both sides, as GitHub compares them, and a
+  GitHub rule holds to the numeric ids of the organization (and team) it first matches
+  (`bound_ids`): GitHub frees a renamed or deleted organization's name for anyone to create, and
+  the organization that takes it doesn't match. To follow a rename, or an organization deleted
+  and made again, make the rule again. The
   email-domain rule (issuer `*`) compares the part after `@` of the account's own address, when
   it's confirmed, with no subdomain wildcard; it applies to every such account at once, not at a
   login.
@@ -774,6 +778,7 @@ CREATE TABLE tag_rules (
     tag         TEXT NOT NULL,
     created_by  TEXT,
     created_at  INTEGER NOT NULL,
+    bound_ids   TEXT,                       -- GitHub rules: the ids first matched, 'org' or 'org/team'
     FOREIGN KEY (org_id, tag) REFERENCES tags(org_id, name) ON DELETE CASCADE
 );
 CREATE TABLE user_tags (                    -- assigned by an admin, plus the personal tag

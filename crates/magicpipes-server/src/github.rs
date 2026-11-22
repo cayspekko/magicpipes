@@ -7,9 +7,12 @@
 //! change. Only addresses GitHub says are verified count, and only one of them is used.
 //!
 //! When tag rules ask for them, a sign-in also asks to read organizations (`read:org`), and someone's
-//! organizations and teams become the claims [`ORG`] (`acme`) and [`TEAM`] (`acme/platform`),
-//! lowercased, as GitHub's names are compared without case. One that can't be read gives nothing,
-//! so its rules don't match.
+//! organizations and teams become the claims [`ORG`] (`acme#1`) and [`TEAM`] (`acme/platform#1/7`):
+//! the name, lowercased, as GitHub's names are compared without case, and after a `#` the numeric
+//! ids GitHub gives the organization (and the team), which never pass to another. GitHub frees a
+//! renamed or deleted organization's name for anyone to take, so a rule, which names it, holds to
+//! the ids it first matched (`control::rules`, SEC-031). One that can't be read gives nothing, so
+//! its rules don't match.
 
 use anyhow::{Context, anyhow, bail};
 use http::Method;
@@ -71,29 +74,45 @@ struct Email {
     verified: bool,
 }
 
+/// An organization's id is required: one GitHub doesn't number can't be told from another that
+/// took its name, so an answer without them reads as unread, and no rule matches.
 #[derive(Deserialize)]
 struct Org {
     login: String,
+    id: u64,
 }
 
 #[derive(Deserialize)]
 struct Team {
     slug: String,
+    id: u64,
     organization: Org,
 }
 
-/// The claims rules see: organizations and `organization/team` names, lowercased.
+/// The claims rules see: `organization#id` and `organization/team#organization id/team id`, the
+/// names lowercased.
 fn group_claims(orgs: Option<Vec<Org>>, teams: Option<Vec<Team>>) -> Claims {
     let mut claims = Claims::new();
     if let Some(orgs) = orgs {
-        claims.insert(ORG.into(), orgs.into_iter().take(MAX_CLAIM_VALUES).map(|o| o.login.to_lowercase()).collect());
+        let values = orgs.into_iter().take(MAX_CLAIM_VALUES).map(|o| format!("{}#{}", o.login.to_lowercase(), o.id)).collect();
+        claims.insert(ORG.into(), values);
     }
     if let Some(teams) = teams {
-        let names = teams.into_iter().take(MAX_CLAIM_VALUES).map(|t| format!("{}/{}", t.organization.login, t.slug).to_lowercase()).collect();
-        claims.insert(TEAM.into(), names);
+        let values = teams
+            .into_iter()
+            .take(MAX_CLAIM_VALUES)
+            .map(|t| format!("{}/{}#{}/{}", t.organization.login.to_lowercase(), t.slug.to_lowercase(), t.organization.id, t.id))
+            .collect();
+        claims.insert(TEAM.into(), values);
     }
     claims.retain(|_, v| !v.is_empty());
     claims
+}
+
+/// A GitHub claim's value as [`group_claims`] makes it, split into the name a rule gives and the
+/// ids it holds to. `None` for anything else.
+pub fn name_and_ids(value: &str) -> Option<(&str, &str)> {
+    value.rsplit_once('#').filter(|(name, ids)| !name.is_empty() && !ids.is_empty())
 }
 
 /// Someone's teams, a page at a time.
@@ -206,7 +225,6 @@ mod tests {
     /// first matched is another, which would replace this test with its own.) The control: one
     /// organization's claims are the same each time.
     #[test]
-    #[ignore = "SEC-031 (open): GitHub organization and team rules match by name"]
     fn two_organizations_with_one_name_are_told_apart() {
         let claims = |id: u64| {
             let orgs: Vec<Org> = serde_json::from_str(&format!(r#"[{{"login":"acme","id":{id}}}]"#)).unwrap();
@@ -225,9 +243,14 @@ mod tests {
         let orgs: Vec<Org> = serde_json::from_str(r#"[{"login":"GitHub","id":1,"url":"https://api.github.com/orgs/github"}]"#).unwrap();
         let teams: Vec<Team> = serde_json::from_str(r#"[{"id":1,"name":"Justice League","slug":"justice-league","organization":{"login":"GitHub","id":1}}]"#).unwrap();
         let claims = group_claims(Some(orgs), Some(teams));
-        assert_eq!(claims.get(ORG), Some(&vec!["github".to_string()]));
-        assert_eq!(claims.get(TEAM), Some(&vec!["github/justice-league".to_string()]));
+        assert_eq!(claims.get(ORG), Some(&vec!["github#1".to_string()]));
+        assert_eq!(claims.get(TEAM), Some(&vec!["github/justice-league#1/1".to_string()]));
+        assert_eq!(name_and_ids("github/justice-league#1/1"), Some(("github/justice-league", "1/1")));
+        for bad in ["github", "#1", "github#"] {
+            assert_eq!(name_and_ids(bad), None, "{bad}");
+        }
         assert!(group_claims(None, Some(vec![])).is_empty(), "not asked, or in none");
+        assert!(serde_json::from_str::<Vec<Org>>(r#"[{"login":"acme"}]"#).is_err(), "an organization without its id isn't read");
     }
 
     #[test]
