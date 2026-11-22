@@ -329,7 +329,9 @@ gives them one again.
   again: being taken out of a group at the provider takes the tag away by then at the latest, however
   else they sign in meanwhile. Removing a rule takes its tag from whoever held it only through the
   rule, at once. Only administrators write rules, and a rule only gives a tag an administrator made,
-  never a personal one. The Users page shows tags people hold by rule under those assigned.
+  never a personal one. The Users page shows tags people hold by rule under those assigned. A change
+  in what someone matched is in the audit log as `user.rule_tags`, with the tags they hold by rule
+  from that source from then on.
 * **Sign-in protection**: passwords are stored as Argon2id hashes and need at least 12
   characters. After 10 failed attempts within 15 minutes, an account accepts one attempt every
   10 seconds, right password or not. An address with 10 failed attempts within 5 minutes
@@ -606,7 +608,8 @@ chose. It works once, for 7 days. Whoever opens it chooses a password or any sig
 the account is created then. Having the link is the proof, so a provider's own idea of their address
 doesn't matter and the account gets the invited address, verified. Pending invitations are listed on
 the same page, where you can send one again (the old link stops working) or revoke it. One from an
-administrator who is disabled or made a member ends with that. Adding someone with a password is
+administrator who is disabled or made a member ends with that. The audit log names the tags on
+`invitation.create`, and on the new account as `user.tags` by whoever invited them. Adding someone with a password is
 still there under **Set a password yourself instead**, or, with a provider that links accounts by
 address, as one of the choices under **How they sign in**.
 
