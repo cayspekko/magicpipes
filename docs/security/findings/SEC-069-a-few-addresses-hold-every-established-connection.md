@@ -1,7 +1,7 @@
 # SEC-069 About 157 client addresses hold every connection place of the public listener
 
 - **Severity**: Medium (every tenant's tunnels are unreachable while the attacker reconnects every 30 seconds; the management host has places of its own once a connection is established). The arithmetic is the documented limits' own (10,000 places, 64 per client address); see SEC-064 for the same in the handshake and for how the auditor reads the scale
-- **Status**: open
+- **Status**: verified (T07) for connections that have sent nothing; a connection that sends one request keeps its place: SEC-077 (High)
 - **Found**: T07, by test (candidate T07-1; lead LR-42 from T06's review)
 - **Breaks**: ISO-Q1 · ASVS 15.2.2, 2.4.1 · API4 · CWE-400, CWE-770
 - **Attacker**: T1 Eve with about 157 addresses or IPv6 /64s (one /56), each holding 64 connections that send no request, reconnecting every `header_read_timeout` (30 s)
@@ -23,4 +23,8 @@ When the listener's places run out, a connection that hasn't yet sent a request 
 
 ## Fix
 
+`9320450`: when a listener's places run out, the connection that has waited longest without sending a request gives way to the newcomer. No documented number changed. `needs-bench`: new connections measured 4% slower on macOS (±3%), not run again.
+
 ## Verification
+
+T07: reviewer verified (`turns/T07/REVIEW.md`); the auditor reran this finding's test on `c3310ae` (`turns/T07/VERDICT.md`).

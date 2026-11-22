@@ -1,7 +1,7 @@
 # SEC-065 The DNS responder has one global rate, so one address can starve the certificate authority's validation queries
 
 - **Severity**: Medium (one unauthenticated address degrades every tenant where the server answers DNS-01 itself: new wildcard and base-domain certificates fail at once, and existing ones expire if it is kept up through the renewal window)
-- **Status**: open (T07 fix list)
+- **Status**: verified (T07); what remains is stated: forged queries for a name with a live challenge use the whole rate, and a few sources reconnecting quickly can push out a resolver's TCP connection
 - **Found**: T06, by the reviewer (candidate T06-R-3; lead L31); the auditor read the lines
 - **Breaks**: ISO-Q1, ISO-Q5 · `CLAUDE.md` "One public client must not be able to use up a resource shared with others" · ASVS 15.2.2, 2.4.1 · API4 · CWE-770
 - **Attacker**: T1 Eve from one address (forged sources work too): about 400 UDP queries, then 200 a second; or 32 idle TCP connections
@@ -26,4 +26,8 @@ A share per source network within the total, for UDP and TCP both, in a fixed-si
 
 ## Fix
 
+`3f2d528`: a share of the rate per source, a reserve for queries about a live challenge, and a share of TCP connections per source, in a fixed-size table.
+
 ## Verification
+
+T07: reviewer verified (`turns/T07/REVIEW.md`); the auditor reran this finding's test on `c3310ae` (`turns/T07/VERDICT.md`). On macOS the UDP test passes through the reserve, not the share (one loopback address).

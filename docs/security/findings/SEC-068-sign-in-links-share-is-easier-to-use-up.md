@@ -1,7 +1,7 @@
 # SEC-068 The sign-in links' own share of the mail is used up by thirty addresses
 
 - **Severity**: Low (nobody gets an emailed sign-in link for up to an hour; where emailed links are the only way in, that is a lock-out. SEC-058's fix made invitations safe and this easier)
-- **Status**: open (T07 fix list)
+- **Status**: verified (T07); what remains: someone who knows more than 100 verified addresses can use up the reserve too
 - **Found**: T06, by the reviewer (a concern on SEC-058's fix)
 - **Breaks**: ISO-Q4 · ASVS 2.4.1 · CWE-770
 - **Attacker**: T1 Eve with 30 addresses and the addresses of 25 real accounts
@@ -25,4 +25,8 @@ An account that has had no link in the hour still gets one when the shared share
 
 ## Fix
 
+`f458efa`: an account's first sign-in link of the hour has a reserve of its own (100), taken after the links' share; an allowance is given back when no message is sent.
+
 ## Verification
+
+T07: reviewer verified (`turns/T07/REVIEW.md`); the auditor reran this finding's test on `c3310ae` (`turns/T07/VERDICT.md`).

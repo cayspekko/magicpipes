@@ -1,7 +1,7 @@
 # SEC-074 Each refused connection to a port or the gateway writes a warning: a flood sets the log's volume
 
 - **Severity**: Low (disk and log noise chosen by an unauthenticated client; other refusals are at debug level and leave nothing)
-- **Status**: open (no test yet: the fixer adds one with the fix)
+- **Status**: verified (T07); two places missed (T08): a device login's machine name still lets direction marks through, and `control/sso.rs:150` logs a mail server's reply unescaped
 - **Found**: T07, by reading (the test author's worker; lead L38)
 - **Breaks**: ASVS 16.2.x, 16.4.x · `CLAUDE.md` "Bound everything" · CWE-779
 - **Attacker**: T1 Eve, opening connections past a port's or the gateway's limit
@@ -21,4 +21,8 @@ A refusal that can repeat without limit is logged at most once an interval, with
 
 ## Fix
 
+`cf0d4bd`: refusals anyone can repeat write one line an interval with their count; names and mail replies can't break a line.
+
 ## Verification
+
+T07: reviewer verified (`turns/T07/REVIEW.md`); the auditor reran this finding's test on `c3310ae` (`turns/T07/VERDICT.md`).

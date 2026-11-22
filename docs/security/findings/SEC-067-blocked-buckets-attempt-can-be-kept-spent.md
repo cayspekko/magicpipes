@@ -1,7 +1,7 @@
 # SEC-067 Spending a blocked bucket's one attempt as it opens keeps clients that never failed locked out
 
 - **Severity**: Low (SEC-057's remainder, at about ten times the attacker's cost)
-- **Status**: open (T07 fix list)
+- **Status**: open: not fixed (T07), and no fix found that doesn't give the attacker as much: every way to let a second fresh client through a blocked bucket can be probed for free, or means hashing every password. Proposed under EXC-26; the owner may choose a share per account instead
 - **Found**: T06, by the reviewer (candidate T06-R-1, on SEC-057's fix)
 - **Breaks**: ISO-Q4 · ASVS 2.4.1 · CWE-400
 - **Attacker**: T1 Eve, with the client table kept full of blocked clients and, for each bucket she targets, more than 16 addresses the bucket doesn't remember (an IPv6 /32 covers all 4,096 buckets)
@@ -25,4 +25,8 @@ A failed attempt through a blocked bucket costs the attacker more than it costs 
 
 ## Fix
 
+None. `turns/T07/FIXES.md` "SEC-067: not fixed" gives the four ways tried and why each fails.
+
 ## Verification
+
+T07: the reviewer checked the fixer's argument and agrees (`turns/T07/REVIEW.md`). The test stays ignored.

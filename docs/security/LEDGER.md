@@ -5,16 +5,18 @@ first. If this file and anything else disagree, this file is wrong: fix it befor
 
 ## Now
 
-- **Turn**: T07 in progress (W7 and the rest of W6). Step 4: the fixer (tests triaged, fix list in `turns/T07/ASSIGNMENT.md`). T01 to T06 are closed (`turns/T0N/VERDICT.md`).
-- **Next**: T07 takes **W7 (platform, configuration, supply chain) and the rest of W6
-  together**: T06's test author did not reach all of W6 ("Not done"), W7 is independent of the
-  others, and ISO-Q1, Q3 and Q5 can't be left `unknown`. With them, the tests and fixes T06's
-  review left: SEC-064, SEC-065, SEC-066 (Medium), SEC-067, SEC-068, the rest of SEC-049 and
-  SEC-048, and leads LR-32, LR-34, LR-40 to LR-43.
-- **One High finding is open**: SEC-013, which waits on the owner. SEC-012 is verified in Chrome
-  only; what remains of it is Low and proposed as EXC-25.
-- **Medium findings open**: SEC-064, SEC-065, SEC-066 (T07); SEC-007 and SEC-009 (the owner's
-  decisions); SEC-050 and the Windows half of SEC-051 (deferred: no Windows machine).
+- **Turn**: T07 is closed (`turns/T07/VERDICT.md`). T01 to T07 are closed.
+- **Next**: T08, workstream W8 (zero-trust parity and policy), with a fix pass that comes
+  first: SEC-064 (High, **not fixed** in T07), SEC-077 (High, new), the two tests that make
+  the workspace test gate fail, and the smaller remainders of T07.
+- **Three High findings are open**: SEC-013 (the owner's decision), SEC-064 and SEC-077 (one
+  client with an ordinary IPv6 allocation makes the server unreachable; T08). SEC-012 is
+  verified in Chrome only; what remains of it is Low and proposed as EXC-25.
+- **The workspace test gate fails on T07's head** (`c3310ae`): a unit test added with SEC-070's
+  fix fails whenever the server's whole unit suite runs, and one trust test hit the known race
+  with certificate issuance (LR-16). Both are timing in tests, not behaviour; T08 fixes them.
+- **Medium findings open**: SEC-007 and SEC-009 (the owner's decisions); SEC-050 and the
+  Windows half of SEC-051 (deferred: no Windows machine).
 - **Branch**: `claude/magicpipes-security-audit-d49c74`, in the worktree
   `.claude/worktrees/magicpipes-security-audit-d49c74`. The plan was committed on
   `claude/security-audit-sase-plan-4e61ec` (`2c5803b`, on top of release 0.2.0, `cb242fe`); the
@@ -39,7 +41,7 @@ first. If this file and anything else disagree, this file is wrong: fix it befor
 | T04 | W4 | `eb9f7af` | 11 trust tests for W4, 2 Chrome tests and 6 trust tests for open findings, 3 unit tests; the fixer added 8 unit tests | SEC-032 to SEC-039 | SEC-024 (invitations), 026, 027, 028, 029, 030, 031, 032, 033; SEC-012 in Chrome | Each entry point reaches only its own kinds, every revocation ends what is open, a released port or name hands over nothing, the terminal's certificate is narrow and brief. Open connections outlived their credential's expiry (SEC-032, fixed). The review left six Low and Info findings for T05 (`turns/T04/VERDICT.md`) |
 | T05 | W5 | `90da131` | 9 tests for open findings, 13 trust and 2 unit tests for W5, a hostile-server harness; the fixer added 4 unit tests | SEC-040 to SEC-054 | SEC-034 to SEC-047 | A hostile server reaches only what the local user configured and can't make the agent run or install anything unsigned; served folders, terminal keys and the agent's files hold on Unix. One Medium found and fixed (SEC-044, an Ingress to an `ExternalName` Service). Windows could not be tested: two Medium findings by reading are deferred to the owner (`turns/T05/VERDICT.md`) |
 | T06 | W6 (first part) | `2b0d08d` | 9 tests for open findings, 19 seeded mutation tests over every parser in scope, 16 limiter, flood and failure tests; the fixer added 9 | SEC-055 to SEC-068 | SEC-023, 041 (rest), 048, 051 (Unix), 052, 054, 056 to 063; SEC-053 by reading | No parser of network bytes panics; control traffic gets through a flood of data streams. Limits that gave way: sign-in limiter lock-out, mail, archive slots, device logins (fixed). The review found three Medium gaps in shared limits (the handshake stage, the DNS responder, the audit log) for T07. Part of W6 was not reached and moves to T07 (`turns/T06/VERDICT.md`) |
-| T07 | W7 and the rest of W6 | | | | | |
+| T07 | W7 and more of W6 | `3be90a4` | 8 tests for open findings, 5 for W6's rest, 10 for W7 (outbound requests, mail, file modes, versions); the fixer added 12 | SEC-069 to SEC-078 | SEC-048 (rest), 049 (base domain), 065, 068, 069, 071 to 074, 076; SEC-066 and SEC-070 fixed with tests to correct | Outbound requests, secret files, mail transport and logging content hold. The release pipeline trusts mutable tags (SEC-075, for the owner). **SEC-064's fix doesn't work on a live server, and a cheaper variant (SEC-077) holds the management host with 16 addresses: both High, open.** The workspace test gate fails on two timing tests. Some of W6 is still untested and goes to T09 (`turns/T07/VERDICT.md`) |
 | T08 | W8 | | | | | |
 | T09 | Regression | | | | | |
 | T10 | Closure | | | | | |
@@ -75,7 +77,7 @@ why).
 | SEC-020 | Low | Forwarding headers a client sends, other than three, reach applications as sent | ISO-I4 | T02, review | verified (T03); underscore spellings are SEC-028; `needs-bench` on Linux | `trust` `a_client_cannot_say_which_port_prefix_or_address_it_asked_for` |
 | SEC-021 | Low | Any page signs a visitor out of a tunnel (`/.magicpipes/logout`, any method, any origin) | ISO-B3 | T02, test (L09) | verified (T03); `needs-bench` on Linux | `trust` `only_the_tunnels_own_page_signs_its_visitor_out` |
 | SEC-022 | Medium | A full sign-in limiter table stops limiting: new accounts aren't counted, blocked clients are let back in | ISO-Q4 | T03, test | verified (T03) | `control/users.rs` `a_full_table_of_throttled_accounts_still_slows_down_the_next`; `mgmt/mod.rs` `a_flood_of_other_addresses_does_not_unblock_a_client` |
-| SEC-023 | Low | Many addresses push someone's waiting device login out of the table | ISO-Q4 | T03, test | verified (T06) | `control/device.rs` `a_waiting_login_outlasts_clients_with_many_addresses` |
+| SEC-023 | Low | Many addresses push someone's waiting device login out of the table | ISO-Q4 | T03, test | verified (T06); its edge is pinned by a test and listed under EXC-26 | `control/device.rs` `a_waiting_login_outlasts_clients_with_many_addresses` |
 | SEC-024 | Info | Audit entries for what a provider sign-in changes name `anonymous` as the actor | ASVS V16 | T03, test (LR-01) | verified (T03, T04); the server's own actions are the owner's | `control/tests.rs` `tags_a_rule_gives_are_logged_with_their_source_as_the_actor`, `an_invitation_accepted_through_a_provider_is_logged_as_its_person` |
 | SEC-025 | Low | The tunnel error page doesn't escape its message | ASVS V1 | T03, reading (LR-07) | verified (T03); `needs-bench` on Linux | `data/proxy.rs` unit test of `error_page` |
 | SEC-026 | Info | A sign-on that confirms an address doesn't reload the directory (fails closed) | CLAUDE.md refresh rule | T03, test (LR-03) | verified (T04) | e2e `a_confirmed_address_gets_its_domains_tag_at_once`; `trust` `an_address_confirmed_by_its_emailed_link_gets_its_domain_tag_at_once` |
@@ -100,8 +102,8 @@ why).
 | SEC-045 | Info | An identity header configured with `_` lets its `-` spelling through | ISO-I4 | T05, test (LR-27) | verified (T05); `needs-bench` on Linux | `data/proxy.rs` `an_identity_header_with_underscores_is_dropped_in_every_spelling` |
 | SEC-046 | Low | A sign-in in flight when its provider is removed still makes a session and gets the rule's tag | ISO-I6 | T05, test (LR-25) | verified (T05); left: LR-31 | `trust` `a_sign_in_in_flight_when_its_provider_goes_gives_nothing` |
 | SEC-047 | Low | `url` 2.5.8 has a published advisory (RUSTSEC-2026-0592); `cargo deny check` fails | CLAUDE.md dependencies | T05, gate | verified (T05) | `cargo deny check` |
-| SEC-048 | Low | A private tunnel's response outlives a revocation published before its head arrived | ISO-I6 | T05, review (T05-R-1, on SEC-035's fix) | verified (T06); a smaller window remains (T07); `needs-bench` on Linux | `trust` `a_revocation_while_a_private_tunnels_answer_is_on_its_way_ends_it` |
-| SEC-049 | Low | A hostile server chooses where the agent's `add` probe connects | ISO-A1 | T05, review (T05-R-2) | open: partly fixed (T06): the host is pinned; the port needs a wire change (the owner's); an all-digit base domain is T07's | `trust` `a_hostile_server_cannot_choose_where_the_add_probe_connects` |
+| SEC-048 | Low | A private tunnel's response outlives a revocation published before its head arrived | ISO-I6 | T05, review (T05-R-1, on SEC-035's fix) | verified (T06, T07); `needs-bench` on Linux | `trust` `a_revocation_while_a_private_tunnels_answer_is_on_its_way_ends_it` |
+| SEC-049 | Low | A hostile server chooses where the agent's `add` probe connects | ISO-A1 | T05, review (T05-R-2) | open for the port only (the owner's wire change); the host and the base domain are fixed and verified (T06, T07) | `trust` `a_hostile_server_cannot_choose_where_the_add_probe_connects` |
 | SEC-050 | Medium | Windows: a served file swapped for a link after the check is served from outside the folder | ISO-A2 | T05, review (T05-R-3), by reading | deferred: no Windows machine to reproduce it or test a fix; for the owner | none (the Unix test is `#[cfg(unix)]`) |
 | SEC-051 | Medium (Windows), Low (Unix) | The CLI trusts whoever answers on the agent's pipe or socket | ISO-A4 | T05, review (T05-R-4), by reading | Unix half verified (T06; the peer check by reading); Windows half deferred: no Windows machine; for the owner | `trust` `the_cli_reads_a_bounded_answer_from_whatever_holds_the_agents_socket`, `magicpipes_upgrade_replaces_only_its_own_binary_whatever_the_socket_says` (Unix) |
 | SEC-052 | Low | One visitor holds every archive download of an agent | ISO-Q1 | T05, review (T05-R-5) | verified (T06); `needs-bench` on Linux | `trust` `one_visitor_cannot_hold_every_archive_download_of_an_agent` |
@@ -116,19 +118,21 @@ why).
 | SEC-061 | Info | A sign-in finishing after its provider was removed still spends an invitation, makes an account or links an identity | ISO-I6 | T06, test (LR-31) | verified (T06) | `control/oidc.rs` `a_sign_in_finishing_after_its_provider_went_leaves_nothing_behind` |
 | SEC-062 | Info | A panic under a shared lock stops everyone after it until a restart | ISO-Q6 | T06, test (L34) | verified (T06) for 15 locks; the registry lock fails closed (its test stays ignored): the owner's | three `a_panic_under_the_…_lock_…` unit tests |
 | SEC-063 | Info | An RDP page's request split across WebSocket messages is refused | correctness | T06, test (L33) | verified (T06) | `data/desktop.rs` `a_request_split_anywhere_reads_as_the_whole_request` |
-| SEC-064 | Medium | Connections still in their TLS handshake share one count, so the management host isn't counted apart | ISO-Q1 | T06, review (T06-R-2) | open (T07) | `listen.rs` `connections_that_never_finish_their_handshake_leave_the_site_its_places` |
-| SEC-065 | Medium | The DNS responder has one global rate: one address starves certificate validation | ISO-Q1, Q5 | T06, review (T06-R-3; L31) | open (T07) | `certs/dns.rs` `one_sources_flood_of_udp_queries_leaves_a_resolver_its_answer`, `one_address_with_every_idle_tcp_connection_leaves_another_client_its_answer` |
-| SEC-066 | Medium | A member's machine can push every earlier entry out of the audit log | ASVS 16.4.2, ISO-Q3 | T06, review (T06-R-4; L29) | open (T07) | `control/tests.rs` `one_machines_registrations_cannot_push_an_administrators_entry_out_of_the_audit_log` |
-| SEC-067 | Low | Spending a blocked bucket's one attempt as it opens keeps clients that never failed locked out | ISO-Q4 | T06, review (T06-R-1, on SEC-057's fix) | open (T07) | `mgmt/mod.rs` `an_attempt_spent_as_it_opens_does_not_keep_an_innocent_client_out` |
-| SEC-068 | Low | The sign-in links' own share of the mail is used up by thirty addresses | ISO-Q4 | T06, review (on SEC-058's fix) | open (T07) | `control/email.rs` `an_account_with_no_link_this_hour_gets_one_after_thirty_addresses_used_the_share` |
-| SEC-069 | Medium | About 157 client addresses hold every connection place of the public listener | ISO-Q1 | T07, test (LR-42) | open (T07) | `listen.rs` `a_few_addresses_cannot_hold_every_established_connection` |
-| SEC-070 | Low | A burst of gateway, terminal, desktop or `connect` reports drops audit entries silently | ASVS V16 | T07, test (LR-26) | open (T07) | `data/ssh.rs` `a_burst_of_reports_while_the_control_threads_are_busy_loses_no_audit_entry` |
-| SEC-071 | Low | Pre-release versions compare as text: `-rc.10` sorts before `-rc.9` | ISO-A1 | T07, test (LR-38) | open (T07) | core `release.rs` `a_tenth_release_candidate_is_newer_than_the_ninth` |
-| SEC-072 | Low | A webhook's error text tells an administrator which ports behind the server are open | API7 | T07, test (L36) | open (T07) | `control/notify.rs` `a_failed_webhook_does_not_tell_an_open_port_from_a_closed_one` |
-| SEC-073 | Info | Mail can be configured to cross the network in clear, without a word | ASVS V12 | T07, reading (L36) | open (T07) | none yet |
-| SEC-074 | Low | Each refused connection to a port or the gateway writes a warning: a flood sets the log's volume | ASVS V16 | T07, reading (L38) | open (T07) | none yet |
+| SEC-064 | High (re-rated T07) | Connections still in their TLS handshake share one count, so the management host isn't counted apart | ISO-Q1 | T06, review (T06-R-2) | open: **not fixed** (T07: the fix doesn't work while any connection stays open); T08 | `listen.rs` `connections_that_never_finish_their_handshake_leave_the_site_its_places` |
+| SEC-065 | Medium | The DNS responder has one global rate: one address starves certificate validation | ISO-Q1, Q5 | T06, review (T06-R-3; L31) | verified (T07) | `certs/dns.rs` `one_sources_flood_of_udp_queries_leaves_a_resolver_its_answer`, `one_address_with_every_idle_tcp_connection_leaves_another_client_its_answer` |
+| SEC-066 | Medium | A member's machine can push every earlier entry out of the audit log | ASVS 16.4.2, ISO-Q3 | T06, review (T06-R-4; L29) | fixed (T07), verified by reading and a unit test; its own test has a wrong line (T08) | `control/tests.rs` `one_machines_registrations_cannot_push_an_administrators_entry_out_of_the_audit_log` |
+| SEC-067 | Low | Spending a blocked bucket's one attempt as it opens keeps clients that never failed locked out | ISO-Q4 | T06, review (T06-R-1, on SEC-057's fix) | open: not fixed, no fix found; proposed under EXC-26; a share per account is the owner's | `mgmt/mod.rs` `an_attempt_spent_as_it_opens_does_not_keep_an_innocent_client_out` |
+| SEC-068 | Low | The sign-in links' own share of the mail is used up by thirty addresses | ISO-Q4 | T06, review (on SEC-058's fix) | verified (T07) | `control/email.rs` `an_account_with_no_link_this_hour_gets_one_after_thirty_addresses_used_the_share` |
+| SEC-069 | Medium | About 157 client addresses hold every connection place of the public listener | ISO-Q1 | T07, test (LR-42) | verified (T07) for silent connections; left: SEC-077; `needs-bench` (new connections 4% slower on macOS, not run again) | `listen.rs` `a_few_addresses_cannot_hold_every_established_connection` |
+| SEC-070 | Low | A burst of gateway, terminal, desktop or `connect` reports drops audit entries silently | ASVS V16 | T07, test (LR-26) | fixed (T07): losses are counted and written; its test can't hold as written and the fixer's new test is flaky (T08) | `data/ssh.rs` `a_burst_of_reports_while_the_control_threads_are_busy_loses_no_audit_entry` |
+| SEC-071 | Low | Pre-release versions compare as text: `-rc.10` sorts before `-rc.9` | ISO-A1 | T07, test (LR-38) | verified (T07) | core `release.rs` `a_tenth_release_candidate_is_newer_than_the_ninth` |
+| SEC-072 | Low | A webhook's error text tells an administrator which ports behind the server are open | API7 | T07, test (L36) | verified (T07); a time-out's text still differs (T08) | `control/notify.rs` `a_failed_webhook_does_not_tell_an_open_port_from_a_closed_one` |
+| SEC-073 | Info | Mail can be configured to cross the network in clear, without a word | ASVS V12 | T07, reading (L36) | verified (T07); the page not looked at in a browser (T09) | none yet |
+| SEC-074 | Low | Each refused connection to a port or the gateway writes a warning: a flood sets the log's volume | ASVS V16 | T07, reading (L38) | verified (T07); two places missed (T08) | none yet |
 | SEC-075 | Low | The release pipeline trusts mutable tags: actions, the build cache and base images; no SBOM, provenance or image signature | CI/CD Top 10 | T07, reading (L35) | listed for the owner (a workflow can't be tested here) | none (by reading) |
-| SEC-076 | Low | The Kubernetes examples leave out the usual restrictions | Kubernetes Top 10 | T07, reading | open (T07; documentation) | none (documentation) |
+| SEC-076 | Low | The Kubernetes examples leave out the usual restrictions | Kubernetes Top 10 | T07, reading | verified (T07) by reading; the NetworkPolicy example is too wide at port 443 (T08) | none (documentation) |
+| SEC-077 | High | A connection that sends one request every 25 seconds keeps its place: 16 addresses hold the management host, 157 the tunnels | ISO-Q1 | T07, review (T07-R-2, on SEC-069's fix) | open (T08) | none yet (`listen.rs` `a_connection_that_has_asked_keeps_its_place` shows the mechanism) |
+| SEC-078 | Low | An administrator can make the server post to any port and path on its own loopback, in release builds too | API7 | T07, test and review (T07-R-3; L36) | excepted (EXC-19 proposed, corrected); a setting is the owner's | `control/notify.rs` `a_webhook_reaches_any_port_and_path_on_this_machine` (pins it) |
 
 ## Leads
 
@@ -213,6 +217,9 @@ From `AUDIT-PLAN.md`. Each ends as a finding, an exception, or dismissed with th
 | LR-41 (T06 review) | T09 (not reached in T07) | Agent RPCs run SQLite and the registry lock on the control runtime's workers (`gateway.rs:149`, `:146`): does one agent's flood of 4 × 256 register and unregister calls make another agent's ping or a management page wait? |
 | LR-42 (T06 review) | T07: finding SEC-069 | The public HTTPS listener's 10,000 established connections have no share per tunnel: 157 addresses hold every tunnel's place for `header_read_timeout` (30 s) a request. With SEC-064; a documented limit or a finding |
 | LR-43 (T06 review) | T07: SEC-023's edge is pinned by a passing test (EXC-26). SEC-052's cost per static request and SEC-061's `mark_email_verified` were not reached: T09 | SEC-023's documented edge: about 1,000 networks holding one device login each, and an arbitrary one is evicted (a test with 1,001 /48s). SEC-052: `Holder::of` builds and hashes a list for every static request, not only archives (measure). SEC-061: `mark_email_verified` between the two checks in `sso_session`, not traced |
+| LR-44 (T07 review, U3) | T08 | Does a configuration file's parse error quote a line that holds a secret written inline (`client_secret`, `password`) in the start-up message? A configuration with a syntax error on such a line |
+| LR-45 (T07 review, U1) | owner (ledger 9g) | A public tunnel's streaming response isn't watched, so it goes on if the tunnel turns private. Known since T05; not built |
+| LR-46 (T07 review) | T08 | T07's reviewer did not fetch the ASVS 5.0.0 text (the assignment's "no fetching" was meant for upstream packages, not for the standards): its V13, V14 and V16 verdicts are at section level. T08's reviewer checks them against the text |
 | LR-15 (T03 tests) | T06: finding SEC-058 | About 50 addresses asking for sign-in links to about 40 real accounts use up the server's 500 messages an hour, and then no sign-in link or invitation goes out for an hour (`control/email.rs:49-56`); not run |
 | LR-16 (T03 tests) | T09 | `pooled_connections_carry_only_their_own_tunnels_requests` failed once in a TLS connect while the whole suite ran, and passed alone and on the rerun: a flaky test, or a server that refuses a connection under load |
 | LR-14 (T02 review, ASVS) | T08 (EXC-24 candidate) | No OCSP stapling (12.1.4), no ECH (12.1.5), no CSP `report-to` (3.4.7), no COOP on the callback page (3.4.8), no inactivity timeout on the tunnel cookie (7.3.1), HSTS without `includeSubDomains` (3.4.1): decide each as a finding, an exception or n/a |
@@ -312,6 +319,17 @@ dependencies, design changes, wire or schema changes), fixes marked `needs-bench
    refuses an agent socket that isn't its own user's. SEC-049: the `add` check connects only to
    the tunnel's own hostname. SEC-056: new terminal links are one character longer.
 
+6h. **T07's fixes.** SEC-069: when a listener is full, the connection that has waited longest
+   without sending a request is closed to make room. SEC-065: the DNS responder gives each
+   source a share of its rate and keeps a reserve for queries about a live challenge.
+   SEC-066: the audit log is pruned from whoever wrote the most, not simply the oldest.
+   SEC-068: an account's first sign-in link of the hour has a reserve of 100. SEC-070: audit
+   reports that don't fit their queue are counted and the count written (`audit.dropped`).
+   SEC-071: pre-release versions compare by SemVer. SEC-072: a failed webhook or provider
+   request reads the same whatever went wrong. SEC-074: repeated refusals write one line an
+   interval with a count. SEC-073: a warning when mail goes in clear to another host. SEC-049:
+   `login` refuses a base domain that reads as an IP address.
+
 **Other decisions:**
 
 7. **SEC-007.** Should a name that was private stay private for new registrations until its
@@ -354,15 +372,34 @@ dependencies, design changes, wire or schema changes), fixes marked `needs-bench
 9l. **SEC-064's severity.** The auditor rated it Medium; by the letter of the plan's scale ("one
     unauthenticated client stopping every tenant") it can be read as High. It is first on T07's
     fix list either way.
+9m. **SEC-064 and SEC-077 (High, open).** One client with an ordinary IPv6 allocation (a /56
+    for the tunnels, a /60 for the management host) can hold every connection place and make
+    the server unreachable. SEC-064 was rated Medium in T06 and is re-rated High; its T07 fix
+    does not work on a live server. T08 tries again. Closing SEC-077 may need a documented
+    number to change (the management host's share per client, or an idle time-out): if so the
+    fixer proposes it and you decide.
+9n. **SEC-075: the release pipeline** (not changed by the audit). Pin every action to a commit;
+    no restored cache in release builds; base images by digest; an SBOM and a provenance
+    attestation with each release; signed images; third-party licenses in the images too.
+9o. **SEC-066's rest.** A machine's registrations still have no rate (about 600 a second on one
+    connection, each an audit row and a publish). A limit is a new documented number.
+9p. **SEC-078 / EXC-19.** A setting that turns plain HTTP to this machine off for webhooks and
+    providers, and whether HTTPS to private addresses should be refused.
+9q. **Logging.** A private tunnel's refusals aren't logged at the default level; nothing lists
+    which events go to the audit log and which to the text log (ASVS 16.1.1); the audit log
+    lives in the server's own database (16.4.3).
 10. **Exceptions proposed, for your signature** (`EXCEPTIONS.md`): EXC-01, EXC-05, EXC-06,
-    EXC-03, EXC-04, EXC-08, EXC-09, EXC-10, EXC-12, EXC-13, EXC-14, EXC-16, EXC-17, EXC-18,
-    EXC-20, EXC-21, EXC-22, EXC-25 (if no rule about names). Not EXC-11 (9e).
+    EXC-03, EXC-04, EXC-07, EXC-08, EXC-09, EXC-10, EXC-12, EXC-13, EXC-14, EXC-16, EXC-17,
+    EXC-18, EXC-19, EXC-20, EXC-21, EXC-22 (not measured yet), EXC-25 (if no rule about
+    names), EXC-26. Not EXC-11 (9e).
     EXC-13 covers SEC-014 and shouldn't be signed before 1 and 2 are decided. In EXC-01 and
     EXC-06: every member sees every public tunnel with its owner's email address, and any machine
     learns that any name is taken; neither is documented.
 11. **`needs-bench` on static Linux**: SEC-006, SEC-012, SEC-015, SEC-016, SEC-017 (T02),
     SEC-019, SEC-020, SEC-021, SEC-025 (T03), SEC-027, SEC-028, SEC-032, SEC-033 (T04) and
-    SEC-035, SEC-038, SEC-045 (T05), SEC-048, SEC-052 (T06): all data path. T06 on macOS, run
+    SEC-035, SEC-038, SEC-045 (T05), SEC-048, SEC-052 (T06), SEC-064/SEC-069, SEC-070,
+    SEC-074 (T07): all data path. T07 on macOS: new connections 4% slower (±3%), which fits
+    the accept-path change; not run again because that code changes again in T08. T06 on macOS, run
     twice: nothing repeats outside the noise. T05 on macOS (3 alternating rounds): flat
     but for `small_file_c16` 2% worse, not run again; the suite's tunnels are public, so
     SEC-035's check per frame on private tunnels is unmeasured. T04 on macOS (3 alternating rounds, traffic, connect and memory suites): two
@@ -449,3 +486,9 @@ What a turn skipped and why (a browser test with no Chrome, a Windows path with 
   closed without them. SEC-048's rest can't be tested (no `.await` in the window). L32 was read,
   not run. Nothing against upstream sources (no fetching): actions' commits, the vendored
   xterm.js and noVNC files against their packages.
+- T07: the auditor's full run of `cargo test --locked --workspace` on `c3310ae` failed on two
+  tests (see "Now"); every other gate passed. The benchmark was not rerun by the auditor (the
+  accept path changes again in T08). The reviewer did not fetch the ASVS text (LR-46), did not
+  read `handover.rs`, `upgrading.rs`, `control/upgrades.rs`, `store/mod.rs` or `certs/` beyond
+  the DNS responder line by line, and did not re-check the vendored assets. The Settings page
+  (SEC-073) and the Kubernetes manifests (SEC-076) were not tried.

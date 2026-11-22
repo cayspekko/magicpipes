@@ -1,7 +1,7 @@
 # SEC-064 Connections still in their TLS handshake share one count, so the management host isn't counted apart
 
-- **Severity**: Medium (a broken invariant: ISO-Q1 says the management host's places are counted apart). Read by the letter of the scale, "one unauthenticated client stopping every tenant" is High; the auditor rates it Medium because it takes about 157 client addresses (one IPv6 /56) and about 1,000 connections a second, and the documented limits (10,000 connections, 64 per client) allow the same addresses to hold every established connection too. It is first on T07's fix list either way
-- **Status**: open (T07 fix list)
+- **Severity**: High (re-rated in T07; it was Medium in T06). One unauthenticated client stops every tenant: about 157 addresses, which one IPv6 /56 gives, and about 1,000 connections a second. The auditor first read that as more than "one client"; the reviewer's work in T07 showed an ordinary IPv6 allocation is enough
+- **Status**: open: **not fixed** (T07). The fix was built and its test passes, but the reviewer showed it doesn't work on a live server: the place a connection took while setting up is never given back while the connection stays open (`listen.rs:368`, shadowed at `:384`), so the oldest entries in the waiting list are stale, `make_room` pops one of those, and nothing is freed. One connection to any tunnel kept open from before the flood is enough. T08
 - **Found**: T06, by the reviewer (candidate T06-R-2); the auditor read the path
 - **Breaks**: ISO-Q1, ISO-Q5 · ASVS 15.2.2, 2.4.1 · API Security API4 · CWE-400
 - **Attacker**: T1 Eve with about 157 addresses or IPv6 /64s, opening 64 connections each to the public HTTPS listener, never finishing the handshake, and reconnecting every 10 seconds
@@ -25,4 +25,8 @@ A connection that hasn't shown which side it is for can't take the last places o
 
 ## Fix
 
+`9320450` (not sufficient): a connection that has sent nothing gives way when places run out.
+
 ## Verification
+
+T07: reviewer: **not fixed** (`turns/T07/REVIEW.md`, T07-R-1): SEC-064's own test with one established connection kept open fails. The test as written passes (its control connection closes before the flood); T08's test author adds the kept-open connection.

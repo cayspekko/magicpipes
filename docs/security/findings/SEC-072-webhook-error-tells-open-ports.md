@@ -1,7 +1,7 @@
 # SEC-072 A webhook's error text tells an administrator which ports behind the server are open
 
 - **Severity**: Low (an administrator, or someone with an administrator's session, maps TCP ports on any host the server reaches; EXC-19 already lets them send requests there)
-- **Status**: open
+- **Status**: verified (T07) for open against closed; a time-out still has its own text, which tells a filtered or silent port from a closed one (T08)
 - **Found**: T07, by test (candidate T07-21; lead L36)
 - **Breaks**: API Security API7 · Proactive Controls C10 · ASVS 15.3.x · CWE-918, CWE-209
 - **Attacker**: an administrator's session
@@ -23,4 +23,8 @@ What the page and the API show for a delivery that didn't reach a receiver is on
 
 ## Fix
 
+`40bd2fc`: an outbound request that got no answer says so in one text whatever the stage; the detail goes to the server's log, without the URL's path.
+
 ## Verification
+
+T07: reviewer verified (`turns/T07/REVIEW.md`); the auditor reran this finding's test on `c3310ae` (`turns/T07/VERDICT.md`).

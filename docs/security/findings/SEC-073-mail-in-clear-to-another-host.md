@@ -1,7 +1,7 @@
 # SEC-073 Mail can be configured to cross the network in clear, without a word
 
 - **Severity**: Info (the operator's own setting, `tls = "none"`; sign-in links and invitations then travel unencrypted to a relay on another host)
-- **Status**: open (no test yet: the fixer adds one with the fix)
+- **Status**: verified (T07); the Settings page was not looked at in a browser (T09)
 - **Found**: T07, by reading (the test author's worker; lead L36)
 - **Breaks**: ASVS 12.2.1, 12.3.x · CWE-319
 - **Attacker**: someone on the path between the server and its mail relay
@@ -21,4 +21,8 @@ Saving or starting with `tls = "none"` and a host other than this machine says s
 
 ## Fix
 
+`4138471`: mail in clear to a host other than this machine is warned about at start-up, on reload and on the Settings page.
+
 ## Verification
+
+T07: reviewer verified (`turns/T07/REVIEW.md`); the auditor reran this finding's test on `c3310ae` (`turns/T07/VERDICT.md`).

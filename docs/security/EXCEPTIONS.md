@@ -46,7 +46,7 @@ really bounded as the documentation says, is the person told, and does a test ho
 | EXC-04 | Read-only web terminals are anonymous: anyone with the link holds a session and can start up to 60 programs a minute | T05 | proposed (T05), below |
 | EXC-05 | The admin token always works, takes no second factor and has no control in the UI | T03 | proposed (T03), below |
 | EXC-06 | That a private tunnel exists is visible: a sign-in redirect where an unknown name gets 404, and "no access" against "not found" once signed in | T01 | proposed (T01), below |
-| EXC-07 | With per-name ACME certificates, every tunnel hostname is in public certificate logs | T07 | candidate |
+| EXC-07 | With per-name ACME certificates, every tunnel hostname is in public certificate logs | T07 | proposed (T07), below |
 | EXC-08 | A UDP allow-list is not authentication: a source address can be forged | T04 | proposed (T04), below |
 | EXC-09 | The agent reaches sockets and folders as its own user; file permissions don't carry through. `--allow-sensitive-socket` and `--allow-sensitive-root` lift the refusals | T05 | proposed (T05), below |
 | EXC-10 | Trust on first use: `--local-https` certificates, RDP certificates, SSH host keys for the browser terminal | T04, T05 | proposed (T04, T05), below |
@@ -58,13 +58,14 @@ really bounded as the documentation says, is the person told, and does a test ho
 | EXC-16 | Where a machine's user opted in (`--upgrade --allow-remote`), the server can have it install a genuine newer release | T05 | proposed (T05), below; SEC-054 is its open edge |
 | EXC-17 | Visitors of one tunnel share pooled connections to its application, so an application must not tie identity to a connection | T02 | proposed (T02), below |
 | EXC-18 | Four client addresses can hold one agent connection's 224 data streams, and 14 all four connections' | T06 | proposed (T06), below; covers SEC-055 |
-| EXC-19 | Plain HTTP to this machine is allowed for providers and webhooks, and debug builds trust `MAGICPIPES_TEST_RELEASE_KEY`, both for tests | T07 | candidate |
+| EXC-19 | Plain HTTP to this machine is allowed for providers and webhooks, and debug builds trust `MAGICPIPES_TEST_RELEASE_KEY`, both for tests | T07 | proposed (T07), below, with its text corrected: plain HTTP to this machine is allowed in release builds too. Covers SEC-078 |
 | EXC-20 | A second factor is each person's choice; an administrator can't require it | T03 | proposed (T03), below |
 | EXC-21 | The agent-to-application leg is plain TCP unless the application speaks TLS (`--local-https`), including to another host on the LAN with `--host` | T05 | proposed (T05), below |
 | EXC-22 | Each agent connection may buffer up to 128 MiB on the server, 512 MiB at the default four | T06 | proposed (T06), below; whether the memory can really be made to fill is lead LR-40 (T07) |
 | EXC-24 | ASVS Level 2 requirements the product doesn't meet and no attack was traced for: no breached or common password check (6.2.4, 6.2.12), no inactivity timeout for sessions and tunnel cookies (7.3.1), unlimited concurrent sessions (7.1.2), no written key-management policy and no versioned algorithms (11.1, 11.2.2), no OCSP stapling or ECH (12.1.4, 12.1.5), no CSP reporting or COOP on the callback page (3.4.7, 3.4.8) (T02 and T03 reviews; lead LR-14) | T08 | candidate |
 | EXC-23 | Credentials are as wide as their user: an API token carries the whole role, a connect pass every tunnel its user may reach, an SSH key every SSH tunnel; none narrows to one tunnel or to read-only, and an API token can add an SSH key, a machine or another token (lead L02, T01) | T08 | candidate |
 | EXC-25 | What a name's previous holder left in a browser shows once: its cached page at the tunnel's address, one tab that never loads, the visitor's address in a refusal (SEC-012's remainder, SEC-038) | T04 | proposed (T04), below; the alternative is a rule about names |
+| EXC-26 | Shared limits that enough client addresses can fill: the device-login table (SEC-023's edge), the sign-in limiter's blocked buckets (SEC-067), sign-in links (SEC-068's edge), archive downloads (SEC-052's edge), the DNS responder (SEC-065's edge) | T07 | proposed (T07), below |
 
 ## Proposed and decided
 
@@ -442,3 +443,83 @@ really bounded as the documentation says, is the person told, and does a test ho
 - **Compensating controls**: lower `max_agents_per_user` and `agents.max_connections`; a memory
   limit on the server's container
 - **Look again**: T07 (measure), T08
+
+### EXC-07 With per-name certificates, every tunnel's hostname is public
+- **Status**: proposed (T07)
+- **What isn't met**: ISO-C6 for names: a tunnel's hostname, private ones too, is published in
+  certificate transparency logs when the server orders one certificate per name
+- **Why**: that is how publicly trusted certificates work; a wildcard needs DNS-01
+- **Who is exposed, to whom**: every tunnel's name, to anyone who reads the logs (and so the
+  names of public tunnels to anyone looking for targets)
+- **Edges**: only the hostname is published, never the target, owner or tags; a wildcard
+  certificate or the server's own authority publishes no per-tunnel name
+- **Pinned by**: nothing a test can show (the logs are the certificate authority's)
+- **Told where**: README, "Names in public logs" (added in T07)
+- **Compensating controls**: a wildcard certificate (DNS-01) or a private authority; `--private`
+- **Look again**: T08
+
+### EXC-19 Plain HTTP to this machine for providers and webhooks; a test release key in debug builds
+- **Status**: proposed (T07), corrected: the candidate said "for tests", but release builds
+  allow plain HTTP to this machine too. Covers SEC-078
+- **What isn't met**: ASVS 12.2.1 and an allow-list of outbound destinations (13.2.x) for an
+  administrator's webhooks and providers: `http://` to `127.0.0.1`, `localhost` and `[::1]` at
+  any port and path, and `https://` to any address, private ranges included
+- **Why**: a receiver or a provider on the server's own machine, and tests
+- **Who is exposed, to whom**: services bound to the server's loopback or reachable from it,
+  to an administrator or someone holding an administrator's session: a signed JSON POST to a
+  path they choose, and the status of the answer
+- **Edges**: plain HTTP goes nowhere but this machine named plainly (private ranges, the
+  metadata address, `127.0.0.2`, numeric and mapped forms, `localhost.example.com` and userinfo
+  tricks are refused before connecting); redirects are not followed; answers are bounded;
+  silent peers are given up on; a failed delivery reads the same whether the port was open or
+  closed (SEC-072; a time-out still reads differently). `MAGICPIPES_TEST_RELEASE_KEY` is read
+  only in debug builds (by reading; no release build was made to show it)
+- **Pinned by**: `oidc.rs` `plain_http_goes_only_to_this_machine_named_plainly`,
+  `outbound_requests_do_not_follow_redirects`, `an_answer_is_read_up_to_its_limit_and_no_further`,
+  `a_peer_that_never_answers_is_given_up_on`; `control/notify.rs`
+  `a_webhook_reaches_any_port_and_path_on_this_machine` (what the exception costs),
+  `a_failed_webhook_does_not_tell_an_open_port_from_a_closed_one`
+- **Told where**: README, "Webhooks" ("HTTP to this machine"). It doesn't say an administrator
+  can reach any local port with it
+- **Compensating controls**: only administrators set webhooks and providers; every change is
+  in the audit log
+- **Look again**: T08 (a setting that turns plain HTTP to this machine off)
+
+### EXC-26 Shared limits that enough client addresses can fill
+- **Status**: proposed (T07). A register of the edges that fixes left, each small and each
+  stated where the limit is documented. It does **not** cover SEC-064 and SEC-077 (the
+  listeners' places), which are High and open
+- **What isn't met**: ISO-Q4 and ISO-Q1 in full: a bounded table or allowance shared by
+  everyone can be used up by an attacker with enough distinct client addresses
+- **Why**: without accounts, a client is its address; a bounded table has to drop someone
+- **Who is exposed, to whom, and the number of addresses it takes**:
+  - Device logins (SEC-023): with about 1,000 networks (IPv6 /48s, so a /38) each holding one
+    waiting login, newcomers push out an arbitrary one. The person starts `magicpipes login`
+    again
+  - The sign-in limiter (SEC-067): with the client table kept full of blocked clients (about
+    100,000 failed tries every 5 minutes) and the attacker spending each blocked bucket's one
+    attempt as it opens, a client that never failed in a targeted bucket gets in about one try
+    in sixty. API tokens, sessions already open and other buckets are not affected
+  - Sign-in links (SEC-068): someone who knows more than 100 verified addresses and has 40
+    client addresses uses up the links' share and reserve for an hour. Invitations,
+    confirmations and alerts keep their own 200
+  - Archive downloads (SEC-052): three client addresses hold one tunnel's six downloads, four
+    the agent's eight
+  - The DNS responder (SEC-065): forged queries for a name that has a live challenge use the
+    whole rate
+- **Edges**: every table and allowance is bounded and fails closed; the attacker's own entries
+  stay blocked; none of these reads or changes anything
+- **Pinned by**: `control/device.rs` `a_thousand_networks_holding_one_login_each_can_push_out_anyones`,
+  `a_waiting_login_outlasts_clients_with_many_addresses`; `mgmt/mod.rs`
+  `fresh_networks_in_a_blocked_bucket_share_one_attempt`,
+  `a_client_that_never_failed_is_not_locked_out_by_its_overflow_bucket`
+  (`an_attempt_spent_as_it_opens_does_not_keep_an_innocent_client_out` stays ignored as the
+  record of SEC-067's cost); `control/email.rs`
+  `an_account_with_no_link_this_hour_gets_one_after_thirty_addresses_used_the_share`,
+  `a_few_addresses_cannot_use_up_the_servers_mail`; `trust`
+  `one_visitor_cannot_hold_every_archive_download_of_an_agent`; `certs/dns.rs`
+  `each_source_has_a_share_and_challenges_keep_a_reserve`
+- **Told where**: ARCHITECTURE.md "Bounded resources" and the README's limits, in part
+- **Compensating controls**: a reverse proxy or firewall that limits connections per network
+  in front of the server; single sign-on (no password limiter involved)
+- **Look again**: T08
