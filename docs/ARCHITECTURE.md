@@ -1384,10 +1384,12 @@ minutes, doubling after each further failure up to a day (`agent/upgrades.rs`, S
 * Bounded resources: connection semaphores per listener and per client address (held by the
   connection's task on every listener, and by a proxied WebSocket for as long as it lasts; an
   agent's authenticated session gives its place back once upgraded; when a listener's places, or
-  one side's of the public listener, run out, the connection that has waited longest without
-  sending a request, still in its PROXY header or TLS handshake or before its first request, gives
-  way to the newcomer, so addresses holding silent connections can't keep others out), header read
-  and TLS handshake timeouts, a 15 s deadline and 64 KiB body limit for management requests,
+  one side's of the public listener, run out, the connection that has waited longest without a
+  request under way, still in its PROXY header or TLS handshake, before its first request, or kept
+  open after an answer, gives way to the newcomer, so addresses holding silent connections, or
+  connections that ask once and keep quiet, can't keep others out; a connection in the middle of a
+  request keeps its place), header read and TLS handshake timeouts, a 15 s deadline and 64 KiB body
+  limit for management requests and 30 s with no byte moving for their answers,
   64 KiB control frames and IPC lines (5 s to send one), ≤256 concurrent streams per agent
   connection of which public traffic may use 224 (64 streams or in-flight requests per client
   across the agent's connections; idle pooled HTTP connections count toward the 224, see

@@ -48,7 +48,7 @@ pub async fn serve_https_with<G, T, C>(
     G: Fn(ConnInfo) -> T + Send + Sync + 'static,
     T: hyper::service::Service<Request<Incoming>, Response = Response<C>, Error = Infallible> + Send + 'static,
     T::Future: Send + 'static,
-    C: hyper::body::Body + Send + 'static,
+    C: hyper::body::Body + Send + Unpin + 'static,
     C::Data: Send,
     C::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
 {

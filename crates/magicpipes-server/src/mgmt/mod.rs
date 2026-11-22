@@ -250,6 +250,11 @@ const MAX_BODY: usize = 64 * 1024;
 /// this a client that announces a body and never sends it would hold a connection forever.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// How long a management connection may go with no byte moving while it is still HTTP: longer than
+/// [`REQUEST_TIMEOUT`], so a slow handler's answer still goes out, and the same as the wait for a
+/// request's head.
+const ANSWER_STALLED: Duration = Duration::from_secs(30);
+
 /// Applies [`REQUEST_TIMEOUT`] to every request except the agent upgrade, which is long-lived.
 async fn request_deadline(req: Request, next: Next) -> axum::response::Response {
     if req.uri().path() == magicpipes_core::proto::AGENT_CONNECT_PATH {
@@ -314,8 +319,10 @@ pub fn site(control: Arc<ControlPlane>, control_rt: tokio::runtime::Handle) -> S
         header_read_timeout: Duration::from_secs(30),
         trusted_proxies: trusted.clone(),
         proxy_protocol: cfg.management.proxy_protocol,
-        // Requests here have their own deadline, and an agent's session stops being HTTP.
-        idle_timeout: None,
+        // Requests here have their own deadline (`REQUEST_TIMEOUT`), and agents' sessions, terminals
+        // and desktops stop being HTTP once upgraded; this bounds the rest, an answer its client
+        // doesn't read, so a request under way can't keep its place without end (SEC-077).
+        idle_timeout: Some(ANSWER_STALLED),
     };
     let host = cfg.management.hostname.clone();
     let app = router(control);
