@@ -429,7 +429,7 @@ impl Agent {
                 Ok(RpcResponse::Cert(CertState::Ready)) => break,
                 Ok(RpcResponse::Cert(CertState::Failed { message })) => {
                     ev.step(Step::Tls, StepState::Failed).await;
-                    return Err(ErrorInfo::new(ErrorCode::TlsFailed, format!("certificate provisioning failed.\n{message}")).at(Step::Tls));
+                    return Err(ErrorInfo::new(ErrorCode::TlsFailed, format!("certificate provisioning failed: {message}")).at(Step::Tls));
                 }
                 Ok(RpcResponse::Cert(CertState::Pending)) if !remaining().is_zero() => continue,
                 Ok(RpcResponse::Cert(CertState::Pending)) => {

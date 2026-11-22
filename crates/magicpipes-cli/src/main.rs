@@ -410,7 +410,7 @@ fn main() -> ExitCode {
                 if cli.json {
                     println!("{}", json!({ "error": e }));
                 } else {
-                    eprintln!("Error: {}", e.message);
+                    eprintln!("Error: {}", shown(&e.message));
                 }
                 ExitCode::from(magicpipes_core::error::exit_code(&e.code))
             }
@@ -689,11 +689,36 @@ async fn dispatch(cmd: Command) -> ExitCode {
                 println!("{}", json!({ "error": e }));
             }
             if !out.json || !out.quiet {
-                eprintln!("\nError: {}", e.message);
+                eprintln!("\nError: {}", shown(&e.message));
             }
             ExitCode::from(magicpipes_core::error::exit_code(&e.code))
         }
     }
+}
+
+/// Text from a server (or anything relayed from one), as it may be written to a terminal: every
+/// control character, line breaks included, and every bidirectional override is shown escaped
+/// (`\u{1b}`), so a server can't set the window title, clear the screen or start a line of its
+/// own (SEC-041). `--json` output needs none of this: JSON escapes them.
+pub(crate) fn shown(text: &str) -> std::borrow::Cow<'_, str> {
+    let unsafe_char = |c: char| c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+    if !text.chars().any(unsafe_char) {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len() + 8);
+    for c in text.chars() {
+        if unsafe_char(c) {
+            out.extend(c.escape_unicode());
+        } else {
+            out.push(c);
+        }
+    }
+    std::borrow::Cow::Owned(out)
+}
+
+/// [`shown`] for a JSON string field, `""` when it isn't one.
+fn shown_str(v: &Value) -> std::borrow::Cow<'_, str> {
+    shown(v.as_str().unwrap_or_default())
 }
 
 fn print_json(v: &Value) {
@@ -845,8 +870,8 @@ async fn login(
         print_json(&json!({ "server": server, "agent_id": enrolled.agent_id, "base_domain": enrolled.base_domain }));
     } else {
         println!("Logged in to {server}");
-        println!("  Agent:       {} ({})", agent_name, enrolled.agent_id);
-        println!("  Base domain: {}", enrolled.base_domain);
+        println!("  Agent:       {} ({})", agent_name, shown(&enrolled.agent_id));
+        println!("  Base domain: {}", shown(&enrolled.base_domain));
         if was_running {
             println!("  The running agent was stopped; it restarts with the new identity on the next command.");
         }
@@ -942,7 +967,7 @@ async fn add(mut req: AddRequest, out: Output) -> Result<(), ErrorInfo> {
             _ if by_command => "Reach: ",
             _ => "URL:   ",
         };
-        println!("  {address} {}", data["share_url"].as_str().or(data["public_url"].as_str()).unwrap_or_default());
+        println!("  {address} {}", shown(data["share_url"].as_str().or(data["public_url"].as_str()).unwrap_or_default()));
         match (&serving, &shell) {
             (Some(dir), _) => println!("  Serving: {}", state::display_path(dir)),
             (_, Some((cmd, writable, cwd))) => {
@@ -950,8 +975,8 @@ async fn add(mut req: AddRequest, out: Output) -> Result<(), ErrorInfo> {
                 println!("  In:     {}", state::display_path(cwd));
             }
             // Lined up under the longer "Desktop:".
-            _ if kind.is_desktop() => println!("  Local:   {}", data["target"].as_str().unwrap_or_default()),
-            _ => println!("  Local:  {}", data["target"].as_str().unwrap_or_default()),
+            _ if kind.is_desktop() => println!("  Local:   {}", shown_str(&data["target"])),
+            _ => println!("  Local:  {}", shown_str(&data["target"])),
         }
         println!();
         let private = data["visibility"] == "private";
@@ -972,17 +997,17 @@ async fn add(mut req: AddRequest, out: Output) -> Result<(), ErrorInfo> {
                 }
                 let groups: Vec<&str> = tags.iter().copied().filter(|t| !t.starts_with("user:")).collect();
                 if !groups.is_empty() {
-                    who.push(format!("people with {}", groups.join(" or ")));
+                    who.push(format!("people with {}", shown(&groups.join(" or "))));
                 }
                 let who = if who.is_empty() { "nobody (give it a --tag)".to_string() } else { who.join(", ") };
                 if kind == Kind::Ssh {
                     println!("Tunnel active in background. Private: only {who} can reach it, using an SSH key on an account.");
                 } else if kind == Kind::Rdp {
                     println!("Tunnel active in background. Private: only {who} can open it, after signing in here and then to Windows.");
-                    println!("Remote Desktop clients reach it with: magicpipes connect {}", data["name"].as_str().unwrap_or_default());
+                    println!("Remote Desktop clients reach it with: magicpipes connect {}", shown_str(&data["name"]));
                 } else if kind == Kind::Vnc {
                     println!("Tunnel active in background. Private: only {who} can open it, after signing in here, then to the VNC server if it asks.");
-                    println!("VNC viewers reach it with: magicpipes connect {}", data["name"].as_str().unwrap_or_default());
+                    println!("VNC viewers reach it with: magicpipes connect {}", shown_str(&data["name"]));
                 } else if by_command {
                     println!("Tunnel active in background. Private: only {who} can reach it, by running that command.");
                 } else {
@@ -1006,11 +1031,11 @@ async fn add(mut req: AddRequest, out: Output) -> Result<(), ErrorInfo> {
         if kind.is_http() && data["verified"] == false {
             println!("Not verified (--no-verify). Once its DNS points at the server, run the same command without --no-verify to check it.");
         }
-        if let Some(domain) = data["authority"].as_str() {
+        if let Some(domain) = data["authority"].as_str().map(shown) {
             let server = AgentConfig::load().ok().flatten().map(|c| c.server.trim_end_matches('/').to_string()).unwrap_or_default();
             println!("Its certificate is from the server's own CA for {domain}, which devices trust once it's installed: {server}/ca/{domain}.crt");
         }
-        println!("Stop it with: magicpipes remove {}", data["name"].as_str().unwrap_or_default());
+        println!("Stop it with: magicpipes remove {}", shown_str(&data["name"]));
     }
     if let Some((cmd, writable, _)) = &shell
         && !out.quiet
@@ -1025,7 +1050,7 @@ async fn add(mut req: AddRequest, out: Output) -> Result<(), ErrorInfo> {
         }
     }
     if !kind.is_http() && !out.quiet {
-        let url = data["public_url"].as_str().unwrap_or_default();
+        let url = shown_str(&data["public_url"]);
         if data["reachable"] == false {
             eprintln!();
             eprintln!("Warning: this machine could not connect to {url}. The tunnel works from the server");
@@ -1090,17 +1115,17 @@ async fn list(out: Output) -> Result<(), ErrorInfo> {
     if tunnels.is_empty() {
         println!("No tunnels. Create one with: magicpipes add <port>");
     } else {
-        let width = |field: &str, heading: &str| tunnels.iter().map(|t| t[field].as_str().unwrap_or("").chars().count()).max().unwrap_or(0).max(heading.len());
+        let width = |field: &str, heading: &str| tunnels.iter().map(|t| shown_str(&t[field]).chars().count()).max().unwrap_or(0).max(heading.len());
         let (w, u, l) = (width("name", "NAME"), width("public_url", "URL"), width("target", "TARGET"));
         println!("{:<w$}  {:<u$}  {:<l$}  {:<7}  STATUS", "NAME", "URL", "TARGET", "ACCESS");
         for t in &tunnels {
             println!(
                 "{:<w$}  {:<u$}  {:<l$}  {:<7}  {}",
-                t["name"].as_str().unwrap_or(""),
-                t["public_url"].as_str().unwrap_or(""),
-                t["target"].as_str().unwrap_or(""),
-                t["visibility"].as_str().unwrap_or("-"),
-                t["status"].as_str().unwrap_or(""),
+                shown_str(&t["name"]),
+                shown_str(&t["public_url"]),
+                shown_str(&t["target"]),
+                shown(t["visibility"].as_str().unwrap_or("-")),
+                shown_str(&t["status"]),
             );
         }
     }
@@ -1145,11 +1170,11 @@ async fn status(out: Output) -> Result<(), ErrorInfo> {
         Some(a) => {
             println!("Agent:      running (pid {}, since {})", a["agent"]["pid"], a["agent"]["started_at"].as_str().unwrap_or(""));
             match a["connections"].as_u64() {
-                Some(n) if n > 1 => println!("Connection: {} ({n} connections)", a["connection"].as_str().unwrap_or("")),
-                _ => println!("Connection: {}", a["connection"].as_str().unwrap_or("")),
+                Some(n) if n > 1 => println!("Connection: {} ({n} connections)", shown_str(&a["connection"])),
+                _ => println!("Connection: {}", shown_str(&a["connection"])),
             }
             if let Some(e) = a["last_error"].as_str() {
-                println!("Last error: {e}");
+                println!("Last error: {}", shown(e));
             }
         }
         None => println!("Agent:      not running"),
@@ -1169,7 +1194,7 @@ async fn remove(selector: String, force: bool, out: Output) -> Result<(), ErrorI
     if out.json {
         print_json(&data);
     } else {
-        println!("Removed tunnel {}", data["name"].as_str().unwrap_or_default());
+        println!("Removed tunnel {}", shown_str(&data["name"]));
     }
     Ok(())
 }
@@ -1235,6 +1260,12 @@ async fn logs(lines: usize, follow: bool) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_servers_text_reaches_the_terminal_without_controls() {
+        assert!(matches!(shown("https://app.t.example.com ünïcode"), std::borrow::Cow::Borrowed(_)), "plain text is left alone");
+        assert_eq!(shown("a\u{1b}]0;x\u{7}\r\nb\u{9b}c\u{202e}d"), "a\\u{1b}]0;x\\u{7}\\u{d}\\u{a}b\\u{9b}c\\u{202e}d");
+    }
 
     #[test]
     fn upgrade_is_a_flag_beside_the_commands() {

@@ -295,7 +295,7 @@ fn failed(e: ErrorInfo, what: &str, fatal: &mpsc::Sender<ErrorInfo>, quiet: bool
     if e.is(ErrorCode::Unauthenticated) || e.is(ErrorCode::Unauthorized) || e.is(ErrorCode::Forbidden) || e.is(ErrorCode::NotFound) {
         let _ = fatal.try_send(e);
     } else if !quiet {
-        eprintln!("{what}: {}", e.message);
+        eprintln!("{what}: {}", crate::shown(&e.message));
     }
 }
 

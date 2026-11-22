@@ -4640,7 +4640,6 @@ async fn a_server_can_ask_for_an_upgrade_only_to_a_signed_newer_release_its_user
 /// clears the screen and starts a line of its own reaches stderr without its escape characters. The
 /// control: the message's words are shown.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "SEC candidate T05-2: magicpipes connect writes a server's escape sequences to the terminal"]
 async fn magicpipes_connect_shows_no_terminal_controls_from_a_server() {
     let dir = scratch("connect");
     let s = hostile::HostileServer::start(&dir, false).await;

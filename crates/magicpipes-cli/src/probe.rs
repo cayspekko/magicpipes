@@ -149,16 +149,16 @@ pub async fn run(o: Options) -> Result<bool, ErrorInfo> {
         crate::print_json(&v);
         return Ok(failed == 0);
     }
-    let width = found.iter().map(|f| f.name.len()).max().unwrap_or(0);
+    let width = found.iter().map(|f| crate::shown(&f.name).chars().count()).max().unwrap_or(0);
     for f in found.iter().filter(|f| !o.quiet || !f.ok) {
         let state = if f.ok { "passed" } else { "FAILED" };
-        println!("{:width$}  {state}  {}  {}", f.name, f.url, f.said);
+        println!("{:width$}  {state}  {}  {}", crate::shown(&f.name), crate::shown(&f.url), crate::shown(&f.said));
     }
     if !o.quiet && reported {
         eprintln!("\nReported to {server}.");
     }
     if let Some(e) = error {
-        eprintln!("\nError: {}", e.message);
+        eprintln!("\nError: {}", crate::shown(&e.message));
     }
     Ok(failed == 0)
 }
