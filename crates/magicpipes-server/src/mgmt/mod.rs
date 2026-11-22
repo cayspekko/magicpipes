@@ -425,6 +425,63 @@ mod tests {
         assert!(!l.reject(None));
     }
 
+    /// The route x principal matrix the trust tests send (`magicpipes-cli/tests/common/routes.rs`).
+    #[allow(dead_code)]
+    mod matrix {
+        include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../magicpipes-cli/tests/common/routes.rs"));
+    }
+
+    /// Every `(method, path)` that [`router`] declares, read from its source: the icons, each
+    /// `.route(path, method(handler).method(handler))`, and the agent's upgrade.
+    fn declared_routes() -> std::collections::BTreeSet<(String, String)> {
+        let src = include_str!("mod.rs");
+        let body = src.split("pub fn router(").nth(1).expect("router()").split("\n}\n").next().unwrap();
+        let mut routes: std::collections::BTreeSet<(String, String)> = ui::ICONS.iter().map(|(p, ..)| ("GET".to_string(), p.to_string())).collect();
+        for call in body.split(".route(").skip(1) {
+            // The route's own arguments: up to the parenthesis that closes `.route(`.
+            let mut depth = 1;
+            let end = call.char_indices().find_map(|(i, c)| {
+                depth += match c {
+                    '(' => 1,
+                    ')' => -1,
+                    _ => 0,
+                };
+                (depth == 0).then_some(i)
+            });
+            let args = &call[..end.expect("a closed .route(")];
+            let (path, handlers) = args.split_once(',').unwrap();
+            let path = match path.trim() {
+                "path" => continue, // the icons' loop, counted above
+                "magicpipes_core::proto::AGENT_CONNECT_PATH" => magicpipes_core::proto::AGENT_CONNECT_PATH.to_string(),
+                p => p.trim_matches('"').to_string(),
+            };
+            for method in ["get", "post", "put", "patch", "delete"] {
+                let mentioned = handlers.match_indices(&format!("{method}(")).any(|(i, _)| {
+                    i == 0 || handlers[..i].ends_with(|c: char| c == '.' || c == ':' || c.is_whitespace() || c == '(')
+                });
+                if mentioned {
+                    routes.insert((method.to_ascii_uppercase(), path.clone()));
+                }
+            }
+        }
+        routes
+    }
+
+    /// ISO-C4: a route added without a row in the trust tests' matrix, or a row for a route that is
+    /// gone, fails here.
+    #[test]
+    fn every_route_has_a_row_in_the_matrix() {
+        let declared = declared_routes();
+        assert!(declared.len() > 100, "the parse found too few routes: {declared:?}");
+        assert!(declared.contains(&("DELETE".into(), "/api/v1/agents/{id}".into())) && declared.contains(&("PATCH".into(), "/api/v1/agents/{id}".into())));
+        let rows: std::collections::BTreeSet<(String, String)> = matrix::ROUTES.iter().map(|r| (r.method.to_string(), r.pattern.to_string())).collect();
+        assert_eq!(rows.len(), matrix::ROUTES.len(), "a route has two rows");
+        let missing: Vec<_> = declared.difference(&rows).collect();
+        let stale: Vec<_> = rows.difference(&declared).collect();
+        assert!(missing.is_empty(), "routes without a row in magicpipes-cli/tests/common/routes.rs: {missing:?}");
+        assert!(stale.is_empty(), "rows for routes the router doesn't declare: {stale:?}");
+    }
+
     #[test]
     fn limiter_memory_is_bounded() {
         let l = FailureLimiter::default();
