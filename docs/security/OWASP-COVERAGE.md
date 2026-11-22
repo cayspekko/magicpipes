@@ -17,13 +17,13 @@ tenants.
 | Chapter | In MagicPipes | Code | Turn | Status |
 |---|---|---|---|---|
 | V1 Encoding and Sanitization | Server-rendered HTML, file listings, the terminal page, SVG charts, email bodies, log lines, the request line of a check, header values built from input | `mgmt/html.rs` and every page, `agent/serve/listing.rs`, `core/terminal.rs`, `mgmt/chart.rs`, `mail.rs`, `control/checks.rs` | T03, T05 | not assessed |
-| V2 Validation and Business Logic | Names, hostnames, CIDRs, tags, ports, check paths, tunnel declarations, quotas, limits that can't be skipped or raced | `core` `names`, `cidr`, `url`; `control/registry.rs`, `control/tags.rs`, `declared.rs`, `config.rs` | T01, T06 | not assessed |
+| V2 Validation and Business Logic | Names, hostnames, CIDRs, tags, ports, check paths, tunnel declarations, quotas, limits that can't be skipped or raced | `core` `names`, `cidr`, `url`; `control/registry.rs`, `control/tags.rs`, `declared.rs`, `config.rs` | T01, T06 | not assessed in full: T01 met for W1's scope (`turns/T01/REVIEW.md`), finding SEC-008 (2.2.3); T06 pending |
 | V3 Web Frontend Security | CSPs per page, cookies and their prefixes, same-site tunnels, CORS, framing, `ui.js`, vendored xterm.js, IronRDP and noVNC | `mgmt/mod.rs`, `data/gate.rs`, `mgmt/assets/`, `core/assets/terminal/` | T02, T03 | not assessed |
-| V4 API and Web Service | The JSON API, WebSockets (terminals, desktops, proxied), HTTP message handling in the proxy, upgrades | `mgmt/api.rs`, `data/proxy.rs`, `data/terminal.rs`, `data/desktop.rs`, `gateway.rs` | T01, T02, T04 | not assessed |
+| V4 API and Web Service | The JSON API, WebSockets (terminals, desktops, proxied), HTTP message handling in the proxy, upgrades | `mgmt/api.rs`, `data/proxy.rs`, `data/terminal.rs`, `data/desktop.rs`, `gateway.rs` | T01, T02, T04 | not assessed in full: T01 met for the JSON API (4.1); message handling T02, WebSockets T04 |
 | V5 File Handling | Static folders, archives, certificates and keys pasted on the Settings page, the upgrade download | `agent/serve/`, `certs/provided.rs`, `core/upgrade.rs` | T05, T07 | not assessed |
 | V6 Authentication | Passwords (Argon2id), sign-in codes and recovery codes, emailed links, invitations, the admin token, limits per client and per account, enrollment | `control/users.rs`, `totp.rs`, `control/totp.rs`, `control/email.rs`, `mgmt/ui.rs` | T03 | not assessed |
 | V7 Session Management | Management sessions, tunnel cookies, sign-out everywhere, limits, re-checks with the provider, idle disabling | `control/sessions.rs`, `control/sso.rs`, `tunnel_auth.rs`, `data/gate.rs` | T02, T03 | not assessed |
-| V8 Authorization | `authorize`, tags, the access policy on every route, object and field level checks in the API | `authz.rs`, `control/`, `mgmt/extract.rs`, `data/mod.rs` | T01 | not assessed |
+| V8 Authorization | `authorize`, tags, the access policy on every route, object and field level checks in the API | `authz.rs`, `control/`, `mgmt/extract.rs`, `data/mod.rs` | T01 | met at Level 2 (T01: the matrix and C1 to C6 trust tests, `turns/T01/REVIEW.md`); findings SEC-002, SEC-003 fixed; SEC-007, SEC-008, SEC-010 open; Level 3 8.2.4 and 8.4.2 not met: EXC-15, EXC-20, EXC-05 |
 | V9 Self-contained Tokens | Signed codes, cookies and passes; the OpenID Connect attempt cookie; ID tokens and proxy tokens checked | `tunnel_auth.rs`, `oidc.rs`, `proxy_auth.rs` | T02, T03 | not assessed |
 | V10 OAuth and OIDC | Authorization code flow with PKCE, GitHub, account linking, refresh and re-check, sign-out at the provider, the device flow | `oidc.rs`, `github.rs`, `control/oidc.rs`, `control/sso.rs`, `control/device.rs` | T03 | not assessed |
 | V11 Cryptography | HMAC and AES-GCM under `session-key`, digests of secrets, constant-time comparison, randomness, the SSH user CA, TLS CAs with name constraints, release signatures | `core/secret.rs`, `tunnel_auth.rs`, `certs/authority.rs`, `control/ssh.rs`, `core/release.rs` | T03, T04, T07 | not assessed |
@@ -38,7 +38,7 @@ tenants.
 
 | | Risk | Where the audit answers it | Status |
 |---|---|---|---|
-| A01 | Broken Access Control | W1, W2, W4; every ISO-C, ISO-I and ISO-R invariant | not assessed |
+| A01 | Broken Access Control | W1, W2, W4; every ISO-C, ISO-I and ISO-R invariant | not assessed in full: W1 done (T01), findings SEC-002, 003, 007, 008; W2, W4 pending |
 | A02 | Security Misconfiguration | W7: defaults, headers, containers, example configurations | not assessed |
 | A03 | Software Supply Chain Failures | W7: `cargo deny`, pinned actions, release signing, vendored assets, images | not assessed |
 | A04 | Cryptographic Failures | W3, W4, W7: keys, tokens, certificates, TLS | not assessed |
@@ -53,22 +53,22 @@ tenants.
 
 | | Risk | Where | Status |
 |---|---|---|---|
-| API1 | Broken Object Level Authorization | W1: the route × principal matrix by object owner | not assessed |
+| API1 | Broken Object Level Authorization | W1: the route × principal matrix by object owner | met (T01: `a_refusal_about_another_members_object_reads_as_not_found`, the matrix) |
 | API2 | Broken Authentication | W3: tokens, passes, the device flow, the agent endpoint | not assessed |
-| API3 | Broken Object Property Level Authorization | W1: extra fields in every body; fields in every answer | not assessed |
+| API3 | Broken Object Property Level Authorization | W1: extra fields in every body; fields in every answer | met (T01: `members_cannot_give_themselves_what_only_administrators_give`; views in `control/views.rs`) |
 | API4 | Unrestricted Resource Consumption | W6 | not assessed |
-| API5 | Broken Function Level Authorization | W1: administrator-only routes as every other principal | not assessed |
+| API5 | Broken Function Level Authorization | W1: administrator-only routes as every other principal | met (T01: the matrix, 151 routes × 15 principals) |
 | API6 | Unrestricted Access to Sensitive Business Flows | W3: enrollment, invitations, sign-in links, device approvals | not assessed |
 | API7 | Server Side Request Forgery | W7: providers, webhooks, mail, release downloads; W5: the agent's targets | not assessed |
 | API8 | Security Misconfiguration | W7 | not assessed |
-| API9 | Improper Inventory Management | W1: every route listed and tested; old API fields and protocol versions | not assessed |
+| API9 | Improper Inventory Management | W1: every route listed and tested; old API fields and protocol versions | met for routes (T01: `every_route_has_a_row_in_the_matrix`); protocol versions in T05 |
 | API10 | Unsafe Consumption of APIs | W3, W5, W7: answers from providers, GitHub, ACME, the Kubernetes API, the release source | not assessed |
 
 ## Proactive Controls 2024
 
 | | Control | Where | Status |
 |---|---|---|---|
-| C1 | Implement Access Control | W1 | not assessed |
+| C1 | Implement Access Control | W1 | met (T01), with SEC-007, SEC-008 open |
 | C2 | Use Cryptography to Protect Data | W3, W7 | not assessed |
 | C3 | Validate all Input and Handle Exceptions | W5, W6 | not assessed |
 | C4 | Address Security from the Start | W8: the threat model, `SECURITY.md`, this folder kept current | not assessed |

@@ -2,7 +2,7 @@
 
 - **Severity**: Medium (ISO-I8 broken: a way for an administrator to give access that the log
   doesn't describe; no access without an administrator)
-- **Status**: open
+- **Status**: verified (T01)
 - **Found**: T01, by test (candidate T01-3)
 - **Breaks**: ISO-I8, scenario S7 · ASVS V16 (security events logged) · CWE-778
 - **Attacker**: T8: an administrator, inviting an address of their own with the tags of the
@@ -33,4 +33,8 @@ beside the page) for the same gap.
 
 ## Fix
 
+`7770b84`, `7f57820`: `invitation.create` names the tags; accepting writes `user.tags` for the new account, attributed to the inviter; tags gained or lost through tag rules at sign-in write `user.rule_tags`. Unit test `tags_a_sign_in_gets_through_rules_are_in_the_audit_log`. README updated.
+
 ## Verification
+
+Verified in T01 by the auditor on `90a456e`, 2026-11-21: the reviewer's verdict is in `turns/T01/REVIEW.md`; the auditor reran clippy, `cargo test --locked --workspace` (trust: 16 passed, 1 ignored), `cargo deny check` and the six ignored browser tests, all passing; this finding's test passes without its `#[ignore]`. Reviewer's concern, kept as lead LR-01: `user.rule_tags` is written with the actor `anonymous`.

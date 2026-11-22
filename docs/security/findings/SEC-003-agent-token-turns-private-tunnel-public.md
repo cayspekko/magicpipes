@@ -2,7 +2,7 @@
 
 - **Severity**: Medium (a broken invariant; the complete attack needs a stolen agent token and
   exposes the thief's application, not the owner's, unless replicas are on)
-- **Status**: open
+- **Status**: verified (T01)
 - **Found**: T01, by test (candidate T01-2)
 - **Breaks**: ISO-C1 ("it can't reopen as public what the server holds private"), scenario S5
   ("widening who gets in") · ASVS V8 · CWE-285
@@ -44,4 +44,8 @@ owner should choose), it is a proposal for the owner and the finding stays open.
 
 ## Fix
 
+`d11badf`, `d759f32`: `register` refuses private to public for an existing tunnel with `public_not_allowed` ("remove it first") before anything is stored; public to private stays in place. README, `docs/USERS.md` and `skills/magicpipes/SKILL.md` updated; unit test `a_private_port_tunnel_has_no_port` and e2e `public_websockets_close_when_access_changes` changed to the new behaviour. **This changes what a user could do in 0.2.0 and is listed for the owner to confirm.** The same outcome by remove-then-add is SEC-007.
+
 ## Verification
+
+Verified in T01 by the auditor on `90a456e`, 2026-11-21: the reviewer's verdict is in `turns/T01/REVIEW.md`; the auditor reran clippy, `cargo test --locked --workspace` (trust: 16 passed, 1 ignored), `cargo deny check` and the six ignored browser tests, all passing; this finding's test passes without its `#[ignore]`. Reviewer: verified, with a concern (SEC-007, SEC-008).

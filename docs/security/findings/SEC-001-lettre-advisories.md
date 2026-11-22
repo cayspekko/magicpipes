@@ -3,7 +3,7 @@
 - **Severity**: Medium (no complete attack shown yet; T03 decides whether RUSTSEC-2026-0563 or
   -0561 is reachable through an address or text a member or an invited person chooses, which
   would make it High)
-- **Status**: open
+- **Status**: verified (T01)
 - **Found**: T01, by the base gates (`cargo deny check` on `2c5803b`, 2026-11-21)
 - **Breaks**: `CLAUDE.md` "Dependencies: `cargo deny check` must pass" · ASVS V15 (dependencies) ·
   Top 10:2025 A03 · CWE-1395 (dependency on a vulnerable third-party component)
@@ -47,4 +47,8 @@ brings in a new crate, license or source, that part is a proposal for the owner.
 
 ## Fix
 
+`5f3013b`: `Cargo.lock` only, `lettre 0.11.24` and `email-encoding 0.4.3`. No new crate, license or source.
+
 ## Verification
+
+Verified in T01 by the auditor on `90a456e`, 2026-11-21: the reviewer's verdict is in `turns/T01/REVIEW.md`; the auditor reran clippy, `cargo test --locked --workspace` (trust: 16 passed, 1 ignored), `cargo deny check` and the six ignored browser tests, all passing; this finding's test passes without its `#[ignore]`. Whether any advisory was reachable before the update is still T03's question (lead LR-06).

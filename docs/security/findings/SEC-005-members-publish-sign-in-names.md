@@ -2,7 +2,7 @@
 
 - **Severity**: Medium (no access by itself; a ready place to harvest colleagues' passwords on
   the product's own domain, which is same-site with the management host)
-- **Status**: open
+- **Status**: verified (T01)
 - **Found**: T01, by test (candidate T01-4)
 - **Breaks**: scenario S2, ISO-C1 · ASVS V2 (business logic) · CWE-1021 / CWE-451 (misleading
   representation)
@@ -33,4 +33,8 @@ proposal for the owner, not part of this fix.
 
 ## Fix
 
+`ae4c8a8`, `9b144ec`: `SIGN_IN_NAMES` in `control/registry.rs`, refused with `invalid_name` for new tunnels only; existing tunnels keep their names through reconnects and re-adds (unit test `sign_in_names_are_refused_to_new_tunnels_only`). README and ARCHITECTURE.md updated. The management label and lookalikes are SEC-011.
+
 ## Verification
+
+Verified in T01 by the auditor on `90a456e`, 2026-11-21: the reviewer's verdict is in `turns/T01/REVIEW.md`; the auditor reran clippy, `cargo test --locked --workspace` (trust: 16 passed, 1 ignored), `cargo deny check` and the six ignored browser tests, all passing; this finding's test passes without its `#[ignore]`.
