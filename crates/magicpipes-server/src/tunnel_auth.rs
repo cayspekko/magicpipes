@@ -284,6 +284,71 @@ mod tests {
         assert!(token_safe("us_Ab1-x") && !token_safe("a~b") && !token_safe(""));
     }
 
+    /// ISO-I3. Everything signed with the session key opens only as the kind it was signed as: a
+    /// sign-in code, a tunnel cookie, a connect pass, and what [`Signer::seal`] signs for others (an
+    /// OpenID Connect attempt `o~`, a TOTP setup `n~`, the note between a password and a code
+    /// `k~`). Each is presented as each other kind. The controls: each opens as itself.
+    #[test]
+    fn every_signed_kind_opens_only_as_itself() {
+        let s = Signer::for_tests();
+        let (host, mgmt) = ("app.t.test", "m.t.test");
+        let later = unix_now() + 600;
+        let attempt = crate::oidc::Attempt::new("google", Some("/next")).seal(&s);
+        let tokens: Vec<(&str, String)> = vec![
+            ("code", s.code("us_ann", host, "nonce1")),
+            ("cookie", s.cookie("us_ann", host, 3600)),
+            ("pass", s.pass("us_ann", mgmt, 3600)),
+            ("cookie for the management host", s.cookie("us_ann", mgmt, 3600)),
+            ("oidc", attempt),
+            ("totp setup", s.seal(&format!("n~us_ann~{later}~JBSWY3DPEHPK3PXP"))),
+            ("pending sign-in", s.seal(&format!("k~us_ann~{}~{later}", unix_now()))),
+        ];
+        let mut wrong = Vec::new();
+        for (what, t) in &tokens {
+            let as_code = s.verify_code(t, host).is_some();
+            let as_cookie = s.verify_cookie(t, host).is_some() || s.verify_cookie(t, mgmt).is_some();
+            let as_pass = s.verify_pass(t, mgmt).is_some() || s.verify_pass(t, host).is_some();
+            let as_oidc = crate::oidc::Attempt::open(&s, t).is_some();
+            let kind = s.open(t).and_then(|p| p.split('~').next());
+            let as_totp = kind == Some("n");
+            let as_pending = kind == Some("k");
+            let opened: Vec<&str> = [("code", as_code), ("cookie", as_cookie), ("pass", as_pass), ("oidc", as_oidc), ("totp setup", as_totp), ("pending sign-in", as_pending)]
+                .into_iter()
+                .filter(|(_, ok)| *ok)
+                .map(|(k, _)| k)
+                .collect();
+            let want: &[&str] = match *what {
+                "cookie for the management host" => &["cookie"],
+                w => &[w][..],
+            };
+            if opened != want {
+                wrong.push(format!("{what} opened as {opened:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:?}");
+        // Bound to the host: a cookie for the management host is no cookie for a tunnel.
+        assert!(s.verify_cookie(&s.cookie("us_ann", mgmt, 3600), host).is_none());
+        // No field a user or a browser chooses can carry the separator into a token: the state
+        // nonce and the user id are checked with `token_safe`, a host is a DNS name.
+        for bad in ["a~b", "a b", "a;b", "a=b", "", &"a".repeat(65)] {
+            assert!(!token_safe(bad), "{bad:?}");
+        }
+    }
+
+    /// ISO-I2. A sign-in code lasts its 60 seconds and no more; a cookie its own time.
+    #[test]
+    fn a_code_lasts_its_time_only() {
+        let s = Signer::for_tests();
+        let fresh = s.issue(Kind::Code, "us_ann", "app.t.test", "n", CODE_TTL_SECS);
+        assert!(s.verify_code(&fresh, "app.t.test").is_some(), "the control");
+        let late = s.issue(Kind::Code, "us_ann", "app.t.test", "n", -1);
+        assert!(s.verify_code(&late, "app.t.test").is_none());
+        let (payload, _) = fresh.rsplit_once('~').unwrap();
+        let parts: Vec<&str> = payload.split('~').collect();
+        let (issued, expires): (i64, i64) = (parts[4].parse().unwrap(), parts[5].parse().unwrap());
+        assert_eq!(expires - issued, 60);
+    }
+
     #[test]
     fn the_key_survives_restarts() {
         let dir = std::env::temp_dir().join(format!("mp-key-{}", secret::random_string(8)));

@@ -126,6 +126,8 @@ pub struct Env {
     pub server_bin: Option<PathBuf>,
     /// More environment for the server process.
     pub server_env: Vec<(String, String)>,
+    /// `management.hostname`: `localhost` unless [`Env::with_management_host`] says otherwise.
+    pub mgmt_host: String,
 }
 
 impl Env {
@@ -140,15 +142,22 @@ impl Env {
 
     /// `top` goes before the first section of the server's configuration, `extra` after the last.
     pub async fn with_settings(tls: Tls, top: &str, extra: &str) -> Env {
-        Self::build(tls, top, extra, false).await
+        Self::build(tls, top, extra, false, "localhost").await
     }
 
     /// The management host on the tunnels' port (`mgmt_port` is `https_port`), told apart by SNI.
     pub async fn sharing_one_port(tls: Tls) -> Env {
-        Self::build(tls, "", "", true).await
+        Self::build(tls, "", "", true, "localhost").await
     }
 
-    async fn build(tls: Tls, top: &str, extra: &str, one_port: bool) -> Env {
+    /// As [`Env::with_settings`], with the management host at `host` (for example under the base
+    /// domain, where a browser counts it as the same site as the tunnels). Only clients that connect
+    /// to 127.0.0.1 themselves reach it, as the helpers here do: `magicpipes login` can't resolve it.
+    pub async fn with_management_host(tls: Tls, host: &str, top: &str, extra: &str) -> Env {
+        Self::build(tls, top, extra, false, host).await
+    }
+
+    async fn build(tls: Tls, top: &str, extra: &str, one_port: bool, mgmt_host: &str) -> Env {
         let root = std::env::temp_dir().join(format!("mpe2e-{}", magicpipes_core_rand()));
         std::fs::create_dir_all(root.join("home")).unwrap();
         let (https_port, mut http_port) = (free_port(), free_port());
@@ -205,7 +214,7 @@ http_listen = "127.0.0.1:{http_port}"
 websocket_idle_timeout_secs = 30
 [management]
 listen = "127.0.0.1:{mgmt_port}"
-hostname = "localhost"
+hostname = "{mgmt_host}"
 {mgmt_extra}
 [tls]
 {tls_section}
@@ -223,7 +232,19 @@ udp_idle_timeout_secs = 5
             last = ports.1,
         );
         std::fs::write(root.join("server.toml"), cfg).unwrap();
-        let mut env = Env { root, https_port, http_port, mgmt_port, ports, ca_path, server: None, tls, server_bin: None, server_env: Vec::new() };
+        let mut env = Env {
+            root,
+            https_port,
+            http_port,
+            mgmt_port,
+            ports,
+            ca_path,
+            server: None,
+            tls,
+            server_bin: None,
+            server_env: Vec::new(),
+            mgmt_host: mgmt_host.to_string(),
+        };
         env.start_server().await;
         env
     }
@@ -254,7 +275,7 @@ udp_idle_timeout_secs = 5
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
             // The listener is up a moment before its certificate is.
-            while self.try_connect("localhost", self.mgmt_port).await.is_err() {
+            while self.try_connect(&self.mgmt_host, self.mgmt_port).await.is_err() {
                 assert!(start.elapsed() < Duration::from_secs(10), "management never answered TLS");
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
@@ -414,7 +435,7 @@ udp_idle_timeout_secs = 5
     }
 
     pub fn server_url(&self) -> String {
-        format!("https://localhost:{}", self.mgmt_port)
+        format!("https://{}:{}", self.mgmt_host, self.mgmt_port)
     }
 
     pub async fn login(&self) {
@@ -568,12 +589,12 @@ udp_idle_timeout_secs = 5
         let mut b = Request::builder()
             .method(method)
             .uri(path)
-            .header(header::HOST, format!("localhost:{}", self.mgmt_port))
+            .header(header::HOST, format!("{}:{}", self.mgmt_host, self.mgmt_port))
             .header(header::CONTENT_TYPE, "application/json");
         if let Some(t) = token {
             b = b.header(header::AUTHORIZATION, format!("Bearer {t}"));
         }
-        let resp = self.send("localhost", self.mgmt_port, b.body(Full::new(Bytes::from(body.to_string()))).unwrap()).await;
+        let resp = self.send(&self.mgmt_host, self.mgmt_port, b.body(Full::new(Bytes::from(body.to_string()))).unwrap()).await;
         let status = resp.status();
         let body = self::body(resp, path).await;
         (status, serde_json::from_slice(&body).unwrap_or(Value::Null))
@@ -587,7 +608,7 @@ udp_idle_timeout_secs = 5
 
     /// As [`Env::ui`], with what an authenticating proxy would add.
     pub async fn ui_with(&self, path: &str, cookie: Option<&str>, form: Option<&[(&str, &str)]>, headers: &[(&str, &str)]) -> UiResponse {
-        let mut b = Request::builder().uri(path).header(header::HOST, format!("localhost:{}", self.mgmt_port));
+        let mut b = Request::builder().uri(path).header(header::HOST, format!("{}:{}", self.mgmt_host, self.mgmt_port));
         for (name, value) in headers {
             b = b.header(*name, *value);
         }
@@ -602,7 +623,7 @@ udp_idle_timeout_secs = 5
             }
             None => String::new(),
         };
-        let resp = self.send("localhost", self.mgmt_port, b.body(Full::new(Bytes::from(body))).unwrap()).await;
+        let resp = self.send(&self.mgmt_host, self.mgmt_port, b.body(Full::new(Bytes::from(body))).unwrap()).await;
         let header = |name| resp.headers().get(name).and_then(|v| v.to_str().ok()).map(str::to_string);
         let location = header(header::LOCATION);
         let refresh = header(http::HeaderName::from_static("refresh"));
@@ -616,11 +637,11 @@ udp_idle_timeout_secs = 5
         let mut b = Request::builder()
             .method(method)
             .uri(path)
-            .header(header::HOST, format!("localhost:{}", self.mgmt_port));
+            .header(header::HOST, format!("{}:{}", self.mgmt_host, self.mgmt_port));
         if let Some(t) = token {
             b = b.header(header::AUTHORIZATION, format!("Bearer {t}"));
         }
-        let resp = self.send("localhost", self.mgmt_port, b.body(Full::new(Bytes::new())).unwrap()).await;
+        let resp = self.send(&self.mgmt_host, self.mgmt_port, b.body(Full::new(Bytes::new())).unwrap()).await;
         let status = resp.status();
         let body = body(resp, path).await;
         (status, serde_json::from_slice(&body).unwrap_or(Value::Null))
@@ -629,14 +650,14 @@ udp_idle_timeout_secs = 5
     /// A GET on the management host with a bearer token or a cookie: the status, the content type
     /// and the body as text.
     pub async fn mgmt_text(&self, path: &str, token: Option<&str>, cookie: Option<&str>) -> (StatusCode, String, String) {
-        let mut b = Request::get(path).header(header::HOST, format!("localhost:{}", self.mgmt_port));
+        let mut b = Request::get(path).header(header::HOST, format!("{}:{}", self.mgmt_host, self.mgmt_port));
         if let Some(t) = token {
             b = b.header(header::AUTHORIZATION, format!("Bearer {t}"));
         }
         if let Some(c) = cookie {
             b = b.header(header::COOKIE, c);
         }
-        let resp = self.send("localhost", self.mgmt_port, b.body(Full::new(Bytes::new())).unwrap()).await;
+        let resp = self.send(&self.mgmt_host, self.mgmt_port, b.body(Full::new(Bytes::new())).unwrap()).await;
         let status = resp.status();
         let kind = resp.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
         (status, kind, String::from_utf8_lossy(&body(resp, path).await).into_owned())

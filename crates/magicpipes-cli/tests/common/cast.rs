@@ -262,7 +262,7 @@ pub async fn tunnel_cookie(env: &Env, host: &str, ui_cookie: &str) -> Result<Str
     let first = env.tunnel_get(host, "/", "", true).await;
     assert_eq!(first.status, StatusCode::SEE_OTHER, "{host}: {}", first.body);
     let state = first.cookie_prefixed("__Host-mp_state_").expect("state cookie");
-    let mgmt = format!("https://localhost:{}", env.mgmt_port);
+    let mgmt = format!("https://{}:{}", env.mgmt_host, env.mgmt_port);
     let at = first.location.unwrap().strip_prefix(&mgmt).expect("sent to the management host").to_string();
     let auth = env.ui(&at, Some(ui_cookie), None).await;
     let Some(callback) = auth.location.clone().filter(|_| auth.status == StatusCode::SEE_OTHER) else { return Err(auth) };
@@ -274,11 +274,11 @@ pub async fn tunnel_cookie(env: &Env, host: &str, ui_cookie: &str) -> Result<Str
 
 /// A management request with any method, headers and body: status, headers and body as text.
 pub async fn mgmt_request(env: &Env, method: &str, path: &str, headers: &[(&str, &str)], body: &str) -> (StatusCode, http::HeaderMap, String) {
-    let mut b = Request::builder().method(method).uri(path).header(header::HOST, format!("localhost:{}", env.mgmt_port));
+    let mut b = Request::builder().method(method).uri(path).header(header::HOST, format!("{}:{}", env.mgmt_host, env.mgmt_port));
     for (k, v) in headers {
         b = b.header(*k, *v);
     }
-    let resp = env.send("localhost", env.mgmt_port, b.body(Full::new(Bytes::from(body.to_string()))).unwrap()).await;
+    let resp = env.send(&env.mgmt_host, env.mgmt_port, b.body(Full::new(Bytes::from(body.to_string()))).unwrap()).await;
     let (status, headers) = (resp.status(), resp.headers().clone());
     let body = String::from_utf8_lossy(&super::body(resp, path).await).into_owned();
     (status, headers, body)

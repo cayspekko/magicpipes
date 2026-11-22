@@ -44,12 +44,17 @@ pub(crate) fn fixture() -> Fixture {
 
 /// A control plane over the database in `dir`, with extra configuration appended.
 fn fixture_in(dir: std::path::PathBuf, extra: &str) -> Fixture {
+    fixture_with(dir, "mgmt.example.test", extra)
+}
+
+/// As [`fixture_in`], with the management host at `management`.
+fn fixture_with(dir: std::path::PathBuf, management: &str, extra: &str) -> Fixture {
     let cfg: Config = toml::from_str(&format!(
         r#"
 base_domain = "t.example.test"
 data_dir = "{}"
 [management]
-hostname = "mgmt.example.test"
+hostname = "{management}"
 [tls]
 mode = "dev-ca"
 [agents]
@@ -1097,4 +1102,82 @@ async fn sign_in_names_are_refused_to_new_tunnels_only() {
     // Once removed, it can't come back.
     f.cp.unregister(&a, &row.id).unwrap();
     assert!(f.cp.register(&a, None, &http("login")).unwrap_err().is(ErrorCode::InvalidName));
+}
+
+/// SEC-008, ISO-C2, S5. A registration of an existing public port never widens who may connect: an
+/// empty allow-list (a reconnect that sends none, or a copy of the machine's token) keeps the
+/// stored one, as a new port refuses to open to everyone without `--allow-any`. The control: the
+/// list applies before.
+#[tokio::test]
+#[ignore = "SEC-008: a registration empties a public port's allow-list in place"]
+async fn a_registration_never_empties_a_ports_allow_list() {
+    use magicpipes_core::proto::{Kind, Visibility};
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let f = fixture_in(fixture().stop(), &format!("[ports]\nrange = \"{port}-{port}\"\nbind = \"127.0.0.1\""));
+    let a = f.agent("db");
+    let listed = RegisterTunnel { allow: vec!["10.0.0.0/8".into()], ..public_port("db") };
+    let t = f.cp.register(&a, None, &listed).unwrap();
+    let (outside, inside) = ("203.0.113.9".parse().unwrap(), "10.1.2.3".parse().unwrap());
+    let route = f.data.lookup_port(Kind::Tcp, port).unwrap();
+    assert!(!route.access.allows_network(outside) && route.access.allows_network(inside), "the control: the list applies");
+    let mut opened = Vec::new();
+    for (what, visibility) in [("without a visibility (a reconnect)", None), ("as public", Some(Visibility::Public))] {
+        let again = RegisterTunnel { id: Some(t.id.clone()), allow: vec![], visibility, ..public_port("db") };
+        let r = f.cp.register(&a, None, &again);
+        let route = f.data.lookup_port(Kind::Tcp, port).unwrap();
+        if route.access.allows_network(outside) {
+            opened.push(format!("{what}: {r:?}"));
+        }
+        // Back to the list for the next case.
+        f.cp.register(&a, None, &RegisterTunnel { id: Some(t.id.clone()), ..listed.clone() }).unwrap();
+    }
+    assert!(opened.is_empty(), "a registration with an empty allow-list opened port {port} to everyone: {opened:?}");
+}
+
+/// SEC-010, `CLAUDE.md` "Fail closed". When the directory can't be reloaded after a change to
+/// someone's tags, the change either reports the failure or takes effect anyway: never "saved"
+/// while the server goes on admitting the person with the tag that was taken away. The control: the
+/// tag counts before.
+#[tokio::test]
+#[ignore = "SEC-010: a failed directory reload keeps revoked access"]
+async fn a_failed_directory_reload_keeps_no_revoked_access() {
+    use crate::authz::Role;
+    let f = fixture();
+    let admin = Principal::AdminToken;
+    f.cp.create_tag(&admin, "dev", "", true).unwrap();
+    let (ann, _) = f.cp.create_user(&admin, "ann@example.com", "", Role::Member, Some("correct horse battery")).await.unwrap();
+    f.cp.set_user_tags(&admin, &ann.id, &["dev".to_string()]).unwrap();
+    let login = match f.cp.login_password("ann@example.com", "correct horse battery").await {
+        Ok(super::SignedIn::Session(l)) => l,
+        _ => panic!("Ann signs in"),
+    };
+    let tags = |f: &Fixture| match f.cp.session(&login.cookie).map(|s| s.who) {
+        Some(Principal::User { tags, .. }) => tags,
+        other => panic!("not Ann: {other:?}"),
+    };
+    assert!(tags(&f).contains(&"dev".to_string()), "the control: Ann holds dev");
+    // From now on the database takes writes, but a whole read of the directory fails.
+    let db = rusqlite::Connection::open(f.dir.join("db.sqlite")).unwrap();
+    db.execute_batch("ALTER TABLE hostnames RENAME TO hostnames_unreadable").unwrap();
+    let removed = f.cp.set_user_tags(&admin, &ann.id, &[]);
+    let now = tags(&f);
+    assert!(
+        removed.is_err() || !now.contains(&"dev".to_string()),
+        "taking dev from Ann answered {removed:?}, and her session still holds {now:?}"
+    );
+}
+
+/// SEC-011, S2. The management host's first label is no tunnel's name: with the management host at
+/// `mp.example.test` and tunnels under `t.example.test`, `mp.t.example.test` would pass for it.
+/// (`mgmt` and a few others are reserved anyway; `mp` isn't.) The control: a name beside it.
+#[tokio::test]
+#[ignore = "SEC-011: the management host's first label is a tunnel name"]
+async fn the_management_hosts_label_is_not_a_tunnel_name() {
+    let dir = std::env::temp_dir().join(format!("mp-control-{}", secret::random_string(8)));
+    std::fs::create_dir_all(&dir).unwrap();
+    let f = fixture_with(dir, "mp.example.test", "");
+    let a = f.agent("a");
+    f.cp.register(&a, None, &http("mp2")).unwrap();
+    let r = f.cp.register(&a, None, &http("mp"));
+    assert!(matches!(&r, Err(e) if e.is(ErrorCode::InvalidName)), "a member's machine got {r:?}");
 }
