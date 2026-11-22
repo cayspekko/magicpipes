@@ -246,6 +246,11 @@ impl Signer {
     }
 
     fn verify(&self, kind: Kind, token: &str, host: &str) -> Option<Claims> {
+        self.verify_with(kind, token, |h| same_scope(h, host)).map(|(claims, _)| claims)
+    }
+
+    /// A valid token of `kind` whose host field `fits`, and that field.
+    fn verify_with<'t>(&self, kind: Kind, token: &'t str, fits: impl Fn(&str) -> bool) -> Option<(Claims, &'t str)> {
         let (payload, mac) = token.rsplit_once('~')?;
         if !secret::constant_time_eq(self.mac(payload).as_bytes(), mac.as_bytes()) {
             return None;
@@ -253,16 +258,28 @@ impl Signer {
         let parts: Vec<&str> = payload.split('~').collect();
         let [k, user, h, nonce, issued, expires] = parts.as_slice() else { return None };
         let (issued, expires): (i64, i64) = (issued.parse().ok()?, expires.parse().ok()?);
-        let ok = *k == kind.tag() && same_scope(h, host) && expires >= unix_now() && user.starts_with("us_");
-        ok.then(|| Claims { user_id: user.to_string(), nonce: nonce.to_string(), issued_at: issued, expires_at: expires })
+        let ok = *k == kind.tag() && fits(h) && expires >= unix_now() && user.starts_with("us_");
+        ok.then(|| (Claims { user_id: user.to_string(), nonce: nonce.to_string(), issued_at: issued, expires_at: expires }, *h))
     }
 
     pub fn verify_code(&self, token: &str, host: &str) -> Option<Claims> {
         self.verify(Kind::Code, token, host)
     }
 
+    /// The gate uses [`Self::verify_cookie_on_host`], which also says whose cookie it is.
+    #[cfg(test)]
     pub fn verify_cookie(&self, token: &str, host: &str) -> Option<Claims> {
         self.verify(Kind::Cookie, token, host)
+    }
+
+    /// A tunnel cookie for `host`, whichever tunnel (or none, as 0.2.0 issued them) it was issued
+    /// for, and whether that is `tunnel_id`. Only for saying who someone is; one for another
+    /// tunnel admits nobody (SEC-027).
+    pub fn verify_cookie_on_host(&self, token: &str, host: &str, tunnel_id: &str) -> Option<(Claims, bool)> {
+        let on_host = |h: &str| h.split_once('/').map_or(h, |(h, _)| h).eq_ignore_ascii_case(host);
+        let (claims, field) = self.verify_with(Kind::Cookie, token, on_host)?;
+        let this_tunnel = same_scope(field, &tunnel_scope(host, tunnel_id));
+        Some((claims, this_tunnel))
     }
 
     /// A connect pass for `magicpipes connect`, bound to the management host, for a user whose
@@ -401,6 +418,11 @@ mod tests {
         assert!(s.verify_cookie(&s.cookie("us_ann", "app.t.test", 3600), &first).is_none(), "one issued for the host alone");
         let code = s.code("us_ann", &first, "n1");
         assert!(s.verify_code(&code, &first).is_some() && s.verify_code(&code, &next).is_none());
+        // Who it names, on the host, and whether it's this tunnel's.
+        assert_eq!(s.verify_cookie_on_host(&cookie, "app.t.test", "tn_Ab1").map(|(c, t)| (c.user_id, t)), Some(("us_ann".into(), true)));
+        assert_eq!(s.verify_cookie_on_host(&cookie, "app.t.test", "tn_Zz9").map(|(_, t)| t), Some(false));
+        assert!(s.verify_cookie_on_host(&cookie, "other.t.test", "tn_Ab1").is_none());
+        assert!(s.verify_cookie_on_host(&code, "app.t.test", "tn_Ab1").is_none(), "a code is no cookie");
     }
 
     /// ISO-I3. Everything signed with the session key opens only as the kind it was signed as: a

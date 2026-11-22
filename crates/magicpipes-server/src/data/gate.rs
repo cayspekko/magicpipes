@@ -180,12 +180,13 @@ pub(super) struct Admitted {
     pub expires_at: i64,
 }
 
-/// The user a request's tunnel cookie stands for, if it is valid, current, and for this tunnel: one
-/// from the name's earlier tunnel is no cookie (SEC-027).
-fn cookie_user<'a>(dp: &DataPlane, table: &'a RouteTable, headers: &HeaderMap, host: &str, tunnel_id: &str) -> Option<(&'a TunnelUser, crate::tunnel_auth::Claims)> {
-    let claims = dp.signer().verify_cookie(cookie(headers, TUNNEL_COOKIE)?, &tunnel_scope(host, tunnel_id))?;
+/// The user a request's tunnel cookie stands for, if it is valid and current, and whether it was
+/// issued for this tunnel. One from the name's earlier tunnel admits nobody (SEC-027); it only says
+/// who is asking, to someone who may not use this one.
+fn cookie_user<'a>(dp: &DataPlane, table: &'a RouteTable, headers: &HeaderMap, host: &str, tunnel_id: &str) -> Option<(&'a TunnelUser, crate::tunnel_auth::Claims, bool)> {
+    let (claims, this_tunnel) = dp.signer().verify_cookie_on_host(cookie(headers, TUNNEL_COOKIE)?, host, tunnel_id)?;
     let user = table.users.get(&claims.user_id).filter(|u| outlives(claims.issued_at, u.valid_after))?;
-    Some((user, claims))
+    Some((user, claims, this_tunnel))
 }
 
 fn may_connect(route: &Route, user: &TunnelUser) -> bool {
@@ -206,8 +207,10 @@ pub(super) fn still_admitted(table: &RouteTable, host: &str, tunnel: &str, who: 
 /// gives instead.
 pub(super) fn check(dp: &DataPlane, req: &Request<Incoming>, host: &str, route: &Route) -> Result<Admitted, Response<ProxyBody>> {
     let table = dp.table();
-    if let Some((user, claims)) = cookie_user(dp, &table, req.headers(), host, &route.tunnel_id) {
-        if may_connect(route, user) {
+    // A cookie from the name's earlier tunnel, of someone who may use this one: they sign in to it,
+    // which is what clears what the earlier holder left in the browser.
+    if let Some((user, claims, this_tunnel)) = cookie_user(dp, &table, req.headers(), host, &route.tunnel_id).filter(|(u, _, this)| *this || !may_connect(route, u)) {
+        if this_tunnel && may_connect(route, user) {
             return Ok(Admitted { user: user.clone(), user_id: claims.user_id, issued_at: claims.issued_at, expires_at: claims.expires_at });
         }
         let msg = format!(
