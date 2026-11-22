@@ -429,7 +429,6 @@ async fn an_agent_reaches_only_its_own_tunnels_through_every_rpc() {
 /// ISO-C1, ISO-C6, S2. A public port another member holds is refused to Mallory's machine without
 /// naming the tunnel that holds it: a name is something only those who manage the tunnel see.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "SEC candidate T01-1: a taken port's refusal names the other member's tunnel"]
 async fn a_taken_port_is_refused_without_naming_whose_it_is() {
     let env = server().await;
     let cast = Cast::new(&env).await;

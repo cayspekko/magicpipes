@@ -600,6 +600,19 @@ async fn ports_outside_the_range_stay_closed() {
     assert!(f.data.lookup_port(Kind::Tcp, port).is_none());
 }
 
+#[tokio::test]
+async fn a_taken_port_names_its_tunnel_only_to_its_own_agent() {
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let f = fixture_in(fixture().stop(), &format!("[ports]\nrange = \"{port}-{port}\"\nbind = \"127.0.0.1\""));
+    let (a, b) = (f.agent("a"), f.agent("b"));
+    let at = |name: &str| RegisterTunnel { remote_port: Some(port), ..public_port(name) };
+    f.cp.register(&a, None, &at("secret-db")).unwrap();
+    let theirs = f.cp.register(&b, None, &at("mine")).unwrap_err();
+    assert!(theirs.is(ErrorCode::PortUnavailable) && !theirs.message.contains("secret-db"), "{theirs:?}");
+    let own = f.cp.register(&a, None, &at("second")).unwrap_err();
+    assert!(own.is(ErrorCode::PortUnavailable) && own.message.contains("'secret-db'"), "{own:?}");
+}
+
 /// A TCP tunnel open to anyone, as an agent asks for one with `--allow-any`.
 fn public_port(name: &str) -> RegisterTunnel {
     use magicpipes_core::proto::{Kind, Visibility};

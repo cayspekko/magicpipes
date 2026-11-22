@@ -211,7 +211,7 @@ impl ControlPlane {
             if row.kind.has_port() {
                 row.public_port = match (row.visibility, req.remote_port, row.public_port) {
                     (Visibility::Private, ..) => private_port(&row.allow, req.remote_port)?,
-                    (Visibility::Public, Some(p), current) if current != Some(p) => Some(self.claim_port(&st, row.kind, p)?),
+                    (Visibility::Public, Some(p), current) if current != Some(p) => Some(self.claim_port(&st, &who, row.kind, p)?),
                     // It was private: it needs a port now.
                     (Visibility::Public, None, None) => {
                         self.room_for_a_port(&st, agent_id)?;
@@ -285,7 +285,7 @@ impl ControlPlane {
             (true, Visibility::Public, port) => {
                 self.room_for_a_port(&st, agent_id)?;
                 Some(match port {
-                    Some(p) => self.claim_port(&st, req.kind, p)?,
+                    Some(p) => self.claim_port(&st, &who, req.kind, p)?,
                     None => self.allocate_port(&st, req.kind, range()?)?,
                 })
             }
@@ -332,10 +332,17 @@ impl ControlPlane {
         Ok(())
     }
 
-    /// Takes a specific public port: free among this kind's tunnels and bindable on this host.
-    fn claim_port(&self, st: &State, kind: Kind, port: u16) -> Result<u16, ErrorBody> {
+    /// Takes a specific public port: free among this kind's tunnels and bindable on this host. The
+    /// refusal names the tunnel holding it only to `who` if `who` manages it: another agent's
+    /// tunnel names are not this one's to learn.
+    fn claim_port(&self, st: &State, who: &Principal, kind: Kind, port: u16) -> Result<u16, ErrorBody> {
         if let Some(t) = st.tunnels.values().find(|t| t.row.kind == kind && t.row.public_port == Some(port)) {
-            return Err(err(ErrorCode::PortUnavailable, format!("{kind} port {port} is used by tunnel '{}'", t.row.name)));
+            let message = if st.may(who, Action::Manage, t) {
+                format!("{kind} port {port} is used by your tunnel '{}'", t.row.name)
+            } else {
+                format!("{kind} port {port} is taken; ask for another, or leave the port out to get a free one")
+            };
+            return Err(err(ErrorCode::PortUnavailable, message));
         }
         self.data
             .bind_port(kind, port)
