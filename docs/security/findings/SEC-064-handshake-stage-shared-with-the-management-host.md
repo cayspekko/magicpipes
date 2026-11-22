@@ -30,3 +30,5 @@ A connection that hasn't shown which side it is for can't take the last places o
 ## Verification
 
 T07: reviewer: **not fixed** (`turns/T07/REVIEW.md`, T07-R-1): SEC-064's own test with one established connection kept open fails. The test as written passes (its control connection closes before the flood); T08's test author adds the kept-open connection.
+
+T08: the test now keeps one established connection open across the flood and fails on `a8255a0` (`cargo test --locked -p magicpipes-server --bin magicpipesd connections_that_never_finish_their_handshake -- --ignored`).

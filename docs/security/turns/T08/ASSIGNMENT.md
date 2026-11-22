@@ -131,4 +131,27 @@ control and a number in TESTS.md:
 
 ## Fix list
 
-Written by the auditor after the tests are triaged.
+Auditor, 2026-11-22, after reproducing every ignored test on `a8255a0` (server unit `-- --ignored`:
+9 fail as the table and the owner's list say; `trust -- --ignored`: the three new candidates
+and the owner's fail; the whole server unit suite passes, so the workspace test gate's failing
+test of T07 is corrected). Highest severity first. Each test is `#[ignore]`d with its finding's
+or candidate's id; a fix removes that line and changes nothing else in the test.
+
+| # | Finding | Severity | Test | Notes for the fixer |
+|---|---|---|---|---|
+| 1 | SEC-064 | High | `listen.rs` `connections_that_never_finish_their_handshake_leave_the_site_its_places` | T07's fix (`9320450`) left the setting-up entry of every established connection in the waiting list (`listen.rs:368`, shadowed at `:384`): read `turns/T07/REVIEW.md`, T07-R-1. The accept path of every connection: measure against `7e14be2` (before T07's change) as well as this turn's base |
+| 2 | SEC-077 | High | `listen.rs` `a_few_clients_that_asked_once_cannot_hold_every_place` (the management site and the tunnels' side) | A connection that isn't in the middle of a request gives way when places run short, the one idle longest first; a request in flight on the management host can't hold a place without end (head, body, answer). If a documented number has to change, build the smallest change, say exactly what and why nothing smaller works: it goes to the owner. `a_connection_that_has_asked_keeps_its_place` (T07's fixer's) pins what this finding removes: it is a fixer's unit test, so change it with the fix and say so. Say what an attacker can still do, with numbers at the defaults |
+| 3 | SEC-082 | Medium | `trust` `one_agent_connection_makes_the_server_hold_no_more_than_its_receive_window` | Find where the memory above the window sits (a heap profile needs no new dependency in the product: a development tool run outside the build, or counting buffers by reading). Bring it within the documented 128 MiB if that costs no throughput (measure). If it can't be, leave the test ignored, and give in FIXES.md the true bound per stream, per connection, per machine and per member, and correct README, `magicpipesd.example.toml` and ARCHITECTURE.md to it: the auditor has the test's number changed in T09 |
+| 4 | SEC-081 | Low | `trust` `a_provider_that_never_answers_holds_up_no_other_providers_sign_in` | Places per provider within the 16 |
+| 5 | SEC-079 | Low | `config.rs` `a_config_error_does_not_quote_a_secret_written_inline` | File, line, column and the message; no source text. Other places that print a parse error with its source (the agent's `config.json`, `tunnels.json`, `MAGICPIPES_TUNNELS`) |
+| 6 | SEC-070 (rest) | Info | `control/tests.rs` `the_record_of_lost_reports_outlasts_a_flood_of_failed_sign_ins` | An actor of the server's own for what the server writes about itself. The timer's first tick (`interval_at`) if you judge it right; the test no longer depends on it |
+| 7 | SEC-072 (rest) | Info | `control/notify.rs` `a_failed_webhook_does_not_tell_a_silent_port_from_a_closed_or_open_one` | One text for every delivery that got no answer, a time-out included |
+| 8 | SEC-074 (rest) | Info | `control/device.rs` `a_device_logins_machine_name_cannot_turn_the_prompt_or_the_audit_line_around`, `control/sso.rs` `a_mail_servers_reply_cannot_write_a_line_of_the_log` | Look once more for the same two shapes elsewhere: a name from a client cleaned only of control characters; a `%` log field holding a remote peer's text |
+| 9 | SEC-076 (rest) | Info | none (documentation) | The NetworkPolicy example's egress rule for port 443 names where it may go (the server's address), not everywhere |
+
+Not on the list: SEC-080 (a limit per member: the owner's), SEC-075, SEC-067 (EXC-26), SEC-055
+(EXC-18), SEC-062's registry lock, SEC-049's port, SEC-007's name half, SEC-009, SEC-013,
+SEC-014, SEC-050 and SEC-051's Windows half.
+
+The gates must pass when you finish: `cargo test --locked --workspace` failed on T07's head
+because of a test added with a fix. Run the whole workspace suite at the end, more than once.

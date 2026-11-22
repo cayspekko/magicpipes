@@ -1,7 +1,7 @@
 # SEC-077 A connection that sends one request every 25 seconds keeps its place: 16 addresses hold the management host
 
 - **Severity**: High (one unauthenticated client stops the management host for everyone: with one IPv6 /60, which an ordinary connection has, and about 41 requests a second, nobody reaches the management pages or API, agents that lose their session can't come back, device logins can't be approved, and nobody new can sign in to a private tunnel. For the tunnels' listener it takes 157 /64s, one /56, and about 400 requests a second)
-- **Status**: open (no test yet; T08's test author writes it)
+- **Status**: open (T08 fix list)
 - **Found**: T07, by the reviewer (candidate T07-R-2, on SEC-069's fix); the fixer's own test `a_connection_that_has_asked_keeps_its_place` shows the mechanism at size 2
 - **Breaks**: ISO-Q1, ISO-Q5 · ASVS 15.2.2, 2.4.1 · API Security API4 · CWE-770, CWE-400
 - **Attacker**: T1 Eve with 16 IPv6 /64s (or 16 addresses): 64 TLS connections each to the management host's name, one `GET /sign-in` on each, repeated every 25 seconds
@@ -13,7 +13,11 @@ SEC-069's fix makes a connection that has sent nothing give way when places run 
 
 ## How to see it
 
-No test yet. A site test in `listen.rs` with `max_connections = 4`, `max_per_client = 2`: two clients (PROXY header) each keep two connections that have asked once and been answered; a third client's request to the site must be answered. Controls: answered before, and after they close.
+```bash
+cargo test --locked -p magicpipes-server --bin magicpipesd a_few_clients_that_asked_once -- --ignored
+```
+
+Reproduced by the auditor on `a8255a0` (it fails on the management side and on the tunnels' side). As first written: No test yet. A site test in `listen.rs` with `max_connections = 4`, `max_per_client = 2`: two clients (PROXY header) each keep two connections that have asked once and been answered; a third client's request to the site must be answered. Controls: answered before, and after they close.
 
 ## What it should do
 
