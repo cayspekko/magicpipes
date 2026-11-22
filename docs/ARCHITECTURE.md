@@ -153,9 +153,20 @@ connections:
 * Private tunnels (`data/gate.rs`, `tunnel_auth.rs`): the management cookie never leaves the
   management host, so a private tunnel's host gets its own signed cookie (`__Host-mp_tunnel`,
   HMAC-SHA256 with `data_dir/session-key`) through a redirect to `/auth/tunnel` and a one-time,
-  60-second code bound to a state cookie. Every request rechecks the cookie against the current
-  table; the proxy strips MagicPipes' cookies and adds `X-MagicPipes-User`. Upgraded connections
-  watch the table's generation and close when their user loses access.
+  60-second code bound to a state cookie. The redirect goes only to a request the browser marks as
+  a top-level navigation (`Sec-Fetch-Mode: navigate`, `Sec-Fetch-Dest: document`, or none of these
+  headers), and the state cookie's value is an HMAC of host and nonce (`Signer::state`), so no page
+  script or application can start a sign-in whose state it made. Every request rechecks the cookie
+  against the current table; the proxy strips MagicPipes' cookies from requests, drops an
+  application's `Set-Cookie` for any of them (`gate::drop_our_set_cookies`), and adds
+  `X-MagicPipes-User`. Upgraded connections watch the table's generation and close when their
+  user loses access. The exchange also sets `__Host-mp_cleared`, an HMAC of host and tunnel id
+  (`Signer::cleared`): the sign-in redirect sends `Clear-Site-Data: "cache", "storage"` only to a
+  browser without a valid one, so a name's next holder (a new tunnel id) clears what the previous
+  one left, and a tunnel's own application keeps its storage after the first sign-in. A request
+  for a service worker script (`Service-Worker`) from such a browser gets a worker that unregisters
+  itself. `/.magicpipes/logout` clears the cookie only for a `POST` with `Sec-Fetch-Site:
+  same-origin` (or none); anything else gets a page with a sign-out button.
 * `certs/` belongs to the control plane. The `CertResolver` it fills is read by the TLS
   acceptors in the handshake; issuance never happens on the request path, and only for
   hostnames the control plane authorized.
@@ -1252,7 +1263,8 @@ compromised server can do is have an opted-in machine install a genuine newer re
   for the favicons (`mgmt/assets/`). Sessions are rows in SQLite (hash of the cookie): they
   survive restarts, at most 20 per user, and end on logout, "sign out everywhere"
   (`users.sessions_valid_after`), a password change, or when the user is disabled.
-  `sessions_valid_after` is the second of the revocation, and only what was issued after it
+  `sessions_valid_after` is the second of the revocation (or one after the previous revocation,
+  if that is later, so a second revocation in one second ends what the first let through), and only what was issued after it
   counts (`tunnel_auth::outlives`): sessions, tunnel cookies and sign-in codes, connect passes,
   pending sign-ins, and the terminals and desktops a session opened. Whole seconds can't tell what
   came before a revocation in its own second from what came after, so whatever is issued in that
@@ -1265,7 +1277,12 @@ compromised server can do is have an opted-in machine install a genuine newer re
   credentials are accepted even from a rate-limited client, so nobody can lock an admin out.
   Passwords can be guessed, so each account also has its own limit, checked *before* the
   password: after 10 failures in 15 minutes, one attempt per 10 seconds (at most 10,000
-  accounts tracked). That slows guessing without letting anyone lock an account out.
+  accounts tracked). That slows guessing without letting anyone lock an account out. Neither
+  table makes room by forgetting an entry that is blocked or slowed down; when every entry is,
+  what doesn't fit is counted together in one of 4,096 buckets (a keyed hash of the account, or
+  of the client's /24 or /48), which then limits everyone in it. A full table never means "not
+  counted"; while an attack keeps one full, an honest person in a busy bucket is slowed (accounts)
+  or kept from password sign-in for the rest of 5 minutes (clients).
 * Roles: `admin` and `member`, checked only through `authz::authorize`. Users can't change their
   own role or status. The audit log (bounded: 90 days by default, at most 100,000 rows) records
   sign-ins, failed sign-ins, account changes, tunnel deletions, agent revocations and
@@ -1292,8 +1309,9 @@ compromised server can do is have an opted-in machine install a genuine newer re
   hostname, not the socket.
 * Client addresses come from the TCP peer unless it is in `trusted_proxies`; then from its
   PROXY header (listeners with `proxy_protocol = true`) or the right-most untrusted
-  X-Forwarded-For entry. Tunnels receive `X-Forwarded-For` rewritten accordingly; `Forwarded`
-  and `X-Real-IP` from untrusted peers are dropped.
+  X-Forwarded-For entry. Tunnels receive `X-Forwarded-For` rewritten accordingly; from untrusted
+  peers `Forwarded`, `X-Real-IP` and the other headers that say how a request came (port, prefix,
+  server, scheme, original URL or host: `forwarded::FORWARDING`) are dropped.
 * Data streams need no separate credential: the server opens them only on the authenticated
   session of the agent that owns the tunnel, and the agent only dials targets from its own table.
   The server can name a tunnel, never an address.
@@ -1320,7 +1338,9 @@ compromised server can do is have an opted-in machine install a genuine newer re
   have no tags of their own.
 * A new port tunnel needs `--allow-cidr` or `--allow-any`, and re-adding keeps its list (the CLI
   decides this, so a modified one can still ask for an open port: it's a safeguard for its user, not
-  a limit on them). UDP allow-lists aren't authentication, since a source address can be forged. The server
+  a limit on them). The server never widens a public port's list in place: a registration whose
+  list lets in anyone the stored one doesn't (`cidr::narrows`) keeps the stored list (audited as
+  `tunnel.allow_kept`), and one asking for no list with a visibility is refused. UDP allow-lists aren't authentication, since a source address can be forged. The server
   enforces allow-lists on every connection, and an allow-list it cannot read keeps the tunnel
   unpublished (fail closed); behind a TCP proxy, only `proxy_protocol` with `trusted_proxies`
   makes the checked address the client's. Raw ports are bounded by `[ports] max_connections`

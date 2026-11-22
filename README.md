@@ -242,9 +242,12 @@ a restart, since the ports change.
 
 **Behind a reverse proxy or load balancer**, list its addresses in `trusted_proxies` so the server
 sees real client addresses (for login rate limits, per-client connection caps, `--allow-cidr`
-and the `X-Forwarded-For` tunnels receive). A TCP load balancer that passes TLS through, such
-as HAProxy in `mode tcp`, should send a PROXY header (`send-proxy-v2` on its `server` lines),
-and the matching listeners need `proxy_protocol = true`:
+and the `X-Forwarded-For` tunnels receive). From anyone else, the forwarding headers a client sends
+(`Forwarded`, `X-Real-IP`, `X-Forwarded-Port`, `-Prefix`, `-Server`, `-Scheme`, `-Ssl`,
+`X-Original-URL`, `X-Rewrite-URL`, `X-Original-Host` and the like) never reach an application;
+`X-Forwarded-For`, `-Host` and `-Proto` are set by the server. A TCP load balancer that passes TLS
+through, such as HAProxy in `mode tcp`, should send a PROXY header (`send-proxy-v2` on its
+`server` lines), and the matching listeners need `proxy_protocol = true`:
 
 ```toml
 trusted_proxies = ["172.23.0.2/32"]   # the proxy's own address
@@ -278,6 +281,16 @@ magicpipesd --config ... admin-token --rotate   # revoke all others, and their U
 Sign in to the UI at `https://example.com:8443` with that token ("Use an admin token" on the
 sign-in page). The admin token always works, whatever else is configured; keep it for
 emergencies.
+
+**The session key.** `<data_dir>/session-key` (0600, made at first start) signs what people carry
+between the management host and tunnels: every tunnel cookie, sign-in code and `magicpipes
+connect` pass, the attempts of single sign-on and sign-in codes, and what the server keeps
+encrypted (providers' tokens for sessions, the keys of sign-in codes) is sealed under a key
+derived from it. Whoever has a copy can make any of those for anyone, on any tunnel, so keep it
+with the database's backups and as carefully as the admin token. To make a new one, stop the
+server, delete the file and start it: every tunnel cookie, pass and sign-in under way ends
+(people sign in again), and stored sign-in code keys can no longer be read, so people who use
+codes need a recovery code or an administrator's **Reset password**.
 
 ### Users
 
@@ -831,8 +844,8 @@ visitor's tunnel cookie, and your application receives them as that visitor
 a WebSocket that doesn't check `Origin`. So, as on any website: protect requests that change
 something (a CSRF token, or refuse one whose `Origin` or `Sec-Fetch-Site` isn't your own), check
 `Origin` on WebSocket handshakes, and don't trust a cookie you didn't set, since any page under the
-base domain can set one for you. The same holds for `/.magicpipes/logout`, which a page elsewhere
-can use to sign a visitor out of your tunnel (they're signed in again on their next visit).
+base domain can set one for you. (`/.magicpipes/logout` is MagicPipes' own: it signs a visitor out
+only for a `POST` from your tunnel's own pages, and shows anything else a button to do it.)
 
 ### Your own hostnames
 
@@ -865,7 +878,12 @@ exact name, or those under a wildcard that have no registration of their own.
   comes back to the same address. Signed in without a shared tag: an "access denied" page. API
   clients and scripts get `401 unauthenticated` or `403 forbidden` instead.
 * The application receives `X-MagicPipes-User` (email) and `X-MagicPipes-User-Id` on every
-  request; clients can't forge them. It never sees MagicPipes' own cookies: the tunnel's, or the
+  request; clients can't forge them through the tunnel. Trust them only if the application can be
+  reached through the agent alone (listening on `127.0.0.1`, say): anyone who can reach its port
+  directly can send them. Visitors of one tunnel share the server's connections to the application
+  (pooled, several requests one after another on each), so an application must not tie who is
+  asking to a connection: read the headers on every request. It never sees MagicPipes' own
+  cookies: the tunnel's, or the
   management host's session, even from a client that sends it there.
 * Taking a tag away, disabling a user or "Sign out everywhere" takes effect on the next request,
   and closes open WebSockets.
@@ -873,10 +891,18 @@ exact name, or those under a wildcard that have no registration of their own.
   (`/.magicpipes/logout` signs out of a private one). Signing in to a private tunnel needs
   JavaScript: the one-time sign-in code travels in the URL fragment, where no server or log sees
   it, and a small page of MagicPipes' passes it on.
-* Being sent to sign in to a private tunnel clears what the browser keeps for its address
-  (`Clear-Site-Data: "cache", "storage"`: service workers, local storage, IndexedDB, cached pages),
-  so that nothing a previous holder of the name left there can watch the sign-in. An application
-  that keeps data in the browser loses it when its visitor signs in again; cookies stay.
+* A sign-in to a private tunnel starts only from the browser's own navigation to it (not from a
+  page's script), and only with the state cookie the tunnel host set for that attempt. The first
+  time a browser is sent to sign in to a tunnel, the redirect clears what the browser keeps for its
+  address (`Clear-Site-Data: "cache", "storage"`: service workers, local storage, IndexedDB, cached
+  pages), which the name's previous holder, or the application while it was public, may have left
+  there; a browser that has signed in to this tunnel before keeps its storage (cookies always
+  stay). A service worker the browser still holds from before is replaced, at its next update, by
+  one that removes itself. What this doesn't stop: a worker that answers navigations from its own
+  cache runs its page once more when the visitor next opens the address, before the server hears
+  of it. That page can't finish a sign-in or read the private application, but it can show
+  anything under the tunnel's address, a fake sign-in form included. Giving a name that served a
+  public application to another person's private tunnel is where that risk comes from.
 * The readiness check of a private tunnel goes through the server to the local application
   (the public address would ask for a sign-in).
 * A private TCP or UDP tunnel has no public port, since a raw port can't ask anyone to sign in:
@@ -1254,9 +1280,12 @@ psql -h example.com -p 65507 -U me mydb
   or `--allow-any` for the whole internet, with only your service's own authentication in front of
   it. With neither, `add` makes the tunnel private on a machine whose tunnels are private by
   default (see below), and refuses elsewhere (`invalid_request`). Other clients are disconnected at
-  once. Re-adding without either keeps the list, and a new `--allow-cidr` replaces it. A port that
-  has a list is never opened to everyone in place (`invalid_request`): remove the tunnel and add it
-  again with `--allow-any`, so that a copy of the machine's token can't do it quietly.
+  once. Re-adding without either keeps the list, and a new `--allow-cidr` that is inside it
+  (`10.1.0.0/16` for `10.0.0.0/8`) replaces it. A port that has a list is never widened in place,
+  so that a copy of the machine's token can't do it quietly: `add` refuses `--allow-any` or a wider
+  `--allow-cidr` (another network, `0.0.0.0/0`) with `invalid_request`, and the server keeps the
+  list it has whatever a client sends, noting the attempt in the audit log (`tunnel.allow_kept`).
+  To let more in, remove the tunnel and add it again (`--remote-port` keeps the port if it's free).
 * **UDP allow-lists aren't authentication.** A datagram's source address can be forged, so a
   forged packet can reach your service past `--allow-cidr` (the reply goes to the forged address).
 * **Readiness:** the server opens a connection to your service through the agent (so a service
