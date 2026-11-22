@@ -378,6 +378,10 @@ pub async fn serve_with_site<F, S, B, G, T, C>(
                 Some((handshake(&tls, tcp, peer).await?, peer, pending))
             };
             let Some((stream, peer, pending)) = gave_way_or(&ticket, handshaken).await else { return };
+            // Its handshake is done, so it leaves those that may give way while setting up: an
+            // entry left there for an established connection would be the oldest, and a newcomer
+            // making room would cancel it and free nothing (SEC-064, T07-R-1).
+            drop(ticket);
             let sni = stream.get_ref().1.server_name().map(str::to_ascii_lowercase);
             let to_site = sni.as_deref() == Some(site.host.as_str());
             let (side_opts, counts) = if to_site { (&site.opts, &site_counts) } else { (&opts, &tunnels) };
@@ -793,7 +797,6 @@ mod tests {
     /// Controls: the site answers before the four connect, and again once they close; the kept
     /// connection is answered.
     #[tokio::test]
-    #[ignore = "SEC-064: an established connection leaves a stale entry in the handshake queue, so nobody gives way"]
     async fn connections_that_never_finish_their_handshake_leave_the_site_its_places() {
         use http_body_util::{BodyExt, Full};
         use rustls_pki_types::pem::PemObject;
