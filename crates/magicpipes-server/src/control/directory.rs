@@ -29,6 +29,8 @@ pub(super) struct Directory {
     matched: HashMap<String, BTreeSet<String>>,
     /// The tags those rules give each user (sorted).
     rule_tags: HashMap<String, Vec<String>>,
+    /// The last reload failed: nobody holds a tag until one succeeds ([`Directory::fail_closed`]).
+    stale: bool,
 }
 
 /// The domain of an address, as an email-domain rule names it.
@@ -69,7 +71,25 @@ impl Directory {
             rules,
             matched,
             rule_tags,
+            stale: false,
         })
+    }
+
+    /// What's left when the tables can't be read after a change: everyone's tags are taken away,
+    /// so private tunnels admit nobody (their owners included) and sessions carry no tag, rather
+    /// than what may have just been revoked. Who owns which machine, and who is disabled, stay as
+    /// last read.
+    fn fail_closed(&mut self) {
+        self.user_tags.clear();
+        self.agent_tags.clear();
+        self.matched.clear();
+        self.rule_tags.clear();
+        self.stale = true;
+    }
+
+    /// Whether the last reload failed, so another is due.
+    pub(super) fn stale(&self) -> bool {
+        self.stale
     }
 
     /// Every tag rule.
@@ -195,12 +215,21 @@ impl Directory {
 
 impl ControlPlane {
     /// Reloads the directory and republishes the routes. Call after any change to users, tags
-    /// or agents. If the database can't be read, the previous copy stays and the error is logged.
+    /// or agents. If the database can't be read, it fails closed: nobody holds a tag until a
+    /// reload succeeds, which [`ControlPlane::retry_directory`] tries every few seconds.
     pub(super) fn refresh(&self) {
         let mut st = self.state.lock().unwrap();
         match Directory::load(&self.store, self.cfg.users.session_max_age_secs) {
-            Ok(dir) => st.dir = dir,
-            Err(e) => tracing::error!(error = %format!("{e:#}"), "could not reload users and tags"),
+            Ok(dir) => {
+                if st.dir.stale() {
+                    tracing::info!("users and tags reloaded; private tunnels admit people again");
+                }
+                st.dir = dir;
+            }
+            Err(e) => {
+                tracing::error!(error = %format!("{e:#}"), "could not reload users and tags; private tunnels admit nobody until a reload succeeds");
+                st.dir.fail_closed();
+            }
         }
         // Sessions of agents whose owner was disabled end now.
         let inactive: Vec<String> = st.sessions.keys().filter(|a| !st.dir.agent_active(a)).cloned().collect();
@@ -211,5 +240,13 @@ impl ControlPlane {
             }
         }
         self.publish(&st);
+    }
+
+    /// Tries the reload again while the last one failed (from the control plane's 5-second tick).
+    pub(super) fn retry_directory(&self) {
+        let stale = self.state.lock().unwrap().dir.stale();
+        if stale {
+            self.refresh();
+        }
     }
 }

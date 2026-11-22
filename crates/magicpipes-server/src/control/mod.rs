@@ -406,7 +406,10 @@ impl ControlPlane {
             loop {
                 tokio::select! {
                     _ = shutdown.cancelled() => return,
-                    _ = tick.tick() => me.reap_sessions(),
+                    _ = tick.tick() => {
+                        me.reap_sessions();
+                        me.retry_directory();
+                    }
                     _ = pings.tick() => me.ping_agents(),
                     _ = samples.tick() => me.sample(),
                     _ = hourly.tick() => {

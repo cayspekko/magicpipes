@@ -118,7 +118,9 @@ connections:
   reloaded (`ControlPlane::refresh`) after every change to users, tags, rules or agents, which also
   republishes. Each `RouteTable` carries the active users with their current tags, so the data
   plane decides private-tunnel access without the database, and a revocation applies on the
-  next request.
+  next request. A reload that fails fails closed: the copy in memory loses everyone's tags (who
+  owns which machine and who is disabled stay as last read), so private tunnels admit nobody and
+  sessions carry no tag until a reload succeeds, which the 5-second tick retries.
 * Tag rules (`control/rules.rs`): a user's tags are those assigned plus those rules give, worked out
   when the directory loads: from `user_rule_matches` rows newer than `session_max_age_secs`, and
   from email-domain rules against confirmed addresses. A single sign-on carries the claims rules can

@@ -1138,7 +1138,6 @@ async fn a_registration_never_empties_a_ports_allow_list() {
 /// while the server goes on admitting the person with the tag that was taken away. The control: the
 /// tag counts before.
 #[tokio::test]
-#[ignore = "SEC-010: a failed directory reload keeps revoked access"]
 async fn a_failed_directory_reload_keeps_no_revoked_access() {
     use crate::authz::Role;
     let f = fixture();
