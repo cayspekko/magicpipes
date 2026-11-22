@@ -535,7 +535,7 @@ impl ControlPlane {
     }
 
     pub fn enroll(&self, req: &proto::EnrollRequest) -> Result<proto::EnrollResponse, ErrorBody> {
-        let name: String = req.agent_name.chars().filter(|c| !c.is_control()).take(64).collect();
+        let name: String = req.agent_name.chars().filter(|c| users::shown(*c)).take(64).collect();
         let name = if name.trim().is_empty() { "agent".to_string() } else { name.trim().to_string() };
         match self.store.enroll(&req.enrollment_token, &name).map_err(internal)? {
             Some((agent_id, agent_token)) => {

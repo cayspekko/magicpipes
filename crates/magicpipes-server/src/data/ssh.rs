@@ -131,6 +131,7 @@ pub async fn serve(listener: TcpListener, key: PrivateKey, dp: Arc<DataPlane>, s
     let per_client = Arc::new(PerClient::default());
     let handshakes_per_client = Arc::new(PerClient::default());
     let max_per_client = settings.max_connections_per_client.max(1);
+    let refusals = crate::listen::Refusals::new(super::ports::REFUSALS_EVERY);
     loop {
         let (tcp, peer) = tokio::select! {
             _ = shutdown.cancelled() => return,
@@ -144,7 +145,9 @@ pub async fn serve(listener: TcpListener, key: PrivateKey, dp: Arc<DataPlane>, s
             },
         };
         let Ok(permit) = connections.clone().try_acquire_owned() else {
-            tracing::warn!(%peer, "SSH gateway: too many connections; refusing");
+            if let Some(refused) = refusals.note() {
+                tracing::warn!(refused, last = %peer, "SSH gateway: too many connections; refusing");
+            }
             continue;
         };
         let (dp, config, handshakes, per_client, handshakes_per_client, stop) =

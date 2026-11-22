@@ -57,7 +57,11 @@ pub async fn connect(State(app): State<AppState>, mut req: Request) -> Response 
     let remote_upgrade = req.headers().get(REMOTE_UPGRADE_HEADER).is_some_and(|v| v.as_bytes() == b"1");
     let hello = Hello { protocol, instance, version, remote_upgrade, replaces };
     let Some(agent_id) = bearer_token(req.headers()).and_then(|t| app.control.authenticate_agent(t)) else {
-        tracing::warn!(%peer, "rejected agent connection: invalid credentials");
+        // Anyone can send these as often as they like: a line an interval, with the count (SEC-074).
+        static REFUSED: std::sync::LazyLock<crate::listen::Refusals> = std::sync::LazyLock::new(|| crate::listen::Refusals::new(Duration::from_secs(10)));
+        if let Some(refused) = REFUSED.note() {
+            tracing::warn!(refused, last = %peer, "rejected agent connections: invalid credentials");
+        }
         tokio::time::sleep(Duration::from_millis(250)).await;
         return (StatusCode::UNAUTHORIZED, "invalid agent credentials").into_response();
     };

@@ -473,7 +473,7 @@ impl ControlPlane {
         match self.deliver(email, &mail::sign_in_link(&self.cfg.management_url(), &code, SIGN_IN_LINK_MINUTES)).await {
             Ok(()) => self.audit(&Principal::Anonymous, "email.sign_in_link", &user.id, ""),
             Err(e) => {
-                tracing::warn!(user = %user.id, error = %e.message, "could not send a sign-in link");
+                tracing::warn!(user = %user.id, error = %e.message.escape_debug(), "could not send a sign-in link");
                 self.store.delete_email_token(&hash).or_log();
                 // Not counted against the server's total, so never handed to the mail server.
                 if e.is(ErrorCode::RateLimited) {
@@ -549,7 +549,7 @@ impl ControlPlane {
         self.store.create_email_token(LinkPurpose::Confirm, id, &hash, CONFIRM_HOURS * 3600).map_err(internal)?;
         self.deliver(&user.email, &mail::confirm_address(&self.cfg.management_url(), &code, CONFIRM_HOURS)).await.map_err(|e| {
             // Not someone who can do anything about the mail server's answer.
-            tracing::warn!(user = %id, error = %e.message, "could not send a confirmation link");
+            tracing::warn!(user = %id, error = %e.message.escape_debug(), "could not send a confirmation link");
             self.store.delete_email_token(&hash).or_log();
             err(ErrorCode::MailFailed, "That message couldn't be sent. Try again later, or ask an administrator.")
         })?;

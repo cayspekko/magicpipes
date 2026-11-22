@@ -165,6 +165,35 @@ impl Drop for ClientSlot {
 
 const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Refusals that anyone can cause as often as they like, counted, so the log gets a line for them
+/// at most once an interval, with how many there were (SEC-074): a flood doesn't set the log's
+/// volume, and nothing goes unsaid. Lock-free, for the traffic threads.
+pub(crate) struct Refusals {
+    every: Duration,
+    epoch: Instant,
+    /// Milliseconds since `epoch` of the last line, plus one (0: never).
+    last: AtomicU64,
+    count: AtomicU64,
+}
+
+impl Refusals {
+    pub(crate) fn new(every: Duration) -> Self {
+        Self { every, epoch: Instant::now(), last: AtomicU64::new(0), count: AtomicU64::new(0) }
+    }
+
+    /// Counts one; `Some(n)` when it's time for a line, with the `n` refusals since the last one.
+    pub(crate) fn note(&self) -> Option<u64> {
+        self.count.fetch_add(1, Ordering::Relaxed);
+        let now = self.epoch.elapsed().as_millis() as u64 + 1;
+        let last = self.last.load(Ordering::Relaxed);
+        if last != 0 && now.saturating_sub(last) < self.every.as_millis() as u64 {
+            return None;
+        }
+        self.last.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).ok()?;
+        Some(self.count.swap(0, Ordering::Relaxed))
+    }
+}
+
 /// How long a connection that has had to make room waits for the place given up (SEC-064, SEC-069).
 const MAKING_ROOM: Duration = Duration::from_secs(1);
 
@@ -864,6 +893,17 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!(ask("198.51.100.9").await, Some(true), "control: once they close");
         assert_eq!(during, Some(true), "two addresses held every connection of the listener");
+    }
+
+    /// SEC-074: a hundred refusals in a moment make one line, which counts them all.
+    #[test]
+    fn refusals_make_a_line_an_interval_with_their_count() {
+        let r = Refusals::new(Duration::from_millis(200));
+        let lines: Vec<u64> = (0..100).filter_map(|_| r.note()).collect();
+        assert_eq!(lines, [1], "the first at once, the rest counted");
+        std::thread::sleep(Duration::from_millis(250));
+        assert_eq!(r.note(), Some(100), "the next line says how many since");
+        assert_eq!(r.note(), None);
     }
 
     /// SEC-064, SEC-069: only a connection that hasn't sent a request gives way. Two that have had an

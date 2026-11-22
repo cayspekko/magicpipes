@@ -300,7 +300,14 @@ pub(super) fn check_password(password: &str, email: &str) -> Result<(), ErrorBod
 }
 
 pub(super) fn clean_name(s: &str, max: usize) -> String {
-    s.chars().filter(|c| !c.is_control()).take(max).collect::<String>().trim().to_string()
+    s.chars().filter(|c| shown(*c)).take(max).collect::<String>().trim().to_string()
+}
+
+/// Whether a character in a name may be kept: not a control character, nor one that changes how
+/// the text around it reads in a log or a page, such as a direction override or a line separator
+/// (SEC-074).
+pub(super) fn shown(c: char) -> bool {
+    !c.is_control() && !matches!(c, '\u{200e}' | '\u{200f}' | '\u{061c}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{2028}' | '\u{2029}')
 }
 
 /// Refusal for a principal that may not do something: `forbidden` when logged in.
@@ -716,6 +723,13 @@ impl ControlPlane {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// SEC-074: a name can't break a log line or turn the text after it around.
+    #[test]
+    fn names_lose_what_changes_how_a_line_reads() {
+        assert_eq!(clean_name("dev\u{202e}xob\u{2028}x\nlevel=error \u{2066}a\u{2069}", 64), "devxobxlevel=error a");
+        assert_eq!(clean_name("  büro-mac  ", 64), "büro-mac");
+    }
 
     #[test]
     fn emails_and_passwords() {

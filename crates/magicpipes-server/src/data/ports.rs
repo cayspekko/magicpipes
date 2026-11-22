@@ -57,6 +57,8 @@ impl PortSettings {
 }
 
 /// Queued datagrams per UDP flow while its stream is opening or busy; more are dropped.
+/// How often a listener that refuses connections over its limit says so in the log (SEC-074).
+pub(super) const REFUSALS_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
 const FLOW_QUEUE: usize = 64;
 
 /// The part of `udp_max_flows` one client address may hold.
@@ -197,6 +199,7 @@ pub(super) async fn opened(dp: &DataPlane, route: &Route, agent: &AgentLink, cli
 }
 
 async fn serve_tcp(dp: Arc<DataPlane>, port: u16, listener: TcpListener, stop: CancellationToken) {
+    let refusals = crate::listen::Refusals::new(REFUSALS_EVERY);
     loop {
         let (tcp, peer) = tokio::select! {
             _ = stop.cancelled() => return,
@@ -210,7 +213,9 @@ async fn serve_tcp(dp: Arc<DataPlane>, port: u16, listener: TcpListener, stop: C
             },
         };
         let Ok(permit) = dp.tcp_permits.clone().try_acquire_owned() else {
-            tracing::warn!(port, %peer, "too many open port connections; refusing");
+            if let Some(refused) = refusals.note() {
+                tracing::warn!(port, refused, last = %peer, "too many open port connections; refusing");
+            }
             continue;
         };
         let dp = dp.clone();

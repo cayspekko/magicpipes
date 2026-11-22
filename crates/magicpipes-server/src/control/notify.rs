@@ -466,7 +466,7 @@ impl ControlPlane {
         tokio::spawn(async move {
             for (user_id, to, message) in messages {
                 if let Err(e) = me.deliver(&to, &message).await {
-                    tracing::warn!(user = %user_id, error = %e.message, "couldn't send alert email");
+                    tracing::warn!(user = %user_id, error = %e.message.escape_debug(), "couldn't send alert email");
                 }
             }
         });
