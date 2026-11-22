@@ -179,8 +179,35 @@ impl Ord for Version {
             (None, None) => Ordering::Equal,
             (None, Some(_)) => Ordering::Greater,
             (Some(_), None) => Ordering::Less,
-            (Some(a), Some(b)) => a.cmp(b),
+            (Some(a), Some(b)) => pre_release_cmp(a, b).then_with(|| a.cmp(b)),
         })
+    }
+}
+
+/// Pre-release identifiers as SemVer orders them (11.4): dot by dot, numbers as numbers and below
+/// words, and a shorter list below a longer one it starts (SEC-071). Ties (`01` and `1`) fall back
+/// to the text, so the order stays total.
+fn pre_release_cmp(a: &str, b: &str) -> Ordering {
+    fn number(id: &str) -> Option<&str> {
+        (!id.is_empty() && id.bytes().all(|c| c.is_ascii_digit())).then(|| id.trim_start_matches('0'))
+    }
+    let (mut a, mut b) = (a.split('.'), b.split('.'));
+    loop {
+        let order = match (a.next(), b.next()) {
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(x), Some(y)) => match (number(x), number(y)) {
+                // Digits without leading zeros: the longer is the larger, then digit by digit.
+                (Some(x), Some(y)) => x.len().cmp(&y.len()).then_with(|| x.cmp(y)),
+                (Some(_), None) => Ordering::Less,
+                (None, Some(_)) => Ordering::Greater,
+                (None, None) => x.cmp(y),
+            },
+        };
+        if order != Ordering::Equal {
+            return order;
+        }
     }
 }
 
@@ -267,7 +294,6 @@ pub(crate) mod tests {
     /// LR-38 (T07): pre-release identifiers compare as SemVer says (numeric parts as numbers), so
     /// a release source carrying `-rc.10` is offered to a machine on `-rc.9`, and not the reverse.
     #[test]
-    #[ignore = "SEC candidate T07-20: pre-release versions compare as strings, so -rc.10 sorts before -rc.9"]
     fn a_tenth_release_candidate_is_newer_than_the_ninth() {
         let v = |s: &str| Version::parse(s).unwrap();
         // Control: single-digit candidates and the release itself already order correctly.
@@ -276,6 +302,18 @@ pub(crate) mod tests {
         assert!(v("0.3.0-rc.10") > v("0.3.0-rc.9"), "rc.10 must be newer than rc.9");
         assert!(v("0.3.0-rc.9") < v("0.3.0-rc.10"));
         assert!(v("0.3.0-beta.11") > v("0.3.0-beta.2"));
+    }
+
+    /// SEC-071: the rest of SemVer's order for pre-releases.
+    #[test]
+    fn pre_releases_order_as_semver_says() {
+        let v = |s: &str| Version::parse(s).unwrap();
+        let ordered = ["1.0.0-alpha", "1.0.0-alpha.1", "1.0.0-alpha.beta", "1.0.0-beta", "1.0.0-beta.2", "1.0.0-beta.11", "1.0.0-rc.1", "1.0.0"];
+        for pair in ordered.windows(2) {
+            assert!(v(pair[0]) < v(pair[1]), "{} < {}", pair[0], pair[1]);
+        }
+        assert!(v("1.0.0-rc.99999999999999999999999") > v("1.0.0-rc.9"), "past u64 too");
+        assert_ne!(v("1.0.0-rc.01").cmp(&v("1.0.0-rc.1")), Ordering::Equal, "a total order");
     }
 
     #[test]
