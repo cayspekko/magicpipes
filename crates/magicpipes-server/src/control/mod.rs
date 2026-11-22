@@ -148,6 +148,12 @@ impl State {
     /// it served that's gone is forgotten here, which bounds the set. `true` if that changes where
     /// the tunnel's streams go, which is only beside other runs: an agent with one run gets all of
     /// its tunnels' streams anyway, so re-registering after a reconnect publishes nothing.
+    /// The address the agent's connection `conn` comes from, for the audit log.
+    fn run_address(&self, agent_id: &str, conn: Option<u64>) -> String {
+        let lane = self.sessions.get(agent_id).and_then(|l| l.lanes().find(|s| Some(s.conn_id) == conn));
+        lane.map_or_else(|| "-".to_string(), |s| s.remote.ip().to_string())
+    }
+
     fn serving(&mut self, agent_id: &str, conn: Option<u64>, tunnel_id: &str) -> bool {
         let State { sessions, tunnels, .. } = self;
         let Some(link) = sessions.get_mut(agent_id) else { return false };

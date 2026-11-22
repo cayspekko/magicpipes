@@ -2064,7 +2064,6 @@ async fn remove_then_add_public(env: &Env, cast: &Cast, alice_port: u16, thief_p
 /// public. Alice and administrators can read that both happened, and from where. (Whether the
 /// name may become public at all is `a_private_name_stays_private_through_remove_and_add`.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "SEC-007 (open), LR-04: an agent's removals and new tunnels aren't in the audit log"]
 async fn an_agents_removals_and_new_tunnels_are_in_the_audit_log() {
     let env = server().await;
     let cast = Cast::new(&env).await;

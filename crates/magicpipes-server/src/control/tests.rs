@@ -195,9 +195,9 @@ async fn agents_cannot_touch_each_others_tunnels() {
     assert!(cert.unwrap_err().is(ErrorCode::NotFound));
 
     // Another agent's unregister is a silent no-op; the owner's removes the route.
-    f.cp.unregister(&b, &t.id).unwrap();
+    f.cp.unregister(&b, None, &t.id).unwrap();
     assert!(f.data.lookup(&t.hostname).is_some());
-    f.cp.unregister(&a, &t.id).unwrap();
+    f.cp.unregister(&a, None, &t.id).unwrap();
     assert!(f.data.lookup(&t.hostname).is_none());
 }
 
@@ -655,7 +655,7 @@ async fn a_private_port_tunnel_has_no_port() {
     // The range's one port is free for another tunnel.
     let other = f.cp.register(&agent, None, &public_port("db1")).unwrap();
     assert_eq!(other.public_port, Some(port));
-    f.cp.unregister(&agent, &other.id).unwrap();
+    f.cp.unregister(&agent, None, &other.id).unwrap();
     let_go(port).await;
 
     // Nothing that applies to a public port goes with a private one.
@@ -675,7 +675,7 @@ async fn a_private_port_tunnel_has_no_port() {
     let old = f.agent("old");
     let (handle, _) = magicpipes_core::mux::spawn(tokio::io::duplex(1024).0, magicpipes_core::mux::Mode::Server);
     assert!(matches!(f.cp.attach_session(&old, handle, "127.0.0.1:1".parse().unwrap(), 5, None), super::Attached::Yes(_)));
-    f.cp.unregister(&agent, &f.cp.register(&agent, None, &listed).unwrap().id).unwrap();
+    f.cp.unregister(&agent, None, &f.cp.register(&agent, None, &listed).unwrap().id).unwrap();
     let_go(port).await;
     assert_eq!(f.cp.register(&old, None, &RegisterTunnel { visibility: None, ..public_port("legacy") }).unwrap().visibility, Some(Visibility::Public));
     assert!(f.cp.register(&old, None, &private("legacy2")).unwrap_err().is(ErrorCode::AgentOutdated));
@@ -1100,7 +1100,7 @@ async fn sign_in_names_are_refused_to_new_tunnels_only() {
     assert_eq!(f.cp.register(&a, None, &http("login")).unwrap().id, row.id, "a re-add by name");
     assert!(f.data.lookup("login.t.example.test").is_some());
     // Once removed, it can't come back.
-    f.cp.unregister(&a, &row.id).unwrap();
+    f.cp.unregister(&a, None, &row.id).unwrap();
     assert!(f.cp.register(&a, None, &http("login")).unwrap_err().is(ErrorCode::InvalidName));
 }
 

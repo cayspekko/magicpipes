@@ -270,6 +270,9 @@ impl ControlPlane {
                 t.row = row.clone();
                 t.version += 1;
             }
+            if changed {
+                self.audit(&who, "tunnel.change", &row.id, &described(&row, &st.run_address(agent_id, conn)));
+            }
             // A replica that registers it again after connecting takes its share from now on.
             let joined = st.serving(agent_id, conn, &id);
             if changed || joined {
@@ -357,11 +360,13 @@ impl ControlPlane {
         st.tunnels.insert(row.id.clone(), TunnelRecord { row: row.clone(), stats: Arc::default(), version: 0 });
         st.serving(agent_id, conn, &row.id);
         self.publish(&st);
+        let detail = described(&row, &st.run_address(agent_id, conn));
         let access = row.tags.iter().filter(|t| st.dir.grants_access(t)).cloned().collect();
         let replicas = st.dir.agent(agent_id).is_some_and(|a| a.replicas);
         drop(st);
         let info = self.info(&row, true, owner_tag, access, replicas);
         tracing::info!(tunnel = %row.id, url = %info.public_url, agent = %agent_id, "tunnel registered");
+        self.audit(&who, "tunnel.create", &row.id, &detail);
         if row.kind.is_http() {
             self.certs.ensure(&row.hostname);
         }
@@ -485,17 +490,18 @@ impl ControlPlane {
         }
     }
 
-    /// Removes a tunnel on behalf of its owning agent.
-    pub fn unregister(&self, agent_id: &str, id: &str) -> Result<(), ErrorBody> {
+    /// Removes a tunnel on behalf of its owning agent, from its connection `conn`.
+    pub fn unregister(&self, agent_id: &str, conn: Option<u64>, id: &str) -> Result<(), ErrorBody> {
         let who = Principal::Agent(agent_id.to_string());
         let mut st = self.state.lock().unwrap();
-        match st.tunnels.get(id) {
-            Some(t) if st.may(&who, Action::Manage, t) => {}
+        let row = match st.tunnels.get(id) {
+            Some(t) if st.may(&who, Action::Manage, t) => t.row.clone(),
             _ => return Ok(()), // idempotent; never reveal other agents' tunnels
-        }
+        };
         self.store.delete_tunnel(id).map_err(internal)?;
         st.tunnels.remove(id);
         self.publish(&st);
+        let detail = described(&row, &st.run_address(agent_id, conn));
         // The agent's other runs stop serving it too.
         let others: Vec<_> = st.sessions.get(agent_id).filter(|l| l.runs.len() > 1).map(|l| l.handles()).unwrap_or_default();
         drop(st);
@@ -503,6 +509,7 @@ impl ControlPlane {
             tell_removed(handle, id.to_string());
         }
         tracing::info!(tunnel = %id, agent = %agent_id, "tunnel removed by agent");
+        self.audit(&who, "tunnel.remove", id, &detail);
         Ok(())
     }
 
@@ -543,6 +550,22 @@ impl ControlPlane {
             CertStatus::Failed(message) => CertState::Failed { message },
         })
     }
+}
+
+/// A tunnel as the audit log describes it: its name, where it is reached, who may reach it, and the
+/// address of the agent's connection that asked.
+fn described(row: &TunnelRow, from: &str) -> String {
+    let at = match row.public_port {
+        Some(port) => format!("{} port {port}", row.kind),
+        None if row.kind.is_http() => row.hostname.clone(),
+        None => row.kind.to_string(),
+    };
+    let who = match row.visibility {
+        Visibility::Public if row.allow.is_empty() => "public".to_string(),
+        Visibility::Public => format!("public to {}", row.allow.join(",")),
+        Visibility::Private => format!("private tags={}", row.tags.join(",")),
+    };
+    format!("{} {at} {who} from {from}", row.name)
 }
 
 /// The path a check requests: it goes into a request line as it is, so an absolute path of

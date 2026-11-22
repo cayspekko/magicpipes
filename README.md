@@ -358,7 +358,10 @@ gives them one again.
   `Authorization: Bearer tok_…`. Disabling the user stops them. "Reset password" revokes them, and
   so does "Revoke API tokens" on the Users page; signing out everywhere doesn't.
 * **Audit log**: sign-ins (including failed ones), account changes, deletions, revocations and
-  enrollment tokens, kept for `[users] audit_retention_days` (90).
+  enrollment tokens, kept for `[users] audit_retention_days` (90). What machines do to their own
+  tunnels is there too, with the address of the machine's connection: `tunnel.create`,
+  `tunnel.change` (its access or target changed) and `tunnel.remove`. A reconnect that changes
+  nothing isn't recorded.
 
 
 ### Settings for when you know what you're doing

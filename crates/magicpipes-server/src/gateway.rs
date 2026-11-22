@@ -150,7 +150,7 @@ async fn answer(control: &ControlPlane, agent_id: &str, conn_id: u64, req: Rpc) 
             Ok(info) => RpcResponse::Tunnel(info),
             Err(e) => RpcResponse::Error(e),
         },
-        Rpc::Unregister { id } => match control.unregister(agent_id, &id) {
+        Rpc::Unregister { id } => match control.unregister(agent_id, Some(conn_id), &id) {
             Ok(()) => RpcResponse::Ok,
             Err(e) => RpcResponse::Error(e),
         },
