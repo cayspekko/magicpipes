@@ -104,24 +104,41 @@ impl DeviceLogins {
         map.retain(|_, p| p.created.elapsed() < DEVICE_LOGIN_TTL);
     }
 
-    /// The table is full: makes room for a client with `holding` waiting logins by dropping the
-    /// oldest waiting login of the client holding the most, if that is more than `holding`. So
-    /// clients with many addresses can't keep everyone else out; approved logins are kept.
-    fn evict_for(map: &mut HashMap<String, Pending>, holding: usize) -> bool {
-        let mut per_client: HashMap<IpAddr, usize> = HashMap::new();
-        for p in map.values().filter(|p| matches!(p.state, State::Waiting)) {
-            *per_client.entry(client_key(p.client)).or_default() += 1;
+    /// The table is full: makes room for `newcomer` by dropping a waiting login from the network
+    /// (IPv4 /24, IPv6 /48) holding the most, if that is more than the newcomer's network holds:
+    /// the oldest of the client there holding the most. So addresses from a few networks can't keep
+    /// everyone else out, and only push out logins of their own networks; it takes a thousand
+    /// networks holding one each to push out someone else's (SEC-023). Approved logins are kept.
+    fn evict_for(map: &mut HashMap<String, Pending>, newcomer: IpAddr) -> bool {
+        let waiting = || map.values().filter(|p| matches!(p.state, State::Waiting));
+        let mut per_network: HashMap<u128, usize> = HashMap::new();
+        for p in waiting() {
+            *per_network.entry(network(p.client)).or_default() += 1;
         }
-        let Some((&top, &n)) = per_client.iter().max_by_key(|(_, n)| **n) else { return false };
+        let holding = per_network.get(&network(newcomer)).copied().unwrap_or(0);
+        let Some((&top, &n)) = per_network.iter().max_by_key(|(_, n)| **n) else { return false };
         if n <= holding {
             return false;
         }
+        let mut per_client: HashMap<IpAddr, usize> = HashMap::new();
+        for p in waiting().filter(|p| network(p.client) == top) {
+            *per_client.entry(client_key(p.client)).or_default() += 1;
+        }
+        let Some((&client, _)) = per_client.iter().max_by_key(|(_, n)| **n) else { return false };
         let victim = map
             .iter()
-            .filter(|(_, p)| matches!(p.state, State::Waiting) && client_key(p.client) == top)
+            .filter(|(_, p)| matches!(p.state, State::Waiting) && client_key(p.client) == client)
             .min_by_key(|(_, p)| p.created)
             .map(|(k, _)| k.clone());
         victim.is_some_and(|k| map.remove(&k).is_some())
+    }
+}
+
+/// The network a client is in, for sharing the table: IPv4 /24, IPv6 /48.
+fn network(ip: IpAddr) -> u128 {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => u128::from(u32::from(v4) & 0xffff_ff00),
+        IpAddr::V6(v6) => u128::from(v6) & !((1u128 << 80) - 1) | 1,
     }
 }
 
@@ -146,7 +163,7 @@ impl ControlPlane {
         if from_client >= MAX_PENDING_PER_CLIENT {
             return Err(err(ErrorCode::RateLimited, "too many pending logins; finish or wait for the others"));
         }
-        if map.len() >= MAX_PENDING && !DeviceLogins::evict_for(&mut map, from_client) {
+        if map.len() >= MAX_PENDING && !DeviceLogins::evict_for(&mut map, client) {
             return Err(err(ErrorCode::RateLimited, "too many pending logins; try again in a few minutes"));
         }
         let device_code = secret::new_token("mpdev");
@@ -294,7 +311,6 @@ mod tests {
     /// asserts the strict reading (someone's waiting login is never pushed out by others); the
     /// alternative is that the table refuses new logins, which keeps everyone out instead.
     #[tokio::test]
-    #[ignore = "SEC candidate T03-3: 10,000 addresses push someone's waiting device login out of the table"]
     async fn a_waiting_login_outlasts_clients_with_many_addresses() {
         let f = crate::control::tests::fixture();
         for i in 0..(MAX_PENDING - 1) as u32 {

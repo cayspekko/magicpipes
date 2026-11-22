@@ -1391,7 +1391,9 @@ minutes, doubling after each further failure up to a day (`agent/upgrades.rs`, S
   connections keep their listener's connection slots until they close. Used private-tunnel
   sign-in codes are remembered per user (32 per minute each), so one account can't use up
   everyone's sign-ins; pending device logins are capped at 5 per address and 1000 in total, and
-  a full table drops a waiting login of the address holding the most rather than refusing.
+  a full table drops a waiting login of the network (IPv4 /24, IPv6 /48) holding the most, when
+  it holds more than the newcomer's, rather than refusing: pushing out someone else's takes a
+  thousand networks holding one each (SEC-023).
 * Certificates: the control plane tells the certificate manager which hostnames it serves on
   every publish, registered custom hostnames included (with or without a tunnel). Others are no
   longer renewed, and are forgotten (resolver and cache) after a week, so a hostname removed and
