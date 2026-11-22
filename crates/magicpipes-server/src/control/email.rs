@@ -57,6 +57,12 @@ const PER_SERVER: (u32, Duration) = (500, Duration::from_secs(3600));
 /// Of those, the sign-in links, which anyone can ask for without signing in: a few addresses
 /// asking for links can't use up what invitations, confirmations and alerts need (SEC-058).
 const PER_SERVER_LINKS: (u32, Duration) = (300, Duration::from_secs(3600));
+/// Beyond that share, an account that has had no link this hour still gets one, up to this many
+/// more an hour (SEC-068): a few addresses asking for links to the accounts they know can't keep
+/// everyone else's first link from them, and invitations still have 100 of the 500.
+const PER_SERVER_FIRST_LINKS: (u32, Duration) = (100, Duration::from_secs(3600));
+/// An account's first link in this period may use [`PER_SERVER_FIRST_LINKS`].
+const FIRST_LINK: (u32, Duration) = (1, Duration::from_secs(3600));
 /// Clients and administrators remembered per limit. The oldest makes way.
 const TRACKED: usize = 10_000;
 
@@ -92,6 +98,13 @@ impl<K: Eq + Hash + Clone> Allowance<K> {
         e.0 += 1;
         true
     }
+
+    /// Returns what `allow` took for `key`, for something that then didn't happen.
+    fn give_back(&self, key: &K) {
+        if let Some(e) = self.map.lock().unwrap_or_else(PoisonError::into_inner).get_mut(key) {
+            e.0 = e.0.saturating_sub(1);
+        }
+    }
 }
 
 /// What email needs while the server runs.
@@ -104,6 +117,8 @@ pub(super) struct MailState {
     by_admin: Allowance<String>,
     by_server: Allowance<()>,
     links: Allowance<()>,
+    first_links: Allowance<()>,
+    first_link: Allowance<String>,
 }
 
 impl Default for MailState {
@@ -118,6 +133,8 @@ impl Default for MailState {
             by_admin: Allowance::new(PER_ADMIN),
             by_server: Allowance::new(PER_SERVER),
             links: Allowance::new(PER_SERVER_LINKS),
+            first_links: Allowance::new(PER_SERVER_FIRST_LINKS),
+            first_link: Allowance::new(FIRST_LINK),
         }
     }
 }
@@ -427,13 +444,30 @@ impl ControlPlane {
             tracing::info!(user = %user.id, "enough sign-in links went to this account for now");
             return;
         }
-        if !self.mail.links.allow(()) {
+        // The links' share first; past it, only an account that has had no link this hour, within
+        // a reserve of its own. Either is given back if the message never goes to the mail server.
+        let first = self.mail.first_link.allow(user.id.clone());
+        let share = if self.mail.links.allow(()) {
+            &self.mail.links
+        } else if first && self.mail.first_links.allow(()) {
+            &self.mail.first_links
+        } else {
+            if first {
+                self.mail.first_link.give_back(&user.id);
+            }
             tracing::warn!(user = %user.id, "this server has sent as many sign-in links as it may this hour");
             return;
-        }
+        };
+        let give_back = || {
+            share.give_back(&());
+            if first {
+                self.mail.first_link.give_back(&user.id);
+            }
+        };
         let code = secret::new_token("mpl");
         let hash = digest(&code);
         if self.store.create_email_token(LinkPurpose::SignIn, &user.id, &hash, SIGN_IN_LINK_MINUTES * 60).or_log().is_none() {
+            give_back();
             return;
         }
         match self.deliver(email, &mail::sign_in_link(&self.cfg.management_url(), &code, SIGN_IN_LINK_MINUTES)).await {
@@ -441,6 +475,10 @@ impl ControlPlane {
             Err(e) => {
                 tracing::warn!(user = %user.id, error = %e.message, "could not send a sign-in link");
                 self.store.delete_email_token(&hash).or_log();
+                // Not counted against the server's total, so never handed to the mail server.
+                if e.is(ErrorCode::RateLimited) {
+                    give_back();
+                }
             }
         }
     }
@@ -627,7 +665,6 @@ mod tests {
     /// is a message counted against the server's total on its way to the mail server. Control: the
     /// first account's link went the same way.
     #[tokio::test]
-    #[ignore = "SEC-068: the links' share is used up by thirty addresses"]
     async fn an_account_with_no_link_this_hour_gets_one_after_thirty_addresses_used_the_share() {
         let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = closed.local_addr().unwrap().port();

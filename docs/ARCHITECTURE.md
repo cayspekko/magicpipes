@@ -1394,6 +1394,8 @@ minutes, doubling after each further failure up to a day (`agent/upgrades.rs`, S
   being sent at once (8 s per step and 12 s per message), a queue of 256 requests for sign-in links
   answered one at a time, 3 links per account per 15 minutes, 10 requests per client per hour, 100
   messages per administrator and 500 per server per hour, at most 300 of them sign-in links
+  and up to 100 more for accounts that have had no link that hour (SEC-068), a link's share given
+  back if it never reached the mail server
   (counters in memory, at most 10,000 keys each), 1,000 waiting invitations and 8 open links per account; at most 8 archive
   downloads at once per agent, 2 of them for one client (its `X-Forwarded-For` chain, IPv6 by
   /64) and 6 for one tunnel, each dropped after 30 s without reading or, after its first 30 s,
