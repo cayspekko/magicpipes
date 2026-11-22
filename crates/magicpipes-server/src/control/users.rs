@@ -352,7 +352,7 @@ impl ControlPlane {
             return Some(UiSession { who: Principal::AdminToken, csrf: row.csrf, created_at: row.created_at, user: None });
         };
         let (who, user) = self.user_principal(&user_id)?;
-        if row.created_at < user.sessions_valid_after {
+        if !crate::tunnel_auth::outlives(row.created_at, user.sessions_valid_after) {
             return None;
         }
         Some(UiSession { who, csrf: row.csrf, created_at: row.created_at, user: Some(self.user_view(user)) })

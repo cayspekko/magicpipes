@@ -64,7 +64,7 @@ enum Refusal {
 
 /// The tunnel's route, if the person may still use it as a desktop of this kind.
 fn admitted<'t>(table: &'t RouteTable, o: &Opening, kind: Kind) -> Option<&'t Arc<Route>> {
-    let user = table.users.get(&o.user_id).filter(|u| u.valid_after <= o.signed_in_at)?;
+    let user = table.users.get(&o.user_id).filter(|u| crate::tunnel_auth::outlives(o.signed_in_at, u.valid_after))?;
     table
         .by_connect
         .get(&o.name)

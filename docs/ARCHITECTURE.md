@@ -1252,6 +1252,12 @@ compromised server can do is have an opted-in machine install a genuine newer re
   for the favicons (`mgmt/assets/`). Sessions are rows in SQLite (hash of the cookie): they
   survive restarts, at most 20 per user, and end on logout, "sign out everywhere"
   (`users.sessions_valid_after`), a password change, or when the user is disabled.
+  `sessions_valid_after` is the second of the revocation, and only what was issued after it
+  counts (`tunnel_auth::outlives`): sessions, tunnel cookies and sign-in codes, connect passes,
+  pending sign-ins, and the terminals and desktops a session opened. Whole seconds can't tell what
+  came before a revocation in its own second from what came after, so whatever is issued in that
+  second counts from the next one (`tunnel_auth::issued_after`): what came before ends, and a
+  sign-in right after still works.
 
   Tokens have ~256 bits of entropy (session cookies too; CSRF tokens and web terminal keys
   ~190) and are stored as SHA-256 digests, compared in constant time. Failed logins and

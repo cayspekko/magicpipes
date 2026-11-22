@@ -22,7 +22,7 @@ use magicpipes_core::{secret, unix_now, url};
 use super::proxy::{ProxyBody, error_page};
 use super::{DataPlane, Route, RouteTable, TunnelUser};
 use crate::authz::{self, Action, Principal, Resource};
-use crate::tunnel_auth::{CALLBACK_PATH, CALLBACK_SCRIPT_PATH, LOGOUT_PATH, RESERVED_PREFIX, STATE_COOKIE, TUNNEL_COOKIE, cookie, safe_path, token_safe};
+use crate::tunnel_auth::{CALLBACK_PATH, CALLBACK_SCRIPT_PATH, LOGOUT_PATH, RESERVED_PREFIX, STATE_COOKIE, TUNNEL_COOKIE, cookie, outlives, safe_path, token_safe};
 
 /// Largest body the code exchange accepts.
 const MAX_EXCHANGE_BODY: usize = 4096;
@@ -125,7 +125,7 @@ pub(super) struct Admitted {
 /// The user a request's tunnel cookie stands for, if it is valid and current.
 fn cookie_user<'a>(dp: &DataPlane, table: &'a RouteTable, headers: &HeaderMap, host: &str) -> Option<(&'a TunnelUser, String, i64)> {
     let claims = dp.signer().verify_cookie(cookie(headers, TUNNEL_COOKIE)?, host)?;
-    let user = table.users.get(&claims.user_id).filter(|u| claims.issued_at >= u.valid_after)?;
+    let user = table.users.get(&claims.user_id).filter(|u| outlives(claims.issued_at, u.valid_after))?;
     Some((user, claims.user_id, claims.issued_at))
 }
 
@@ -139,7 +139,7 @@ pub(super) fn still_admitted(table: &RouteTable, host: &str, tunnel: &str, who: 
     let Some(route) = table.by_host.get(host).filter(|r| r.tunnel_id == tunnel) else { return false };
     match who {
         None => route.access.admits(&Principal::Anonymous, client),
-        Some(a) => table.users.get(&a.user_id).is_some_and(|user| a.issued_at >= user.valid_after && may_connect(route, user)),
+        Some(a) => table.users.get(&a.user_id).is_some_and(|user| outlives(a.issued_at, user.valid_after) && may_connect(route, user)),
     }
 }
 
@@ -285,13 +285,21 @@ async fn exchange(dp: &DataPlane, req: Request<Incoming>, host: &str) -> Respons
     let state = state_cookie(&claims.nonce);
     let started_here = token_safe(&claims.nonce) && cookie(&headers, &state).is_some();
     // Only the browser that started the sign-in may finish it, and only once.
-    if !started_here || claims.issued_at > unix_now() + 5 || !dp.use_code(&claims.user_id, &claims.nonce) {
+    if !started_here || claims.issued_at > unix_now() + 5 {
+        return bad(expired);
+    }
+    // A code from before the user's sessions ended (sign out everywhere, a password change) ends
+    // with them, as cookies do.
+    let Some(valid_after) = dp.table().users.get(&claims.user_id).map(|u| u.valid_after).filter(|v| outlives(claims.issued_at, *v)) else {
+        return bad(expired);
+    };
+    if !dp.use_code(&claims.user_id, &claims.nonce) {
         return bad(expired);
     }
     let back = query_param(&form, "return");
     let mut resp = json(StatusCode::OK, &serde_json::json!({ "to": safe_path(back.as_deref()).unwrap_or("/") }));
     let ttl = dp.settings.tunnel_cookie_ttl_secs;
-    set_cookie(&mut resp, TUNNEL_COOKIE, &dp.signer().cookie(&claims.user_id, host, ttl), ttl);
+    set_cookie(&mut resp, TUNNEL_COOKIE, &dp.signer().cookie_after(&claims.user_id, host, ttl, valid_after), ttl);
     set_cookie(&mut resp, &state, "", 0);
     resp
 }

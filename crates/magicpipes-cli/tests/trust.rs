@@ -2180,7 +2180,6 @@ fn issued_at(cookie: &str) -> i64 {
 /// minted in the second of the sign-out must not outlive it. The test repeats until the cookie and
 /// the sign-out fall in one second (they usually do at once). The control: the cookie worked.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "SEC candidate T02-1: a tunnel cookie issued in the second of a revocation outlives it"]
 async fn a_cookie_from_the_second_of_a_sign_out_ends_with_it() {
     let env = server().await;
     let cast = Cast::new(&env).await;

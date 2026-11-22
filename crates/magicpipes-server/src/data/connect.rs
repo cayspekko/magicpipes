@@ -106,7 +106,7 @@ fn tunnel_name<'a>(asked: &'a str, base_domain: &str) -> &'a str {
 
 /// The tunnel's route, if the person may still use it.
 fn admitted<'t>(table: &'t RouteTable, p: &Person, name: &str, client: IpAddr) -> Option<&'t (Kind, Arc<Route>)> {
-    let user = table.users.get(&p.user_id).filter(|u| u.valid_after <= p.issued_at)?;
+    let user = table.users.get(&p.user_id).filter(|u| crate::tunnel_auth::outlives(p.issued_at, u.valid_after))?;
     table.by_connect.get(name).filter(|(_, r)| r.access.admits(&user.principal, client))
 }
 
@@ -115,7 +115,7 @@ impl DataPlane {
     pub fn connect_person(&self, pass: &str) -> Option<Person> {
         let claims = self.settings.signer.verify_pass(pass, &self.settings.management_host)?;
         let person = Person { user_id: claims.user_id, issued_at: claims.issued_at };
-        self.table().users.get(&person.user_id).filter(|u| u.valid_after <= person.issued_at)?;
+        self.table().users.get(&person.user_id).filter(|u| crate::tunnel_auth::outlives(person.issued_at, u.valid_after))?;
         Some(person)
     }
 

@@ -41,6 +41,21 @@ pub const CODE_TTL_SECS: i64 = 60;
 /// cookie, which browsers limit to about 4 KiB.
 const MAX_PATH: usize = 2048;
 
+/// When something issued now for a user counts as issued. A revocation ("sign out everywhere", a
+/// password change or reset) sets the user's `sessions_valid_after` to the second it happened, and
+/// only what was issued after that second counts ([`outlives`]). Whole seconds can't tell what was
+/// issued before a revocation in the same second from what came after, so what is issued now counts
+/// from the next second if a revocation was in this one: what came before ends, and a sign-in right
+/// after still works.
+pub fn issued_after(valid_after: i64) -> i64 {
+    unix_now().max(valid_after.saturating_add(1))
+}
+
+/// Whether something issued at `issued_at` outlives the user's last revocation at `valid_after`.
+pub fn outlives(issued_at: i64, valid_after: i64) -> bool {
+    issued_at > valid_after
+}
+
 #[derive(Clone)]
 pub struct Signer {
     key: Vec<u8>,
@@ -139,9 +154,14 @@ impl Signer {
         m.finalize().into_bytes().iter().map(|b| format!("{b:02x}")).collect()
     }
 
+    #[cfg(test)]
     fn issue(&self, kind: Kind, user_id: &str, host: &str, nonce: &str, ttl_secs: i64) -> String {
-        let now = unix_now();
-        let payload = format!("{}~{user_id}~{host}~{nonce}~{now}~{}", kind.tag(), now + ttl_secs);
+        self.issue_at(kind, user_id, host, nonce, unix_now(), ttl_secs)
+    }
+
+    /// Issued at `issued` (see [`issued_after`]), lasting `ttl_secs` from now.
+    fn issue_at(&self, kind: Kind, user_id: &str, host: &str, nonce: &str, issued: i64, ttl_secs: i64) -> String {
+        let payload = format!("{}~{user_id}~{host}~{nonce}~{issued}~{}", kind.tag(), unix_now().saturating_add(ttl_secs));
         let mac = self.mac(&payload);
         format!("{payload}~{mac}")
     }
@@ -158,14 +178,25 @@ impl Signer {
         secret::constant_time_eq(self.mac(payload).as_bytes(), mac.as_bytes()).then_some(payload)
     }
 
-    /// A one-time code for `host`, bound to the browser's state nonce.
-    pub fn code(&self, user_id: &str, host: &str, nonce: &str) -> String {
-        self.issue(Kind::Code, user_id, host, nonce, CODE_TTL_SECS)
+    /// A one-time code for `host`, bound to the browser's state nonce, for a user whose sessions
+    /// count from `valid_after`.
+    pub fn code_after(&self, user_id: &str, host: &str, nonce: &str, valid_after: i64) -> String {
+        self.issue_at(Kind::Code, user_id, host, nonce, issued_after(valid_after), CODE_TTL_SECS)
     }
 
-    /// The cookie for `host`.
+    /// The cookie for `host`, for a user whose sessions count from `valid_after`.
+    pub fn cookie_after(&self, user_id: &str, host: &str, ttl_secs: i64, valid_after: i64) -> String {
+        self.issue_at(Kind::Cookie, user_id, host, "-", issued_after(valid_after), ttl_secs)
+    }
+
+    #[cfg(test)]
+    pub fn code(&self, user_id: &str, host: &str, nonce: &str) -> String {
+        self.code_after(user_id, host, nonce, 0)
+    }
+
+    #[cfg(test)]
     pub fn cookie(&self, user_id: &str, host: &str, ttl_secs: i64) -> String {
-        self.issue(Kind::Cookie, user_id, host, "-", ttl_secs)
+        self.cookie_after(user_id, host, ttl_secs, 0)
     }
 
     fn verify(&self, kind: Kind, token: &str, host: &str) -> Option<Claims> {
@@ -188,9 +219,15 @@ impl Signer {
         self.verify(Kind::Cookie, token, host)
     }
 
-    /// A connect pass for `magicpipes connect`, bound to the management host. Each is distinct.
+    /// A connect pass for `magicpipes connect`, bound to the management host, for a user whose
+    /// sessions count from `valid_after`. Each is distinct.
+    pub fn pass_after(&self, user_id: &str, management_host: &str, ttl_secs: i64, valid_after: i64) -> String {
+        self.issue_at(Kind::Pass, user_id, management_host, &secret::random_string(16), issued_after(valid_after), ttl_secs)
+    }
+
+    #[cfg(test)]
     pub fn pass(&self, user_id: &str, management_host: &str, ttl_secs: i64) -> String {
-        self.issue(Kind::Pass, user_id, management_host, &secret::random_string(16), ttl_secs)
+        self.pass_after(user_id, management_host, ttl_secs, 0)
     }
 
     pub fn verify_pass(&self, token: &str, management_host: &str) -> Option<Claims> {
@@ -257,6 +294,24 @@ mod tests {
         let at_limit = format!("/{}", "a".repeat(MAX_PATH - 1));
         assert!(safe_path(Some(&at_limit)).is_some());
         assert_eq!(safe_path(Some(&format!("{at_limit}a"))), None);
+    }
+
+    /// SEC-015. Whole seconds: what was issued in the second of a revocation, before it, ends with
+    /// it; what is issued after it, in the same second, counts from the next one and outlives it.
+    #[test]
+    fn a_revocation_ends_what_its_own_second_issued_before_it() {
+        let s = Signer::for_tests();
+        let before = s.verify_cookie(&s.cookie_after("us_ann", "h.t", 60, 0), "h.t").unwrap().issued_at;
+        let revoked_at = before;
+        assert!(!outlives(before, revoked_at), "issued in the revocation's second, before it");
+        let after = s.verify_cookie(&s.cookie_after("us_ann", "h.t", 60, revoked_at), "h.t").unwrap().issued_at;
+        assert!(outlives(after, revoked_at) && after <= unix_now() + 1, "issued after it: {after}");
+        let pass = s.verify_pass(&s.pass_after("us_ann", "m.t", 60, revoked_at), "m.t").unwrap();
+        assert!(outlives(pass.issued_at, revoked_at));
+        let code = s.verify_code(&s.code_after("us_ann", "h.t", "n", revoked_at), "h.t").unwrap();
+        assert!(outlives(code.issued_at, revoked_at));
+        // Long after a revocation, what is issued counts from now.
+        assert!(issued_after(revoked_at - 3600) >= before && issued_after(revoked_at - 3600) <= unix_now());
     }
 
     #[test]

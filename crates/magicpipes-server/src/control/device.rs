@@ -132,7 +132,8 @@ impl ControlPlane {
         let Principal::User { id, .. } = who else {
             return Err(err(ErrorCode::Forbidden, "a connect pass is for a person: use one of your own API tokens, or sign in with your user account"));
         };
-        let pass = self.data.signer().pass(id, &self.cfg.management.hostname, ttl_secs);
+        let user = self.store.user(id).map_err(super::internal)?.ok_or_else(|| err(ErrorCode::NotFound, "no such user"))?;
+        let pass = self.data.signer().pass_after(id, &self.cfg.management.hostname, ttl_secs, user.sessions_valid_after);
         Ok((pass, unix_now() + ttl_secs))
     }
 

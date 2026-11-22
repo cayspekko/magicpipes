@@ -394,9 +394,18 @@ impl Store {
         let now = unix_now();
         self.with(|c| {
             c.execute("DELETE FROM sessions WHERE expires_at < ?1", [now])?;
+            // A session started in the second the user's sessions ended counts from the next one
+            // (`tunnel_auth::issued_after`), so what it opens outlives that revocation.
+            let created = match user_id {
+                Some(u) => {
+                    let valid_after: Option<i64> = c.query_row("SELECT sessions_valid_after FROM users WHERE id = ?1", [u], |r| r.get(0)).optional()?;
+                    crate::tunnel_auth::issued_after(valid_after.unwrap_or(0))
+                }
+                None => now,
+            };
             c.execute(
                 "INSERT INTO sessions (id_hash, user_id, org_id, csrf, created_at, expires_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![secret::sha256_hex(&cookie), user_id, DEFAULT_ORG, csrf, now, now + ttl_secs as i64],
+                params![secret::sha256_hex(&cookie), user_id, DEFAULT_ORG, csrf, created, now + ttl_secs as i64],
             )?;
             if let Some(u) = user_id {
                 c.execute(

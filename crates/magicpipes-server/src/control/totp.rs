@@ -160,8 +160,8 @@ impl ControlPlane {
 
     /// The note a right password gives an account that takes a code too.
     pub(super) fn pending_sign_in(&self, user: &UserRow) -> String {
-        let now = unix_now();
-        self.data.signer().seal(&format!("k~{}~{now}~{}", user.id, now + PENDING_SECS))
+        let (issued, now) = (crate::tunnel_auth::issued_after(user.sessions_valid_after), unix_now());
+        self.data.signer().seal(&format!("k~{}~{issued}~{}", user.id, now + PENDING_SECS))
     }
 
     /// Finishes a sign-in with the code after a password. `true` with the session: it took a
@@ -175,7 +175,7 @@ impl ControlPlane {
         }
         let user = self.store.user(user_id).map_err(logged(CodeError::Internal))?.ok_or(CodeError::Expired)?;
         // Disabled, or the password changed, since: that password no longer counts.
-        if user.disabled || !user.has_password || issued < user.sessions_valid_after {
+        if user.disabled || !user.has_password || !crate::tunnel_auth::outlives(issued, user.sessions_valid_after) {
             return Err(CodeError::Expired);
         }
         let recovery = self.second_factor(&user, code, "password")?;

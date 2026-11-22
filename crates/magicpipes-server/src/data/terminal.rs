@@ -286,7 +286,7 @@ async fn log_in(dp: &DataPlane, o: &Opening, login: &str, (cols, rows): (u32, u3
 
 /// The tunnel's route, if the person may still use it.
 fn admitted<'t>(table: &'t RouteTable, o: &Opening) -> Option<&'t Arc<Route>> {
-    let user = table.users.get(&o.user_id).filter(|u| u.valid_after <= o.signed_in_at)?;
+    let user = table.users.get(&o.user_id).filter(|u| crate::tunnel_auth::outlives(o.signed_in_at, u.valid_after))?;
     table.by_ssh.get(&o.name).filter(|r| r.tunnel_id == o.tunnel_id && r.access.admits(&user.principal, o.client))
 }
 

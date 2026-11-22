@@ -189,6 +189,12 @@ impl Directory {
         self.users.get(user_id).map(|u| u.email.as_str())
     }
 
+    /// When a user's sessions last ended ("sign out everywhere", a password change): what was
+    /// issued for them in or before that second no longer counts.
+    pub(super) fn sessions_valid_after(&self, user_id: &str) -> Option<i64> {
+        self.users.get(user_id).map(|u| u.sessions_valid_after)
+    }
+
     /// Users who are not disabled.
     pub(super) fn active_users(&self) -> impl Iterator<Item = &UserRow> {
         self.users.values().filter(|u| !u.disabled)
