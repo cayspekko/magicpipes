@@ -427,7 +427,7 @@ impl Store {
 
     /// Creates a session for a user (or, with `None`, an admin token). Returns `(cookie, csrf)`.
     pub fn create_session(&self, user_id: Option<&str>, ttl_secs: u64) -> anyhow::Result<(String, String)> {
-        Ok(self.with(|c| insert_session(c, user_id, ttl_secs))?)
+        self.with(|c| insert_session(c, user_id, ttl_secs))
     }
 
     /// A single sign-on's session (see [`Self::set_session_source`]), made only if a provider for
