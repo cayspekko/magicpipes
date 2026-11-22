@@ -1568,14 +1568,20 @@ async fn a_sign_in_code_works_once_for_its_host_and_its_browser() {
     cast.add(&env, &cast.laptop_a, &[&echo.port.to_string(), "--tcp", "--name", "db", "--tag", TEAM_A]).await;
     // The agent's readiness probe of the public one.
     let probed = p.seen().len();
-    let ask = |host: String, state: &'static str, back: &str| {
-        let (env, cookie) = (&env, cast.carol.cookie.clone());
+    let ask = |host: String, state: &str, back: &str| {
+        let (env, cookie, state) = (&env, cast.carol.cookie.clone(), state.to_string());
         let back = magicpipes_core::url::encode(back);
         async move { env.ui(&format!("/auth/tunnel?host={}&state={state}&return={back}", magicpipes_core::url::encode(&host)), Some(&cookie), None).await }
     };
     let mut wrong = Vec::new();
     let callback = format!("https://{wiki}:{}/.magicpipes/callback#code=", env.https_port);
-    let r = ask(wiki.clone(), "nonceonenonceonenonce", "/x?y=1").await;
+    // The control's attempt is one the tunnel host started: its nonce and state cookie come from
+    // its own sign-in redirect (SEC-019).
+    let first = env.tunnel_get(&wiki, "/", "", true).await;
+    let state = first.cookie_prefixed("__Host-mp_state_").expect("state cookie");
+    let state = state.split(';').next().unwrap().to_string();
+    let nonce = state.split_once('=').unwrap().0.strip_prefix("__Host-mp_state_").unwrap().to_string();
+    let r = ask(wiki.clone(), &nonce, "/x?y=1").await;
     let location = r.location.clone().unwrap_or_default();
     assert!(r.status == StatusCode::SEE_OTHER && location.starts_with(&callback), "the control: {} {location}", r.status);
     let fragment = location.split_once('#').unwrap().1.to_string();
@@ -1595,7 +1601,9 @@ async fn a_sign_in_code_works_once_for_its_host_and_its_browser() {
             wrong.push(format!("return={back:?}: sent to {l}"));
         }
     }
-    let state = "__Host-mp_state_nonceonenonceonenonce=1";
+    let state = state.as_str();
+    // The real state cookie with the last letter of its name dropped (its nonce changed).
+    let renamed = state.replacen(&format!("{nonce}="), &format!("{}=", &nonce[..nonce.len() - 1]), 1);
     let post = |host: &str, cookie: &str, body: &str| {
         let (env, host, cookie, body) = (&env, host.to_string(), cookie.to_string(), body.to_string());
         async move { env.tunnel_post(&host, "/.magicpipes/callback", &cookie, &body).await }
@@ -1605,7 +1613,7 @@ async fn a_sign_in_code_works_once_for_its_host_and_its_browser() {
         ("on another tunnel", ci.as_str(), state),
         ("without the state cookie", wiki.as_str(), ""),
         ("with another attempt's state cookie", wiki.as_str(), "__Host-mp_state_noncetwononcetwononce=1"),
-        ("with the state cookie's name changed", wiki.as_str(), "__Host-mp_state_nonceonenonceonenonc=1"),
+        ("with the state cookie's name changed", wiki.as_str(), renamed.as_str()),
     ] {
         let r = post(host, cookie, &fragment).await;
         if r.status != StatusCode::UNAUTHORIZED || r.cookie("__Host-mp_tunnel").is_some() {
@@ -2024,7 +2032,6 @@ async fn tunnel_host_pages(hsts: bool) {
 /// pinned what happens today, at the auditor's request.) The controls: the cookie works before,
 /// and the two allowed requests clear it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "SEC-021 (open): /.magicpipes/logout answers any method from any origin"]
 async fn only_the_tunnels_own_page_signs_its_visitor_out() {
     let env = server().await;
     let cast = Cast::new(&env).await;
@@ -2076,7 +2083,6 @@ async fn only_the_tunnels_own_page_signs_its_visitor_out() {
 /// private), or the management host's `__Host-mp_session`, never reaches the client, on a public
 /// tunnel and a private one. The control: the application's own cookie does.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "SEC-019 (open): an application's Set-Cookie for __Host-mp_* names reaches the browser"]
 async fn an_application_cannot_set_magicpipes_own_cookies() {
     let env = server().await;
     let cast = Cast::new(&env).await;
@@ -2116,7 +2122,6 @@ async fn an_application_cannot_set_magicpipes_own_cookies() {
 /// with `state=N`, and the code comes back to a page the attacker controls. The control: the
 /// state cookie the tunnel host set itself, in its sign-in redirect, works.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "SEC-019 (open): the exchange takes a state cookie whose value the server didn't make"]
 async fn a_sign_in_state_the_server_did_not_make_is_refused() {
     let env = server().await;
     let cast = Cast::new(&env).await;
@@ -2142,7 +2147,6 @@ async fn a_sign_in_state_the_server_did_not_make_is_refused() {
 /// `X-Rewrite-URL` and `X-Original-Host` arrive only as the server sets them, or not at all, on a
 /// request and an upgrade. The control: the client's own `X-Theirs` arrives.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "SEC-020 (open): forwarding headers other than three reach applications as the client sent them"]
 async fn a_client_cannot_say_which_port_prefix_or_address_it_asked_for() {
     let env = Env::new(Tls::DevCa).await;
     let cast = Cast::new(&env).await;
@@ -2276,7 +2280,6 @@ async fn a_registration_never_opens_a_ports_allow_list() {
 /// outside her list (127.0.0.1) is still cut off before anything reaches her application. The
 /// control: it is cut off before, and a client the list names is let in.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "SEC-008 (open): a registration with a wider allow-list opens a port in place"]
 async fn a_registration_never_widens_a_ports_allow_list() {
     let env = server().await;
     let cast = Cast::new(&env).await;
@@ -2660,7 +2663,7 @@ async fn browser_a_sibling_cannot_plant_or_push_out_cookies() {
 /// cache and starts the sign-in itself (T02-R-1). Each runs in a browser of its own. The control:
 /// each worker was registered (phase "sw").
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "SEC-012 (open): a service worker a name's previous holder left reads the next holder's private app; needs Chrome and Node 22+"]
+#[ignore = "needs Chrome and Node 22+"]
 async fn browser_a_names_previous_holder_gains_nothing_from_its_service_worker() {
     let mut wrong = Vec::new();
     for worker in [Worker::Plain, Worker::Cached] {

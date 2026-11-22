@@ -22,11 +22,14 @@ use magicpipes_core::{secret, unix_now, url};
 use super::proxy::{ProxyBody, error_page};
 use super::{DataPlane, Route, RouteTable, TunnelUser};
 use crate::authz::{self, Action, Principal, Resource};
-use crate::tunnel_auth::{CALLBACK_PATH, CALLBACK_SCRIPT_PATH, LOGOUT_PATH, MANAGEMENT_COOKIES, RESERVED_PREFIX, STATE_COOKIE, TUNNEL_COOKIE, cookie, outlives, safe_path, token_safe};
+use crate::tunnel_auth::{CALLBACK_PATH, CALLBACK_SCRIPT_PATH, CLEARED_COOKIE, LOGOUT_PATH, MANAGEMENT_COOKIES, RESERVED_PREFIX, STATE_COOKIE, TUNNEL_COOKIE, cookie, outlives, safe_path, token_safe};
 
 /// Largest body the code exchange accepts.
 const MAX_EXCHANGE_BODY: usize = 4096;
 const EXCHANGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// How long a browser remembers that its storage for a tunnel was cleared: the longest a browser
+/// keeps a cookie (400 days, RFC 6265bis).
+const CLEARED_TTL_SECS: i64 = 400 * 24 * 3600;
 
 /// The state cookie of one sign-in attempt. Each attempt has its own, so tabs that sign in at
 /// the same time don't overwrite each other's.
@@ -34,13 +37,18 @@ fn state_cookie(nonce: &str) -> String {
     format!("{STATE_COOKIE}{nonce}")
 }
 
+/// Whether `kv` (`name=value…`) is one of MagicPipes' own cookies: the tunnel's, its sign-in
+/// attempts', the cleared marker's, or the management host's. Browsers trim the name.
+fn ours(kv: &[u8]) -> bool {
+    let name = kv.split(|b| *b == b'=').next().unwrap_or_default().trim_ascii();
+    [TUNNEL_COOKIE, CLEARED_COOKIE].iter().chain(&MANAGEMENT_COOKIES).any(|n| name == n.as_bytes()) || name.starts_with(STATE_COOKIE.as_bytes())
+}
+
 /// Removes MagicPipes' own cookies before a request reaches the tunnel's application: the tunnel's,
 /// its sign-in attempts', and the management host's, which a browser keeps there but another client
 /// may send anyway. A request without any keeps its headers as they came. Works on bytes: another
 /// cookie that isn't valid text must not hide ours.
 pub(super) fn strip_cookies(headers: &mut HeaderMap) {
-    let named = |kv: &[u8], name: &str| kv.starts_with(name.as_bytes()) && kv.get(name.len()) == Some(&b'=');
-    let ours = |kv: &[u8]| named(kv, TUNNEL_COOKIE) || kv.starts_with(STATE_COOKIE.as_bytes()) || MANAGEMENT_COOKIES.iter().any(|n| named(kv, n));
     let cookies = |h: &HeaderMap| -> Vec<Vec<u8>> {
         h.get_all(header::COOKIE).iter().flat_map(|v| v.as_bytes().split(|b| *b == b';')).map(|kv| kv.trim_ascii().to_vec()).collect()
     };
@@ -54,6 +62,31 @@ pub(super) fn strip_cookies(headers: &mut HeaderMap) {
         && let Ok(v) = HeaderValue::from_bytes(&kept.join(&b"; "[..]))
     {
         headers.insert(header::COOKIE, v);
+    }
+}
+
+/// Drops the `Set-Cookie`s of an application's response that would set, replace or clear one of
+/// MagicPipes' own cookies on the tunnel's host (SEC-019): a sign-in state for a nonce it chose, a
+/// tunnel cookie of its owner's, the visitor's sign-out. A nameless cookie whose value looks like
+/// a `__Host-` one is dropped too, since an older browser sends it back as `name=value`.
+pub(super) fn drop_our_set_cookies(headers: &mut HeaderMap) {
+    let ours_set = |c: &HeaderValue| {
+        let pair = c.as_bytes().split(|b| *b == b';').next().unwrap_or_default().trim_ascii();
+        // Without a name (`=v` or `v`), the value is what a browser sends back.
+        let value = match pair.splitn(2, |b| *b == b'=').collect::<Vec<_>>().as_slice() {
+            [name, _] if !name.trim_ascii().is_empty() => return ours(pair),
+            [_, value] => value.trim_ascii(),
+            _ => pair,
+        };
+        ours(value) || value.get(..7).is_some_and(|p| p.eq_ignore_ascii_case(b"__Host-"))
+    };
+    if !headers.get_all(header::SET_COOKIE).iter().any(ours_set) {
+        return;
+    }
+    let kept: Vec<HeaderValue> = headers.get_all(header::SET_COOKIE).iter().filter(|c| !ours_set(c)).cloned().collect();
+    headers.remove(header::SET_COOKIE);
+    for cookie in kept {
+        headers.append(header::SET_COOKIE, cookie);
     }
 }
 
@@ -109,25 +142,30 @@ fn set_cookie(resp: &mut Response<ProxyBody>, name: &str, value: &str, max_age: 
     }
 }
 
-/// The sign-in redirect of a private tunnel. It also ends what the origin holds in the browser
-/// (`Clear-Site-Data`): service workers, storage and cache that the hostname's previous holder, or
-/// the tunnel's application while it was public, left there could otherwise answer the sign-in's
-/// callback and read its code. The tunnel's own application loses them too, once per sign-in.
-fn redirect(to: &str) -> Response<ProxyBody> {
-    Response::builder()
-        .status(StatusCode::SEE_OTHER)
-        .header(header::LOCATION, to)
-        .header(header::CACHE_CONTROL, "no-store")
-        .header("clear-site-data", r#""cache", "storage""#)
-        .header(ERROR_HEADER, ErrorCode::Unauthenticated.as_str())
+/// The sign-in redirect of a private tunnel. Unless `cleared`, it also ends what the origin holds in
+/// the browser (`Clear-Site-Data`): service workers, storage and cache that the hostname's previous
+/// holder, or the tunnel's application while it was public, left there could otherwise answer the
+/// sign-in's callback and read its code. `cleared` is a browser that has already signed in to this
+/// tunnel (not to an earlier one on the name), after a redirect like this: its storage is the
+/// tunnel's own application's, which keeps it.
+fn redirect(to: &str, cleared: bool) -> Response<ProxyBody> {
+    let mut b = Response::builder().status(StatusCode::SEE_OTHER).header(header::LOCATION, to).header(header::CACHE_CONTROL, "no-store");
+    if !cleared {
+        b = b.header("clear-site-data", r#""cache", "storage""#);
+    }
+    b.header(ERROR_HEADER, ErrorCode::Unauthenticated.as_str())
         .body(Full::new(Bytes::new()).map_err(|never| match never {}).boxed())
         .unwrap_or_else(|_| error_page(ErrorCode::BadUri, "Invalid address."))
 }
 
-/// A browser navigating to a page, which can be sent to sign in; anything else gets a 401.
+/// A browser navigating to a page, which can be sent to sign in; anything else gets a 401. A browser
+/// says what a request is for (`Sec-Fetch-*`), and a page's script can't claim a top-level
+/// navigation: so a script (or a service worker's) `fetch` never gets a sign-in started.
 fn is_navigation(req: &Request<Incoming>) -> bool {
-    let accept = req.headers().get(header::ACCEPT).and_then(|v| v.to_str().ok()).unwrap_or("");
-    matches!(*req.method(), Method::GET | Method::HEAD) && accept.contains("text/html")
+    let h = req.headers();
+    let accept = h.get(header::ACCEPT).and_then(|v| v.to_str().ok()).unwrap_or("");
+    let fetch = |name: &str, want: &str| h.get(name).is_none_or(|v| v.as_bytes().eq_ignore_ascii_case(want.as_bytes()));
+    matches!(*req.method(), Method::GET | Method::HEAD) && accept.contains("text/html") && fetch("sec-fetch-mode", "navigate") && fetch("sec-fetch-dest", "document")
 }
 
 /// A request admitted to a private tunnel: the user, and when their cookie was issued.
@@ -175,6 +213,14 @@ pub(super) fn check(dp: &DataPlane, req: &Request<Incoming>, host: &str, route: 
         set_cookie(&mut resp, TUNNEL_COOKIE, "", 0);
         return Err(resp);
     }
+    let signer = dp.signer();
+    let cleared = cookie(req.headers(), CLEARED_COOKIE).is_some_and(|v| secret::constant_time_eq(v.as_bytes(), signer.cleared(host, &route.tunnel_id).as_bytes()));
+    // A browser updating a service worker it holds for this address, before it ever signed in to
+    // this tunnel: the worker isn't this tunnel's (it came from the name's previous holder, or from
+    // the application while it was public). It gets one that removes itself.
+    if !cleared && req.headers().contains_key("service-worker") {
+        return Err(worker_that_leaves());
+    }
     if !is_navigation(req) {
         return Err(error_page(ErrorCode::Unauthenticated, "Sign in to use this tunnel."));
     }
@@ -186,8 +232,8 @@ pub(super) fn check(dp: &DataPlane, req: &Request<Incoming>, host: &str, route: 
         url::encode(host),
         url::encode(back)
     );
-    let mut resp = redirect(&to);
-    set_cookie(&mut resp, &state_cookie(&nonce), "1", 600);
+    let mut resp = redirect(&to, cleared);
+    set_cookie(&mut resp, &state_cookie(&nonce), &signer.state(host, &nonce), 600);
     Err(resp)
 }
 
@@ -207,17 +253,68 @@ pub(super) async fn reserved(dp: &DataPlane, req: Request<Incoming>, host: &str)
         (Method::GET | Method::HEAD, CALLBACK_PATH) => callback_page(),
         (Method::GET | Method::HEAD, CALLBACK_SCRIPT_PATH) => callback_script(),
         (Method::POST, CALLBACK_PATH) => exchange(dp, req, host).await,
-        (_, LOGOUT_PATH) => {
+        // Signing out takes a POST from the tunnel's own page (SEC-021); anything else, from
+        // another tunnel or site, a link or another method, gets a page with the button instead.
+        (Method::POST, LOGOUT_PATH) if from_own_page(req.headers()) => {
             let mut resp = error_page(ErrorCode::Unauthenticated, "You are signed out of this tunnel.");
             *resp.status_mut() = StatusCode::OK;
             set_cookie(&mut resp, TUNNEL_COOKIE, "", 0);
             resp
         }
+        (_, LOGOUT_PATH) => logout_page(host),
         (_, path) => {
             debug_assert!(path.starts_with(RESERVED_PREFIX));
             error_page(ErrorCode::NotFound, "There is nothing here.")
         }
     }
+}
+
+/// Whether a request comes from a page of the tunnel's own origin: a browser says so
+/// (`Sec-Fetch-Site: same-origin`); a client that isn't a browser says nothing.
+fn from_own_page(headers: &HeaderMap) -> bool {
+    headers.get("sec-fetch-site").is_none_or(|v| v.as_bytes().eq_ignore_ascii_case(b"same-origin"))
+}
+
+/// What `/.magicpipes/logout` shows to anything but a POST from the tunnel's own page: a button
+/// that signs out, and no change.
+fn logout_page(host: &str) -> Response<ProxyBody> {
+    const HEAD: &str = concat!(
+        r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light dark"><title>Sign out</title><style>"#,
+        magicpipes_core::theme_palette!(),
+        r#"body{margin:0;min-height:100vh;display:grid;grid-template-columns:minmax(0,1fr);place-items:center;background:var(--bg);color:var(--ink);font:15px/1.55 var(--sans)}main{box-sizing:border-box;width:min(30em,100%);padding:24px 16px;overflow-wrap:anywhere}h1{font-size:19px;font-weight:500}button{font:500 15px/1 var(--sans);padding:12px 18px;min-height:44px;border-radius:10px;border:1px solid var(--ink);background:var(--ink);color:var(--bg);cursor:pointer}button:focus-visible{outline:2px solid var(--accent);outline-offset:2px}</style></head>"#,
+    );
+    let body = format!(
+        r#"{HEAD}
+<body><main><h1>Sign out of {}?</h1><form method="post" action="/.magicpipes/logout"><button type="submit">Sign out</button></form></main></body></html>"#,
+        crate::mgmt::esc(host)
+    );
+    Response::builder()
+        .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+        .header(header::CACHE_CONTROL, "no-store")
+        .header(header::REFERRER_POLICY, "no-referrer")
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .header(
+            header::CONTENT_SECURITY_POLICY,
+            "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
+        )
+        .body(Full::new(Bytes::from(body)).map_err(|never| match never {}).boxed())
+        .unwrap_or_else(|_| error_page(ErrorCode::Internal, "Something went wrong."))
+}
+
+/// A service worker script that replaces the one a browser asked to update, then unregisters
+/// itself and reloads the pages it held, so they come from the server again.
+fn worker_that_leaves() -> Response<ProxyBody> {
+    let mut resp = own_page(
+        "text/javascript; charset=utf-8",
+        r#"self.addEventListener("install", () => self.skipWaiting());
+self.addEventListener("activate", (e) => e.waitUntil((async () => {
+  await self.registration.unregister();
+  for (const c of await self.clients.matchAll({ type: "window" })) c.navigate(c.url);
+})()));
+"#,
+    );
+    resp.headers_mut().insert(ERROR_HEADER, HeaderValue::from_static(ErrorCode::Unauthenticated.as_str()));
+    resp
 }
 
 /// Our own pages on a tunnel host: only our script, and requests back to this host.
@@ -302,7 +399,10 @@ async fn exchange(dp: &DataPlane, req: Request<Incoming>, host: &str) -> Respons
     let form = String::from_utf8_lossy(&body);
     let Some(claims) = query_param(&form, "code").and_then(|c| dp.signer().verify_code(&c, host)) else { return bad(expired) };
     let state = state_cookie(&claims.nonce);
-    let started_here = token_safe(&claims.nonce) && cookie(&headers, &state).is_some();
+    // The state cookie this host set in its own sign-in redirect, not one a page or an application
+    // set for a nonce it chose (SEC-019).
+    let made_here = |v: &str| secret::constant_time_eq(v.as_bytes(), dp.signer().state(host, &claims.nonce).as_bytes());
+    let started_here = token_safe(&claims.nonce) && cookie(&headers, &state).is_some_and(made_here);
     // Only the browser that started the sign-in may finish it, and only once.
     if !started_here || claims.issued_at > unix_now() + 5 {
         return bad(expired);
@@ -320,6 +420,9 @@ async fn exchange(dp: &DataPlane, req: Request<Incoming>, host: &str) -> Respons
     let ttl = dp.settings.tunnel_cookie_ttl_secs;
     set_cookie(&mut resp, TUNNEL_COOKIE, &dp.signer().cookie_after(&claims.user_id, host, ttl, valid_after), ttl);
     set_cookie(&mut resp, &state, "", 0);
+    if let Some(route) = dp.lookup(host) {
+        set_cookie(&mut resp, CLEARED_COOKIE, &dp.signer().cleared(host, &route.tunnel_id), CLEARED_TTL_SECS);
+    }
     resp
 }
 
@@ -357,6 +460,56 @@ mod tests {
         assert_eq!(theirs.get_all(header::COOKIE).iter().count(), 2);
 
         assert_eq!(query_param("x=1&return=%2Fa%3Fb%3Dc", "return").as_deref(), Some("/a?b=c"));
+    }
+
+    /// SEC-019. An application never sets, replaces or clears MagicPipes' own cookies on its host,
+    /// however it spells the name; a nameless cookie that a browser would send back as one of ours
+    /// goes too. Its own cookies, lookalikes included, stay.
+    #[test]
+    fn an_application_cannot_set_our_cookies() {
+        let set = |cookies: &[&'static str]| {
+            let mut h = HeaderMap::new();
+            for c in cookies {
+                h.append(header::SET_COOKIE, HeaderValue::from_static(c));
+            }
+            drop_our_set_cookies(&mut h);
+            h.get_all(header::SET_COOKIE).iter().map(|v| v.to_str().unwrap().to_string()).collect::<Vec<_>>()
+        };
+        let dropped = [
+            "__Host-mp_tunnel=x; Path=/; Secure",
+            "__Host-mp_tunnel=; Max-Age=0",
+            " __Host-mp_tunnel =x",
+            "__Host-mp_state_n1=1; Max-Age=31536000",
+            "__Host-mp_state_=1",
+            "__Host-mp_cleared=x",
+            "__Host-mp_session=x",
+            "__Host-mp_code=x",
+            "__Host-mp_oidc=x",
+            "=__Host-mp_tunnel=x",
+            "__Host-mp_tunnel",
+            "= __host-anything=x",
+        ];
+        for c in dropped {
+            assert_eq!(set(&[c]), Vec::<String>::new(), "{c:?}");
+        }
+        let kept = ["theirs=1; Path=/", "__Host-mp_tunnelx=1", "__Host-theirs=1; Path=/; Secure", "mp_tunnel=1", "a=__Host-mp_tunnel=x", "plain"];
+        for c in kept {
+            assert_eq!(set(&[c]), [c], "{c:?}");
+        }
+        assert_eq!(set(&["a=1", "__Host-mp_tunnel=x", "b=2"]), ["a=1", "b=2"]);
+    }
+
+    /// SEC-019. A sign-in's state cookie is one only this server makes, for that host and nonce.
+    #[test]
+    fn a_state_is_bound_to_its_host_nonce_and_key() {
+        let s = crate::tunnel_auth::Signer::for_tests();
+        let v = s.state("app.t.test", "n1");
+        assert_eq!(v, s.state("APP.t.test", "n1"));
+        assert_ne!(v, s.state("app.t.test", "n2"));
+        assert_ne!(v, s.state("other.t.test", "n1"));
+        assert_ne!(v, crate::tunnel_auth::Signer::for_tests().state("app.t.test", "n1"));
+        assert_ne!(s.cleared("app.t.test", "tn_a"), s.cleared("app.t.test", "tn_b"), "a new tunnel on the name");
+        assert_ne!(s.cleared("app.t.test", "n1"), v, "a marker is not a state");
     }
 
     #[test]

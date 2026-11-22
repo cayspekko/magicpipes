@@ -1574,8 +1574,16 @@ async fn port_tunnels() {
     assert_eq!((t["public_port"].as_u64(), t["reachable"].as_bool()), (Some(port as u64), Some(false)));
     assert_eq!(t["allow"], serde_json::json!(["10.0.0.0/8"]));
     assert!(tcp_roundtrip(port, b"blocked").await.is_empty(), "client outside the allow-list");
-    let t = add_json(&env, &[&echo.port.to_string(), "--tcp", "--allow-cidr", "10.0.0.0/8", "--allow-cidr", "127.0.0.1"]).await;
-    assert_eq!(t["reachable"], true);
+    // A wider list isn't taken in place (SEC-008): that takes a remove and an add, on the same port.
+    let out = env.cli(&["add", &echo.port.to_string(), "--tcp", "--allow-cidr", "10.0.0.0/8", "--allow-cidr", "127.0.0.1", "--json"]).await;
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["error"]["code"], "invalid_request", "{v}");
+    assert!(v["error"]["message"].as_str().unwrap().contains("remove it first"), "{v}");
+    assert!(tcp_roundtrip(port, b"blocked").await.is_empty(), "the list still applies");
+    let name = t["name"].as_str().unwrap().to_string();
+    env.cli_ok(&["remove", &name]).await;
+    let t = add_json(&env, &[&echo.port.to_string(), "--tcp", "--name", &name, "--allow-cidr", "10.0.0.0/8", "--allow-cidr", "127.0.0.1", "--remote-port", &port.to_string()]).await;
+    assert_eq!((t["public_port"].as_u64(), t["reachable"].as_bool()), (Some(port as u64), Some(true)), "{t}");
     assert_eq!(tcp_roundtrip(port, b"allowed").await, b"allowed");
     // Narrowing the allow-list closes a connection already open from a network it now excludes.
     {
@@ -2530,6 +2538,71 @@ async fn sign_in_paths_belong_to_magicpipes_on_every_tunnel_host() {
     assert_eq!(r.headers().get("clear-site-data").and_then(|v| v.to_str().ok()), Some(r#""cache", "storage""#), "{r:?}");
 }
 
+/// SEC-012, SEC-019. A sign-in to a private tunnel starts only from a browser's own navigation (a
+/// script's `fetch`, which the browser marks as such, gets a 401 and no state cookie), and its
+/// redirect clears what the browser keeps for the address (`Clear-Site-Data`) until the browser has
+/// signed in to this tunnel once; then the application's storage is left alone. A new tunnel on the
+/// name (another holder) clears it again, and a marker the server didn't make counts for nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sign_in_clears_a_browser_once_per_tunnel() {
+    let env = Env::new(Tls::DevCa).await;
+    let admin = env.admin_token();
+    let body = serde_json::json!({ "email": "ann@example.com", "password": "correct horse battery" });
+    let (_, v) = env.api_json("POST", "/api/v1/users", Some(&admin), body).await;
+    let ann_id = v["user"]["id"].as_str().unwrap().to_string();
+    let ann = sign_in(&env, "ann@example.com", "correct horse battery").await;
+    let body = serde_json::json!({ "owner_user_id": ann_id, "allow_public": false });
+    let (_, v) = env.api_json("POST", "/api/v1/enrollments", Some(&admin), body).await;
+    let (url, ca) = (env.server_url(), env.ca_path.to_string_lossy().to_string());
+    env.cli_ok(&["login", "--server", &url, "--token", v["enrollment_token"].as_str().unwrap(), "--ca-cert", &ca, "--name", "anns-laptop"]).await;
+    let app = common::http_app(Arc::new(tokio::sync::Notify::new())).await;
+    let port = app.port.to_string();
+    let wiki = hostname(add_json(&env, &[&port, "--name", "wiki"]).await["public_url"].as_str().unwrap());
+    // `/` as a browser asks for it: status, whether it clears, and the state cookie it sets.
+    let open = |cookie: String, headers: &'static [(&'static str, &'static str)]| {
+        let (env, wiki) = (&env, wiki.clone());
+        async move {
+            let mut b = Request::builder().uri("/").header(header::HOST, format!("{wiki}:{}", env.https_port)).header(header::ACCEPT, "text/html");
+            if !cookie.is_empty() {
+                b = b.header(header::COOKIE, cookie);
+            }
+            for (k, v) in headers {
+                b = b.header(*k, *v);
+            }
+            let r = env.send(&wiki, env.https_port, b.body(Full::new(Bytes::new())).unwrap()).await;
+            let state = r.headers().get_all(header::SET_COOKIE).iter().any(|c| c.as_bytes().starts_with(b"__Host-mp_state_"));
+            (r.status(), r.headers().contains_key("clear-site-data"), state)
+        }
+    };
+    let navigate: &[(&str, &str)] = &[("sec-fetch-mode", "navigate"), ("sec-fetch-dest", "document"), ("sec-fetch-site", "none")];
+    assert_eq!(open(String::new(), navigate).await, (StatusCode::SEE_OTHER, true, true), "a navigation starts a sign-in and clears");
+    assert_eq!(open(String::new(), &[]).await, (StatusCode::SEE_OTHER, true, true), "a client that says nothing of what it is");
+    for fetch in [&[("sec-fetch-mode", "cors"), ("sec-fetch-dest", "empty")][..], &[("sec-fetch-mode", "no-cors")], &[("sec-fetch-mode", "navigate"), ("sec-fetch-dest", "iframe")]] {
+        let (status, _, state) = open(String::new(), fetch).await;
+        assert_eq!((status, state), (StatusCode::UNAUTHORIZED, false), "{fetch:?} starts no sign-in");
+    }
+    // Ann signs in; the browser now holds the marker for this tunnel.
+    let sign_in_to = async || {
+        let first = env.tunnel_get(&wiki, "/", "", true).await;
+        let state = first.cookie_prefixed("__Host-mp_state_").expect("state cookie");
+        let at = first.location.unwrap().strip_prefix(&format!("https://localhost:{}", env.mgmt_port)).unwrap().to_string();
+        let auth = env.ui(&at, Some(&ann), None).await;
+        let fragment = auth.location.unwrap().split_once('#').unwrap().1.to_string();
+        let done = env.tunnel_post(&wiki, "/.magicpipes/callback", &state, &fragment).await;
+        assert_eq!(done.status, 200, "{}", done.body);
+        done.cookie("__Host-mp_cleared").expect("the marker")
+    };
+    let cleared = sign_in_to().await;
+    assert_eq!(open(cleared.clone(), navigate).await, (StatusCode::SEE_OTHER, false, true), "signed in to this tunnel before: no clearing");
+    let forged = format!("__Host-mp_cleared={}", "0".repeat(64));
+    assert_eq!(open(forged, navigate).await, (StatusCode::SEE_OTHER, true, true), "a marker the server didn't make");
+    // The name passes to a new tunnel: the old marker is for nothing.
+    env.cli_ok(&["remove", "wiki"]).await;
+    add_json(&env, &[&port, "--name", "wiki"]).await;
+    assert_eq!(open(cleared, navigate).await, (StatusCode::SEE_OTHER, true, true), "a new tunnel on the name clears again");
+    assert_ne!(sign_in_to().await, String::new());
+}
+
 /// Signing in to private tunnels in a real browser (headless Chrome via `scripts/browser-sign-in.mjs`):
 /// plain HTTP clients don't apply CSP or cookie rules, and that is where sign-in flows break.
 /// Not run by default; needs Chrome and Node 22 or newer:
@@ -2668,6 +2741,25 @@ fn session_of(resp: &common::UiResponse) -> String {
     let cookie = resp.cookie.clone().unwrap_or_else(|| panic!("signed in: {} {}", resp.status, resp.html));
     assert!(cookie.starts_with("__Host-mp_session="), "{cookie}");
     cookie
+}
+
+/// SEC-026. A single sign-on that confirms a new account's address gives it an email-domain rule's
+/// tag at once, without waiting for some other change to reload the directory.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_confirmed_address_gets_its_domains_tag_at_once() {
+    let idp = common::FakeOidc::start().await;
+    let dir = std::env::temp_dir().join(format!("mp-oidc-domain-{}", std::process::id()));
+    let env = Env::with_config(Tls::DevCa, &idp.config(&dir, r#"allowed_email_domains = ["example.org"]"#, false)).await;
+    let admin = env.admin_token();
+    env.api_json("POST", "/api/v1/tags", Some(&admin), serde_json::json!({ "name": "team:org" })).await;
+    let (s, v) = env.api_json("POST", "/api/v1/tag-rules", Some(&admin), serde_json::json!({ "source": "*", "claim": "", "value": "example.org", "tag": "team:org" })).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    *idp.person.lock().unwrap() = common::OidcPerson::new("dev-1", "dev@example.org");
+    session_of(&oidc_sign_in(&env, None).await);
+    let (_, list) = env.api("GET", "/api/v1/users", Some(&admin)).await;
+    let dev = list["users"].as_array().unwrap().iter().find(|u| u["email"] == "dev@example.org").unwrap().clone();
+    assert_eq!(dev["email_verified"], true, "{dev}");
+    assert!(dev["rule_tags"].as_array().is_some_and(|t| t.contains(&serde_json::json!("team:org"))), "the rule's tag at once: {dev}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

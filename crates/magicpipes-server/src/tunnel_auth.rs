@@ -5,7 +5,9 @@
 //! The management cookie never leaves the management host, so a tunnel host gets its own:
 //!
 //! 1. The tunnel host sets `__Host-mp_state_<nonce>` and sends the browser to
-//!    `/auth/tunnel?host=…&state=<nonce>` on the management host.
+//!    `/auth/tunnel?host=…&state=<nonce>` on the management host. Only a browser's own navigation
+//!    gets this redirect, and the cookie's value is a MAC of the host and nonce
+//!    ([`Signer::state`]), so a page's script can't start a sign-in whose state it made itself.
 //! 2. There, a signed-in user who may connect gets a code, valid for 60 s and bound to the host
 //!    and the nonce, and is sent to `https://<host>/.magicpipes/callback#code=…`. The code is in
 //!    the fragment, so no server, log or Referer sees it. Sign-in forms never redirect there
@@ -13,7 +15,9 @@
 //!    host answers a sign-in with a page that moves on by itself.
 //! 3. The callback page's script posts the code to its own host, which accepts it once, only
 //!    with the matching state cookie, and sets `__Host-mp_tunnel`: the user and host, signed,
-//!    until the session's maximum age.
+//!    until the session's maximum age; and `__Host-mp_cleared` ([`Signer::cleared`]), which
+//!    says this browser's storage for the host was cleared for this tunnel, so later sign-ins
+//!    to it leave the application's storage alone.
 //!
 //! Every request then rechecks the cookie against the current users and tags, so revoking access
 //! takes effect at once. Tokens are `kind~user~host~nonce~issued~expires~hmac` with an
@@ -37,6 +41,9 @@ pub const SESSION_COOKIE: &str = "__Host-mp_session";
 pub const CODE_COOKIE: &str = "__Host-mp_code";
 pub const OIDC_COOKIE: &str = "__Host-mp_oidc";
 pub const MANAGEMENT_COOKIES: [&str; 3] = [SESSION_COOKIE, CODE_COOKIE, OIDC_COOKIE];
+/// Set on a private tunnel's host at the end of a sign-in: the browser has been through a sign-in
+/// redirect that cleared the origin's storage, for this tunnel (not the name's previous holder).
+pub const CLEARED_COOKIE: &str = "__Host-mp_cleared";
 /// Paths on every tunnel host that MagicPipes answers itself.
 pub const RESERVED_PREFIX: &str = "/.magicpipes/";
 pub const CALLBACK_PATH: &str = "/.magicpipes/callback";
@@ -182,6 +189,18 @@ impl Signer {
     pub fn open<'a>(&self, sealed: &'a str) -> Option<&'a str> {
         let (payload, mac) = sealed.rsplit_once('~')?;
         secret::constant_time_eq(self.mac(payload).as_bytes(), mac.as_bytes()).then_some(payload)
+    }
+
+    /// The value of a sign-in attempt's state cookie on `host`: only the server can make it, so a
+    /// state cookie a page or an application set for a nonce of its choosing doesn't count.
+    pub fn state(&self, host: &str, nonce: &str) -> String {
+        self.mac(&format!("s~{}~{nonce}", host.to_ascii_lowercase()))
+    }
+
+    /// The value of [`CLEARED_COOKIE`] for `tunnel_id` on `host`. A tunnel's id is new when a name
+    /// changes hands, so a browser that signed in to the name's previous tunnel holds no valid one.
+    pub fn cleared(&self, host: &str, tunnel_id: &str) -> String {
+        self.mac(&format!("v~{}~{tunnel_id}", host.to_ascii_lowercase()))
     }
 
     /// A one-time code for `host`, bound to the browser's state nonce, for a user whose sessions

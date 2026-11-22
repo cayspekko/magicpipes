@@ -9,6 +9,32 @@ use magicpipes_core::cidr::Cidr;
 
 pub const FORWARDED_FOR: &str = "x-forwarded-for";
 
+/// Headers in which a proxy tells an application how a request reached it: the client's address,
+/// scheme, port, host, path or server. From a peer that isn't a trusted proxy they say only what
+/// the client chose, so they are dropped (SEC-020). `X-Forwarded-For`, `-Host` and `-Proto` are
+/// then set by the server itself.
+const FORWARDING: [&str; 19] = [
+    "forwarded",
+    "x-real-ip",
+    "x-forwarded-port",
+    "x-forwarded-prefix",
+    "x-forwarded-server",
+    "x-forwarded-scheme",
+    "x-forwarded-ssl",
+    "x-forwarded-protocol",
+    "x-forwarded-uri",
+    "x-forwarded-path",
+    "x-original-url",
+    "x-rewrite-url",
+    "x-original-host",
+    "x-original-uri",
+    "x-host",
+    "x-url-scheme",
+    "front-end-https",
+    "true-client-ip",
+    "x-client-ip",
+];
+
 #[derive(Debug, Clone, Default)]
 pub struct TrustedProxies(Vec<Cidr>);
 
@@ -47,8 +73,9 @@ impl TrustedProxies {
         let peer = peer.to_canonical();
         let mut chain = if self.trusts(peer) { forwarded_for(headers) } else { Vec::new() };
         if !self.trusts(peer) {
-            headers.remove("forwarded");
-            headers.remove("x-real-ip");
+            for h in FORWARDING {
+                headers.remove(h);
+            }
         }
         chain.push(peer.to_string());
         headers.remove(FORWARDED_FOR);
@@ -130,6 +157,18 @@ mod tests {
         let values: Vec<_> = h.get_all(FORWARDED_FOR).iter().map(|v| v.to_str().unwrap()).collect();
         assert_eq!(values, ["203.0.113.9"]);
         assert!(h.get("x-real-ip").is_none() && h.get("forwarded").is_none());
+        // SEC-020: whatever else says how the request came; a header of the client's own stays.
+        let mut h = HeaderMap::new();
+        for name in FORWARDING.iter().chain(&["X-Forwarded-Port", "X-Original-URL", "x-theirs"]) {
+            h.append(*name, "1".parse().unwrap());
+        }
+        t.rewrite(ip("203.0.113.9"), &mut h);
+        assert_eq!(h.keys().map(|k| k.as_str()).collect::<Vec<_>>(), ["x-theirs", FORWARDED_FOR]);
+        // From a trusted proxy they are its to say.
+        let mut h = HeaderMap::new();
+        h.insert("x-forwarded-port", "443".parse().unwrap());
+        t.rewrite(ip("172.20.0.2"), &mut h);
+        assert_eq!(h.get("x-forwarded-port").unwrap(), "443");
 
         let mut h = xff(&["1.1.1.1", "203.0.113.9"]);
         t.rewrite(ip("172.20.0.2"), &mut h);
