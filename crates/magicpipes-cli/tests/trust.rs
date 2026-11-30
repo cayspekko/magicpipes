@@ -4425,6 +4425,77 @@ async fn a_hostile_server_reaches_only_the_targets_its_user_configured() {
     assert!(wrong.is_empty(), "{}\nagent log:\n{}", wrong.join("\n"), h.server.agent_log());
 }
 
+/// LR-48 (the agent's side, after LR-32), ISO-A1, ISO-R4: what a stream a hostile server keeps
+/// open from before its tunnel was removed and added again still reaches. The user adds `kept`
+/// (`kind`: `--tcp`, or nothing for HTTP) to `target`, an echo; the server opens a stream and it
+/// echoes (the control). The user removes `kept` and adds a `kept` to `bystander` instead, and a new
+/// stream for it is reached (the control). Then an upgrade request is written on the old stream:
+/// what came back (from `target`, the echo), and whether the stream ended within 10 s.
+async fn kept_stream_after_remove_and_add(kind: Option<&str>) -> (Vec<u8>, bool, String) {
+    use magicpipes_core::proto::StreamStatus::Ok as Good;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let h = hostile_server(false, None, &[]).await;
+    let add = |port: u16| {
+        let mut args = vec!["add".to_string(), port.to_string()];
+        match kind {
+            Some(k) => args.extend([k.to_string(), "--allow-any".to_string()]),
+            // No public address of a hostile server's to check.
+            None => args.push("--no-verify".to_string()),
+        }
+        args.extend(["--name", "kept", "--json"].map(str::to_string));
+        args
+    };
+    let added = |out: std::process::Output| {
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);
+        v["id"].as_str().unwrap_or_else(|| panic!("add kept: {v} {}", String::from_utf8_lossy(&out.stderr))).to_string()
+    };
+    let first = added(h.server.cli(&add(h.target.port).iter().map(String::as_str).collect::<Vec<_>>()).await);
+    let (mut kept, status) = h.server.open_json(&json!({ "kind": "data", "tunnel_id": first })).await;
+    assert_eq!(status, status_byte(Good), "the control: the server reaches kept\n{}", h.server.agent_log());
+    kept.write_all(b"ping").await.unwrap();
+    let mut back = [0u8; 4];
+    tokio::time::timeout(Duration::from_secs(10), kept.read_exact(&mut back)).await.unwrap().unwrap();
+    assert_eq!(&back, b"ping", "the control: the kept stream echoes before");
+    assert!(h.server.cli(&["remove", "kept"]).await.status.success());
+    let again = added(h.server.cli(&add(h.bystander.port).iter().map(String::as_str).collect::<Vec<_>>()).await);
+    let (_fresh, status) = h.server.open_json(&json!({ "kind": "data", "tunnel_id": again })).await;
+    assert_eq!(status, status_byte(Good), "the control: the new kept is reached");
+    let _ = kept.write_all(b"GET /ws HTTP/1.1\r\nHost: kept\r\nConnection: upgrade\r\nUpgrade: websocket\r\n\r\n").await;
+    let mut got = Vec::new();
+    let ended = tokio::time::timeout(Duration::from_secs(10), async {
+        let mut buf = [0u8; 256];
+        loop {
+            match kept.read(&mut buf).await {
+                Ok(0) | Err(_) => return,
+                Ok(n) => got.extend_from_slice(&buf[..n]),
+            }
+        }
+    })
+    .await
+    .is_ok();
+    println!("LR-48 (agent, {}): {} bytes came back on the kept stream; it ended within 10 s: {ended}", kind.unwrap_or("http"), got.len());
+    (got, ended, h.server.agent_log())
+}
+
+/// LR-48, ISO-A1: on an HTTP tunnel, a connection the server kept from before the tunnel was
+/// removed and added again is ended, and an upgrade written on it reaches nothing (see
+/// [`kept_stream_after_remove_and_add`]).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_kept_http_stream_reaches_nothing_once_its_tunnel_is_removed_and_added_again() {
+    let (got, ended, log) = kept_stream_after_remove_and_add(None).await;
+    assert!(got.is_empty() && ended, "the removed tunnel's target answered {:?}; ended within 10 s: {ended}\nagent log:\n{log}", String::from_utf8_lossy(&got));
+}
+
+/// LR-48, ISO-A1: the same for a TCP tunnel. The agent keeps raw TCP connections going on purpose
+/// (`agent/forward.rs` `pipe`: "Raw TCP connections keep going, as they always have") and leaves
+/// ending them to the server, which a hostile server does not do.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "SEC candidate T09-4: a TCP stream a hostile server keeps still reaches a target its user removed"]
+async fn a_kept_tcp_stream_reaches_nothing_once_its_tunnel_is_removed_and_added_again() {
+    let (got, ended, log) = kept_stream_after_remove_and_add(Some("--tcp")).await;
+    assert!(got.is_empty() && ended, "the removed tunnel's target answered {:?}; ended within 10 s: {ended}\nagent log:\n{log}", String::from_utf8_lossy(&got));
+}
+
 impl Drop for Hostile {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.dir);

@@ -734,6 +734,69 @@ mod tests {
         stop.cancel();
         assert_eq!(during.as_deref(), Some(&["live-challenge".to_string()][..]), "one address held every TCP connection");
     }
+
+    /// LR-48, ISO-Q5, ISO-Q1: clients stalled in the middle of a query over TCP (the length says 40
+    /// bytes, 10 come, then nothing) hold only their own connections. `MAX_TCP_CONNECTIONS` of them,
+    /// from as many addresses as the system has on loopback (Linux: 32; macOS: one, where the
+    /// share per source applies too), and a certificate authority's resolver asking meanwhile from
+    /// another address must be answered within 1 s, twice (a second query on its connection too).
+    /// Controls: answered before, and the stalled ones are still open when it is.
+    #[tokio::test]
+    async fn clients_stalled_in_the_middle_of_a_query_leave_another_client_its_answer() {
+        let ch = Arc::new(responder());
+        ch.publish("example.com", "live-challenge");
+        let stop = CancellationToken::new();
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = tcp.local_addr().unwrap();
+        tokio::spawn(serve_tcp(tcp, ch.clone(), stop.clone()));
+        let q = query("_acme-challenge.example.com", TYPE_TXT);
+        let ask = || async {
+            let socket = tokio::net::TcpSocket::new_v4().ok()?;
+            socket.bind(SocketAddr::new(second_loopback().parse().unwrap(), 0)).ok()?;
+            let mut s = socket.connect(addr).await.ok()?;
+            let mut answers = Vec::new();
+            for _ in 0..2 {
+                let work = async {
+                    s.write_all(&[&(q.len() as u16).to_be_bytes()[..], &q].concat()).await.ok()?;
+                    let mut len = [0u8; 2];
+                    s.read_exact(&mut len).await.ok()?;
+                    let mut a = vec![0u8; u16::from_be_bytes(len) as usize];
+                    s.read_exact(&mut a).await.ok()?;
+                    Some(txts(&a, q.len() - 12))
+                };
+                answers.push(tokio::time::timeout(Duration::from_secs(1), work).await.ok()??);
+            }
+            Some(answers)
+        };
+        let both = Some(vec![vec!["live-challenge".to_string()]; 2]);
+        assert_eq!(ask().await, both, "control");
+
+        let many = std::net::UdpSocket::bind("127.0.0.3:0").is_ok();
+        let mut stalled = Vec::new();
+        for i in 0..MAX_TCP_CONNECTIONS {
+            let from = if many { format!("127.0.1.{}", i + 1) } else { "127.0.0.1".to_string() };
+            let socket = tokio::net::TcpSocket::new_v4().unwrap();
+            socket.bind(SocketAddr::new(from.parse().unwrap(), 0)).unwrap();
+            let mut s = socket.connect(addr).await.unwrap();
+            s.write_all(&[&40u16.to_be_bytes()[..], &q[..10]].concat()).await.unwrap();
+            stalled.push(s);
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let during = ask().await;
+        // The control: the stalled connections the responder kept are still open (a read finds
+        // neither an answer nor an end before the timeout).
+        let mut open = 0;
+        for s in &mut stalled {
+            let mut b = [0u8; 1];
+            if tokio::time::timeout(Duration::from_millis(20), s.read(&mut b)).await.is_err() {
+                open += 1;
+            }
+        }
+        stop.cancel();
+        println!("LR-48: {} stalled clients from {}; {open} still open when the resolver asked", stalled.len(), if many { "32 addresses" } else { "one address" });
+        assert!(open > 0, "the control: no stalled connection was still open");
+        assert_eq!(during, both, "clients stalled mid-query kept the resolver from its answer");
+    }
 }
 
 /// Seeded mutation tests: whatever arrives on the DNS port, the responder answers within the size
