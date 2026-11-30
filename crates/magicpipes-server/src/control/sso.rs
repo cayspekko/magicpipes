@@ -251,4 +251,55 @@ mod tests {
         let forged: Vec<&str> = text.lines().filter(|l| l.starts_with("level=ERROR")).collect();
         assert!(forged.is_empty(), "the mail server wrote a line of the log: {forged:?}\n{text}");
     }
+
+    /// LR-52, SEC-070's shape, ISO-Q3, ASVS 16.4.2: the entry that says the server ended a session
+    /// its provider stopped vouching for (`session.ended`) outlasts a flood of failed sign-ins, which
+    /// anyone can cause and which are written as `anonymous`. Ann's session through a provider is
+    /// due for its check and its tokens can't be read, so the check ends it; then 100,001
+    /// `login.failed` rows as `anonymous` (as in `the_record_of_lost_reports_outlasts_a_flood_of_failed_sign_ins`),
+    /// then the hourly prune. Controls: the session ended and the entry is there before the prune,
+    /// and the prune did trim the failed sign-ins.
+    #[tokio::test]
+    #[ignore = "SEC candidate T09-1: session.ended is written as anonymous and pruned first under a flood of failed sign-ins"]
+    async fn the_record_of_an_ended_session_outlasts_a_flood_of_failed_sign_ins() {
+        let dir = std::env::temp_dir().join(format!("mp-control-{}", magicpipes_core::secret::random_string(8)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = crate::control::tests::fixture_in(dir.clone(), "");
+        let issuer = "https://idp.example.com";
+        let c = rusqlite::Connection::open(dir.join("db.sqlite")).unwrap();
+        c.execute("INSERT INTO users (id, email, created_at, email_verified_at) VALUES ('us_ann', 'ann@example.com', 100, 100)", []).unwrap();
+        c.execute("INSERT INTO memberships (org_id, user_id, role, created_at) VALUES ('org_default', 'us_ann', 'member', 100)", []).unwrap();
+        c.execute("INSERT INTO identities (issuer, subject, user_id, last_login_at) VALUES (?1, 'ann', 'us_ann', 1000)", [issuer]).unwrap();
+        drop(c);
+        let made = f.cp.store.create_session_through("us_ann", 86_400, issuer, Some(b"sealed with a key nobody has"), true, &[issuer.to_string()]).unwrap();
+        assert!(made.is_some(), "control: Ann has a session through her provider");
+        let c = rusqlite::Connection::open(dir.join("db.sqlite")).unwrap();
+        c.execute("UPDATE sessions SET checked_at = 1 WHERE user_id = 'us_ann'", []).unwrap();
+        drop(c);
+
+        f.cp.recheck_due().await;
+        let entries = || f.cp.store.audit_entries(1_000_000).unwrap();
+        let kept = || entries().iter().any(|a| a.action == "session.ended" && a.resource == "us_ann");
+        assert!(kept(), "control: the check ended the session and wrote it down");
+        let actor = entries().into_iter().find(|a| a.action == "session.ended").map(|a| a.actor).unwrap_or_default();
+
+        let mut db = rusqlite::Connection::open(dir.join("db.sqlite")).unwrap();
+        let tx = db.transaction().unwrap();
+        tx.execute(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 100001)
+             INSERT INTO audit_log (at, org_id, actor, action, resource, detail)
+             SELECT strftime('%s', 'now'), 'org_default', 'anonymous', 'login.failed', 'eve' || i || '@example.com', 'wrong password' FROM n",
+            [],
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        drop(db);
+        let failed = || entries().iter().filter(|a| a.action == "login.failed").count();
+        assert_eq!(failed(), 100_001);
+        assert!(kept(), "control: still there before the prune");
+        f.cp.prune();
+        assert!(failed() < 100_001, "control: the prune trimmed the failed sign-ins");
+        assert!(kept(), "a flood of failed sign-ins pushed the record of an ended session out of the audit log (written as {actor:?})");
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }
