@@ -6767,3 +6767,167 @@ async fn one_client_holds_at_most_its_share_of_authenticated_gateway_connections
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+/// SEC-085, T08-R-3 (the agent's side): an agent token of digits written without quotes in
+/// `config.json`, a number where a string belongs, must not be printed in the error a command
+/// shows. Through the real entry point: `magicpipes add 8080 --json` with that home. Control: the
+/// command fails with `config_error` and names the file.
+#[tokio::test]
+#[ignore = "SEC-085: a numeric agent token in config.json is printed in the parse error"]
+async fn a_config_json_error_does_not_quote_a_token_written_as_a_number() {
+    let home = scratch("cfgnum");
+    let config = home.join("config.json");
+    std::fs::write(&config, r#"{"server":"https://m.t.test:8443","agent_id":"ag_1","agent_token":83920174,"base_domain":"t.test"}"#).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let out = tokio::process::Command::new(common::bin("magicpipes"))
+        .args(["add", "8080", "--json"])
+        .env("MAGICPIPES_HOME", &home)
+        .env("MAGICPIPES_SOCKET", home.join("a.sock"))
+        .env_remove("MAGICPIPES_TOKEN")
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    let out = tokio::time::timeout(Duration::from_secs(30), out).await.expect("the command ends").unwrap();
+    let printed = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    let _ = std::fs::remove_dir_all(&home);
+    assert!(!out.status.success() && printed.contains("config_error") && printed.contains("config.json"), "control: it fails, saying which file: {printed}");
+    assert!(!printed.contains("83920174"), "the error quotes the token:\n{printed}");
+}
+
+/// An application that answers every request's head at once and never reads its body: with
+/// `writes`, a body that never ends, as fast as it is taken (as [`firehose`]); without, nothing
+/// after the head. Its port, and how many bytes it has written.
+async fn deaf_app(writes: bool) -> (u16, std::sync::Arc<std::sync::atomic::AtomicU64>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    let written = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let w = written.clone();
+    tokio::spawn(async move {
+        while let Ok((mut c, _)) = l.accept().await {
+            let w = w.clone();
+            tokio::spawn(async move {
+                // The head, a byte at a time, so nothing of the body is read with it.
+                let mut head = Vec::new();
+                let mut b = [0u8; 1];
+                while !head.ends_with(b"\r\n\r\n") && head.len() < 65536 {
+                    match c.read(&mut b).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(_) => head.push(b[0]),
+                    }
+                }
+                if c.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 1000000000000\r\n\r\n").await.is_err() {
+                    return;
+                }
+                if !writes {
+                    std::future::pending::<()>().await;
+                }
+                let chunk = vec![b'x'; 256 * 1024];
+                while c.write_all(&chunk).await.is_ok() {
+                    w.fetch_add(chunk.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                }
+            });
+        }
+    });
+    (port, written)
+}
+
+/// LR-49, SEC-082, EXC-22, ISO-Q3: [`one_agent_connection_makes_the_server_hold_no_more_than_its_receive_window`]
+/// in the directions it leaves out. Mallory's machine, one connection, serves a public tunnel whose
+/// application answers each head at once and never reads a body ([`deaf_app`]; with `app_writes`,
+/// it also sends without end). Eve opens 224 requests from four addresses, each a `POST` with a
+/// body that never ends, written as fast as the server takes it, and reads nothing. Once nothing
+/// moves for 3 s, the server's growth in resident size, in MiB. Prints the numbers.
+async fn what_one_connection_holds_with_uploads(app_writes: bool) -> u64 {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let env = server().await;
+    let cast = Cast::new(&env).await;
+    let (port, written) = deaf_app(app_writes).await;
+    let agent = HostileAgent::connect(&env, &cast.laptop_m.token, Hello::instance("mmmmmmmmmmmmmmmmmmmmmmmm")).await.unwrap();
+    let t = info(agent.rpc(&Rpc::Register(RegisterTunnel { visibility: Some(Visibility::Public), ..hostile::http("sink") })).await);
+    agent.serve(&t.id, port);
+    agent.cert_ready(&t.hostname).await;
+    let p = env.https_port;
+    {
+        // The control: a visitor gets the head.
+        let mut tls = env.connect(&t.hostname, p).await;
+        tls.write_all(format!("GET / HTTP/1.1\r\nHost: {}:{p}\r\nX-Forwarded-For: 198.51.100.30\r\n\r\n", t.hostname).as_bytes()).await.unwrap();
+        let mut buf = vec![0u8; 4096];
+        let n = tokio::time::timeout(Duration::from_secs(10), tls.read(&mut buf)).await.expect("an answer").unwrap();
+        assert!(buf[..n].starts_with(b"HTTP/1.1 200"), "the control: the application answers: {:?}", String::from_utf8_lossy(&buf[..n]));
+    }
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let pid = env.server_pid().expect("the server's pid");
+    let before = resident_kib(pid);
+    let uploaded = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let mut held = Vec::new();
+    for c in 1..=4 {
+        for _ in 0..56 {
+            let mut tls = env.connect(&t.hostname, p).await;
+            let head = format!("POST / HTTP/1.1\r\nHost: {}:{p}\r\nX-Forwarded-For: 203.0.113.{c}\r\nContent-Length: 1000000000000\r\n\r\n", t.hostname);
+            tls.write_all(head.as_bytes()).await.unwrap();
+            let up = uploaded.clone();
+            held.push(tokio::spawn(async move {
+                let chunk = vec![b'u'; 64 * 1024];
+                while tls.write_all(&chunk).await.is_ok() {
+                    up.fetch_add(chunk.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                }
+            }));
+        }
+    }
+    let until = std::time::Instant::now() + Duration::from_secs(60);
+    while agent.opened(&t.id) < 200 {
+        assert!(std::time::Instant::now() < until, "the control: Eve's 224 requests opened only {} streams", agent.opened(&t.id));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    // Until neither side can write more: no progress for 3 s (at most 120 s).
+    let until = std::time::Instant::now() + Duration::from_secs(120);
+    let (mut last, mut still) = ((0, 0), 0);
+    while still < 6 && std::time::Instant::now() < until {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let now = (written.load(std::sync::atomic::Ordering::Relaxed), uploaded.load(std::sync::atomic::Ordering::Relaxed));
+        still = if now == last { still + 1 } else { 0 };
+        last = now;
+    }
+    let after = resident_kib(pid);
+    let grown = after.saturating_sub(before) >> 10;
+    println!(
+        "LR-49 (application {}): server RSS {} MiB before, {} MiB after ({grown} MiB more); Eve uploaded {} MiB, the application wrote {} MiB; {} streams opened; settled: {}",
+        if app_writes { "writes without end" } else { "writes nothing" },
+        before >> 10,
+        after >> 10,
+        last.1 >> 20,
+        last.0 >> 20,
+        agent.opened(&t.id),
+        still >= 6
+    );
+    for h in held {
+        h.abort();
+    }
+    grown
+}
+
+/// LR-49, SEC-082, ISO-Q3: uploads into an application that never reads them hold no more than the
+/// documented bound, about 184 MiB for one agent connection (ARCHITECTURE.md). A measurement that
+/// takes the machine's memory for a minute, so it runs alone (`--ignored`), three times, and
+/// TESTS.md reports the largest growth.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "LR-49: a measurement, run alone with --ignored"]
+async fn uploads_nobody_reads_hold_no_more_than_the_documented_bound() {
+    let grown = what_one_connection_holds_with_uploads(false).await;
+    assert!(grown <= 184, "uploads nobody reads made the server hold {grown} MiB more (about 184 MiB documented)");
+}
+
+/// LR-49, SEC-082, ISO-Q3: as [`uploads_nobody_reads_hold_no_more_than_the_documented_bound`], with
+/// every buffer filled: Eve uploads without end and reads nothing; the application never reads and
+/// sends without end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "LR-49: a measurement, run alone with --ignored"]
+async fn every_buffer_full_holds_no_more_than_the_documented_bound() {
+    let grown = what_one_connection_holds_with_uploads(true).await;
+    assert!(grown <= 184, "both directions full made the server hold {grown} MiB more (about 184 MiB documented)");
+}

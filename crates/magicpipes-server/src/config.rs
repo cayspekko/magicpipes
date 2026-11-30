@@ -1443,4 +1443,24 @@ key_file = "/data/provided-certs/abc.key"
         std::fs::remove_dir_all(&dir).ok();
         assert!(wrong.is_empty(), "the start-up message quotes the secret:\n{}", wrong.join("\n---\n"));
     }
+
+    /// SEC-085, T08-R-3: [`a_config_error_does_not_quote_a_secret_written_inline`] for a secret of
+    /// digits written without quotes (`[smtp] password = 83920174`), which serde would name in
+    /// backticks in a type error. The server's settings take secrets only from files
+    /// (`password_file`, `client_secret_file`, `secret_file`), so such a line is an unknown setting,
+    /// whose error names the setting and not its value. Control: the file fails to load, and the
+    /// message says where.
+    #[test]
+    fn a_config_error_does_not_quote_a_secret_written_as_a_number() {
+        let dir = std::env::temp_dir().join(format!("mp-config-{}", magicpipes_core::secret::random_string(8)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("magicpipesd.toml");
+        let text = "base_domain = \"t.example.com\"\n[management]\nhostname = \"example.com\"\n[smtp]\nhost = \"mail.example.com\"\npassword = 83920174\n";
+        std::fs::write(&path, text).unwrap();
+        let e = Config::load(&path).expect_err("a number where a string belongs");
+        std::fs::remove_dir_all(&dir).ok();
+        let printed = format!("{e:?}");
+        assert!(printed.contains("magicpipesd.toml") && printed.contains("line"), "control: the message says where: {printed}");
+        assert!(!printed.contains("83920174"), "the start-up message quotes the secret:\n{printed}");
+    }
 }
