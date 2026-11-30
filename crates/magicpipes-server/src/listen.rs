@@ -1283,7 +1283,10 @@ mod tests {
                 Ok::<_, Infallible>(Response::new(Empty::<bytes::Bytes>::new()))
             })
         };
-        let opts = ListenOpts { max_connections: 2, busy_gives_way_after: Some(Duration::from_millis(1500)), ..opts(4) };
+        // The limit is well past the control's window (LR-53): the newcomer can be answered no sooner
+        // than its first re-ask after the older request turns 3 s, about 3.6 s in, and the control ends
+        // at about 1.2 s.
+        let opts = ListenOpts { max_connections: 2, busy_gives_way_after: Some(Duration::from_secs(3)), ..opts(4) };
         tokio::spawn(serve(listener, None, opts, Stop::default(), TaskTracker::new(), make));
         async fn answered(s: &mut tokio::net::TcpStream, wait: Duration) -> Option<bool> {
             let mut buf = [0u8; 1024];
@@ -1302,7 +1305,7 @@ mod tests {
         let mut newcomer = tokio::net::TcpStream::connect(addr).await.unwrap();
         newcomer.write_all(b"GET / HTTP/1.1\r\nhost: x\r\n\r\n").await.unwrap();
         assert_eq!(answered(&mut newcomer, Duration::from_millis(600)).await, None, "control: both are younger than the limit");
-        assert_eq!(answered(&mut newcomer, Duration::from_secs(3)).await, Some(true), "the newcomer is answered once one is past it");
+        assert_eq!(answered(&mut newcomer, Duration::from_secs(5)).await, Some(true), "the newcomer is answered once one is past it");
         let mut buf = [0u8; 16];
         let closed = tokio::time::timeout(Duration::from_secs(2), older.read(&mut buf)).await;
         assert!(matches!(closed, Ok(Ok(0)) | Ok(Err(_))), "the older request was closed: {closed:?}");

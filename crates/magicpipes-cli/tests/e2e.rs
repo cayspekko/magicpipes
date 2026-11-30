@@ -1221,7 +1221,19 @@ async fn rdp_stand_in(key: &rcgen::KeyPair, port: u16) -> (u16, Vec<u8>, tokio::
         .with_single_cert(vec![cert.der().clone()], key_der)
         .unwrap();
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await.unwrap();
+    // The same port as a stand-in just stopped, when asked for one (LR-53): the old listener may
+    // not have let go of it yet, so try again for a while rather than fail at once.
+    let until = std::time::Instant::now() + Duration::from_secs(10);
+    let listener = loop {
+        match tokio::net::TcpListener::bind(("127.0.0.1", port)).await {
+            Ok(l) => break l,
+            Err(e) if port != 0 && std::time::Instant::now() < until => {
+                let _ = e;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Err(e) => panic!("binding 127.0.0.1:{port}: {e}"),
+        }
+    };
     let port = listener.local_addr().unwrap().port();
     let task = tokio::spawn(async move {
         while let Ok((mut tcp, _)) = listener.accept().await {
