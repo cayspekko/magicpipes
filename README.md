@@ -425,7 +425,7 @@ The defaults are the safe ones. These turn something on, or tighten it further, 
 | `[public] body_idle_timeout_secs` | off | Closes a connection after this long with no byte moving; breaks long polling and server-sent events if set below their quiet periods |
 | `[ports] tcp_idle_timeout_secs` | off | The same for raw TCP ports |
 | `[public] max_connections_per_client` | 64 | Open HTTPS connections per client address, or per IPv6 /48 (one site's allocation: its /64s share it, as people behind one IPv4 address do). When all of `max_connections` are taken, the connection idle longest (no request under way) is closed for the newcomer |
-| `[management] max_connections`, `max_connections_per_client` | 1024, 64 | The same for the management listener. An agent's session stops counting once it has signed in. When every place is taken, a connection with no request under way, or one busy for over 2 s (its requests counted together unless 2 s apart), is closed for the newcomer |
+| `[management] max_connections`, `max_connections_per_client` | 1024, 64 | The same for the management listener. An agent's session stops counting once it has signed in. When every place is taken, a connection with no request under way, or one busy for over 2 s (its requests counted together unless 2 s apart), is closed for the newcomer. A request has 15 s and 64 KiB for its body, and an answer nobody reads is closed after 30 s without a byte moving |
 | `[ssh] max_connections`, `max_connections_per_client` | 1024, 32 | Open connections to the SSH gateway (per client address, or IPv6 /48) |
 | `[users] max_agents_per_user` | 25 | Machines a member may enroll themself (0: no limit) |
 
@@ -877,6 +877,13 @@ check `Origin` on WebSocket handshakes if you allow other sites, and don't trust
 set, since any page under the base domain can set one for you. (`/.magicpipes/logout` is
 MagicPipes' own: it signs a visitor out only for a `POST` from your tunnel's own pages, and shows
 anything else a button to do it.)
+
+**Limits on headers.** A request whose head (request line, headers and cookies) is over about
+110 KiB gets `431`, on tunnels and the management host alike, so about 28 cookies of 4 KiB set for
+the whole base domain are enough to lock a browser out until they expire or are cleared. An
+application's response head over 64 to 100 KiB (cookies, mostly) isn't passed on: the visitor gets
+`502 upstream_error` saying the application answered with more headers than can be passed on. That
+isn't counted under "Couldn't reach app", since the application did answer.
 
 ### Your own hostnames
 

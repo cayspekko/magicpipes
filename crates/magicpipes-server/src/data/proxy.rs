@@ -353,6 +353,13 @@ type Sent = Option<Result<Response<Incoming>, hyper::Error>>;
 fn answer(route: &Route, sent: Sent) -> Result<Response<Incoming>, Response<ProxyBody>> {
     match sent {
         Some(Ok(resp)) => Ok(resp),
+        // The application answered, with a head larger than what is kept for one (`CONN_BUFFER`,
+        // about 64 KiB to 100 KiB): its own fault, like its own 500s, so it isn't counted as
+        // "couldn't reach app", and the page says what happened (LR-51).
+        Some(Err(e)) if e.is_parse_too_large() => {
+            route.stats.record(Outcome::Ok);
+            Err(error_page(ErrorCode::UpstreamError, "The local application answered with more headers than can be passed on."))
+        }
         Some(Err(e)) => {
             let status = find_status(&e).unwrap_or(UpstreamStatus::Closed);
             Err(upstream_error(route, status))
@@ -793,6 +800,28 @@ code{{font:12.5px ui-monospace,"SF Mono",Menlo,monospace}}</style></head>
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
+
+    /// LR-51: an application's response head too large for the buffer is told apart from a
+    /// connection the application closed, by the error hyper gives (`is_parse_too_large`), and a
+    /// head that fits is not.
+    #[tokio::test]
+    async fn a_response_head_too_large_is_told_apart() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for (kib, too_large) in [(8usize, false), (200, true)] {
+            let (client, mut app) = tokio::io::duplex(1 << 20);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                let _ = app.read(&mut buf).await;
+                let cookies: String = (0..kib).map(|i| format!("set-cookie: c{i}={}\r\n", "x".repeat(1000))).collect();
+                let _ = app.write_all(format!("HTTP/1.1 200 OK\r\n{cookies}content-length: 0\r\n\r\n").as_bytes()).await;
+                let _ = app.read(&mut buf).await;
+            });
+            let (mut sender, conn) = super::upstream_http().handshake::<_, http_body_util::Empty<bytes::Bytes>>(hyper_util::rt::TokioIo::new(client)).await.unwrap();
+            tokio::spawn(conn);
+            let sent = sender.send_request(http::Request::get("/").body(http_body_util::Empty::new()).unwrap()).await;
+            assert_eq!(sent.as_ref().err().is_some_and(|e| e.is_parse_too_large()), too_large, "{kib} KiB: {:?}", sent.map(|r| r.status()));
+        }
+    }
 
     use http_body_util::BodyExt;
     use magicpipes_core::error::ErrorCode;

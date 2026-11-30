@@ -1551,6 +1551,15 @@ minutes, doubling after each further failure up to a day (`agent/upgrades.rs`, S
 * Upgrades without downtime need Linux or macOS: a Windows server or agent restarts.
 * The `Host` header is forwarded unchanged; dev servers with host allow-lists must allow the
   public hostname.
+* No device posture check (EXC-15, proposed): a private tunnel admits who someone is and the tags
+  they hold, on every request, plus a network allow-list for ports, whatever device they use. A
+  posture check would need a program of ours on every visitor's device, and MagicPipes admits
+  browsers and standard SSH and RDP clients as they are.
+* Heads are bounded by hyper's buffer (`CONN_BUFFER`, 64 KiB, which a head may pass by part of a
+  read): a request's head over about 110 KiB gets `431`, and an application's response head over
+  64 to 100 KiB a `502 upstream_error` (`proxy::answer`, `is_parse_too_large`; not counted as
+  "couldn't reach app"). Measured by `trust` `a_requests_head_may_carry_100_kib_of_cookies_and_not_128`
+  and `an_applications_response_head_too_large_is_an_upstream_error`.
 
 ## Production acceptance test (real certificates)
 
