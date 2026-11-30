@@ -6,6 +6,7 @@ first. If this file and anything else disagree, this file is wrong: fix it befor
 ## Now
 
 - **Turn**: T08 is closed (`turns/T08/VERDICT.md`). T01 to T08 have verdicts; W1 to W8 are done.
+  T09 in progress. Step 2: the trust test author (`turns/T09/ASSIGNMENT.md`).
 - **Next**: T09, the regression turn: the whole trust suite and every fix read together; a
   test and a fix attempt for what is left of SEC-077 (High) on the tunnels' side; SEC-083,
   SEC-084, SEC-085; SEC-082's number; leads LR-47 to LR-55 and the older ones marked T09; the
@@ -51,7 +52,7 @@ first. If this file and anything else disagree, this file is wrong: fix it befor
 | T06 | W6 (first part) | `2b0d08d` | 9 tests for open findings, 19 seeded mutation tests over every parser in scope, 16 limiter, flood and failure tests; the fixer added 9 | SEC-055 to SEC-068 | SEC-023, 041 (rest), 048, 051 (Unix), 052, 054, 056 to 063; SEC-053 by reading | No parser of network bytes panics; control traffic gets through a flood of data streams. Limits that gave way: sign-in limiter lock-out, mail, archive slots, device logins (fixed). The review found three Medium gaps in shared limits (the handshake stage, the DNS responder, the audit log) for T07. Part of W6 was not reached and moves to T07 (`turns/T06/VERDICT.md`) |
 | T07 | W7 and more of W6 | `3be90a4` | 8 tests for open findings, 5 for W6's rest, 10 for W7 (outbound requests, mail, file modes, versions); the fixer added 12 | SEC-069 to SEC-078 | SEC-048 (rest), 049 (base domain), 065, 068, 069, 071 to 074, 076; SEC-066 and SEC-070 fixed with tests to correct | Outbound requests, secret files, mail transport and logging content hold. The release pipeline trusts mutable tags (SEC-075, for the owner). **SEC-064's fix doesn't work on a live server, and a cheaper variant (SEC-077) holds the management host with 16 addresses: both High, open.** The workspace test gate fails on two timing tests. Some of W6 is still untested and goes to T09 (`turns/T07/VERDICT.md`) |
 | T08 | W8, with T07's remainders | `8ad36ce` | 6 tests corrected, 6 for open findings and leads, 10 for W6's rest (ISO-Q3, ISO-Q5, the gateway, terminals); the fixer added 3 | SEC-079 to SEC-086 | SEC-064, 066, 070, 072, 074, 076, 079, 081 (one provider), 086; SEC-077 for the management host; SEC-082 fixed, its number open | The listeners no longer give every place to connections that are silent, idle or still in their handshake, and the management host gives way under pressure; the tunnels' side still holds no place against requests that never finish (SEC-077, High, open). Parity with Zscaler Private Access, Cloudflare Access and ngrok: 5 rows hold, 7 gaps worth closing, 3 exceptions (`turns/T08/PARITY.md`). See `turns/T08/VERDICT.md` |
-| T09 | Regression | | | | | |
+| T09 | Regression | `5f8b571` | | | | |
 | T10 | Closure | | | | | |
 
 ## Findings
