@@ -112,8 +112,17 @@ Besides the fixes of this turn:
 - **Out of scope**: anything on Windows; pushing, tagging, release keys, registries, CI
   secrets; benchmark-sized floods; any request to a host other than this computer (public
   documentation and the OWASP texts may be fetched; nothing about this project goes out).
-- **Owner approvals in force**: none. Not to be built: every item in the ledger's "For the
-  owner", and any new dependency, wire or schema change, or change to CI workflows.
+- **Owner approvals in force**: one, given on 2026-11-30 after this assignment was first
+  written. **SEC-013: the owner chose the edge rule** (ledger "For the owner" 2, option (a)):
+  for private tunnels, refuse `POST`, `PUT`, `PATCH`, `DELETE` and WebSocket handshakes whose
+  `Sec-Fetch-Site` is `same-site` or `cross-site` (or whose `Origin` isn't the tunnel's own),
+  unless the tunnel opts in; clients that aren't browsers are unaffected. The approval covers
+  the smallest additive wire or schema change the per-tunnel opt-in needs (an optional field
+  with a default, or an appended migration, as CLAUDE.md's compatibility rules say); the fixer
+  says exactly which, and the owner sees it in the final report. The owner's reason: the
+  product isn't really in use yet, so a changed default is acceptable.
+  Not to be built: every other item in the ledger's "For the owner", and any other new
+  dependency, wire or schema change, or change to CI workflows.
   **One exception, as in T08**: SEC-077 is High and must be fixed. If closing it on the
   tunnels' side changes a documented number or behaviour, build the smallest such change, say
   exactly what changed and why nothing smaller works, and it goes to the owner to confirm.

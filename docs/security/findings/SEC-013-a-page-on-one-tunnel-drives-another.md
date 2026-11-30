@@ -2,7 +2,7 @@
 
 - **Severity**: High (any page the visitor opens under the base domain; then requests to every
   private application the visitor may use, and reading from WebSockets that don't check `Origin`)
-- **Status**: open (High): the edge rule or an exception is the owner's decision; the logout is SEC-021
+- **Status**: open (High). **The owner chose the edge rule on 2026-11-30** (ledger, "For the owner" 2); T09's fix list. The logout is SEC-021
 - **Found**: T02, by test (candidate T02-4; lead L05; with L09)
 - **Breaks**: ISO-B3, scenario S1 · ASVS V3 (cross-origin requests), V4 (WebSocket origin) ·
   CWE-352, CWE-1385

@@ -11,7 +11,8 @@ first. If this file and anything else disagree, this file is wrong: fix it befor
   test and a fix attempt for what is left of SEC-077 (High) on the tunnels' side; SEC-083,
   SEC-084, SEC-085; SEC-082's number; leads LR-47 to LR-55 and the older ones marked T09; the
   two ISOLATION rows still `unknown` (ISO-Q3, ISO-Q5). Then T10, closure and `FINAL-REPORT.md`.
-- **Two High findings are open**: SEC-013 (the owner's decision since T02) and SEC-077 on the
+- **Two High findings are open**: SEC-013 (the owner chose the edge rule on 2026-11-30: T09
+  builds it) and SEC-077 on the
   tunnels' side (one client with an ordinary IPv6 allocation, a /56, can still hold every
   connection place of the public listener, now with request bodies that never finish; by
   reading, T09 tests it). SEC-064 is verified. SEC-077 is verified for the management host,
@@ -270,7 +271,12 @@ dependencies, design changes, wire or schema changes), fixes marked `needs-bench
    to someone else; (b) a name another owner held, or that was public, can't become a private
    tunnel's without an administrator's word; (c) sign EXC-25 and tell people. A rule about names
    would also settle SEC-007, the rest of SEC-017 and ISO-R5.
-2. **SEC-013: a page on one tunnel acts on another as its visitor (T02).** Choose: (a) an edge
+2. **SEC-013: a page on one tunnel acts on another as its visitor (T02).** **Decided by the
+   owner, 2026-11-30: (a).** In the owner's words, after the two options were explained in
+   plain terms: "nobody uses this yet, not really released yet so I'd say go with a". On
+   T09's fix list. The opt-in needs a per-tunnel setting, so the approval is read as covering
+   the smallest additive wire or schema change that carries it; its shape comes back to the
+   owner in the final report. The choice was: (a) an edge
    rule for private tunnels: refuse `POST`, `PUT`, `PATCH`, `DELETE` and WebSocket handshakes
    whose `Sec-Fetch-Site` is `same-site` or `cross-site` (or whose `Origin` isn't the tunnel's
    own), unless the tunnel opts in. It breaks a front end on one tunnel calling an API on
