@@ -168,6 +168,6 @@ Not on the list, and why: SEC-090 (a documented design choice: the owner's), SEC
 SEC-080 (the owner's numbers), SEC-084 (under EXC-13), SEC-007, SEC-009, SEC-049's port,
 SEC-062's registry lock, SEC-067, SEC-075 (the owner's), SEC-050 and SEC-051 on Windows.
 
-The one doc comment to correct while you are in `trust.rs` for nothing else: none. (The test
-author left `one_agent_connection_makes_the_server_hold_no_more_than_its_receive_window`'s
-comment saying "128 + 32 MiB" beside a bound of 184; that file is not yours to edit.)
+A known blemish that is not yours to fix (test files are the test author's): the doc comment
+of `one_agent_connection_makes_the_server_hold_no_more_than_its_receive_window` still says
+"128 + 32 MiB" beside a bound of 184.
