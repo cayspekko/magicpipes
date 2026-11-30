@@ -315,8 +315,9 @@ udp_idle_timeout_secs = 5
             .spawn()
             .expect("start magicpipesd");
         self.server = Some(child);
-        wait_port(self.mgmt_port).await;
-        wait_port(self.https_port).await;
+        for port in [self.mgmt_port, self.https_port] {
+            self.wait_for_server_port(port).await;
+        }
         if self.tls == Tls::DevCa {
             let start = Instant::now();
             while !self.ca_path.exists() {
@@ -328,6 +329,20 @@ udp_idle_timeout_secs = 5
                 assert!(start.elapsed() < Duration::from_secs(10), "management never answered TLS");
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
+        }
+    }
+
+    /// Waits for the server just started to listen on `port`. One that doesn't within 15 s fails
+    /// the test saying whether the server is still running and what its log says (two regression
+    /// runs in T09 failed with only "port … never opened").
+    async fn wait_for_server_port(&mut self, port: u16) {
+        let start = Instant::now();
+        while TcpStream::connect(("127.0.0.1", port)).await.is_err() {
+            if start.elapsed() > Duration::from_secs(15) {
+                let exited = self.server.as_mut().and_then(|c| c.try_wait().ok().flatten());
+                panic!("port {port} never opened; the server {}\nserver log:\n{}", exited.map_or("is still running".to_string(), |s| format!("exited: {s}")), self.server_log());
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
         }
     }
 
@@ -749,13 +764,7 @@ impl Drop for Env {
     }
 }
 
-async fn wait_port(port: u16) {
-    let start = Instant::now();
-    while TcpStream::connect(("127.0.0.1", port)).await.is_err() {
-        assert!(start.elapsed() < Duration::from_secs(15), "port {port} never opened");
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-}
+
 
 fn magicpipes_core_rand() -> String {
     let mut b = [0u8; 6];
