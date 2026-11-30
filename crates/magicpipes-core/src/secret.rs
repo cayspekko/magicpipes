@@ -66,16 +66,23 @@ pub fn verify(token: &str, stored_hash: &str) -> bool {
 /// stay.
 pub fn without_quoted_values(message: &str) -> String {
     let mut out = String::with_capacity(message.len());
-    let mut parts = message.split('"');
-    out.push_str(parts.next().unwrap_or(""));
-    let mut quoted = true;
-    for part in parts {
-        if quoted {
-            out.push_str("\"…\"");
-        } else {
-            out.push_str(part);
+    let mut chars = message.chars();
+    while let Some(c) = chars.next() {
+        if c != '"' {
+            out.push(c);
+            continue;
         }
-        quoted = !quoted;
+        out.push_str("\"…\"");
+        // To the closing quote; an escaped one (`\"`, as Rust's `{:?}` writes it) doesn't close.
+        while let Some(c) = chars.next() {
+            match c {
+                '\\' => {
+                    chars.next();
+                }
+                '"' => break,
+                _ => {}
+            }
+        }
     }
     out
 }
@@ -89,6 +96,7 @@ mod tests {
         assert_eq!(without_quoted_values("invalid type: string \"hunter2\", expected u16"), "invalid type: string \"…\", expected u16");
         assert_eq!(without_quoted_values("unknown field `client_secret`, expected `id`"), "unknown field `client_secret`, expected `id`");
         assert_eq!(without_quoted_values("an unclosed \"hunter2"), "an unclosed \"…\"");
+        assert_eq!(without_quoted_values(r#"invalid type: string "ab\"cd", expected u16"#), "invalid type: string \"…\", expected u16");
     }
 
     #[test]
