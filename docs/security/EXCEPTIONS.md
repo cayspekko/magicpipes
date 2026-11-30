@@ -41,7 +41,7 @@ really bounded as the documentation says, is the person told, and does a test ho
 | Id | Candidate | Turn | Status |
 |---|---|---|---|
 | EXC-01 | Public tunnels are anonymous: anyone with the address gets in, subject only to an allow-list on ports | T01 | proposed (T01), below |
-| EXC-02 | The server ends TLS, so its operator can read tunnel traffic, a writable terminal's key included. Nothing is end to end except SSH through the gateway | T08 | candidate |
+| EXC-02 | The server ends TLS for HTTP tunnels, browser terminals and desktops, so its operator can read that traffic, a writable terminal's key included. End to end only: `ssh -J` through the gateway, native clients through `magicpipes connect`, port tunnels whose own protocol is encrypted | T08 | proposed (T08), below |
 | EXC-03 | A writable web terminal (`--shell --write`) is a shell as the agent's user for whoever holds the link | T05 | proposed (T05), below |
 | EXC-04 | Read-only web terminals are anonymous: anyone with the link holds a session and can start up to 60 programs a minute | T05 | proposed (T05), below |
 | EXC-05 | The admin token always works, takes no second factor and has no control in the UI | T03 | proposed (T03), below |
@@ -50,20 +50,20 @@ really bounded as the documentation says, is the person told, and does a test ho
 | EXC-08 | A UDP allow-list is not authentication: a source address can be forged | T04 | proposed (T04), below |
 | EXC-09 | The agent reaches sockets and folders as its own user; file permissions don't carry through. `--allow-sensitive-socket` and `--allow-sensitive-root` lift the refusals | T05 | proposed (T05), below |
 | EXC-10 | Trust on first use: `--local-https` certificates, RDP certificates, SSH host keys for the browser terminal | T04, T05 | proposed (T04, T05), below |
-| EXC-11 | Windows: the IPC pipe's default ACL, state files under the profile's ACL, only the last path component protected against symlinks | T05 | not proposable as written (T05): by reading, Windows is weaker than the documentation says (SEC-050, SEC-051), and nothing could be tested; for the owner |
+| EXC-11 | Windows: the IPC pipe's default ACL, state files under the profile's ACL, only the last path component protected against symlinks | T05 | proposed (T08) with an honest text, below; nothing on Windows was tested, and SEC-050 and SEC-051 stay open (deferred) |
 | EXC-12 | Browser RDP and VNC sessions are readable by the server; VNC also through `magicpipes connect`, since most VNC servers don't encrypt | T04 | proposed (T04), below |
 | EXC-13 | Tunnels and the management host share a registrable domain, so browsers treat them as one site, unless the base domain is on the Public Suffix List. `public.allow_cookie_domain` removes one of the mitigations | T02 | proposed (T02), below |
 | EXC-14 | Removal at the identity provider lags: up to `sso_recheck_secs` with a refresh token, up to `session_max_age_secs` without. No SCIM, no back-channel logout. API tokens and machines outlive it until the account is disabled | T03 | proposed (T03), below |
-| EXC-15 | No device posture: access is who you are and your tags, plus the network for ports | T08 | candidate |
+| EXC-15 | No device posture: access is who you are and your tags, plus the network for ports | T08 | proposed (T08), below |
 | EXC-16 | Where a machine's user opted in (`--upgrade --allow-remote`), the server can have it install a genuine newer release | T05 | proposed (T05), below; SEC-054 is its open edge |
 | EXC-17 | Visitors of one tunnel share pooled connections to its application, so an application must not tie identity to a connection | T02 | proposed (T02), below |
 | EXC-18 | Four client addresses can hold one agent connection's 224 data streams, and 14 all four connections' | T06 | proposed (T06), below; covers SEC-055 |
 | EXC-19 | Plain HTTP to this machine is allowed for providers and webhooks, and debug builds trust `MAGICPIPES_TEST_RELEASE_KEY`, both for tests | T07 | proposed (T07), below, with its text corrected: plain HTTP to this machine is allowed in release builds too. Covers SEC-078 |
 | EXC-20 | A second factor is each person's choice; an administrator can't require it | T03 | proposed (T03), below |
 | EXC-21 | The agent-to-application leg is plain TCP unless the application speaks TLS (`--local-https`), including to another host on the LAN with `--host` | T05 | proposed (T05), below |
-| EXC-22 | Each agent connection may buffer up to 128 MiB on the server, 512 MiB at the default four | T06 | proposed (T06), below; whether the memory can really be made to fill is lead LR-40 (T07) |
-| EXC-24 | ASVS Level 2 requirements the product doesn't meet and no attack was traced for: no breached or common password check (6.2.4, 6.2.12), no inactivity timeout for sessions and tunnel cookies (7.3.1), unlimited concurrent sessions (7.1.2), no written key-management policy and no versioned algorithms (11.1, 11.2.2), no OCSP stapling or ECH (12.1.4, 12.1.5), no CSP reporting or COOP on the callback page (3.4.7, 3.4.8) (T02 and T03 reviews; lead LR-14) | T08 | candidate |
-| EXC-23 | Credentials are as wide as their user: an API token carries the whole role, a connect pass every tunnel its user may reach, an SSH key every SSH tunnel; none narrows to one tunnel or to read-only, and an API token can add an SSH key, a machine or another token (lead L02, T01) | T08 | candidate |
+| EXC-22 | Each agent connection may make the server hold about 184 MiB (documented; 123 to 155 MiB measured, 200 to 215 MiB by reading), 736 MiB a machine at the default four connections | T06 | proposed (T06), figures corrected in T08 (SEC-082), below |
+| EXC-24 | ASVS Level 2 requirements the product doesn't meet and no attack was traced for: no breached or common password check (6.2.4, 6.2.12), no inactivity timeout for sessions and tunnel cookies (7.3.1), unlimited concurrent sessions (7.1.2), no written key-management policy and no versioned algorithms (11.1, 11.2.2), no OCSP stapling or ECH (12.1.4, 12.1.5), no CSP reporting or COOP on the callback page (3.4.7, 3.4.8) (T02 and T03 reviews; lead LR-14) | T08 | proposed (T08), below |
+| EXC-23 | Credentials are as wide as their user: an API token carries the whole role, a connect pass every tunnel its user may reach, an SSH key every SSH tunnel; none narrows to one tunnel or to read-only, and an API token can add an SSH key, a machine or another token (lead L02, T01) | T08 | proposed (T08), below |
 | EXC-25 | What a name's previous holder left in a browser shows once: its cached page at the tunnel's address, one tab that never loads, the visitor's address in a refusal (SEC-012's remainder, SEC-038) | T04 | proposed (T04), below; the alternative is a rule about names |
 | EXC-26 | Shared limits that enough client addresses can fill: the device-login table (SEC-023's edge), the sign-in limiter's blocked buckets (SEC-067), sign-in links (SEC-068's edge), archive downloads (SEC-052's edge), the DNS responder (SEC-065's edge) | T07 | proposed (T07), below |
 
@@ -131,7 +131,7 @@ really bounded as the documentation says, is the person told, and does a test ho
   host (ISO-B1), cannot change anything on the management host (ISO-B2: CSRF tokens, `__Host-`
   cookies, `Sec-Fetch-Site`), cannot read or replace MagicPipes' own cookies; `Set-Cookie` headers
   from applications never name a shared domain or a domain with another hostname below it
-  (SEC-017); 120 KB of cookies does not lock a visitor out of the management host. **Not inside
+  (SEC-017). **Changed in T08 (SEC-084)**: a request's head must fit in 64 KiB since SEC-082's fix, so about 16 cookies of 4 KiB set for the base domain make every request from that browser to the management host and to every other tunnel fail with 431 until they expire or are cleared (before, 120 KB of cookies locked nobody out, and it took about 100 cookies). **Not inside
   this exception**: acting on a sibling tunnel as its visitor (SEC-013) and a name's next holder
   inheriting the origin (SEC-012). `public.allow_cookie_domain = true` gives up the `Set-Cookie`
   edges, and the README's line for the option doesn't yet say it also skips SEC-017's check
@@ -424,25 +424,36 @@ really bounded as the documentation says, is the person told, and does a test ho
   machine for a tunnel that must stay up
 - **Look again**: T08 (the README sentence; a share per tunnel on the roadmap)
 
-### EXC-22 Each agent connection may buffer up to 128 MiB on the server
-- **Status**: proposed (T06); not measured (lead LR-40)
+### EXC-22 Each agent connection may make the server hold about 184 MiB
+- **Status**: proposed (T06); measured and corrected in T08 (SEC-082). The figure is not
+  settled: T09 measures both directions (lead LR-49)
 - **What isn't met**: ISO-Q3 for memory: what one member can make the server hold is bounded
-  only by a large product
+  only by a large product; and per member for ports, names and new certificates (SEC-080)
 - **Why**: large receive windows are most of an agent connection's throughput
 - **Who is exposed, to whom**: the server and every tenant on it, to a member with machines of
-  their own: 128 MiB per connection, 512 MiB per machine at the default four connections (1 GiB
-  at eight), times `max_agents_per_user` machines (25 by default): **about 12.8 GiB for one
-  member**, if every window fills
-- **Edges**: the window fills only while the agent sends and the reader on the other side
-  doesn't read; the per-machine and per-member counts are configuration
-  (`agents.max_connections`, `max_agents_per_user`). No test makes the server hold the memory
-- **Pinned by**: nothing yet (T07: a `HostileAgent` with one connection whose reader never
-  reads, and the server's memory)
-- **Told where**: README and `magicpipesd.example.toml` give 128 MiB per connection. **Not
-  said**: the product per machine and per member
+  their own. Per agent connection: 128 MiB of receive window, plus about 256 KiB for each of
+  224 streams whose visitor reads slowly: **about 184 MiB** as documented since T08 (it was
+  295 to 342 MiB measured before SEC-082's fix, against a documented 128). 736 MiB per machine
+  at the default four connections, times `max_agents_per_user` machines (25 by default):
+  **about 18 GiB for one member**, if every buffer fills. By the reviewer's reading the true
+  bound per connection is 200 to 215 MiB (an agent that never reads uploads; chunks that pin
+  their read buffer), which would make it about 21 GiB
+- **Edges**: the memory is held only while the agent's application sends and the visitors
+  don't read; the per-machine and per-member counts are configuration
+  (`agents.max_connections`, `max_agents_per_user`); one machine holds at most its share of
+  ports, tunnels and certificate orders
+- **Pinned by**: `trust` `one_agent_connection_makes_the_server_hold_no_more_than_its_receive_window`
+  (asserts at most 160 MiB more for 225 visitors that read nothing: it catches a return to
+  the old buffers, not a breach of the documented 184; T09 settles its number),
+  `one_machine_holds_at_most_its_share_of_ports_and_tunnels`,
+  `one_machine_orders_at_most_its_share_of_new_certificates`;
+  `one_member_cannot_take_every_public_port_with_several_machines` stays ignored as the record
+  of SEC-080
+- **Told where**: README, both example configurations and ARCHITECTURE.md give the bound per
+  connection since T08. **Not said**: the product per member
 - **Compensating controls**: lower `max_agents_per_user` and `agents.max_connections`; a memory
   limit on the server's container
-- **Look again**: T07 (measure), T08
+- **Look again**: T09 (the number); when the owner decides a limit per member (SEC-080)
 
 ### EXC-07 With per-name certificates, every tunnel's hostname is public
 - **Status**: proposed (T07)
@@ -523,3 +534,107 @@ really bounded as the documentation says, is the person told, and does a test ho
 - **Compensating controls**: a reverse proxy or firewall that limits connections per network
   in front of the server; single sign-on (no password limiter involved)
 - **Look again**: T08
+
+### EXC-02 The server ends TLS, so its operator can read tunnel traffic
+- **Status**: proposed (T08). The candidate's text was too narrow ("nothing is end to end
+  except SSH through the gateway"); corrected from the reviewer's reading
+- **What isn't met**: parity row "The operator cannot read traffic"; NIST SP 800-207 tenet 2
+  only up to the server
+- **Why**: the server routes by hostname, signs people in to private tunnels, adds the
+  identity headers and renders terminals and desktops in the browser, all of which need the
+  clear text
+- **Who is exposed, to whom**: every tunnel's visitors and applications, to whoever runs the
+  server (Z5, T8) or takes it over: requests and answers of HTTP tunnels, browser terminal
+  and desktop sessions, a writable terminal's key
+- **Edges**: what stays end to end: `ssh -J` through the gateway, native SSH and RDP clients
+  through `magicpipes connect`, and any port tunnel whose own protocol is encrypted. The
+  server never chooses a target on the agent's machine (ISO-A1, ISO-R4)
+- **Pinned by**: nothing a test can show (a property of the design)
+- **Told where**: ARCHITECTURE.md "Security model"; README (browser sessions, the SSH CA); the
+  CLI on `--write`
+- **Compensating controls**: run your own server (the product is self-hosted); end-to-end
+  protocols through port tunnels and `connect`. A TLS-passthrough tunnel kind would match
+  ngrok's agent-side TLS: a roadmap proposal (ledger 9v)
+- **Look again**: when a passthrough kind is considered
+
+### EXC-15 No device posture
+- **Status**: proposed (T08)
+- **What isn't met**: parity row "Device posture"; NIST SP 800-207 tenets 4 (in part) and 5;
+  ASVS 8.2.4, 8.4.2 (Level 3)
+- **Why**: a posture check needs a client program on every visitor's device; MagicPipes
+  admits browsers and standard SSH and RDP clients as they are
+- **Who is exposed, to whom**: private tunnels, to a signed-in person's unmanaged or
+  compromised device
+- **Edges**: access is still identity and tags on every request, plus a network allow-list on
+  ports; nothing is admitted because of a device
+- **Pinned by**: none (an absent feature)
+- **Told where**: **nowhere yet**: one line in ARCHITECTURE.md "Known limitations" (lead LR-55)
+- **Compensating controls**: posture at the identity provider (conditional access there); a
+  network allow-list. ngrok has none either; Zscaler and Cloudflare do
+- **Look again**: with the roadmap
+
+### EXC-23 Credentials are as wide as their user
+- **Status**: proposed (T08)
+- **What isn't met**: parity row "Credentials scoped to one application"; least privilege for
+  credentials
+- **Why**: one identity, one set of tags: every credential stands for its user
+- **Who is exposed, to whom**: everything a user may reach or manage, to whoever obtains one
+  of their credentials: an API token carries the whole role, a connect pass every tunnel the
+  user may reach, an SSH key every SSH tunnel. An API token can also add an SSH key, enroll a
+  machine and make another token, so stealing one can outlast its revocation (lead LR-02)
+- **Edges**: no credential reaches more than its user (ISO-I7); revoking the user, or the
+  credential, ends its sessions at once (ISO-I6); an administrator's token connects to
+  nothing by role (ISO-I8)
+- **Pinned by**: T01's route matrix and T04's `each_entry_point_reaches_only_its_own_kinds`
+  for the edges. Not pinned: that a token can mint lasting credentials (a test would record
+  the cost)
+- **Told where**: README describes tokens' scope only by implication
+- **Compensating controls**: short token lifetimes; service agents with their own tags for
+  automation. Proposal: tokens that can't mint lasting credentials (ledger 9v)
+- **Look again**: with that proposal
+
+### EXC-24 ASVS Level 2 requirements not met, with no attack traced
+- **Status**: proposed (T08), compiled from every turn's review against the 5.0.0 text
+- **What isn't met**: ASVS 5.0.0 at Level 2: 3.4.1 (HSTS without `includeSubDomains`), 3.4.7
+  (no CSP reporting), 3.4.8 (no COOP on the callback page), 6.1.2 and 6.2.11, 6.2.4 and
+  6.2.12 (no check against common or breached passwords), 6.3.3 (with EXC-05 and EXC-20),
+  7.1.2, 7.3.1 (no inactivity timeout for sessions and tunnel cookies), 11.1.1 to 11.1.4 and
+  11.2.2 (no key inventory, rotation procedure or algorithm agility), 11.4.4, 12.1.4 (no OCSP
+  stapling), 12.1.5 (no ECH), 12.3.5 and 13.2.1 (agents authenticate with a long-lived bearer
+  token, not mutual TLS), 13.3.1 (secrets in files, no vault), 14.1.1, 14.1.2 and 14.2.4 (no
+  data classification), 15.1.1 (no remediation time frames), 15.1.2 (no SBOM), 16.1.1 and
+  16.2.3 (no inventory of log events), 16.4.3 (the audit log is in the server's own database)
+- **Why**: a self-hosted single binary: several of these ask for an organization's process
+  or infrastructure (a vault, a log system, a key policy) that the operator has, not the
+  product
+- **Who is exposed, to whom**: no attack was traced for any of them in eight turns
+- **Edges**: **not in this exception**, because they have findings or exceptions of their
+  own: 2.4.1 and 15.2.2 (the resource findings), 3.5.x (SEC-013), 7.2.1, 12.3.1 and 12.3.3
+  (EXC-21, EXC-12), 13.2.4 and 13.2.5 (SEC-049, SEC-078), 16.4.2 (SEC-066)
+- **Pinned by**: none (absent features)
+- **Told where**: nowhere yet; the draft `SECURITY.md` says which level the product was
+  checked against
+- **Compensating controls**: the operator's own vault, log shipping and password policy at
+  the identity provider (single sign-on avoids the password requirements)
+- **Look again**: each release; 15.1.1 closes with `SECURITY.md`, 15.1.2 with SEC-075
+
+### EXC-11 On Windows, other local users are not kept out
+- **Status**: proposed (T08) with the text below, which is worse than what the documents say
+  today. **Nothing on Windows was tested in this audit**; SEC-050 and the Windows half of
+  SEC-051 stay open (Medium, deferred: no Windows machine). The owner may prefer to fix them
+  (ledger 9e)
+- **What isn't met**: ISO-A-series for Windows; ASVS 5.3.2, 13.2.2 on Windows
+- **Why**: the Unix protections (a socket in a 0700 directory, `O_NOFOLLOW` on every path
+  component, peer credentials) have no direct Windows equivalent in the code today
+- **Who is exposed, to whom**: the agent's user on a Windows machine, to another local user of
+  that machine: the agent's pipe uses the default ACL and the first-instance flag, so a user
+  who creates the pipe first can receive the CLI's requests and answer them (SEC-051); state
+  files rely on the profile's default ACL; static folder serving refuses a link only in the
+  last path component, so a folder another local user can write to can be made to serve
+  files outside it (SEC-050)
+- **Edges**: nothing remote; a machine with one user, or only trusted ones, is not exposed
+- **Pinned by**: none (no Windows machine; the release smoke test is the only Windows run)
+- **Told where**: ARCHITECTURE.md (the pipe and ACL parts); **not** SEC-050, and not the README
+- **Compensating controls**: run the agent on Windows only on a machine with no other local
+  users you don't trust
+- **Look again**: when SEC-050 and SEC-051 are tested on the Windows machine

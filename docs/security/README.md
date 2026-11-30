@@ -1,7 +1,7 @@
 # MagicPipes security audit
 
-A plan and a working area for a security audit that four agents run in a loop. **Nothing here has
-been executed.** [LEDGER.md](LEDGER.md) says where the audit stands; at turn 0 it is only a plan.
+A plan and a working area for a security audit that four agents run in a loop. The audit has
+been running since 2026-11-21: [LEDGER.md](LEDGER.md) says where it stands, turn by turn.
 
 MagicPipes exposes local services to the internet on purpose, so the aim is not "no risk". It is:
 every boundary the product promises holds, tunnels stay isolated from each other in every

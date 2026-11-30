@@ -1,7 +1,7 @@
 # SEC-077 A connection that sends one request every 25 seconds keeps its place: 16 addresses hold the management host
 
 - **Severity**: High (one unauthenticated client stops the management host for everyone: with one IPv6 /60, which an ordinary connection has, and about 41 requests a second, nobody reaches the management pages or API, agents that lose their session can't come back, device logins can't be approved, and nobody new can sign in to a private tunnel. For the tunnels' listener it takes 157 /64s, one /56, and about 400 requests a second)
-- **Status**: open (T08 fix list)
+- **Status**: open (High) for the tunnels' side; fixed and verified (T08) for the management host, at the cost SEC-083 states. On the tunnels' side a connection idle after an answer gives way, but a request under way never does, so the same addresses hold every place with request bodies that never finish (one byte a connection a minute), or with upgrades to a tunnel of their own. T09
 - **Found**: T07, by the reviewer (candidate T07-R-2, on SEC-069's fix); the fixer's own test `a_connection_that_has_asked_keeps_its_place` shows the mechanism at size 2
 - **Breaks**: ISO-Q1, ISO-Q5 · ASVS 15.2.2, 2.4.1 · API Security API4 · CWE-770, CWE-400
 - **Attacker**: T1 Eve with 16 IPv6 /64s (or 16 addresses): 64 TLS connections each to the management host's name, one `GET /sign-in` on each, repeated every 25 seconds
@@ -25,4 +25,16 @@ When places run short, a connection that is not in the middle of a request gives
 
 ## Fix
 
+`ea1be90` (T08): a connection gives way when it has no request under way (the one idle longest first), not only before its first request; `accept` asks again every second; the management host closes an answer nobody reads after 30 s.
+
+`4410997` (T08): on the management host, when every place is taken and none is idle, the request under way longest, past 2 s, is closed for the newcomer. Upgraded connections (agents' sessions, terminals, desktops) are never cut. **A new documented behaviour, for the owner to confirm** (ledger 9m).
+
+Not changed: the tunnels' side and the ACME port have no such limit, because a request to an application may last as long as the application takes.
+
 ## Verification
+
+T08: reproduced failing by the auditor on `a8255a0`. On `31b9b38`, `a_few_clients_that_asked_once_cannot_hold_every_place`, `only_a_connection_without_a_request_under_way_gives_way` (replaces T07's `a_connection_that_has_asked_keeps_its_place`, which asserted the flaw) and `on_a_side_with_a_limit_requests_that_never_finish_give_way_too` pass in the auditor's three full runs and the reviewer's.
+
+Reviewer (`turns/T08/REVIEW.md`): the management host's fix is verified; an agent's session and an open terminal can't be cut, and a cut request leaves nothing half done. What remains there is SEC-083.
+
+**Not fixed on the tunnels' side** (fixer and reviewer agree, by reading; no test yet): at the defaults (10,000 places, 64 a client, `body_idle_timeout_secs` unset) 157 /64s, one /56, each keeping 64 requests whose bodies never finish hold every place. Against someone else's application it takes one byte a connection a minute (the 60 s wait for an answer otherwise ends the request); with a tunnel of the attacker's own it takes nothing (their application trickles, or answers 101, which takes the connection out of both lists for good). That is the finding's effect at nearly the finding's cost, so the finding stays open at High. What it should do now: one network allocation must not be able to hold every place of the tunnels' listener with requests that never finish; T09 writes the test and tries a fix; a documented number that changes goes to the owner.

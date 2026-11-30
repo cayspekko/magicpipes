@@ -1,7 +1,7 @@
 # SEC-070 A burst of gateway, terminal, desktop or `connect` reports drops audit entries silently
 
 - **Severity**: Low (connections go unrecorded while the database is slow, and nothing says so; a dropped host-key report leaves a machine's key unpinned until its next session)
-- **Status**: fixed (T07): dropped reports are counted, and the count is written to the log and the audit log; the data plane still never waits. Its test ("loses no entry") can't hold as written and stays ignored; the fixer's new test is flaky in a full run (T08). The count is written as `anonymous` (T08)
+- **Status**: verified (T08): losses are counted and the count is written as the server's own entry, which a flood of failed sign-ins can't push out. `session.ended` is still written as `anonymous` (lead LR-52, T09)
 - **Found**: T07, by test (candidate T07-2; lead LR-26 from T04's review)
 - **Breaks**: ASVS 16.3.x, 16.4.x (events are recorded, or their loss is) · ISO-Q3 · CWE-778
 - **Attacker**: anyone who can open many connections while the database is busy (a backup holds the store), or a member hiding one `connect` among many
@@ -25,6 +25,10 @@ The data plane still never waits for the database. Reports that don't fit are co
 
 `ca7f57e`: every producer goes through `DataPlane::report`; what doesn't fit the queue is counted and written down.
 
+`e771444` (T08): `audit.dropped` is written as the actor `server`, not `anonymous`, so the prune that trims anonymous entries first (SEC-066) keeps it.
+
 ## Verification
 
 T07: reviewer verified with a concern (`turns/T07/REVIEW.md`). `reports_that_dont_fit_are_counted_and_the_count_written_down` passes alone and failed in three of three full runs of the server's unit tests (the reviewer's and the auditor's): the interval's first tick fires at once.
+
+T08: the tests were corrected by the test author (`a8255a0`: the burst test now asserts that every loss is counted and written; the flaky unit test no longer depends on the timer's first tick). `the_record_of_lost_reports_outlasts_a_flood_of_failed_sign_ins` and both others pass in the auditor's three full runs on `31b9b38`; reviewer: verified.

@@ -1,0 +1,26 @@
+# SEC-083 Holding every place of the management host takes 512 small requests a second on kept connections, and cuts every request over 2 s while it lasts
+
+- **Severity**: Medium (one unauthenticated client keeps newcomers off the management host for as long as it keeps a small flood going: nobody new signs in, an agent that lost its session can't come back, and a request that takes over 2 s is cut. Tunnels' traffic and sessions already open are not touched. The reviewer proposed Low; the auditor rates it Medium because the rate is small and needs no new connections)
+- **Status**: open (T08 review); the decision is the owner's (ledger 9m)
+- **Found**: T08, by the reviewer (candidate T08-R-1, on SEC-077's fix `4410997`)
+- **Breaks**: ISO-Q1, ISO-Q5 · ASVS 15.2.2 · API Security API4 · CWE-400
+- **Attacker**: T1 Eve, unauthenticated, with 16 IPv6 /64s (one /60) or 16 IPv4 addresses, and 1,024 kept TLS connections
+- **Where**: `crates/magicpipes-server/src/listen.rs` `Answering::call` (`:185`) and `busy` (`:359`) record when a request began; `make_room` (`:339`) cuts the oldest past `BUSY_GIVES_WAY` (2 s, `mgmt/mod.rs:261`); `place` (`:581`) drops a newcomer when no connection is idle or past 2 s
+
+## What happens
+
+SEC-077's fix lets a request under way on the management host keep its place for 2 s when places run out. A request's age starts again with each request, and starting one needs no new connection: each of the attacker's connections trickles a body to a public endpoint that reads one (`POST /login`, `/api/v1/device`) and, about every 2 s, sends the body's last bytes and the next request's head in one write. So every place stays "under way and younger than 2 s" at 512 plain requests a second over 1,024 kept connections. FIXES.md and ARCHITECTURE.md say "512 new requests a second, each needing a new TLS handshake"; no handshake is needed.
+
+While that runs: a newcomer that finds every place busy is closed right after its handshake; a legitimate request over 2 s is cut (a sign-in callback waiting for its provider, up to 12 s; a test mail or webhook, up to 10 s; adding a provider; the desktop script on a slow link). An agent already connected and a terminal already open are unaffected.
+
+## How to see it
+
+No test yet. Proposed by the reviewer: in `listen.rs`, a side with two places and `busy_gives_way_after` 1.5 s; two connections each send `POST … content-length: 4` and `ab`, then every second `cd` and the next half request in one write; a newcomer must still be answered within 5 s. Expected to fail.
+
+## What it should do
+
+Holding every place of the management host should cost an attacker something a per-client limit can see: a request rate per client on the management host, or a share of places per client that shrinks when places run short, or counting an IPv6 client by a wider prefix when places run short. Which, and whether to accept it as documented at its true cost, is the owner's. Either way ARCHITECTURE.md's wording ("new requests", "a new TLS handshake") is corrected.
+
+## Fix
+
+## Verification
