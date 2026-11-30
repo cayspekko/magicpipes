@@ -6944,3 +6944,49 @@ async fn every_buffer_full_holds_no_more_than_the_documented_bound() {
     let grown = what_one_connection_holds_with_uploads(true).await;
     assert!(grown <= 184, "both directions full made the server hold {grown} MiB more (about 184 MiB documented)");
 }
+
+/// The status line's code for `GET path` to `host` on `port` with a `Cookie` header of `kib` KiB
+/// (within 10 s); `None` if the connection closed without one.
+async fn status_with_cookie_of(env: &Env, host: &str, port: u16, path: &str, kib: usize) -> Option<u16> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut tls = env.connect(host, port).await;
+    let cookie = format!("c={}", "a".repeat(kib * 1024 - 2));
+    let req = format!("GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nX-Forwarded-For: {}\r\nCookie: {cookie}\r\nConnection: close\r\n\r\n", fresh_client());
+    tls.write_all(req.as_bytes()).await.ok()?;
+    let mut buf = [0u8; 32];
+    let n = tokio::time::timeout(Duration::from_secs(10), tls.read(&mut buf)).await.ok()?.ok()?;
+    std::str::from_utf8(&buf[..n]).ok()?.strip_prefix("HTTP/1.1 ")?.get(..3)?.parse().ok()
+}
+
+/// SEC-084, EXC-13, ISO-B4: where the limit for a request's head is. The finding (by reading)
+/// put it at hyper's `max_buf_size`, 64 KiB (`listen.rs` `CONN_BUFFER`), so that 60 KiB of `Cookie`
+/// would be served and 70 KiB refused. Measured, the edge is between 110 and 120 KiB on both the
+/// management host and the tunnels: so this asserts 100 KiB served and 128 KiB answered 431 by both,
+/// and that the tunnel's application saw only the request within the limit. EXC-13's edge is then
+/// about 28 cookies of 4 KiB set for the base domain by any tunnel's page, not 16.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_requests_head_may_carry_100_kib_of_cookies_and_not_128() {
+    let env = server().await;
+    let cast = Cast::new(&env).await;
+    let app = CountingApp::start("crumbs").await;
+    let agent = HostileAgent::connect(&env, &cast.laptop_m.token, Hello::instance("mmmmmmmmmmmmmmmmmmmmmmmm")).await.unwrap();
+    let t = info(agent.rpc(&Rpc::Register(RegisterTunnel { visibility: Some(Visibility::Public), ..hostile::http("crumbs") })).await);
+    agent.serve(&t.id, app.port);
+    agent.cert_ready(&t.hostname).await;
+    let before = app.hits();
+    let mut wrong = Vec::new();
+    for (side, host, port, path) in [("the management host", env.mgmt_host.clone(), env.mgmt_port, "/login"), ("a tunnel", t.hostname.clone(), env.https_port, "/")] {
+        let within = status_with_cookie_of(&env, &host, port, path, 100).await;
+        if within != Some(200) {
+            wrong.push(format!("{side}: 100 KiB of cookies got {within:?}, not 200"));
+        }
+        let over = status_with_cookie_of(&env, &host, port, path, 128).await;
+        if over != Some(431) {
+            wrong.push(format!("{side}: 128 KiB of cookies got {over:?}, not 431"));
+        }
+    }
+    if app.hits() - before != 1 {
+        wrong.push(format!("the application saw {} requests; only the one within the limit should have reached it", app.hits() - before));
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
