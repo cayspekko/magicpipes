@@ -135,7 +135,7 @@ pub struct AgentConfig {
 impl AgentConfig {
     pub fn load() -> anyhow::Result<Option<Self>> {
         match std::fs::read_to_string(config_path()) {
-            Ok(text) => Ok(Some(serde_json::from_str(&text).map_err(|e| anyhow::anyhow!("parsing config.json: {}", magicpipes_core::secret::without_quoted_values(&e.to_string())))?)),
+            Ok(text) => Ok(Some(serde_json::from_str(&text).map_err(|e| json_error("config.json", &e))?)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e).context("reading config.json"),
         }
@@ -333,10 +333,29 @@ pub fn address(scheme: &str, host: &str, port: u16) -> String {
 
 pub fn load_tunnels() -> anyhow::Result<Vec<LocalTunnel>> {
     match std::fs::read_to_string(tunnels_path()) {
-        Ok(text) => Ok(serde_json::from_str(&text).map_err(|e| anyhow::anyhow!("parsing tunnels.json: {}", magicpipes_core::secret::without_quoted_values(&e.to_string())))?),
+        Ok(text) => Ok(serde_json::from_str(&text).map_err(|e| json_error("tunnels.json", &e))?),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
         Err(e) => Err(e).context("reading tunnels.json"),
     }
+}
+
+/// What is wrong with one of the agent's JSON files: where, and what kind of fault, with nothing
+/// from the file but the name of a setting it lacks. A parser's message quotes the value it choked
+/// on, in whatever form (`invalid type: integer \`83920174\``), which may be a token written where
+/// it doesn't belong, and the message goes to a terminal, `--json` output or a log (SEC-085).
+fn json_error(file: &str, e: &serde_json::Error) -> anyhow::Error {
+    use serde_json::error::Category;
+    let message = e.to_string();
+    let what = match e.classify() {
+        Category::Syntax => "is not valid JSON",
+        Category::Eof => "ends too early",
+        Category::Io => "could not be read",
+        Category::Data => match message.strip_prefix("missing field `").and_then(|rest| rest.split_once('`')) {
+            Some((field, _)) => return anyhow::anyhow!("parsing {file}: the setting `{field}` is missing (line {}, column {})", e.line(), e.column()),
+            None => "has a value of the wrong type, or one that isn't allowed,",
+        },
+    };
+    anyhow::anyhow!("parsing {file}: it {what} at line {}, column {}", e.line(), e.column())
 }
 
 pub fn save_tunnels(tunnels: &[LocalTunnel]) -> anyhow::Result<()> {
@@ -347,6 +366,26 @@ pub fn save_tunnels(tunnels: &[LocalTunnel]) -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    /// SEC-085: an error about one of the agent's files says where and what kind of fault, never a
+    /// value from the file, however the parser would have quoted it.
+    #[test]
+    fn a_json_files_error_quotes_nothing_from_it() {
+        let error = |text: &str| super::json_error("config.json", &serde_json::from_str::<super::AgentConfig>(text).unwrap_err()).to_string();
+        for (text, says) in [
+            (r#"{"server":"https://x","agent_id":"a","agent_token":83920174,"base_domain":"t"}"#, "wrong type"),
+            (r#"{"server":"https://x","agent_id":"a","agent_token":"tok_83920174","base_domain":"t","connections":"tok_secret2"}"#, "wrong type"),
+            (r#"{"server":"https://x","agent_id":"a","agent_token":["83920174"],"base_domain":"t"}"#, "wrong type"),
+            (r#"{"server":"https://x","agent_id":"a","agent_token":tok_83920174}"#, "not valid JSON"),
+            (r#"{"server":"https://x","agent_id":"a","agent_token":"83920174"#, "ends too early"),
+        ] {
+            let e = error(text);
+            assert!(e.contains(says) && e.contains("config.json") && e.contains("line 1"), "{e}");
+            assert!(!e.contains("83920174") && !e.contains("secret2"), "{e}");
+        }
+        let missing = error(r#"{"server":"https://x","agent_id":"a","base_domain":"t"}"#);
+        assert!(missing.contains("`agent_token` is missing"), "{missing}");
+    }
+
     use super::*;
 
     #[test]

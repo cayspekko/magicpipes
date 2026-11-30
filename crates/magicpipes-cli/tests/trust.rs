@@ -6945,7 +6945,6 @@ async fn one_client_holds_at_most_its_share_of_authenticated_gateway_connections
 /// shows. Through the real entry point: `magicpipes add 8080 --json` with that home. Control: the
 /// command fails with `config_error` and names the file.
 #[tokio::test]
-#[ignore = "SEC-085: a numeric agent token in config.json is printed in the parse error"]
 async fn a_config_json_error_does_not_quote_a_token_written_as_a_number() {
     let home = scratch("cfgnum");
     let config = home.join("config.json");

@@ -62,12 +62,23 @@ pub fn verify(token: &str, stored_hash: &str) -> bool {
 
 /// A parser's message about a file without the values it quotes: serde quotes a string of the wrong
 /// type (`invalid type: string "…", expected u16`), which may be a secret written in the wrong
-/// place, and the message goes to a terminal or a log (SEC-079). Names of settings, in backticks,
-/// stay.
+/// place, and the message goes to a terminal or a log (SEC-079). It puts other values in backticks
+/// after their kind (``integer `83920174` ``, ``unknown variant `…` ``), which go too (SEC-085).
+/// Names of settings, in backticks after `field` or in what was expected, stay.
 pub fn without_quoted_values(message: &str) -> String {
+    const VALUES: [&str; 5] = ["integer ", "floating point ", "boolean ", "character ", "variant "];
     let mut out = String::with_capacity(message.len());
     let mut chars = message.chars();
     while let Some(c) = chars.next() {
+        if c == '`' && VALUES.iter().any(|kind| out.ends_with(kind)) {
+            out.push_str("`…`");
+            for c in chars.by_ref() {
+                if c == '`' {
+                    break;
+                }
+            }
+            continue;
+        }
         if c != '"' {
             out.push(c);
             continue;
@@ -95,6 +106,10 @@ mod tests {
     fn parse_errors_lose_the_values_they_quote() {
         assert_eq!(without_quoted_values("invalid type: string \"hunter2\", expected u16"), "invalid type: string \"…\", expected u16");
         assert_eq!(without_quoted_values("unknown field `client_secret`, expected `id`"), "unknown field `client_secret`, expected `id`");
+        assert_eq!(without_quoted_values("invalid type: integer `83920174`, expected a string"), "invalid type: integer `…`, expected a string");
+        assert_eq!(without_quoted_values("invalid type: floating point `8.5`, expected u16"), "invalid type: floating point `…`, expected u16");
+        assert_eq!(without_quoted_values("unknown variant `hunter2`, expected `acme` or `dev-ca`"), "unknown variant `…`, expected `acme` or `dev-ca`");
+        assert_eq!(without_quoted_values("missing field `token`"), "missing field `token`");
         assert_eq!(without_quoted_values("an unclosed \"hunter2"), "an unclosed \"…\"");
         assert_eq!(without_quoted_values(r#"invalid type: string "ab\"cd", expected u16"#), "invalid type: string \"…\", expected u16");
     }
