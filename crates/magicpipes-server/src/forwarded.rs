@@ -99,6 +99,18 @@ pub fn client_key(ip: IpAddr) -> IpAddr {
     }
 }
 
+/// The unit for open connections per client on the listeners: the address, or its /48 for IPv6,
+/// the allocation one site (a home, an office, a cloud account, a free tunnel broker) usually gets.
+/// Counted per /64, two /64s of one /48 held every place a request that never finishes can hold
+/// on the tunnels' side, where a request under way never gives way (SEC-077). A /48 shares one
+/// client's places, as everyone behind one IPv4 address does.
+pub fn network_key(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V6(v6) => IpAddr::V6((u128::from(v6) & !((1u128 << 80) - 1)).into()),
+        v4 => v4,
+    }
+}
+
 /// All X-Forwarded-For entries in order, across repeated header lines.
 fn forwarded_for(headers: &HeaderMap) -> Vec<String> {
     headers
@@ -150,6 +162,17 @@ mod tests {
         assert_eq!(t.client_ip(ip("172.20.0.2"), &xff(&["unknown"])), ip("172.20.0.2"));
         // Nobody is trusted by default.
         assert_eq!(TrustedProxies::default().client_ip(ip("172.20.0.2"), &xff(&["1.1.1.1"])), ip("172.20.0.2"));
+    }
+
+    /// SEC-077: connections are counted per IPv4 address or per IPv6 /48.
+    #[test]
+    fn a_network_is_an_ipv4_address_or_an_ipv6_slash_48() {
+        assert_eq!(network_key(ip("2001:db8:1:2::1")), ip("2001:db8:1::"));
+        assert_eq!(network_key(ip("2001:db8:1:ffff:1:2:3:4")), network_key(ip("2001:db8:1:1::1")));
+        assert_ne!(network_key(ip("2001:db8:2::1")), network_key(ip("2001:db8:1::1")));
+        assert_eq!(network_key(ip("203.0.113.9")), ip("203.0.113.9"));
+        assert_eq!(network_key(ip("::ffff:203.0.113.9")), ip("203.0.113.9"));
+        assert_ne!(network_key(ip("203.0.113.9")), network_key(ip("203.0.113.10")));
     }
 
     #[test]
@@ -319,6 +342,7 @@ mod mutation_tests {
                         assert_eq!(client, peer.to_canonical(), "an untrusted peer is the client");
                     }
                     assert_eq!(client_key(client_key(client)), client_key(client));
+                    assert_eq!(network_key(client_key(client)), network_key(client));
                     let mut h2 = h.clone();
                     t.rewrite(peer, &mut h2);
                     let chain: Vec<_> = h2.get_all(FORWARDED_FOR).iter().map(|v| v.to_str().unwrap().to_string()).collect();

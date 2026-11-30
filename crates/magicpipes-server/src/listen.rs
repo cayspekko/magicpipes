@@ -20,15 +20,15 @@ use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
-use crate::forwarded::{TrustedProxies, client_key};
+use crate::forwarded::{TrustedProxies, network_key};
 use crate::proxy_header;
 
 #[derive(Clone, Debug)]
 pub struct ListenOpts {
     pub name: &'static str,
     pub max_connections: usize,
-    /// Open connections per client (see [`client_key`]). A trusted proxy that did not name the
-    /// client is not counted, since it carries many clients.
+    /// Open connections per client (see [`network_key`]: an IPv4 address or an IPv6 /48). A trusted
+    /// proxy that did not name the client is not counted, since it carries many clients.
     pub max_per_client: usize,
     pub header_read_timeout: Duration,
     pub trusted_proxies: TrustedProxies,
@@ -193,7 +193,7 @@ where
     }
 }
 
-/// Open connections per client key.
+/// Open connections per client, by [`network_key`].
 #[derive(Default)]
 pub(crate) struct PerClient(Mutex<HashMap<IpAddr, usize>>);
 
@@ -202,7 +202,7 @@ pub(crate) struct ClientSlot(Arc<PerClient>, IpAddr);
 
 impl PerClient {
     pub(crate) fn acquire(self: &Arc<Self>, ip: IpAddr, max: usize) -> Option<ClientSlot> {
-        let key = client_key(ip);
+        let key = network_key(ip);
         let mut map = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         let n = map.entry(key).or_insert(0);
         if *n >= max {
@@ -1545,7 +1545,6 @@ mod tests {
     /// before Eve and after her connections close; a download from a third network that began before
     /// her is served to its end, so a fix that cuts innocent requests fails here too.
     #[tokio::test]
-    #[ignore = "SEC-077: requests that never finish from one /48 hold every place on the tunnels' side"]
     async fn one_network_cannot_hold_every_tunnel_place_with_requests_that_never_finish() {
         let held = tunnels_side_under(Hold::BodyThatNeverEnds, ONE_SLASH_48, true).await;
         let download = held.download.expect("a download");
@@ -1558,7 +1557,6 @@ mod tests {
     /// upgraded (101) stream to a tunnel of her own, which `attach` takes out of both lists for good.
     /// Same controls.
     #[tokio::test]
-    #[ignore = "SEC-077: upgrades from one /48 to a tunnel of its own hold every place on the tunnels' side"]
     async fn one_network_cannot_hold_every_tunnel_place_with_upgrades_of_its_own() {
         let held = tunnels_side_under(Hold::Upgrade, ONE_SLASH_48, true).await;
         let download = held.download.expect("a download");

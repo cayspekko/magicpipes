@@ -1397,7 +1397,9 @@ minutes, doubling after each further failure up to a day (`agent/upgrades.rs`, S
 * No open proxy: `CONNECT` is refused, absolute-form URIs must match `Host`, and the TLS SNI must
   equal the `Host` header (421 otherwise). Unknown hostnames get no certificate at all, since
   certificates are never issued on demand from SNI.
-* Bounded resources: connection semaphores per listener and per client address (held by the
+* Bounded resources: connection semaphores per listener and per client (an IPv4 address or an IPv6
+  /48, `forwarded::network_key`: counted per /64, two /64s of one /48 held every place of the
+  tunnels' side with requests that never finish, SEC-077; held by the
   connection's task on every listener, and by a proxied WebSocket for as long as it lasts; an
   agent's authenticated session gives its place back once upgraded; when a listener's places, or
   one side's of the public listener, run out, the connection that has waited longest without a

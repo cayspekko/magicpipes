@@ -453,7 +453,8 @@ pub struct PublicConfig {
     /// Port shown in public URLs. Defaults to the `https_listen` port (omitted when 443).
     pub url_port: Option<u16>,
     pub max_connections: usize,
-    /// Open connections per client address (per /64 for IPv6). Trusted proxies are exempt.
+    /// Open connections per client address (per /48 for IPv6, `forwarded::network_key`). Trusted
+    /// proxies are exempt.
     pub max_connections_per_client: usize,
     pub header_read_timeout_secs: u64,
     /// Time allowed for the local application to start answering a request, counted from the
@@ -511,7 +512,8 @@ pub struct ManagementConfig {
     /// authenticated and upgraded.
     #[serde(default = "default_mgmt_max_connections")]
     pub max_connections: usize,
-    /// Open connections per client address (per /64 for IPv6). Trusted proxies are exempt.
+    /// Open connections per client address (per /48 for IPv6, `forwarded::network_key`). Trusted
+    /// proxies are exempt.
     #[serde(default = "default_mgmt_max_per_client")]
     pub max_connections_per_client: usize,
 }
@@ -842,7 +844,7 @@ pub struct SshConfig {
     /// Open connections to the gateway.
     #[serde(default = "default_ssh_connections")]
     pub max_connections: usize,
-    /// Open connections per client (see `forwarded::client_key`).
+    /// Open connections per client (an address, or a /48 for IPv6: `forwarded::network_key`).
     #[serde(default = "default_ssh_connections_per_client")]
     pub max_connections_per_client: usize,
 }

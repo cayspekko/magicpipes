@@ -23,7 +23,7 @@ https_listen = "0.0.0.0:443"
 http_listen = "0.0.0.0:80"
 # url_port = 443                     # port shown in public URLs (defaults to https_listen's port)
 # max_connections = 10000
-# max_connections_per_client = 64    # per client address (per /64 for IPv6); trusted proxies exempt
+# max_connections_per_client = 64    # per client address (per /48 for IPv6); trusted proxies exempt
 # header_read_timeout_secs = 30
 # upstream_response_timeout_secs = 60  # for the app to start answering, after the request body (or its last chunk)
 # websocket_idle_timeout_secs = 600
@@ -44,7 +44,7 @@ hostname = "example.com"
 # key_file  = "/etc/magicpipes/mgmt.key"
 # proxy_protocol = false               # as in [public]
 # max_connections = 1024                 # while they are HTTP: an agent's session stops counting once it has signed in
-# max_connections_per_client = 64        # per client address (per /64 for IPv6); trusted proxies exempt
+# max_connections_per_client = 64        # per client address (per /48 for IPv6); trusted proxies exempt
 
 [tls]
 # "acme"   - per-hostname certificates via ACME HTTP-01 (default)
@@ -133,7 +133,7 @@ acme_directory = "letsencrypt"
 # public_port = 2222                   # port in them, if a router maps it (default: the one in listen)
 # proxy_protocol = false               # as in [public]; the proxy must be in trusted_proxies
 # max_connections = 1024
-# max_connections_per_client = 32
+# max_connections_per_client = 32       # per client address (per /48 for IPv6)
 
 # Single sign-on: one section per OpenID Connect provider, one button each on the sign-in page.
 # Register https://<management hostname>/auth/oidc/<id>/callback at the provider. Administrators can
