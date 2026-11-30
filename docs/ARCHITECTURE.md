@@ -1406,10 +1406,16 @@ minutes, doubling after each further failure up to a day (`agent/upgrades.rs`, S
   request under way, still in its PROXY header or TLS handshake, before its first request, or kept
   open after an answer, gives way to the newcomer, so addresses holding silent connections, or
   connections that ask once and keep quiet, can't keep others out; a connection in the middle of a
-  request keeps its place, except on the management host, where, when none is idle, the one whose
-  request has been under way longest, past 2 s, is closed for the newcomer, so bodies or answers
-  that trickle can't hold every place there either: holding them takes 512 new requests a second
-  at the default 1,024 places), header read and TLS handshake timeouts, a 15 s deadline and 64 KiB body
+  request keeps its place, except on the management host, where, when none is idle, the one that has
+  been busy longest, past 2 s, is closed for the newcomer, so bodies or answers that trickle can't
+  hold every place there either. Busy counts from the first of the requests a connection made
+  without a 2 s pause between them: a connection that finishes one request and starts the next in
+  the same write (no new connection, no handshake) ages as one long request would, which was how
+  two kept connections held every place before (SEC-083). Holding every place now takes a new
+  connection, with its TLS handshake, for each place every 2 s: 512 a second at the default 1,024
+  places, under each client's share. Under that contention a browser's kept connection that has
+  been loading for over 2 s with no pause may be the one closed), header read and TLS handshake
+  timeouts, a 15 s deadline and 64 KiB body
   limit for management requests and 30 s with no byte moving for their answers,
   64 KiB control frames and IPC lines (5 s to send one), ≤256 concurrent streams per agent
   connection of which public traffic may use 224 (64 streams or in-flight requests per client

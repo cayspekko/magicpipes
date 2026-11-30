@@ -273,9 +273,12 @@ const MAKING_ROOM: Duration = Duration::from_secs(1);
 /// a browser opens its kept connection again when it needs one, and the documented limits stay as
 /// they are. A connection in the middle of a request keeps its place, except on a side with
 /// `busy_gives_way_after` (the management host, whose requests are short): there, when no connection
-/// is idle, the one whose request has been under way longest, past that time, is closed, so requests
-/// that never finish (a body sent a byte at a time, an answer read as slowly) can't hold every place
-/// either. At most one entry per place in each map, so both are bounded by `max_connections`.
+/// is idle, the one that has been busy longest, past that time, is closed, so requests that never
+/// finish (a body sent a byte at a time, an answer read as slowly) can't hold every place either.
+/// Busy counts from the first of the requests a connection made without a pause of at least that
+/// time between them, so one that finishes a request and starts the next in the same write ages as
+/// one long request would (SEC-083). At most one entry per place in each map, so both are bounded by
+/// `max_connections`.
 #[derive(Default)]
 struct Waiting {
     lists: Mutex<Lists>,
@@ -288,20 +291,31 @@ struct Waiting {
 struct Lists {
     /// Connections without a request under way.
     idle: BTreeMap<u64, CancellationToken>,
-    /// With `busy_after`: connections with a request under way, and when it began.
-    busy: BTreeMap<u64, (Instant, CancellationToken)>,
+    /// With `busy_after`: connections with a request under way, by when they became busy (see
+    /// [`Streak`]) and then by when they were listed.
+    busy: BTreeMap<(Instant, u64), CancellationToken>,
 }
 
 /// No entry in [`Waiting`].
 const UNLISTED: u64 = u64::MAX;
 
+/// On a side with `busy_after`: since when a connection has been busy, a pause shorter than that
+/// between its requests not counting (SEC-083), and its entry in [`Lists::busy`].
+#[derive(Default)]
+struct Streak {
+    since: Option<Instant>,
+    /// When its last request was answered.
+    answered: Option<Instant>,
+    listed: Option<(Instant, u64)>,
+}
+
 /// A connection's entry in [`Waiting`], left on drop. `gave_way` is cancelled if it must give way
 /// while idle (it then finishes a request that began at that moment), `cut` if it must while its
-/// request is under way (it closes at once). `seq`, `busy_seq` and `busy` change only under the lock.
+/// request is under way (it closes at once). `seq`, `streak` and `busy` change only under the lock.
 struct Ticket {
     waiting: Arc<Waiting>,
     seq: AtomicU64,
-    busy_seq: AtomicU64,
+    streak: Mutex<Streak>,
     /// Requests under way (one at a time on HTTP/1.1, counted all the same).
     busy: AtomicU64,
     gave_way: CancellationToken,
@@ -325,7 +339,7 @@ impl Waiting {
         Ticket {
             waiting: self.clone(),
             seq: AtomicU64::new(seq),
-            busy_seq: AtomicU64::new(UNLISTED),
+            streak: Mutex::default(),
             busy: AtomicU64::new(0),
             gave_way,
             cut: CancellationToken::new(),
@@ -344,8 +358,8 @@ impl Waiting {
         }
         let Some(after) = self.busy_after else { return false };
         match lists.busy.first_entry() {
-            Some(oldest) if oldest.get().0.elapsed() >= after => {
-                oldest.remove().1.cancel();
+            Some(oldest) if oldest.key().0.elapsed() >= after => {
+                oldest.remove().cancel();
                 true
             }
             _ => false,
@@ -363,10 +377,19 @@ impl Ticket {
         if seq != UNLISTED {
             lists.idle.remove(&seq);
         }
-        if busy == 1 && self.waiting.busy_after.is_some() && !self.cut.is_cancelled() {
-            let seq = self.waiting.next.fetch_add(1, Ordering::Relaxed);
-            lists.busy.insert(seq, (Instant::now(), self.cut.clone()));
-            self.busy_seq.store(seq, Ordering::Relaxed);
+        if let Some(after) = self.waiting.busy_after
+            && busy == 1
+            && !self.cut.is_cancelled()
+        {
+            let now = Instant::now();
+            let mut streak = self.streak.lock().unwrap_or_else(PoisonError::into_inner);
+            let since = match (streak.since, streak.answered) {
+                (Some(since), Some(answered)) if now.saturating_duration_since(answered) < after => since,
+                _ => now,
+            };
+            let key = (since, self.waiting.next.fetch_add(1, Ordering::Relaxed));
+            lists.busy.insert(key, self.cut.clone());
+            (streak.since, streak.listed) = (Some(since), Some(key));
         }
     }
 
@@ -379,9 +402,12 @@ impl Ticket {
         if busy > 0 {
             return;
         }
-        let seq = self.busy_seq.swap(UNLISTED, Ordering::Relaxed);
-        if seq != UNLISTED {
-            lists.busy.remove(&seq);
+        if self.waiting.busy_after.is_some() {
+            let mut streak = self.streak.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(key) = streak.listed.take() {
+                lists.busy.remove(&key);
+            }
+            streak.answered = Some(Instant::now());
         }
         if self.seq.load(Ordering::Relaxed) == UNLISTED && !self.gave_way.is_cancelled() {
             let seq = self.waiting.next.fetch_add(1, Ordering::Relaxed);
@@ -394,20 +420,21 @@ impl Ticket {
     /// the upgrade lasts.
     fn upgraded(&self) {
         let mut lists = self.waiting.lock();
-        let seq = self.busy_seq.swap(UNLISTED, Ordering::Relaxed);
-        if seq != UNLISTED {
-            lists.busy.remove(&seq);
+        if let Some(key) = self.streak.lock().unwrap_or_else(PoisonError::into_inner).listed.take() {
+            lists.busy.remove(&key);
         }
     }
 }
 
 impl Drop for Ticket {
     fn drop(&mut self) {
-        let (seq, busy_seq) = (*self.seq.get_mut(), *self.busy_seq.get_mut());
-        if seq != UNLISTED || busy_seq != UNLISTED {
+        let (seq, busy) = (*self.seq.get_mut(), self.streak.get_mut().unwrap_or_else(PoisonError::into_inner).listed.take());
+        if seq != UNLISTED || busy.is_some() {
             let mut lists = self.waiting.lock();
             lists.idle.remove(&seq);
-            lists.busy.remove(&busy_seq);
+            if let Some(key) = busy {
+                lists.busy.remove(&key);
+            }
         }
     }
 }
@@ -1583,7 +1610,6 @@ mod tests {
     /// answered within 5 s. Controls: answered before and after; each of the two was answered at
     /// least once while it renewed (so the renewal is real requests, not a stuck connection).
     #[tokio::test]
-    #[ignore = "SEC-083: requests renewed on kept connections hold every place on the management side"]
     async fn requests_renewed_on_kept_connections_cannot_hold_every_place_of_the_management_side() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
