@@ -2681,7 +2681,7 @@ async fn browser_sign_in(with_code: bool, one_port: bool) {
         "resolve": format!("MAP *.{BASE} 127.0.0.1"),
         "profile": profile,
     });
-    let out = tokio::process::Command::new("node").arg(&script).arg(opts.to_string()).output().await.expect("run node");
+    let out = common::finished(tokio::process::Command::new("node").arg(&script).arg(opts.to_string())).await.expect("run node");
     std::fs::remove_dir_all(&profile).ok();
     let result: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&out.stderr)));
 
@@ -4597,7 +4597,7 @@ async fn browser_signs_in_with_oidc() {
         "resolve": format!("MAP *.{BASE} 127.0.0.1"),
         "profile": profile,
     });
-    let out = tokio::process::Command::new("node").arg(&script).arg(opts.to_string()).output().await.expect("run node");
+    let out = common::finished(tokio::process::Command::new("node").arg(&script).arg(opts.to_string())).await.expect("run node");
     std::fs::remove_dir_all(&profile).ok();
     let result: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&out.stderr)));
 
@@ -5402,7 +5402,7 @@ async fn mail_is_encrypted_or_not_sent() {
     let path = root.join("server.toml");
     let text = format!("base_domain = \"{BASE}\"\ndata_dir = \"{}\"\n[management]\nlisten = \"127.0.0.1:{}\"\nhostname = \"localhost\"\n[tls]\nmode = \"dev-ca\"\n{missing}", root.join("data").display(), common::free_port());
     std::fs::write(&path, text).unwrap();
-    let out = std::process::Command::new(common::bin("magicpipesd")).arg("--config").arg(&path).output().unwrap();
+    let out = common::finished_blocking(std::process::Command::new(common::bin("magicpipesd")).arg("--config").arg(&path)).unwrap();
     let said = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success() && said.contains("/no/such/password"), "{said}");
     std::fs::remove_dir_all(&root).ok();
@@ -5466,7 +5466,7 @@ async fn browser_signs_in_with_emailed_links() {
         "resolve": format!("MAP *.{BASE} 127.0.0.1"),
         "profile": profile,
     });
-    let out = tokio::process::Command::new("node").arg(&script).arg(opts.to_string()).output().await.expect("run node");
+    let out = common::finished(tokio::process::Command::new("node").arg(&script).arg(opts.to_string())).await.expect("run node");
     std::fs::remove_dir_all(&profile).ok();
     let result: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&out.stderr)));
 
@@ -5982,10 +5982,10 @@ async fn ssh_gateway() {
     let contents: Vec<u8> = (0..16 * 1024 * 1024u32).map(|i| (i.wrapping_mul(2654435761) >> 24) as u8).collect();
     std::fs::write(&big, &contents).unwrap();
     let copy = env.root.join("copied.bin");
-    let copied = ann.command("scp").arg(&big).arg(format!("dev-box:{}", copy.display())).output().await.unwrap();
+    let copied = common::finished(ann.command("scp").arg(&big).arg(format!("dev-box:{}", copy.display()))).await.unwrap();
     assert!(copied.status.success(), "{}", String::from_utf8_lossy(&copied.stderr));
     assert!(std::fs::read(&copy).unwrap() == contents, "scp changed the file");
-    let piped = ann.command("ssh").args(["dev-box", "cat"]).stdin(std::fs::File::open(&big).unwrap()).output().await.unwrap();
+    let piped = common::finished(ann.command("ssh").args(["dev-box", "cat"]).stdin(std::fs::File::open(&big).unwrap())).await.unwrap();
     assert!(piped.status.success() && piped.stdout == contents, "{} bytes back: {}", piped.stdout.len(), String::from_utf8_lossy(&piped.stderr));
 
     // The gateway itself runs nothing, says what you can reach and writes the configuration.
@@ -6286,7 +6286,7 @@ async fn browser_opens_an_ssh_terminal() {
                 .collect::<Vec<_>>()
         }).unwrap_or_default(),
     });
-    let out = tokio::process::Command::new("node").arg(&script).arg(opts.to_string()).output().await.expect("run node");
+    let out = common::finished(tokio::process::Command::new("node").arg(&script).arg(opts.to_string())).await.expect("run node");
     std::fs::remove_dir_all(&profile).ok();
     let result: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&out.stderr)));
     assert!(result["errors"].as_array().unwrap().is_empty(), "the browser reported errors: {result}");

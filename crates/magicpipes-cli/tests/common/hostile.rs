@@ -620,7 +620,7 @@ impl HostileServer {
     pub async fn cli_with(&self, exe: &std::path::Path, vars: &[(&str, &str)], args: &[&str]) -> std::process::Output {
         let mut cmd = tokio::process::Command::new(exe);
         cmd.args(args).envs(self.vars()).envs(vars.iter().copied()).env_remove("MAGICPIPES_TOKEN").stdin(std::process::Stdio::null()).kill_on_drop(true);
-        match tokio::time::timeout(super::STEP_TIMEOUT, cmd.output()).await {
+        match tokio::time::timeout(super::STEP_TIMEOUT, super::finished(&mut cmd)).await {
             Ok(out) => out.unwrap(),
             Err(_) => panic!("magicpipes {args:?} didn't finish\nagent log:\n{}", self.agent_log()),
         }

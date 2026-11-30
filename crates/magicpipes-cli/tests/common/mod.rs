@@ -32,6 +32,46 @@ pub const BASE: &str = "t.test";
 /// waited for. Generous: it's there to name a hang, not to time anything.
 pub const STEP_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// Runs `cmd` to its end and collects what it wrote, as `output()` would, but through files rather
+/// than pipes (LR-56). `output()` waits for its pipes to reach end-of-file, and on macOS a pipe made
+/// on one thread can be inherited by a child another thread starts at that moment (the
+/// close-on-exec flag is set after the pipe exists): a server or detached agent that another test
+/// starts then holds the write end, and `output()` waits until that process ends, long after the
+/// command itself has exited. A file has nothing to wait for. `kill_on_drop` still applies.
+pub async fn finished(cmd: &mut tokio::process::Command) -> std::io::Result<Output> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static N: AtomicU64 = AtomicU64::new(0);
+    /// Removes the files when the run ends, however it ends.
+    struct Files(PathBuf);
+    impl Drop for Files {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let dir = Files(std::env::temp_dir().join(format!("mp-out-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed))));
+    std::fs::create_dir_all(&dir.0)?;
+    let (out, err) = (dir.0.join("stdout"), dir.0.join("stderr"));
+    cmd.stdout(std::fs::File::create(&out)?).stderr(std::fs::File::create(&err)?);
+    let status = cmd.spawn()?.wait().await?;
+    Ok(Output { status, stdout: std::fs::read(&out)?, stderr: std::fs::read(&err)? })
+}
+
+/// [`finished`] for a `std::process::Command`, which blocks the calling thread until it ends.
+pub fn finished_blocking(cmd: &mut std::process::Command) -> std::io::Result<Output> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static N: AtomicU64 = AtomicU64::new(0);
+    let dir = std::env::temp_dir().join(format!("mp-outb-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+    std::fs::create_dir_all(&dir)?;
+    let (out, err) = (dir.join("stdout"), dir.join("stderr"));
+    let run = (|| {
+        cmd.stdout(std::fs::File::create(&out)?).stderr(std::fs::File::create(&err)?);
+        let status = cmd.spawn()?.wait()?;
+        Ok(Output { status, stdout: std::fs::read(&out)?, stderr: std::fs::read(&err)? })
+    })();
+    let _ = std::fs::remove_dir_all(&dir);
+    run
+}
+
 /// A whole response body, failing the test if it doesn't end in [`STEP_TIMEOUT`].
 pub async fn body(resp: Response<Incoming>, what: &str) -> Bytes {
     match tokio::time::timeout(STEP_TIMEOUT, resp.into_body().collect()).await {
@@ -340,7 +380,7 @@ udp_idle_timeout_secs = 5
         for (k, v) in vars {
             cmd.env(k, v);
         }
-        match tokio::time::timeout(STEP_TIMEOUT, cmd.output()).await {
+        match tokio::time::timeout(STEP_TIMEOUT, finished(&mut cmd)).await {
             Ok(out) => out.expect("run magicpipesd"),
             Err(_) => panic!("magicpipesd {args:?} didn't finish within {STEP_TIMEOUT:?}\nserver log:\n{}", self.server_log()),
         }
@@ -384,7 +424,7 @@ udp_idle_timeout_secs = 5
     /// Runs a CLI command to its end. One that doesn't end fails the test, saying which command:
     /// otherwise a hang says nothing until CI gives up on the whole job.
     async fn run(&self, mut cmd: tokio::process::Command, args: &[&str]) -> Output {
-        match tokio::time::timeout(STEP_TIMEOUT, cmd.kill_on_drop(true).output()).await {
+        match tokio::time::timeout(STEP_TIMEOUT, finished(cmd.kill_on_drop(true))).await {
             Ok(out) => out.expect("run magicpipes"),
             Err(_) => panic!("magicpipes {args:?} didn't finish within {STEP_TIMEOUT:?}\nagent log:\n{}\nserver log:\n{}", self.agent_log(), self.server_log()),
         }
@@ -432,12 +472,7 @@ udp_idle_timeout_secs = 5
     }
 
     pub fn enrollment_token(&self) -> String {
-        let out = std::process::Command::new(bin("magicpipesd"))
-            .arg("--config")
-            .arg(self.root.join("server.toml"))
-            .arg("enroll")
-            .output()
-            .unwrap();
+        let out = finished_blocking(std::process::Command::new(bin("magicpipesd")).arg("--config").arg(self.root.join("server.toml")).arg("enroll")).unwrap();
         assert!(out.status.success(), "enroll failed: {}", String::from_utf8_lossy(&out.stderr));
         String::from_utf8(out.stdout).unwrap().split_whitespace().last().unwrap().to_string()
     }
@@ -498,7 +533,7 @@ udp_idle_timeout_secs = 5
     pub async fn why_server_wont_start(&self) -> String {
         let mut cmd = tokio::process::Command::new(bin("magicpipesd"));
         cmd.arg("--config").arg(self.root.join("server.toml")).kill_on_drop(true);
-        let out = tokio::time::timeout(Duration::from_secs(20), cmd.output()).await.expect("the server started after all").unwrap();
+        let out = tokio::time::timeout(Duration::from_secs(20), finished(&mut cmd)).await.expect("the server started after all").unwrap();
         assert!(!out.status.success());
         String::from_utf8_lossy(&out.stderr).into_owned()
     }
@@ -1656,12 +1691,12 @@ impl Sshd {
 
     /// The user this sshd can log in as: whoever runs the tests.
     pub fn login() -> String {
-        let out = std::process::Command::new("id").arg("-un").output().unwrap();
+        let out = finished_blocking(std::process::Command::new("id").arg("-un")).unwrap();
         String::from_utf8(out.stdout).unwrap().trim().to_string()
     }
 
     async fn keygen(path: &Path) {
-        let ok = tokio::process::Command::new("ssh-keygen").args(["-q", "-t", "ed25519", "-N", "", "-f"]).arg(path).output().await.unwrap();
+        let ok = finished(tokio::process::Command::new("ssh-keygen").args(["-q", "-t", "ed25519", "-N", "", "-f"]).arg(path)).await.unwrap();
         assert!(ok.status.success(), "{}", String::from_utf8_lossy(&ok.stderr));
     }
 
@@ -1714,7 +1749,9 @@ impl SshClient {
 
     /// Runs `ssh <args>`: stdout, stderr and whether it succeeded.
     pub async fn ssh(&self, args: &[&str]) -> (String, String, bool) {
-        let run = self.command("ssh").args(args).output();
+        let mut cmd = self.command("ssh");
+        cmd.args(args);
+        let run = finished(&mut cmd);
         let out = tokio::time::timeout(Duration::from_secs(30), run).await.unwrap_or_else(|_| panic!("ssh {args:?} took too long")).unwrap();
         (String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned(), out.status.success())
     }

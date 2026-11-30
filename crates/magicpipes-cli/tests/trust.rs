@@ -2423,7 +2423,7 @@ async fn machine_token(env: &Env, admin: &str, owner: &str, name: &str) -> Strin
 /// Runs `scripts/browser-isolation.mjs` with `opts`: its results.
 async fn browser(opts: &Value) -> Value {
     let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/browser-isolation.mjs");
-    let out = tokio::process::Command::new("node").arg(&script).arg(opts.to_string()).output().await.expect("run node");
+    let out = common::finished(tokio::process::Command::new("node").arg(&script).arg(opts.to_string())).await.expect("run node");
     let v: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|_| panic!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)));
     assert!(v["errors"].as_array().is_none_or(Vec::is_empty), "{v}");
     v["results"].clone()
@@ -3743,11 +3743,11 @@ async fn a_terminal_certificate_names_its_person_only_and_permits_a_terminal_onl
     let line = auth.lines().find_map(|l| l.strip_prefix("publickey ")).unwrap_or_else(|| panic!("no key in {auth}"));
     let cert = env.root.join("carol-cert.pub");
     std::fs::write(&cert, format!("{line}\n")).unwrap();
-    let shown = tokio::process::Command::new("ssh-keygen").arg("-L").arg("-f").arg(&cert).output().await.unwrap();
+    let shown = common::finished(tokio::process::Command::new("ssh-keygen").arg("-L").arg("-f").arg(&cert)).await.unwrap();
     let text = String::from_utf8_lossy(&shown.stdout).into_owned();
     let f = certificate_fields(&text);
     let ca_file = env.root.join("ca.pub");
-    let ca_fp = String::from_utf8_lossy(&tokio::process::Command::new("ssh-keygen").arg("-l").arg("-f").arg(&ca_file).output().await.unwrap().stdout).into_owned();
+    let ca_fp = String::from_utf8_lossy(&common::finished(tokio::process::Command::new("ssh-keygen").arg("-l").arg("-f").arg(&ca_file)).await.unwrap().stdout).into_owned();
     let ca_fp = ca_fp.split_whitespace().nth(1).unwrap_or_default().to_string();
     assert!(w.ca.starts_with("ssh-ed25519 ") && !ca_fp.is_empty(), "{ca_fp}");
     let mut wrong = Vec::new();
@@ -5232,7 +5232,7 @@ async fn agent_state_under_umask_000() -> (Vec<String>, Vec<String>) {
             cmd.arg("-c").arg("umask 000; exec \"$0\" \"$@\"").arg(&exe).args(&args);
             cmd.env("MAGICPIPES_HOME", &home).env("MAGICPIPES_SOCKET", &socket).env("MAGICPIPES_PROBE_ADDR", "127.0.0.1").env_remove("MAGICPIPES_TOKEN");
             cmd.stdin(std::process::Stdio::null()).kill_on_drop(true);
-            let out = tokio::time::timeout(common::STEP_TIMEOUT, cmd.output()).await.expect("magicpipes finishes").unwrap();
+            let out = tokio::time::timeout(common::STEP_TIMEOUT, common::finished(&mut cmd)).await.expect("magicpipes finishes").unwrap();
             assert!(out.status.success(), "magicpipes {args:?}: {out:?}\n{}", env.server_log());
             out
         }
@@ -5734,7 +5734,7 @@ async fn cli_at(exe: &std::path::Path, dir: &std::path::Path, vars: &[(&str, &st
         .env_remove("MAGICPIPES_TOKEN")
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true);
-    tokio::time::timeout(Duration::from_secs(60), cmd.output()).await.expect("the command finished").unwrap()
+    tokio::time::timeout(Duration::from_secs(60), common::finished(&mut cmd)).await.expect("the command finished").unwrap()
 }
 
 /// SEC-051 (the Unix half), ISO-A4. What answers at `MAGICPIPES_SOCKET` instead of the agent (here
@@ -6179,7 +6179,7 @@ async fn a_writable_terminals_key_has_at_least_192_bits() {
 
 /// The server's resident size, in KiB, as `ps` reports it.
 fn resident_kib(pid: i32) -> u64 {
-    let out = std::process::Command::new("ps").args(["-o", "rss=", "-p", &pid.to_string()]).output().expect("ps");
+    let out = common::finished_blocking(std::process::Command::new("ps").args(["-o", "rss=", "-p", &pid.to_string()])).expect("ps");
     String::from_utf8_lossy(&out.stdout).trim().parse().unwrap_or_else(|_| panic!("ps said {:?}", String::from_utf8_lossy(&out.stdout)))
 }
 
@@ -6783,15 +6783,14 @@ async fn a_config_json_error_does_not_quote_a_token_written_as_a_number() {
         std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o600)).unwrap();
     }
-    let out = tokio::process::Command::new(common::bin("magicpipes"))
-        .args(["add", "8080", "--json"])
+    let mut out = tokio::process::Command::new(common::bin("magicpipes"));
+    out.args(["add", "8080", "--json"])
         .env("MAGICPIPES_HOME", &home)
         .env("MAGICPIPES_SOCKET", home.join("a.sock"))
         .env_remove("MAGICPIPES_TOKEN")
         .stdin(std::process::Stdio::null())
-        .kill_on_drop(true)
-        .output();
-    let out = tokio::time::timeout(Duration::from_secs(30), out).await.expect("the command ends").unwrap();
+        .kill_on_drop(true);
+    let out = tokio::time::timeout(Duration::from_secs(30), common::finished(&mut out)).await.expect("the command ends").unwrap();
     let printed = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     let _ = std::fs::remove_dir_all(&home);
     assert!(!out.status.success() && printed.contains("config_error") && printed.contains("config.json"), "control: it fails, saying which file: {printed}");
@@ -6880,9 +6879,23 @@ async fn what_one_connection_holds_with_uploads(app_writes: bool) -> u64 {
         }
     }
     let until = std::time::Instant::now() + Duration::from_secs(60);
-    while agent.opened(&t.id) < 200 {
-        assert!(std::time::Instant::now() < until, "the control: Eve's 224 requests opened only {} streams", agent.opened(&t.id));
+    while agent.opened(&t.id) < 200 && std::time::Instant::now() < until {
         tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    if agent.opened(&t.id) < 200 {
+        // Say whether the session still carries control traffic while it is this full.
+        let started = std::time::Instant::now();
+        let ping = tokio::time::timeout(Duration::from_secs(20), agent.try_rpc(&Rpc::Ping)).await;
+        if let Ok(to) = std::env::var("MP_KEEP_SERVER_LOG") {
+            let _ = std::fs::write(to, env.server_log());
+        }
+        panic!(
+            "the control: Eve's 224 requests opened only {} streams in 60 s; a ping from the agent then: {:?} after {:?}\nthe server's log on sessions:\n{}",
+            agent.opened(&t.id),
+            ping.map(|r| r.map(|_| "answered").map_err(|e| e.to_string())),
+            started.elapsed(),
+            env.server_log().lines().filter(|l| l.contains("session") || l.contains("agent") || l.contains("WARN")).collect::<Vec<_>>().join("\n")
+        );
     }
     // Until neither side can write more: no progress for 3 s (at most 120 s).
     let until = std::time::Instant::now() + Duration::from_secs(120);
@@ -6926,7 +6939,7 @@ async fn uploads_nobody_reads_hold_no_more_than_the_documented_bound() {
 /// every buffer filled: Eve uploads without end and reads nothing; the application never reads and
 /// sends without end.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "LR-49: a measurement, run alone with --ignored"]
+#[ignore = "SEC candidate T09-2: with both directions full the agent's session closes within 2 s (and LR-49: a measurement, run alone)"]
 async fn every_buffer_full_holds_no_more_than_the_documented_bound() {
     let grown = what_one_connection_holds_with_uploads(true).await;
     assert!(grown <= 184, "both directions full made the server hold {grown} MiB more (about 184 MiB documented)");
