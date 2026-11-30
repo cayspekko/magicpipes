@@ -145,3 +145,29 @@ Besides the fixes of this turn:
   `one_member_cannot_take_every_public_port_with_several_machines` (SEC-080, the owner's);
   server unit `a_panic_under_the_registry_lock_does_not_stop_every_registration` (SEC-062, the
   owner's), `an_attempt_spent_as_it_opens_does_not_keep_an_innocent_client_out` (SEC-067, EXC-26).
+
+## Fix list
+
+Added by the auditor at triage, on `0246eff`. Every test below was reproduced failing by the
+auditor on that commit (`findings/SEC-NNN-*.md` has each command). In this order: commit each
+fix as you finish it, so that if the turn is cut short what is done is whole. If you run out of
+time, say in FIXES.md exactly what is not done.
+
+| # | Finding | Severity | Test | Notes |
+|---|---|---|---|---|
+| 1 | SEC-013 | High | `trust` `a_sibling_or_another_site_cannot_send_unsafe_requests_or_websockets_to_a_private_tunnel` (21 requests that must not reach the application); `browser_a_sibling_cannot_act_on_another_tunnel` (Chrome, run with `--ignored`); `the_edge_rule_leaves_a_tunnels_own_pages_other_clients_and_public_tunnels_alone` must keep passing (38 allowed cases) | **The owner approved the edge rule** ("Owner approvals in force" above). The per-tunnel opt-in is part of it: the smallest additive, backward-compatible way to carry it (CLAUDE.md "Wire compatibility", "Persistent formats"; old agents and servers must keep working, with the rule on by default for them). You add the opt-in's test (an e2e test, as CLAUDE.md asks for user-visible behaviour), README, ARCHITECTURE.md, `skills/magicpipes/SKILL.md`, the smoke test if a CLI flag is added, and a line for the release notes saying the default changed. The check is on the request path: no database, no lock (CLAUDE.md "Performance rules"); measure |
+| 2 | SEC-077, the tunnels' side | High | `listen.rs` `one_network_cannot_hold_every_tunnel_place_with_requests_that_never_finish`, `one_network_cannot_hold_every_tunnel_place_with_upgrades_of_its_own` | One network allocation (an IPv6 /48) must not be able to hold every place of the tunnels' listener. The control in the tests is a slow download from another network that must be served to its end: a fix must not cut innocent requests to make room. If a documented number or behaviour changes, build the smallest such change, say what and why nothing smaller works: it goes to the owner. `four_networks_within_their_shares_still_hold_every_tunnel_place` records what remains and is not yours to change: if your fix changes what it records, say so and leave it failing for the auditor. Data path: measure, and measure `upload_1gib` on Linux again (LR-50) |
+| 3 | SEC-083 | Medium | `listen.rs` `requests_renewed_on_kept_connections_cannot_hold_every_place_of_the_management_side` | Fix it if the mechanism of 2 covers it or a small change does; otherwise leave it open and say what it would take (the owner's, ledger 9m). Either way correct ARCHITECTURE.md's "512 new requests a second … a new TLS handshake": no handshake is needed |
+| 4 | SEC-088 | Medium | `trust` `both_directions_full_on_one_tunnel_do_not_end_its_machines_session` | First find out whether it happens with the server on Linux (the Lima VM, as `scripts/bench/README.md` describes; stop it afterwards) and say so. A passing shortage of kernel buffers (ENOBUFS) on a session's socket should not end the session: wait and try again for a bounded time. When a session ends on an I/O error, the server's log says why at its default level. `mux.rs` is data path: measure, the `wan` suite included if you can |
+| 5 | SEC-087 | Low | `control/sso.rs` `the_record_of_an_ended_session_outlasts_a_flood_of_failed_sign_ins` | The `server` actor T08 introduced for `audit.dropped`; the idle `user.disable` too if it has the same shape |
+| 6 | SEC-089 | Low | `certs/mod.rs` `a_churn_of_names_keeps_a_bounded_number_of_unused_certificates` | A bound on certificates kept for names no tunnel uses (the test asserts 256); document the number |
+| 7 | SEC-085 | Info | `trust` `a_config_json_error_does_not_quote_a_token_written_as_a_number` | A parse error names where and what kind, never a value from the file |
+| 8 | Documentation (leads LR-51, LR-55; SEC-084; EXC-15) | none | none | README's `[management]` row: an answer nobody reads is closed after 30 s. The limits on heads: a request's head over about 110 KiB gets 431, an application's response head over about 72 to 100 KiB gets 502 (`trust` `a_requests_head_may_carry_100_kib_of_cookies_and_not_128`, `an_applications_response_head_too_large_is_an_upstream_error`); the 502 page says the application closed the connection, which is wrong for this case. ARCHITECTURE.md "Known limitations": no device posture check |
+
+Not on the list, and why: SEC-090 (a documented design choice: the owner's), SEC-081's rest and
+SEC-080 (the owner's numbers), SEC-084 (under EXC-13), SEC-007, SEC-009, SEC-049's port,
+SEC-062's registry lock, SEC-067, SEC-075 (the owner's), SEC-050 and SEC-051 on Windows.
+
+The one doc comment to correct while you are in `trust.rs` for nothing else: none. (The test
+author left `one_agent_connection_makes_the_server_hold_no_more_than_its_receive_window`'s
+comment saying "128 + 32 MiB" beside a bound of 184; that file is not yours to edit.)

@@ -124,19 +124,21 @@ really bounded as the documentation says, is the person told, and does a test ho
   one wildcard certificate serve them. Browsers separate sites by registrable domain
 - **Who is exposed, to whom**: every visitor of any tunnel (Z0, Z1), and the applications behind
   tunnels, to any page under the base domain (T3; T2 with a public tunnel of her own). Shown in
-  Chrome by `browser_keeps_tunnels_apart`: a script on one tunnel sets cookies that reach every
+  Chrome by `browser_a_sibling_cannot_plant_or_push_out_cookies` (once `browser_keeps_tunnels_apart`): a script on one tunnel sets cookies that reach every
   sibling and the management host; 300 of them push out the management session and the tunnel
   cookies (sign in again; no access gained); `SameSite` cookies separate nothing between tunnels
 - **Edges**: a script on one tunnel cannot read a response from another tunnel or the management
   host (ISO-B1), cannot change anything on the management host (ISO-B2: CSRF tokens, `__Host-`
   cookies, `Sec-Fetch-Site`), cannot read or replace MagicPipes' own cookies; `Set-Cookie` headers
   from applications never name a shared domain or a domain with another hostname below it
-  (SEC-017). **Changed in T08 (SEC-084)**: a request's head must fit in 64 KiB since SEC-082's fix, so about 16 cookies of 4 KiB set for the base domain make every request from that browser to the management host and to every other tunnel fail with 431 until they expire or are cleared (before, 120 KB of cookies locked nobody out, and it took about 100 cookies). **Not inside
+  (SEC-017). **Changed in T08 (SEC-084), measured in T09**: a request's head must fit in about 110 KiB since SEC-082's fix (100 and 110 KiB are served, 120 KiB gets 431), so about 28 cookies of 4 KiB set for the base domain make every request from that browser to the management host and to every other tunnel fail with 431 until they expire or are cleared (before, it took about 100 cookies). **Not inside
   this exception**: acting on a sibling tunnel as its visitor (SEC-013) and a name's next holder
   inheriting the origin (SEC-012). `public.allow_cookie_domain = true` gives up the `Set-Cookie`
   edges, and the README's line for the option doesn't yet say it also skips SEC-017's check
-- **Pinned by**: `trust` `browser_keeps_tunnels_apart` (B1 and B2 lines; ignored while SEC-013
-  and SEC-014 show in it; T03 splits it), `our_cookies_never_reach_an_application_and_its_cookies_stay_on_its_host`,
+- **Pinned by**: `trust` `browser_a_sibling_reads_nothing_and_changes_nothing_on_the_management_host`
+  (B1 and B2), `browser_a_sibling_cannot_act_on_another_tunnel` (SEC-013, ignored until fixed),
+  `browser_a_sibling_cannot_plant_or_push_out_cookies` (SEC-014, ignored: what the exception
+  costs), `a_requests_head_may_carry_100_kib_of_cookies_and_not_128` (SEC-084's edge), `our_cookies_never_reach_an_application_and_its_cookies_stay_on_its_host`,
   `an_applications_cookie_never_reaches_a_hostname_below_its_own`
 - **Told where**: README "Choosing the names" and "What an application behind a tunnel still does
   itself" (added in T02), the `[public] allow_cookie_domain` row; ARCHITECTURE.md "Cookies don't

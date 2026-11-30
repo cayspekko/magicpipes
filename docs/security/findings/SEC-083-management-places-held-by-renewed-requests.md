@@ -15,7 +15,11 @@ While that runs: a newcomer that finds every place busy is closed right after it
 
 ## How to see it
 
-No test yet. Proposed by the reviewer: in `listen.rs`, a side with two places and `busy_gives_way_after` 1.5 s; two connections each send `POST … content-length: 4` and `ab`, then every second `cd` and the next half request in one write; a newcomer must still be answered within 5 s. Expected to fail.
+```bash
+cargo test --locked -p magicpipes-server --bin magicpipesd -- --ignored requests_renewed_on_kept_connections
+```
+
+Reproduced by the auditor on `30e2e01` (each of the two kept connections had seven answers; the newcomer was not answered in 5 s). As first written: No test yet. Proposed by the reviewer: in `listen.rs`, a side with two places and `busy_gives_way_after` 1.5 s; two connections each send `POST … content-length: 4` and `ab`, then every second `cd` and the next half request in one write; a newcomer must still be answered within 5 s. Expected to fail.
 
 ## What it should do
 
