@@ -7502,3 +7502,58 @@ async fn a_sibling_or_another_site_cannot_send_unsafe_requests_or_websockets_to_
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+// ---- T10: closure ------------------------------------------------------------------------------
+
+/// A connection to the public port `port` that the application behind it echoes: `Some` once
+/// `ping` came back within 5 s, `None` if the server refused or closed it.
+async fn echoed_port_connection(port: u16) -> Option<tokio::net::TcpStream> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut tcp = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.ok()?;
+    tcp.write_all(b"ping").await.ok()?;
+    let mut got = [0u8; 4];
+    tokio::time::timeout(Duration::from_secs(5), tcp.read_exact(&mut got)).await.ok()?.ok()?;
+    (&got == b"ping").then_some(tcp)
+}
+
+/// SEC-091, ISO-Q1, CWE-770. One member's TCP port tunnel can't take every place of the server's
+/// port connections from another member's: with `[ports] max_connections = 8`, Mallory's
+/// `--allow-any` TCP tunnel, whose application never closes a connection, holds 8 connections
+/// (each echoed, so each is through to her application); Alice's `--allow-any` TCP tunnel must
+/// still take a connection and echo it, and her application see it. The controls: Alice's tunnel
+/// echoes before Mallory's 8, and all 8 of Mallory's got through.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "SEC-091 (open, the owner's number): one member's port tunnel holds every place of [ports] max_connections"]
+async fn one_members_port_tunnel_cannot_hold_every_port_connection() {
+    let env = Env::with_settings(Tls::DevCa, "trusted_proxies = [\"127.0.0.1/32\"]", "max_connections = 8\n").await;
+    let cast = Cast::new(&env).await;
+    let (alice_app, mallory_app) = (entry::CountingTcp::start().await, entry::CountingTcp::start().await);
+    let port = |v: Value| v["public_port"].as_u64().unwrap_or_else(|| panic!("{v}")) as u16;
+    let alices = port(cast.add(&env, &cast.laptop_a, &[&alice_app.port.to_string(), "--tcp", "--allow-any", "--name", "adb"]).await);
+    let mallorys = port(cast.add(&env, &cast.laptop_m, &[&mallory_app.port.to_string(), "--tcp", "--allow-any", "--name", "mdb"]).await);
+    {
+        let control = echoed_port_connection(alices).await;
+        assert!(control.is_some(), "the control: Alice's port tunnel echoes before Mallory's connections");
+    }
+    // The control's connection is closed; its place may take a moment to come back, so Mallory
+    // tries again until she holds 8 (at most 30 s).
+    let mut held = Vec::new();
+    let until = std::time::Instant::now() + Duration::from_secs(30);
+    while held.len() < 8 {
+        assert!(std::time::Instant::now() < until, "the control: Mallory got only {} connections through", held.len());
+        match echoed_port_connection(mallorys).await {
+            Some(c) => held.push(c),
+            None => tokio::time::sleep(Duration::from_millis(100)).await,
+        }
+    }
+    assert!(mallory_app.accepted() >= 8, "the control: Mallory's application holds {} connections", mallory_app.accepted());
+    let seen = alice_app.accepted();
+    let alice = echoed_port_connection(alices).await;
+    assert!(
+        alice.is_some() && alice_app.accepted() > seen,
+        "with Mallory holding 8 connections, Alice's port tunnel took none: echoed {}, her application saw {} new",
+        alice.is_some(),
+        alice_app.accepted() - seen
+    );
+    drop(held);
+}
