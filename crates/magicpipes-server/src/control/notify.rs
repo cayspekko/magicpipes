@@ -682,7 +682,6 @@ mod tests {
     /// like one where something else answers. Control: all three are reached or refused as set up,
     /// and every delivery fails.
     #[tokio::test]
-    #[ignore = "SEC-072: a silent port's delivery says \"no answer within N seconds\", unlike the others"]
     async fn a_failed_webhook_does_not_tell_a_silent_port_from_a_closed_or_open_one() {
         let (open, seen) = listener(b"SSH-2.0-OpenSSH_9.9\r\n").await;
         let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();

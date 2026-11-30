@@ -476,7 +476,7 @@ impl Provider {
         }
         let form = Some(("application/x-www-form-urlencoded", Bytes::from(body)));
         let (status, bytes) =
-            tokio::time::timeout(HTTP_TIMEOUT, send(Method::POST, &m.discovery.token_endpoint, &headers, form)).await.map_err(|_| Refused::Unavailable("timed out".into()))?.map_err(unavailable)?;
+            send(Method::POST, &m.discovery.token_endpoint, &headers, form, HTTP_TIMEOUT).await.map_err(unavailable)?;
         if !status.is_success() {
             #[derive(Deserialize)]
             struct Answer {
@@ -852,7 +852,7 @@ pub(crate) async fn request(method: Method, url: &str, auth: Option<&str>, form:
         headers.push((header::AUTHORIZATION, a.to_string()));
     }
     let body = form.map(|f| ("application/x-www-form-urlencoded", Bytes::from(f)));
-    let (status, body) = tokio::time::timeout(HTTP_TIMEOUT, send(method, url, &headers, body)).await.map_err(|_| anyhow!("timed out"))??;
+    let (status, body) = send(method, url, &headers, body, HTTP_TIMEOUT).await?;
     // An error body can quote what we sent, so it never reaches a log.
     anyhow::ensure!(status.is_success(), "the provider answered {status}");
     Ok(body)
@@ -865,11 +865,12 @@ pub(crate) async fn post_json(url: &str, headers: &[(header::HeaderName, String)
     if !allowed_url(url) {
         bail!("refusing to talk to {url}");
     }
-    let (status, _) = tokio::time::timeout(timeout, send(Method::POST, url, headers, Some(("application/json", body)))).await.map_err(|_| anyhow!("no answer within {} seconds", timeout.as_secs()))??;
+    let (status, _) = send(Method::POST, url, headers, Some(("application/json", body)), timeout).await?;
     Ok(status)
 }
 
-async fn send(method: Method, url: &str, headers: &[(header::HeaderName, String)], body: Option<(&str, Bytes)>) -> anyhow::Result<(http::StatusCode, Bytes)> {
+/// One request and its answer, within `timeout`.
+async fn send(method: Method, url: &str, headers: &[(header::HeaderName, String)], body: Option<(&str, Bytes)>, timeout: Duration) -> anyhow::Result<(http::StatusCode, Bytes)> {
     let uri: Uri = url.parse()?;
     let host = uri.host().ok_or_else(|| anyhow!("no host"))?;
     let tls = uri.scheme_str() == Some("https");
@@ -908,16 +909,18 @@ async fn send(method: Method, url: &str, headers: &[(header::HeaderName, String)
             None => exchange(TokioIo::new(tcp), req).await,
         }
     };
-    // Whatever went wrong before an answer, one text: the stage that failed would tell whoever
-    // chose the address (an administrator's webhook or provider) whether a port behind this server
-    // is open (SEC-072). The detail is the server log's.
-    exchanged.await.map_err(|e| {
-        if e.downcast_ref::<Answered>().is_some() {
-            return e;
-        }
-        tracing::info!(to = %authority, error = %format!("{e:#}"), "an outbound request got no answer");
-        anyhow!("{authority} didn't answer with HTTPS (the server's log says why)")
-    })
+    // Whatever went wrong before an answer, one text, a time-out included: the stage that failed,
+    // or whether it took the whole time, would tell whoever chose the address (an administrator's
+    // webhook or provider) whether a port behind this server is open, closed or filtered (SEC-072).
+    // The detail is the server log's.
+    let e = match tokio::time::timeout(timeout, exchanged).await {
+        Ok(Ok(answer)) => return Ok(answer),
+        Ok(Err(e)) if e.downcast_ref::<Answered>().is_some() => return Err(e),
+        Ok(Err(e)) => format!("{e:#}"),
+        Err(_) => format!("no answer within {} ms", timeout.as_millis()),
+    };
+    tracing::info!(to = %authority, error = %e, "an outbound request got no answer");
+    Err(anyhow!("no answer within {} seconds from {authority} (refused, timed out or not HTTPS; the server's log says which)", timeout.as_secs()))
 }
 
 /// What went wrong once a peer had answered with HTTP, which may be told as it is.
