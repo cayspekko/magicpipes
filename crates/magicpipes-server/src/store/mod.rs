@@ -33,6 +33,12 @@ use magicpipes_core::proto::{Kind, Visibility};
 use magicpipes_core::{secret, unix_now};
 use rusqlite::{Connection, OptionalExtension, params};
 
+/// The audit log's actor for what the server does on its own (a dropped report, a session its
+/// provider stopped vouching for, an account disabled for going without single sign-on). Not
+/// `anonymous`, which failed sign-ins share and anyone can make the largest writer, so the prune
+/// would take it first (SEC-070, SEC-066, SEC-087). No user or machine id looks like it.
+pub const SERVER_ACTOR: &str = "server";
+
 #[derive(Clone)]
 pub struct Store {
     conn: Arc<Mutex<Connection>>,

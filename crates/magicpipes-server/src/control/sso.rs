@@ -26,7 +26,6 @@ use magicpipes_core::unix_now;
 use tokio_util::sync::CancellationToken;
 
 use super::{ControlPlane, OrLog};
-use crate::authz::Principal;
 use crate::mail;
 use crate::oidc::{Provider, Refused, Tokens};
 use crate::store::RecheckRow;
@@ -160,7 +159,8 @@ impl ControlPlane {
         let ended = self.store.end_session_and_what_it_issued(&row.user_id, &row.id_hash).or_log() == Some(true);
         if ended {
             tracing::info!(user = %row.user_id, %why, "ended a session");
-            self.audit(&Principal::Anonymous, "session.ended", &row.user_id, why);
+            // The server's own doing, which no flood of failed sign-ins pushes out of the log (SEC-087).
+            self.audit_as(crate::store::SERVER_ACTOR, "session.ended", &row.user_id, why);
         }
         if self.store.set_rule_matches(&row.user_id, &row.issuer, &[]).or_log() == Some(true) || ended {
             self.refresh();
@@ -260,7 +260,6 @@ mod tests {
     /// then the hourly prune. Controls: the session ended and the entry is there before the prune,
     /// and the prune did trim the failed sign-ins.
     #[tokio::test]
-    #[ignore = "SEC candidate T09-1: session.ended is written as anonymous and pruned first under a flood of failed sign-ins"]
     async fn the_record_of_an_ended_session_outlasts_a_flood_of_failed_sign_ins() {
         let dir = std::env::temp_dir().join(format!("mp-control-{}", magicpipes_core::secret::random_string(8)));
         std::fs::create_dir_all(&dir).unwrap();
@@ -300,6 +299,26 @@ mod tests {
         f.cp.prune();
         assert!(failed() < 100_001, "control: the prune trimmed the failed sign-ins");
         assert!(kept(), "a flood of failed sign-ins pushed the record of an ended session out of the audit log (written as {actor:?})");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// SEC-087's sibling: an account disabled for going without single sign-on is written as the
+    /// server's doing, not `anonymous`, so the same flood doesn't push it out either.
+    #[tokio::test]
+    async fn an_account_disabled_for_going_idle_is_written_as_the_servers_doing() {
+        let dir = std::env::temp_dir().join(format!("mp-control-{}", magicpipes_core::secret::random_string(8)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = crate::control::tests::fixture_in(dir.clone(), "[users]\ndisable_idle_after_days = 30\n");
+        let c = rusqlite::Connection::open(dir.join("db.sqlite")).unwrap();
+        c.execute("INSERT INTO users (id, email, created_at, email_verified_at) VALUES ('us_ann', 'ann@example.com', 100, 100)", []).unwrap();
+        c.execute("INSERT INTO memberships (org_id, user_id, role, created_at) VALUES ('org_default', 'us_ann', 'member', 100)", []).unwrap();
+        c.execute("INSERT INTO identities (issuer, subject, user_id, last_login_at) VALUES ('https://idp.example.com', 'ann', 'us_ann', 1000)", []).unwrap();
+        drop(c);
+        f.cp.disable_idle_accounts();
+        assert!(f.cp.store.user("us_ann").unwrap().unwrap().disabled, "control: Ann's account was disabled");
+        let entries = f.cp.store.audit_entries(1_000).unwrap();
+        let disabled: Vec<_> = entries.iter().filter(|a| a.action == "user.disable" && a.resource == "us_ann").map(|a| a.actor.as_str()).collect();
+        assert_eq!(disabled, [crate::store::SERVER_ACTOR]);
         std::fs::remove_dir_all(&dir).ok();
     }
 }

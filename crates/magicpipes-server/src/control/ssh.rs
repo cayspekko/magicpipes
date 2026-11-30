@@ -27,10 +27,7 @@ const MAX_KEY_CHARS: usize = 4096;
 const REPORT_EVERY: Duration = Duration::from_secs(60);
 /// How often the reports the data plane dropped are counted into the log.
 const DROPPED_EVERY: Duration = Duration::from_secs(10);
-/// The audit log's actor for what the server writes about itself. Not `anonymous`, which failed
-/// sign-ins share and anyone can make the largest writer, so the prune would take this first
-/// (SEC-070, SEC-066). No user or machine id looks like it.
-const SERVER_ACTOR: &str = "server";
+use crate::store::SERVER_ACTOR;
 
 /// Pairs of person and machine remembered for that; a sweep drops what has expired.
 const MAX_REMEMBERED: usize = 10_000;

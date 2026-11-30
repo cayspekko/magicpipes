@@ -390,8 +390,8 @@ impl Store {
             tx.execute("DELETE FROM email_tokens WHERE user_id = ?1", [&u.id])?;
             tx.execute("DELETE FROM sessions WHERE user_id = ?1", [&u.id])?;
             tx.execute(
-                "INSERT INTO audit_log (at, org_id, actor, action, resource, detail) VALUES (?1, ?2, 'anonymous', 'user.disable', ?3, ?4)",
-                params![now, DEFAULT_ORG, u.id, why],
+                "INSERT INTO audit_log (at, org_id, actor, action, resource, detail) VALUES (?1, ?2, ?3, 'user.disable', ?4, ?5)",
+                params![now, DEFAULT_ORG, super::SERVER_ACTOR, u.id, why],
             )?;
         }
         tx.commit()?;
