@@ -714,7 +714,7 @@ async fn dispatch(cmd: Command) -> ExitCode {
 /// (`\u{1b}`), so a server can't set the window title, clear the screen or start a line of its
 /// own (SEC-041). `--json` output needs none of this: JSON escapes them.
 pub(crate) fn shown(text: &str) -> std::borrow::Cow<'_, str> {
-    let unsafe_char = |c: char| c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+    let unsafe_char = |c: char| c.is_control() || matches!(c, '\u{200e}' | '\u{200f}' | '\u{061c}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{2028}' | '\u{2029}');
     if !text.chars().any(unsafe_char) {
         return std::borrow::Cow::Borrowed(text);
     }

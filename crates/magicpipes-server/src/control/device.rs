@@ -159,7 +159,9 @@ impl ControlPlane {
 
     /// Starts a sign-in from the CLI on the machine `agent_name`. Returns `(device code, user code)`.
     pub fn start_device_login(&self, agent_name: &str, client: IpAddr, purpose: Purpose) -> Result<(String, String), ErrorBody> {
-        let agent_name: String = agent_name.chars().filter(|c| !c.is_control()).take(64).collect();
+        // Anyone may start one, and the name is shown on the approval page and written to the audit
+        // log: cleaned as an agent's name is, direction marks and line separators too (SEC-074).
+        let agent_name = super::users::clean_name(agent_name, 64);
         let mut map = self.devices.map.lock().unwrap_or_else(PoisonError::into_inner);
         DeviceLogins::prune(&mut map);
         let from_client = map.values().filter(|p| client_key(p.client) == client_key(client)).count();
@@ -173,7 +175,7 @@ impl ControlPlane {
         let code = user_code();
         map.insert(
             secret::sha256_hex(&device_code),
-            Pending { user_code: code.clone(), agent_name: agent_name.trim().to_string(), client, created: Instant::now(), purpose, state: State::Waiting },
+            Pending { user_code: code.clone(), agent_name, client, created: Instant::now(), purpose, state: State::Waiting },
         );
         Ok((device_code, code))
     }
@@ -283,7 +285,6 @@ mod tests {
     /// U+2028 (line separator), as `clean_name` drops them for agents. Control: the rest of the name
     /// is kept, and the answer is in the audit log.
     #[tokio::test]
-    #[ignore = "SEC-074: a device login's machine name keeps U+202E and U+2028 (only is_control is filtered)"]
     async fn a_device_logins_machine_name_cannot_turn_the_prompt_or_the_audit_line_around() {
         let f = crate::control::tests::fixture();
         let asked = "dev\u{202e}xob\u{2028}x \u{2066}a\u{2069}";

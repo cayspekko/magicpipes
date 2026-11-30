@@ -110,7 +110,7 @@ impl ControlPlane {
         if name == "user" || name.starts_with("user:") {
             return Err(invalid("'user:' tags are personal tags, made with each account".into()));
         }
-        let description: String = description.chars().filter(|c| !c.is_control()).take(200).collect();
+        let description: String = description.chars().filter(|c| super::users::shown(*c)).take(200).collect();
         let created_by = matches!(who, Principal::User { .. }).then(|| who.actor());
         if !self.store.create_tag(&name, description.trim(), access, created_by).map_err(internal)? {
             return Err(err(ErrorCode::InvalidRequest, format!("'{name}' exists already, or there are {MAX_TAGS} tags")));

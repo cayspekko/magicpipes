@@ -112,7 +112,7 @@ impl ControlPlane {
             }
             Err(Refused::Grant) => self.end_sso_session(&row, &format!("{} no longer vouches for it", provider.label)),
             Err(Refused::Unavailable(why)) => {
-                tracing::warn!(provider = %provider.id, %why, "couldn't check a session with its provider; trying again next round");
+                tracing::warn!(provider = %provider.id, why = %why.escape_debug(), "couldn't check a session with its provider; trying again next round");
                 self.store.session_rechecked(&row.id_hash, &row.tokens, false).or_log();
             }
         }
@@ -147,7 +147,7 @@ impl ControlPlane {
         tokio::spawn(async move {
             for address in to.into_iter().take(MAX_TOLD) {
                 if let Err(e) = me.deliver(&address, &message).await {
-                    tracing::warn!(error = %e.message, "couldn't email someone whose account was disabled");
+                    tracing::warn!(error = %e.message.escape_debug(), "couldn't email someone whose account was disabled");
                 }
             }
         });
@@ -197,7 +197,6 @@ mod tests {
     /// `550 refused<LF>level=ERROR injected=yes`. Control: the warning is written, and the account
     /// was disabled.
     #[tokio::test]
-    #[ignore = "SEC-074: control/sso.rs logs a mail server's reply with %e.message, unescaped"]
     async fn a_mail_servers_reply_cannot_write_a_line_of_the_log() {
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = l.local_addr().unwrap().port();

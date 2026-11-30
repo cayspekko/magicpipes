@@ -161,7 +161,7 @@ pub(crate) async fn person(issuer: &str, client_id: &str, client_secret: &str, c
     let emails: Vec<Email> = get_json(&format!("{api}/user/emails"), Some(&auth)).await.context("email addresses")?;
     let verified_email = verified_address(&emails).map(str::to_string);
     fn unread(what: &'static str) -> impl FnOnce(anyhow::Error) {
-        move |e| tracing::info!(error = %format!("{e:#}"), "couldn't read someone's GitHub {what}, so rules about them don't match")
+        move |e| tracing::info!(error = %format!("{e:#}").escape_debug(), "couldn't read someone's GitHub {what}, so rules about them don't match")
     }
     let orgs = if orgs { get_json::<Vec<Org>>(&format!("{api}/user/orgs?per_page=100"), Some(&auth)).await.map_err(unread("organizations")).ok() } else { None };
     let teams = if with_teams { teams(&api, &auth).await.map_err(unread("teams")).ok() } else { None };

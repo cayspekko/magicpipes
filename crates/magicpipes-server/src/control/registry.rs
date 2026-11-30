@@ -137,7 +137,7 @@ impl ControlPlane {
     pub fn register(&self, agent_id: &str, conn: Option<u64>, req: &RegisterTunnel) -> Result<TunnelInfo, ErrorBody> {
         let who = Principal::Agent(agent_id.to_string());
         let check_path = req.check_path.as_deref().map(check_path).transpose()?;
-        let target: String = req.target.chars().filter(|c| !c.is_control()).take(200).collect();
+        let target: String = req.target.chars().filter(|c| super::users::shown(*c)).take(200).collect();
         let asked = cidr::parse_list(&req.allow).map_err(|m| err(ErrorCode::InvalidCidr, m))?;
         let allow: Vec<String> = asked.iter().map(ToString::to_string).collect();
         let custom = match &req.hostname {

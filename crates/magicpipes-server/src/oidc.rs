@@ -146,7 +146,7 @@ impl<T> Published<T> {
             }
             Err(e) => match held {
                 Some(old) => {
-                    tracing::warn!(from, error = %format!("{e:#}"), "could not refresh what a sign-in provider publishes; keeping the old copy");
+                    tracing::warn!(from, error = %format!("{e:#}").escape_debug(), "could not refresh what a sign-in provider publishes; keeping the old copy");
                     Ok(old)
                 }
                 None => Err(e),
@@ -919,7 +919,7 @@ async fn send(method: Method, url: &str, headers: &[(header::HeaderName, String)
         Ok(Err(e)) => format!("{e:#}"),
         Err(_) => format!("no answer within {} ms", timeout.as_millis()),
     };
-    tracing::info!(to = %authority, error = %e, "an outbound request got no answer");
+    tracing::info!(to = %authority, error = %e.escape_debug(), "an outbound request got no answer");
     Err(anyhow!("no answer within {} seconds from {authority} (refused, timed out or not HTTPS; the server's log says which)", timeout.as_secs()))
 }
 

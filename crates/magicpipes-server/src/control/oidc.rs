@@ -161,7 +161,7 @@ impl ControlPlane {
     async fn leave_for(&self, provider: &Provider, attempt: Attempt, redirect_uri: &str) -> Result<(String, String), SignInError> {
         let wanted = self.wanted_claims(&provider.issuer);
         let url = provider.authorization_url(&attempt, redirect_uri, &wanted).await.map_err(|e| {
-            tracing::warn!(provider = %provider.id, error = %format!("{e:#}"), "could not start a sign-in");
+            tracing::warn!(provider = %provider.id, error = %format!("{e:#}").escape_debug(), "could not start a sign-in");
             SignInError::Unavailable
         })?;
         Ok((url, attempt.seal(self.data.signer())))
@@ -189,7 +189,7 @@ impl ControlPlane {
         let (person, tokens) = match tokio::time::timeout(FINISH_TIMEOUT, provider.finish(attempt, code, redirect_uri, &wanted)).await {
             Ok(Ok(p)) => p,
             Ok(Err(e)) => {
-                tracing::info!(provider = %provider.id, error = %format!("{e:#}"), "a sign-in failed");
+                tracing::info!(provider = %provider.id, error = %format!("{e:#}").escape_debug(), "a sign-in failed");
                 self.audit(&Principal::Anonymous, "login.failed", &format!("oidc:{}", provider.id), "");
                 return Err(SignInError::Refused);
             }
