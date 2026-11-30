@@ -367,4 +367,54 @@ mod tests {
             }
         }
     }
+
+    /// SEC-092, ASVS 6.8, CWE-367. A sign-in refused because its provider was removed after the
+    /// first check in `sso_session` and before the session's transaction changes nothing: the
+    /// account's email is not marked verified, and an account disabled for going idle stays
+    /// disabled. The removal lands in that window through a trigger on the database (a second
+    /// connection, as an administrator's request would be another call): the provider's row goes
+    /// as the sign-in's first write starts. The control: through a provider still there, the same
+    /// sign-in makes a session, verifies the email and enables the account.
+    #[test]
+    #[ignore = "SEC-092 (open): a sign-in refused for a provider removed mid-way still verifies the email and re-enables the account"]
+    fn a_sign_in_refused_as_its_provider_goes_changes_nothing() {
+        let f = with_saved_providers(&[("one", "https://one.example.test"), ("idp", "https://idp.example.test")], "");
+        for (id, removed) in [("one", false), ("idp", true)] {
+            let provider = f.cp.oidc_provider(id).expect("the provider");
+            let email = format!("dee-{id}@example.org");
+            let user_id = f.cp.store.create_sso_user(&email, "", Role::Member, &provider.issuer, &format!("dee-{id}")).unwrap().unwrap();
+            // Idle: no sign-in through a provider for longer than allowed.
+            f.cp.store.disable_idle(unix_now_for_tests() + 60, "idle").unwrap();
+            let before = f.cp.store.user(&user_id).unwrap().unwrap();
+            assert!(before.disabled && before.disabled_idle && !before.email_verified, "the stage: {id}'s account is disabled for going idle, its email unverified");
+            if removed {
+                let db = rusqlite::Connection::open(f.cp.cfg.data_dir.join("db.sqlite")).unwrap();
+                db.execute_batch(&format!(
+                    "CREATE TRIGGER provider_goes BEFORE UPDATE ON users WHEN NEW.id = '{user_id}'
+                     BEGIN DELETE FROM oidc_providers WHERE issuer = '{}'; END",
+                    provider.issuer
+                ))
+                .unwrap();
+            }
+            let signed_in = finish_after_the_exchange(&f.cp, &provider, None, &person(&format!("dee-{id}"), &email)).map(|_| ());
+            let after = f.cp.store.user(&user_id).unwrap().unwrap();
+            if removed {
+                assert!(f.cp.store.oidc_provider_rows().unwrap().iter().all(|r| r.id != id), "the stage: the provider went");
+                assert!(signed_in.is_err(), "the control (SEC-046): no session after the provider went: {signed_in:?}");
+                assert!(
+                    !after.email_verified && after.disabled && after.disabled_idle,
+                    "a refused sign-in changed the account: email verified {}, disabled {} (idle {})",
+                    after.email_verified,
+                    after.disabled,
+                    after.disabled_idle
+                );
+            } else {
+                assert!(signed_in.is_ok() && after.email_verified && !after.disabled, "the control: through {id}, still there: {signed_in:?}, {after:?}");
+            }
+        }
+    }
+
+    fn unix_now_for_tests() -> i64 {
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64
+    }
 }

@@ -305,6 +305,35 @@ mod tests {
         std::fs::remove_dir_all(dir).ok();
     }
 
+    /// SEC-093, `CLAUDE.md` "Fail closed": a stored sign-in rule of a kind this release doesn't
+    /// know (written by a later release on the same database, a "blocked domain" say) is not read
+    /// as an allowed email domain. The control: a known `email_domain` rule beside it still is.
+    #[test]
+    #[ignore = "SEC-093 (open): a sign-in rule of an unknown kind is read as an allowed email domain"]
+    fn a_sign_in_rule_of_an_unknown_kind_is_not_an_allowed_domain() {
+        let dir = std::env::temp_dir().join(format!("mp-store-{}", secret::random_string(8)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let s = Store::open(&dir.join("db.sqlite")).unwrap();
+        s.set_sign_in_rules(&SignInRules { bootstrap_admins: Vec::new(), email_domains: vec!["example.com".into()] }).unwrap();
+        // The table's CHECK allows only today's two kinds, so a release that adds one rebuilds it
+        // without that CHECK (as SQLite needs); this release then runs on the rebuilt table.
+        s.with(|c| {
+            c.execute_batch(
+                "CREATE TABLE sign_in_rules_next (org_id TEXT NOT NULL DEFAULT 'org_default', kind TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY (org_id, kind, value));
+                 INSERT INTO sign_in_rules_next SELECT org_id, kind, value FROM sign_in_rules;
+                 DROP TABLE sign_in_rules;
+                 ALTER TABLE sign_in_rules_next RENAME TO sign_in_rules;",
+            )?;
+            c.execute("INSERT INTO sign_in_rules (org_id, kind, value) VALUES (?1, 'future', 'blocked.example')", [DEFAULT_ORG])
+        })
+        .unwrap();
+        let rules = s.sign_in_rules().unwrap();
+        assert_eq!(rules.email_domains.iter().filter(|d| *d == "example.com").count(), 1, "the control: a known rule is read: {rules:?}");
+        assert!(!rules.email_domains.iter().any(|d| d == "blocked.example"), "a rule of kind `future` was read as an allowed domain: {rules:?}");
+        assert!(!rules.bootstrap_admins.iter().any(|d| d == "blocked.example"), "nor as anything else: {rules:?}");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
     #[test]
     fn who_depends_on_a_provider() {
         let dir = std::env::temp_dir().join(format!("mp-store-{}", secret::random_string(8)));
