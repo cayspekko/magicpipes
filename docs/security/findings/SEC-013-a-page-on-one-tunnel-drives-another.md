@@ -2,7 +2,7 @@
 
 - **Severity**: High (any page the visitor opens under the base domain; then requests to every
   private application the visitor may use, and reading from WebSockets that don't check `Origin`)
-- **Status**: open (High). **The owner chose the edge rule on 2026-11-30** (ledger, "For the owner" 2); T09's fix list. The logout is SEC-021
+- **Status**: verified (T09). The owner chose the edge rule on 2026-11-30; the opt-in's shape (a wire field, a migration, a CLI flag) is for the owner to see. What remains: a browser that sends neither `Sec-Fetch-Site` nor `Origin` on a form `POST` (Internet Explorer 11, Firefox before 70) passes as "not a browser"; a `GET` that changes something is outside the rule; a tunnel added with `--allow-cross-site` has no protection (EXC-13)
 - **Found**: T02, by test (candidate T02-4; lead L05; with L09)
 - **Breaks**: ISO-B3, scenario S1 · ASVS V3 (cross-origin requests), V4 (WebSocket origin) ·
   CWE-352, CWE-1385
@@ -36,6 +36,12 @@ decision (the logout path; the documentation that today says nothing of this).
 
 `964e8e2`: documentation only (README "What an application behind a tunnel still does itself").
 
+`662bef8` (T09), the edge rule: a private tunnel answers `403 forbidden` to a request with an unsafe method (anything but `GET`, `HEAD`, `OPTIONS`, `TRACE`) or an upgrade when `Sec-Fetch-Site` is `same-site` or `cross-site`, or, without that header, when `Origin` isn't the tunnel's own; a request with neither header passes. `data/gate.rs` `from_another_origin`, checked in `data/proxy.rs` right after the visitor is admitted: two headers and a flag on the route, no lock, no database.
+
+The opt-in: `magicpipes add … --allow-cross-site` (HTTP kinds), the Kubernetes annotation `magicpipes.io/cross-site: allow`. Carried by an optional wire field `RegisterTunnel::cross_site` (no protocol version bump: an older peer that ignores it behaves as it always did), migration 19 (`tunnels.cross_site`, default 0, so the rule is on for every existing tunnel and for older agents), IPC version 13, and `"cross_site": true` in the API's tunnel JSON when set. Changing it is audited as `tunnel.change`.
+
 ## Verification
 
 Not verified.
+
+T09: reproduced failing by the auditor on `0246eff` (all 21 requests reached the application). After the fix: `trust` `a_sibling_or_another_site_cannot_send_unsafe_requests_or_websockets_to_a_private_tunnel` and `the_edge_rule_leaves_a_tunnels_own_pages_other_clients_and_public_tunnels_alone` (38 allowed cases) pass, `e2e` `a_private_tunnel_takes_changes_from_other_origins_only_when_added_with_allow_cross_site` passes, and in Chrome `browser_a_sibling_cannot_act_on_another_tunnel` passes (the auditor's three full runs and the ignored browser run on `171f677`). Reviewer: verified, with one concern (browsers that send neither header); it found no way round by method, upgrade, redirect, header spelling or HTTP/2 (not served), and old agents and servers keep working (`turns/T09/REVIEW.md`).

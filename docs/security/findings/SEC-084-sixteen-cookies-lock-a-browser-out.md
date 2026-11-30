@@ -1,7 +1,7 @@
 # SEC-084 Since SEC-082's fix a request's head is limited to about 110 KiB, so about 28 cookies set by one tunnel's page lock a browser out of the management host and the other tunnels
 
 - **Severity**: Low (it lowers the cost of a risk already proposed as an exception: before SEC-082's fix it took about 100 cookies. One visitor's browser, until the cookies expire or are cleared; no data is read)
-- **Status**: open; proposed under EXC-13. **Corrected in T09**: the limit is between 110 and 120 KiB, not 64, so it takes about 28 cookies of 4 KiB, not 16 (measured: `trust` `a_requests_head_may_carry_100_kib_of_cookies_and_not_128`). Before SEC-082's fix it took about 100
+- **Status**: open; proposed under EXC-13. The limit is between 110 and 120 KiB, about 28 cookies of 4 KiB (measured in T09; pinned by `trust` `a_requests_head_may_carry_100_kib_of_cookies_and_not_128`); documented in the README since T09. Before SEC-082's fix it took about 100
 - **Found**: T08, by the reviewer (candidate T08-R-2, on SEC-082's fix `3c1ed58`)
 - **Breaks**: ISO-B4 (excepted for cookies set by script: EXC-13, SEC-014) · CWE-770
 - **Attacker**: T3, a hostile application on any tunnel whose name shares the registrable domain with the management host

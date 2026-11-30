@@ -1,7 +1,7 @@
 # SEC-089 One machine's churn of tunnel names makes the server keep every name's certificate for a week
 
 - **Severity**: Low (a member with one machine grows the server's memory; only where the server issues certificates itself: the dev CA or `[[tls.authorities]]`)
-- **Status**: open (T09 fix list)
+- **Status**: verified (T09)
 - **Found**: T09, by test (candidate T09-3; lead LR-47)
 - **Breaks**: ISO-Q3 · `CLAUDE.md` "Bound everything" · ASVS 15.2.2 · CWE-770
 - **Attacker**: T2 Mallory, a member with one machine
@@ -25,4 +25,8 @@ Certificates for names no tunnel uses are kept within a fixed bound, whatever th
 
 ## Fix
 
+`f3763f7` (T09): at most 256 certificates of names no tunnel uses are kept (`certs/mod.rs` `MAX_UNWANTED`); past that the ones given up longest ago are forgotten at once, on every publish and in the hourly round. Documented in ARCHITECTURE.md.
+
 ## Verification
+
+T09: `a_churn_of_names_keeps_a_bounded_number_of_unused_certificates` passes (the auditor's three full runs and the ignored browser run on `171f677`). Reviewer: verified; only names no tunnel uses can be evicted, never one in use or a registered hostname. Unconfirmed edge (lead LR-58): on a server with both a certificate authority of its own and ACME for other names, churn of free names can evict another tenant's recently removed ACME name, whose return costs one of the day's orders.

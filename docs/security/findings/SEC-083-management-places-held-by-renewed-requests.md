@@ -1,7 +1,7 @@
 # SEC-083 Holding every place of the management host takes 512 small requests a second on kept connections, and cuts every request over 2 s while it lasts
 
 - **Severity**: Medium (one unauthenticated client keeps newcomers off the management host for as long as it keeps a small flood going: nobody new signs in, an agent that lost its session can't come back, and a request that takes over 2 s is cut. Tunnels' traffic and sessions already open are not touched. The reviewer proposed Low; the auditor rates it Medium because the rate is small and needs no new connections)
-- **Status**: open (T08 review); the decision is the owner's (ledger 9m)
+- **Status**: verified (T09). A changed behaviour for the owner to confirm (ledger 9m): under contention the management host may close a connection whose requests have followed each other for over 2 s without a 2 s pause, even if its current request just began
 - **Found**: T08, by the reviewer (candidate T08-R-1, on SEC-077's fix `4410997`)
 - **Breaks**: ISO-Q1, ISO-Q5 · ASVS 15.2.2 · API Security API4 · CWE-400
 - **Attacker**: T1 Eve, unauthenticated, with 16 IPv6 /64s (one /60) or 16 IPv4 addresses, and 1,024 kept TLS connections
@@ -27,4 +27,8 @@ Holding every place of the management host should cost an attacker something a p
 
 ## Fix
 
+`b7aadb0` (T09): on the management host a connection's busy time counts from the first of the requests it made without a pause of at least 2 s between an answer's end and the next request, so renewing a request on a kept connection no longer keeps a place. Holding every place now takes a new connection, with its TLS handshake, per place every 2 s, within each network's share of 64. ARCHITECTURE.md's wording is corrected.
+
 ## Verification
+
+T09: `requests_renewed_on_kept_connections_cannot_hold_every_place_of_the_management_side` passes (the auditor's three full runs and the ignored browser run on `171f677`; the reviewer's run). Reviewer: verified; lock order and bounds read.

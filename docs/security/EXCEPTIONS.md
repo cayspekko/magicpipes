@@ -116,8 +116,11 @@ really bounded as the documentation says, is the person told, and does a test ho
 - **Look again**: T08 (names per account or per namespace would end the registration channel)
 
 ### EXC-13 Tunnels and the management host are one site to a browser
-- **Status**: proposed (T02). **Not ready to sign as it stands**: two High findings sit at its
-  edge (SEC-012, SEC-013) and need the owner's decisions first
+- **Status**: proposed (T02), revised in T09. The two High findings at its edge are closed:
+  SEC-012 is verified in Chrome (its remainder is EXC-25) and SEC-013 is fixed by the edge
+  rule the owner chose. What this exception now covers: cookies set by script (SEC-014,
+  SEC-084), and **a tunnel added with `--allow-cross-site`, which gives up the edge rule for
+  itself**
 - **What isn't met**: ISO-B4 (SEC-014), and, until decided, ISO-B3 (SEC-013); ASVS 3.5.4 only in
   a weakened form
 - **Why**: tunnels are subdomains of one base domain, which is what lets one wildcard record and
@@ -136,7 +139,10 @@ really bounded as the documentation says, is the person told, and does a test ho
   inheriting the origin (SEC-012). `public.allow_cookie_domain = true` gives up the `Set-Cookie`
   edges, and the README's line for the option doesn't yet say it also skips SEC-017's check
 - **Pinned by**: `trust` `browser_a_sibling_reads_nothing_and_changes_nothing_on_the_management_host`
-  (B1 and B2), `browser_a_sibling_cannot_act_on_another_tunnel` (SEC-013, ignored until fixed),
+  (B1 and B2), `browser_a_sibling_cannot_act_on_another_tunnel` and
+  `a_sibling_or_another_site_cannot_send_unsafe_requests_or_websockets_to_a_private_tunnel` (the edge
+  rule, SEC-013), `e2e` `a_private_tunnel_takes_changes_from_other_origins_only_when_added_with_allow_cross_site`
+  (what the opt-in gives up),
   `browser_a_sibling_cannot_plant_or_push_out_cookies` (SEC-014, ignored: what the exception
   costs), `a_requests_head_may_carry_100_kib_of_cookies_and_not_128` (SEC-084's edge), `our_cookies_never_reach_an_application_and_its_cookies_stay_on_its_host`,
   `an_applications_cookie_never_reaches_a_hostname_below_its_own`
@@ -146,7 +152,9 @@ really bounded as the documentation says, is the person told, and does a test ho
 - **Compensating controls**: a base domain on the Public Suffix List separates tunnels from each
   other and from the management host; a management host on another registrable domain keeps it
   out of reach of tossed cookies and eviction
-- **Look again**: when the owner decides SEC-012 and SEC-013; T08
+- **Look again**: when the owner decides the rule about names (SEC-012's remainder) or a
+  Public Suffix List entry. The README still says "a few hundred cookies" in one place where
+  the limit is now about 28 (T09 review)
 
 ### EXC-17 Visitors of one tunnel share pooled connections to its application
 - **Status**: proposed (T02)
@@ -427,8 +435,10 @@ really bounded as the documentation says, is the person told, and does a test ho
 - **Look again**: T08 (the README sentence; a share per tunnel on the roadmap)
 
 ### EXC-22 Each agent connection may make the server hold about 184 MiB
-- **Status**: proposed (T06); measured and corrected in T08 (SEC-082). The figure is not
-  settled: T09 measures both directions (lead LR-49)
+- **Status**: proposed (T06); measured and corrected in T08 (SEC-082), measured again in T09:
+  on macOS the documented figure held in every case that could be measured (download only
+  123 to 130 MiB alone and 176 MiB once inside a full suite run; upload only 77 to 90 MiB).
+  **Not verified on Linux** (lead LR-59)
 - **What isn't met**: ISO-Q3 for memory: what one member can make the server hold is bounded
   only by a large product; and per member for ports, names and new certificates (SEC-080)
 - **Why**: large receive windows are most of an agent connection's throughput
@@ -445,8 +455,8 @@ really bounded as the documentation says, is the person told, and does a test ho
   (`agents.max_connections`, `max_agents_per_user`); one machine holds at most its share of
   ports, tunnels and certificate orders
 - **Pinned by**: `trust` `one_agent_connection_makes_the_server_hold_no_more_than_its_receive_window`
-  (asserts at most 160 MiB more for 225 visitors that read nothing: it catches a return to
-  the old buffers, not a breach of the documented 184; T09 settles its number),
+  (asserts at most the documented 184 MiB more for 225 visitors that read nothing),
+  `uploads_nobody_reads_hold_no_more_than_the_documented_bound` (a measurement, run alone),
   `one_machine_holds_at_most_its_share_of_ports_and_tunnels`,
   `one_machine_orders_at_most_its_share_of_new_certificates`;
   `one_member_cannot_take_every_public_port_with_several_machines` stays ignored as the record
@@ -455,7 +465,8 @@ really bounded as the documentation says, is the person told, and does a test ho
   connection since T08. **Not said**: the product per member
 - **Compensating controls**: lower `max_agents_per_user` and `agents.max_connections`; a memory
   limit on the server's container
-- **Look again**: T09 (the number); when the owner decides a limit per member (SEC-080)
+- **Look again**: when the figure is measured on Linux; when the owner decides a limit per
+  member (SEC-080)
 
 ### EXC-07 With per-name certificates, every tunnel's hostname is public
 - **Status**: proposed (T07)
@@ -499,9 +510,11 @@ really bounded as the documentation says, is the person told, and does a test ho
 - **Look again**: T08 (a setting that turns plain HTTP to this machine off)
 
 ### EXC-26 Shared limits that enough client addresses can fill
-- **Status**: proposed (T07). A register of the edges that fixes left, each small and each
-  stated where the limit is documented. It does **not** cover SEC-064 and SEC-077 (the
-  listeners' places), which are High and open
+- **Status**: proposed (T07), extended in T09. A register of the edges that fixes left, each
+  small and each stated where the limit is documented. Since T09 it includes what is left of
+  SEC-064, SEC-077 and SEC-083 (the listeners' places), now that one network can't hold them.
+  It does **not** cover SEC-091 (raw ports share one pool, with no share per client at all),
+  which is Medium and open
 - **What isn't met**: ISO-Q4 and ISO-Q1 in full: a bounded table or allowance shared by
   everyone can be used up by an attacker with enough distinct client addresses
 - **Why**: without accounts, a client is its address; a bounded table has to drop someone
@@ -520,6 +533,10 @@ really bounded as the documentation says, is the person told, and does a test ho
     the agent's eight
   - The DNS responder (SEC-065): forged queries for a name that has a live challenge use the
     whole rate
+  - The listeners (SEC-077, SEC-083): as many separate networks as there are places, each
+    within its share of 64 (an IPv4 address or an IPv6 /48 is one network): 157 for the
+    tunnels' 10,000 places, 16 for the management host's 1,024, where it also takes a new
+    connection per place every 2 s. Newcomers are then dropped after their handshake
 - **Edges**: every table and allowance is bounded and fails closed; the attacker's own entries
   stay blocked; none of these reads or changes anything
 - **Pinned by**: `control/device.rs` `a_thousand_networks_holding_one_login_each_can_push_out_anyones`,
@@ -531,7 +548,10 @@ really bounded as the documentation says, is the person told, and does a test ho
   `an_account_with_no_link_this_hour_gets_one_after_thirty_addresses_used_the_share`,
   `a_few_addresses_cannot_use_up_the_servers_mail`; `trust`
   `one_visitor_cannot_hold_every_archive_download_of_an_agent`; `certs/dns.rs`
-  `each_source_has_a_share_and_challenges_keep_a_reserve`
+  `each_source_has_a_share_and_challenges_keep_a_reserve`; `listen.rs`
+  `four_networks_within_their_shares_still_hold_every_tunnel_place` (what the exception
+  costs on the tunnels' side), `one_network_cannot_hold_every_tunnel_place_with_requests_that_never_finish`
+  (its edge: one network can't)
 - **Told where**: ARCHITECTURE.md "Bounded resources" and the README's limits, in part
 - **Compensating controls**: a reverse proxy or firewall that limits connections per network
   in front of the server; single sign-on (no password limiter involved)
@@ -570,7 +590,8 @@ really bounded as the documentation says, is the person told, and does a test ho
 - **Edges**: access is still identity and tags on every request, plus a network allow-list on
   ports; nothing is admitted because of a device
 - **Pinned by**: none (an absent feature)
-- **Told where**: **nowhere yet**: one line in ARCHITECTURE.md "Known limitations" (lead LR-55)
+- **Told where**: ARCHITECTURE.md "Known limitations" (added in T09). **Not in the README**,
+  where an administrator would look
 - **Compensating controls**: posture at the identity provider (conditional access there); a
   network allow-list. ngrok has none either; Zscaler and Cloudflare do
 - **Look again**: with the roadmap
@@ -611,7 +632,7 @@ really bounded as the documentation says, is the person told, and does a test ho
   product
 - **Who is exposed, to whom**: no attack was traced for any of them in eight turns
 - **Edges**: **not in this exception**, because they have findings or exceptions of their
-  own: 2.4.1 and 15.2.2 (the resource findings), 3.5.x (SEC-013), 7.2.1, 12.3.1 and 12.3.3
+  own: 2.4.1 and 15.2.2 (the resource findings), 3.5.x (SEC-013, fixed in T09), 7.2.1, 12.3.1 and 12.3.3
   (EXC-21, EXC-12), 13.2.4 and 13.2.5 (SEC-049, SEC-078), 16.4.2 (SEC-066)
 - **Pinned by**: none (absent features)
 - **Told where**: nowhere yet; the draft `SECURITY.md` says which level the product was
@@ -640,3 +661,19 @@ really bounded as the documentation says, is the person told, and does a test ho
 - **Compensating controls**: run the agent on Windows only on a machine with no other local
   users you don't trust
 - **Look again**: when SEC-050 and SEC-051 are tested on the Windows machine
+
+## Told where: what the T09 review found
+
+The last review read every entry's "Told where" against the README, ARCHITECTURE.md and the CLI
+text as they are after T09. Some entries above say "not in the README" for things fixers have
+since added (EXC-08's reflection, EXC-17, EXC-25, the symlink half of EXC-11): those notes are
+out of date and the person is told. Where the person taking the risk is **still not told**, or
+only in a document they don't read: EXC-06 (only `docs/USERS.md`; refused registrations leave
+no audit row), EXC-11 (the pipe's ACL is in ARCHITECTURE.md only), EXC-15 (ARCHITECTURE.md
+only), EXC-24 (nowhere: no `SECURITY.md` yet), and parts of EXC-01 (members see a public
+tunnel's owner's email), EXC-05 (the admin token takes no second factor), EXC-18 (a sibling
+tunnel on the same machine can be shut out), EXC-19 (a webhook reaches any port on the server's
+machine), EXC-20 (administrators can't require codes), EXC-21 (plain HTTP to a LAN `--host`),
+EXC-22 (the total per member) and EXC-23 (how wide a token is). The ledger's "For the owner"
+9aa lists them. All 62 tests named under "Pinned by" exist; the ignored ones are the Chrome
+tests and four records of what an exception costs (SEC-014, SEC-055, SEC-080, SEC-067).

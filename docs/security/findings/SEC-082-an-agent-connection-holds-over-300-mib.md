@@ -1,7 +1,7 @@
 # SEC-082 One agent connection makes the server hold over 300 MiB, not the 128 MiB the documentation states
 
 - **Severity**: Medium (one member degrades every tenant: the server's memory is shared. At the defaults a member has 25 machines of 4 connections: about 34 GiB if every connection is filled, where the documentation's figure gives 12.8)
-- **Status**: fixed (T08), verification incomplete: the server now holds 123 to 155 MiB where it held 295 to 342, and the documentation gives about 184 MiB a connection; by reading the true bound is higher (200 to 215 MiB: uploads and pinned buffers, lead LR-49), and the test asserts 160, below the documented figure. T09 settles the number. EXC-22 corrected
+- **Status**: fixed (T08); the documented bound (about 184 MiB a connection) held in every case measured on macOS (largest 130 MiB alone, 176 MiB inside a full suite run), and the test now asserts it. **Not verified on Linux**: the fixer saw the server grow 238 to 257 MiB there in a test with four agent connections and 224 visitors, which neither contradicts nor confirms the per-connection figure (lead LR-59). Under EXC-22
 - **Found**: T08, by test (candidate T08-4; lead LR-40, EXC-22)
 - **Breaks**: ISO-Q3 · `CLAUDE.md` "Bound everything" and the documented bound (README, `magicpipesd.example.toml`, ARCHITECTURE.md "Bounded resources") · ASVS 15.2.2 · API4 · CWE-770
 - **Attacker**: a member with one machine allowed a public tunnel, an application of theirs that sends without end, and four client addresses that open 224 requests and read nothing
@@ -30,3 +30,5 @@ What one agent connection can make the server hold is bounded, and the documenta
 ## Verification
 
 T08: reproduced by the auditor on `a8255a0` (282 MiB more). On `31b9b38` the test passes in the auditor's three full runs and the reviewer's; the fixer measured 123 to 155 MiB in six runs (macOS, debug build). Static Linux, the bench suite: the server's memory after load fell from 56-61 MB to 36-37 MB, with no throughput cost seen. Not verified: the documented 184 MiB is not an upper bound by the reviewer's reading (an agent that never reads uploads adds up to 64 KiB a stream; queued chunks pin their whole read buffer), and the test asserts 160 MiB with visitors that don't fill every buffer. T09: a test in both directions whose number is the documented one, or the documentation follows what it measures.
+
+T09: the test's bound is 184 MiB (the auditor's decision; it failed once at 176 MiB with the old 160). Upload only: 77 to 90 MiB. Both directions with one stand-in agent connection can't be measured: the stand-in agent has no retry for a shortage of buffers and its session ends (`every_buffer_full_holds_no_more_than_the_documented_bound` stays ignored: a harness change nobody made).

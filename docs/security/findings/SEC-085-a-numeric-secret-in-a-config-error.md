@@ -1,7 +1,7 @@
 # SEC-085 A secret written as a number without quotes is still printed in a configuration error
 
 - **Severity**: Info (the operator's own file, shown to whoever reads the start-up output or the service log; only a value of digits written without quotes)
-- **Status**: open (T09 fix list) for the agent's `config.json`; **dismissed for the server** (T09: its settings take no secret inline, only `…_file` settings, and an unknown-field error names the field, not the value: `config.rs` `a_config_error_does_not_quote_a_secret_written_as_a_number` passes)
+- **Status**: verified (T09) for the agent's files; dismissed for the server (it takes no secret inline)
 - **Found**: T08, by the reviewer (candidate T08-R-3, on SEC-079's fix)
 - **Breaks**: `CLAUDE.md` "Secrets: never log" · ASVS 16.2.5 · CWE-532
 - **Attacker**: none remote; a reader of the log
@@ -25,4 +25,8 @@ A parse error names where and what kind, never a value from the file: values in 
 
 ## Fix
 
+`f7bac77` (T09): errors in the agent's `config.json` and `tunnels.json` say the kind of error, the line and the column, never a value from the file; the server's TOML errors also drop a value quoted in backticks.
+
 ## Verification
+
+T09: `a_config_json_error_does_not_quote_a_token_written_as_a_number` passes (the auditor's three full runs and the ignored browser run on `171f677`). Reviewer: verified.

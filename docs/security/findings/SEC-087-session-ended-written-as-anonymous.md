@@ -1,7 +1,7 @@
 # SEC-087 The record that the server ended someone's session is written as `anonymous`, and a flood of failed sign-ins pushes it out of the audit log
 
 - **Severity**: Low (the trace of a revocation is lost; nothing is read or changed)
-- **Status**: open (T09 fix list)
+- **Status**: verified (T09)
 - **Found**: T09, by test (candidate T09-1; lead LR-52, from T08's fixer)
 - **Breaks**: ISO-Q3 · ASVS 16.4.2 · CWE-778
 - **Attacker**: T1, anyone who can fail sign-ins from many addresses
@@ -25,4 +25,8 @@ What the server does on its own is written as the server's own actor, which no f
 
 ## Fix
 
+`7c77570` (T09): `session.ended` written by the server's own re-check, and the idle `user.disable`, are written as the actor `server` (`store::SERVER_ACTOR`). An administrator's own `session.ended` keeps the administrator.
+
 ## Verification
+
+T09: `the_record_of_an_ended_session_outlasts_a_flood_of_failed_sign_ins` and `an_account_disabled_for_going_idle_is_written_as_the_servers_doing` pass (the auditor's three full runs and the ignored browser run on `171f677`). Reviewer: verified.

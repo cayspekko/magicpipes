@@ -1,0 +1,24 @@
+# SEC-093 A sign-in rule of a kind this release doesn't know is read as an allowed email domain
+
+- **Severity**: Info (no path today: it opens when a later release adds a rule kind and an older release runs on the same database, during an upgrade without downtime or after a rollback)
+- **Status**: open; listed. **No test yet**: found by reading
+- **Found**: T09, by the reviewer (candidate T09-R-3; lead LR-22, first seen in T03)
+- **Breaks**: `CLAUDE.md` "Fail closed" · ASVS 16.5.3 · CWE-636
+- **Attacker**: none today
+- **Where**: `crates/magicpipes-server/src/store/settings.rs:157-160`: `_ => rules.email_domains.push(value)`
+
+## What happens
+
+A stored rule whose kind is unknown falls into the default arm and becomes an allowed domain, which lets that domain's addresses create member accounts. A future "blocked domain" kind would be read by an older release as allowed.
+
+## How to see it
+
+No test yet. Proposed: a store test that inserts `kind = 'future'` and asserts that `sign_in_rules().email_domains` doesn't contain its value.
+
+## What it should do
+
+An unknown kind is skipped and logged, as the fail-closed rule says.
+
+## Fix
+
+## Verification
