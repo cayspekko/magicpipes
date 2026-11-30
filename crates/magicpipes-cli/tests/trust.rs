@@ -6606,6 +6606,82 @@ async fn a_provider_that_never_answers_holds_up_no_other_providers_sign_in() {
     assert!(s.during.4, "Bob's sign-in through idp2 failed while {} sign-ins waited at idp", s.at_the_provider);
 }
 
+/// The words of a page's body, without its markup.
+fn visible_text(html: &str) -> String {
+    let body = html.split_once("<body").map_or(html, |(_, b)| b);
+    let (mut text, mut in_tag) = (String::new(), false);
+    for c in body.chars() {
+        match c {
+            '<' => in_tag = true,
+            '>' => {
+                in_tag = false;
+                text.push(' ');
+            }
+            c if !in_tag => text.push(c),
+            _ => {}
+        }
+    }
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// SEC-081's rest, ISO-Q5, a record of what the owner decides (ledger 9s). Two identity providers,
+/// `idp` and `idp3`, never answer their token endpoints while 16 sign-ins through each wait on them
+/// (each provider may hold 8 of the server's 16 exchanges). Bob's sign-in through `idp2`, which
+/// answers, must still work within 10 s. Prints what Bob got and how long it took, and once the
+/// providers are let go, whether `idp2` works again. The controls: `idp2` signs Bob in before, and
+/// both stalled providers have sign-ins waiting at their token endpoints.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "SEC-081: two stalled providers still hold every code exchange (the owner's, ledger 9s)"]
+async fn two_providers_that_never_answer_hold_up_no_third_providers_sign_in() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let env = server().await;
+    let cast = Cast::new(&env).await;
+    let (idp, idp2, idp3) = (common::FakeOidc::start().await, common::FakeOidc::start().await, common::FakeOidc::start().await);
+    for (p, id) in [(&idp, "idp"), (&idp2, "idp2"), (&idp3, "idp3")] {
+        add_provider(&env, &cast.root.cookie, p, id, &["link_by_email"]).await;
+    }
+    *idp2.person.lock().unwrap() = common::OidcPerson::new("bob-sub", &cast.bob.email);
+    assert!(oidc_sign_in(&env, "idp2").await.cookie.is_some(), "the control: idp2 signs Bob in before");
+    let hold = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+    let mut pending = Vec::new();
+    for (p, id) in [(&idp, "idp"), (&idp3, "idp3")] {
+        let mut stalled = common::OidcPerson::new("mallory-sub", &cast.mallory.email);
+        stalled.hold_token = Some(hold.clone());
+        *p.person.lock().unwrap() = stalled;
+        for _ in 0..16 {
+            let start = env.ui(&format!("/auth/oidc/{id}"), None, None).await;
+            let attempt = start.cookie.clone().expect("attempt cookie");
+            let (_, back) = plain_get(start.location.as_deref().unwrap()).await;
+            let callback = back.strip_prefix(&format!("https://{}:{}", env.mgmt_host, env.mgmt_port)).expect("back to the management host").to_string();
+            pending.push((callback, attempt));
+        }
+    }
+    let callbacks = futures_util::future::join_all(pending.iter().map(|(callback, attempt)| env.ui(callback, Some(attempt), None)));
+    let probe = async {
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        while idp.token_requests.load(SeqCst) < 8000 || idp3.token_requests.load(SeqCst) < 8000 {
+            assert!(std::time::Instant::now() < until, "the control: sign-ins didn't wait at both providers ({}, {})", idp.token_requests.load(SeqCst) / 1000, idp3.token_requests.load(SeqCst) / 1000);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let waiting = (idp.token_requests.load(SeqCst) / 1000, idp3.token_requests.load(SeqCst) / 1000);
+        let t = std::time::Instant::now();
+        let during = tokio::time::timeout(Duration::from_secs(10), oidc_sign_in(&env, "idp2")).await;
+        let took = t.elapsed();
+        hold.add_permits(64);
+        (waiting, during, took)
+    };
+    let (_, (waiting, during, took)) = tokio::join!(callbacks, probe);
+    let after = oidc_sign_in(&env, "idp2").await;
+    let what = match &during {
+        Ok(r) => format!("{} {} cookie: {}; page: {:?}", r.status, r.location.as_deref().unwrap_or(""), r.cookie.is_some(), visible_text(&r.html).chars().take(300).collect::<String>()),
+        Err(_) => "no answer within 10 s".into(),
+    };
+    println!("SEC-081's rest: {} and {} sign-ins waiting at idp and idp3; Bob through idp2 during: {what} after {took:?}; once they answer: cookie {}", waiting.0, waiting.1, after.cookie.is_some());
+    assert!(after.cookie.is_some(), "the control: idp2 signs Bob in once the stalled providers answer");
+    assert!(during.is_ok_and(|r| r.cookie.is_some()), "Bob's sign-in through idp2 failed while {} and {} sign-ins waited at two other providers: {what}", waiting.0, waiting.1);
+}
+
 /// LR-34, ISO-Q3 (the agent's side), `CLAUDE.md` "The agent stays small". A writable terminal's
 /// input waits in a queue of 256 messages of up to 1 MiB (`agent/shell/session.rs`) for a program
 /// that may never read it. Someone with the terminal's key sends 320 messages of 1 MiB to a program
