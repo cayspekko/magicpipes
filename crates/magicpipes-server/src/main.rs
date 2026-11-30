@@ -416,6 +416,8 @@ async fn serve(cfg: Config, config_path: PathBuf, joining: &mut Option<handover:
         trusted_proxies: cfg.trusted_proxies(),
         proxy_protocol: cfg.public.proxy_protocol,
         idle_timeout: config::optional_secs(cfg.public.body_idle_timeout_secs),
+        // Requests to tunnels may last as long as their apps take (downloads, long polls).
+        busy_gives_way_after: None,
     };
     match mgmt {
         Some(mgmt) => {

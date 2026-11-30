@@ -255,6 +255,11 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 /// request's head.
 const ANSWER_STALLED: Duration = Duration::from_secs(30);
 
+/// How long a request here may be under way before, when every place is taken and none is idle, it
+/// is closed to make room for a newcomer. An attacker who wants every place must then start a request
+/// on each faster than this, not once a deadline: 1,024 places in 2 s is 512 new requests a second.
+const BUSY_GIVES_WAY: Duration = Duration::from_secs(2);
+
 /// Applies [`REQUEST_TIMEOUT`] to every request except the agent upgrade, which is long-lived.
 async fn request_deadline(req: Request, next: Next) -> axum::response::Response {
     if req.uri().path() == magicpipes_core::proto::AGENT_CONNECT_PATH {
@@ -323,6 +328,10 @@ pub fn site(control: Arc<ControlPlane>, control_rt: tokio::runtime::Handle) -> S
         // and desktops stop being HTTP once upgraded; this bounds the rest, an answer its client
         // doesn't read, so a request under way can't keep its place without end (SEC-077).
         idle_timeout: Some(ANSWER_STALLED),
+        // Nothing here takes long: a page or an API call, then an upgrade for agents, terminals and
+        // desktops, which leaves this count. So a request still under way after this, a body or an
+        // answer trickling, is closed for a newcomer when places run short (SEC-077).
+        busy_gives_way_after: Some(BUSY_GIVES_WAY),
     };
     let host = cfg.management.hostname.clone();
     let app = router(control);

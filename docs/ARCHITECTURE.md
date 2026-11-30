@@ -1391,7 +1391,10 @@ minutes, doubling after each further failure up to a day (`agent/upgrades.rs`, S
   request under way, still in its PROXY header or TLS handshake, before its first request, or kept
   open after an answer, gives way to the newcomer, so addresses holding silent connections, or
   connections that ask once and keep quiet, can't keep others out; a connection in the middle of a
-  request keeps its place), header read and TLS handshake timeouts, a 15 s deadline and 64 KiB body
+  request keeps its place, except on the management host, where, when none is idle, the one whose
+  request has been under way longest, past 2 s, is closed for the newcomer, so bodies or answers
+  that trickle can't hold every place there either: holding them takes 512 new requests a second
+  at the default 1,024 places), header read and TLS handshake timeouts, a 15 s deadline and 64 KiB body
   limit for management requests and 30 s with no byte moving for their answers,
   64 KiB control frames and IPC lines (5 s to send one), ≤256 concurrent streams per agent
   connection of which public traffic may use 224 (64 streams or in-flight requests per client

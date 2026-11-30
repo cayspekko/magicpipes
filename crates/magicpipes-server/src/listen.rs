@@ -36,6 +36,9 @@ pub struct ListenOpts {
     pub proxy_protocol: bool,
     /// Close a connection after this long with no byte moving in either direction.
     pub idle_timeout: Option<Duration>,
+    /// When places run short and no connection is idle, one whose request has been under way this
+    /// long is closed for the newcomer ([`Waiting`]); `None`: a request keeps its place.
+    pub busy_gives_way_after: Option<Duration>,
 }
 
 /// When any of a connection's streams last moved a byte, in either direction.
@@ -162,8 +165,10 @@ type AnswerFuture<F, B, E> = futures_util::future::Map<
 /// [`Waiting`] for good.
 fn attach<B, E>((res, mut done): (Result<Response<B>, E>, Answered)) -> Result<Response<Answer<B>>, E> {
     res.map(|resp| {
-        if resp.status() == http::StatusCode::SWITCHING_PROTOCOLS {
-            done.0 = None;
+        if resp.status() == http::StatusCode::SWITCHING_PROTOCOLS
+            && let Some(ticket) = done.0.take()
+        {
+            ticket.upgraded();
         }
         resp.map(|inner| Answer { inner, done: Some(done) })
     })
@@ -266,75 +271,143 @@ const MAKING_ROOM: Duration = Duration::from_secs(1);
 /// few addresses holding connections that say nothing, or that ask once and then keep quiet, can't
 /// keep everyone else out (SEC-064, SEC-069, SEC-077): honest clients say hello and ask at once,
 /// a browser opens its kept connection again when it needs one, and the documented limits stay as
-/// they are. A connection in the middle of a request keeps its place; how long it may take is
-/// bounded where its side is configured (`header_read_timeout`, `idle_timeout`, a request's own
-/// deadline). At most one entry per place, so the map is bounded by `max_connections`.
+/// they are. A connection in the middle of a request keeps its place, except on a side with
+/// `busy_gives_way_after` (the management host, whose requests are short): there, when no connection
+/// is idle, the one whose request has been under way longest, past that time, is closed, so requests
+/// that never finish (a body sent a byte at a time, an answer read as slowly) can't hold every place
+/// either. At most one entry per place in each map, so both are bounded by `max_connections`.
 #[derive(Default)]
 struct Waiting {
-    list: Mutex<BTreeMap<u64, CancellationToken>>,
+    lists: Mutex<Lists>,
     next: AtomicU64,
+    busy_after: Option<Duration>,
+}
+
+/// [`Waiting`]'s entries, by when they were listed.
+#[derive(Default)]
+struct Lists {
+    /// Connections without a request under way.
+    idle: BTreeMap<u64, CancellationToken>,
+    /// With `busy_after`: connections with a request under way, and when it began.
+    busy: BTreeMap<u64, (Instant, CancellationToken)>,
 }
 
 /// No entry in [`Waiting`].
 const UNLISTED: u64 = u64::MAX;
 
-/// A connection's entry in [`Waiting`], left on drop; `gave_way` is cancelled if it must give way.
-/// `seq` and `busy` change only under the list's lock.
+/// A connection's entry in [`Waiting`], left on drop. `gave_way` is cancelled if it must give way
+/// while idle (it then finishes a request that began at that moment), `cut` if it must while its
+/// request is under way (it closes at once). `seq`, `busy_seq` and `busy` change only under the lock.
 struct Ticket {
     waiting: Arc<Waiting>,
     seq: AtomicU64,
+    busy_seq: AtomicU64,
     /// Requests under way (one at a time on HTTP/1.1, counted all the same).
     busy: AtomicU64,
     gave_way: CancellationToken,
+    cut: CancellationToken,
 }
 
 impl Waiting {
-    fn enter(self: &Arc<Self>) -> Ticket {
-        let gave_way = CancellationToken::new();
-        let mut list = self.list.lock().unwrap_or_else(PoisonError::into_inner);
-        let seq = self.next.fetch_add(1, Ordering::Relaxed);
-        list.insert(seq, gave_way.clone());
-        Ticket { waiting: self.clone(), seq: AtomicU64::new(seq), busy: AtomicU64::new(0), gave_way }
+    fn new(busy_after: Option<Duration>) -> Self {
+        Self { busy_after, ..Self::default() }
     }
 
-    /// Asks the connection that has waited longest to give up its place; false if none is waiting.
-    /// Cancelled under the lock, so a connection can't list itself again once asked ([`Ticket::idle`]).
+    fn lock(&self) -> std::sync::MutexGuard<'_, Lists> {
+        self.lists.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn enter(self: &Arc<Self>) -> Ticket {
+        let gave_way = CancellationToken::new();
+        let mut lists = self.lock();
+        let seq = self.next.fetch_add(1, Ordering::Relaxed);
+        lists.idle.insert(seq, gave_way.clone());
+        Ticket {
+            waiting: self.clone(),
+            seq: AtomicU64::new(seq),
+            busy_seq: AtomicU64::new(UNLISTED),
+            busy: AtomicU64::new(0),
+            gave_way,
+            cut: CancellationToken::new(),
+        }
+    }
+
+    /// Asks the connection that has waited longest to give up its place, or else, with
+    /// `busy_after`, the one whose request has been under way longest, past that time; false if
+    /// there is none. Cancelled under the lock, so a connection can't list itself again once asked
+    /// ([`Ticket::idle`]).
     fn make_room(&self) -> bool {
-        let mut list = self.list.lock().unwrap_or_else(PoisonError::into_inner);
-        list.pop_first().map(|(_, gave_way)| gave_way.cancel()).is_some()
+        let mut lists = self.lock();
+        if let Some((_, gave_way)) = lists.idle.pop_first() {
+            gave_way.cancel();
+            return true;
+        }
+        let Some(after) = self.busy_after else { return false };
+        match lists.busy.first_entry() {
+            Some(oldest) if oldest.get().0.elapsed() >= after => {
+                oldest.remove().1.cancel();
+                true
+            }
+            _ => false,
+        }
     }
 }
 
 impl Ticket {
-    /// A request has started: the connection keeps its place until it has been answered.
+    /// A request has started: the connection keeps its place until it has been answered (on a side
+    /// with `busy_after`, until it has been under way that long and places run short).
     fn busy(&self) {
-        let mut list = self.waiting.list.lock().unwrap_or_else(PoisonError::into_inner);
-        self.busy.fetch_add(1, Ordering::Relaxed);
+        let mut lists = self.waiting.lock();
+        let busy = self.busy.fetch_add(1, Ordering::Relaxed) + 1;
         let seq = self.seq.swap(UNLISTED, Ordering::Relaxed);
         if seq != UNLISTED {
-            list.remove(&seq);
+            lists.idle.remove(&seq);
+        }
+        if busy == 1 && self.waiting.busy_after.is_some() && !self.cut.is_cancelled() {
+            let seq = self.waiting.next.fetch_add(1, Ordering::Relaxed);
+            lists.busy.insert(seq, (Instant::now(), self.cut.clone()));
+            self.busy_seq.store(seq, Ordering::Relaxed);
         }
     }
 
     /// A request has been answered: with none other under way, the connection may give way again,
     /// after every connection that has waited longer.
     fn idle(&self) {
-        let mut list = self.waiting.list.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut lists = self.waiting.lock();
         let busy = self.busy.load(Ordering::Relaxed).saturating_sub(1);
         self.busy.store(busy, Ordering::Relaxed);
-        if busy == 0 && self.seq.load(Ordering::Relaxed) == UNLISTED && !self.gave_way.is_cancelled() {
+        if busy > 0 {
+            return;
+        }
+        let seq = self.busy_seq.swap(UNLISTED, Ordering::Relaxed);
+        if seq != UNLISTED {
+            lists.busy.remove(&seq);
+        }
+        if self.seq.load(Ordering::Relaxed) == UNLISTED && !self.gave_way.is_cancelled() {
             let seq = self.waiting.next.fetch_add(1, Ordering::Relaxed);
-            list.insert(seq, self.gave_way.clone());
+            lists.idle.insert(seq, self.gave_way.clone());
             self.seq.store(seq, Ordering::Relaxed);
+        }
+    }
+
+    /// The connection was upgraded: it serves no more requests, and keeps its place for as long as
+    /// the upgrade lasts.
+    fn upgraded(&self) {
+        let mut lists = self.waiting.lock();
+        let seq = self.busy_seq.swap(UNLISTED, Ordering::Relaxed);
+        if seq != UNLISTED {
+            lists.busy.remove(&seq);
         }
     }
 }
 
 impl Drop for Ticket {
     fn drop(&mut self) {
-        let seq = *self.seq.get_mut();
-        if seq != UNLISTED {
-            self.waiting.list.lock().unwrap_or_else(PoisonError::into_inner).remove(&seq);
+        let (seq, busy_seq) = (*self.seq.get_mut(), *self.busy_seq.get_mut());
+        if seq != UNLISTED || busy_seq != UNLISTED {
+            let mut lists = self.waiting.lock();
+            lists.idle.remove(&seq);
+            lists.busy.remove(&busy_seq);
         }
     }
 }
@@ -531,7 +604,7 @@ struct Counts {
 
 impl Counts {
     fn new(opts: &ListenOpts) -> Self {
-        Self { permits: Arc::new(Semaphore::new(opts.max_connections)), per_client: Arc::default(), waiting: Arc::default() }
+        Self { permits: Arc::new(Semaphore::new(opts.max_connections)), per_client: Arc::default(), waiting: Arc::new(Waiting::new(opts.busy_gives_way_after)) }
     }
 }
 
@@ -638,7 +711,7 @@ where
     builder.timer(TokioTimer::new()).header_read_timeout(header_timeout).keep_alive(true).max_buf_size(CONN_BUFFER);
     let activity = Activity::new();
     let first = Arc::new(tokio::sync::Notify::new());
-    let (seen, gave_way) = (Arc::new(AtomicBool::new(false)), waiting.gave_way.clone());
+    let (seen, gave_way, cut) = (Arc::new(AtomicBool::new(false)), waiting.gave_way.clone(), waiting.cut.clone());
     let svc = Answering { inner: svc, started: first.clone(), seen: seen.clone(), ticket: Arc::new(waiting) };
     let conn = builder.serve_connection(TokioIo::new(activity.track(io)), svc).with_upgrades();
     tokio::pin!(conn);
@@ -657,6 +730,9 @@ where
         }
         // Dropping the connection closes it, and ends the request it was in the middle of.
         _ = &mut stalled => tracing::debug!("closing a stalled connection"),
+        // Places ran short, none was idle, and this one's request has been under way longest
+        // (`busy_gives_way_after`): it ends here.
+        _ = cut.cancelled() => tracing::debug!("closing a connection whose request took longest, to make room"),
         // Another connection needed its place while this one had no request under way
         // ([`Waiting`]). Kept open after an answer, it closes at once; a request that began at
         // that moment is answered first.
@@ -717,6 +793,7 @@ mod tests {
             trusted_proxies: TrustedProxies::default(),
             proxy_protocol: false,
             idle_timeout: None,
+            busy_gives_way_after: None,
         }
     }
 
@@ -1189,6 +1266,48 @@ mod tests {
         assert_eq!(answered(&mut fourth, Duration::from_secs(3)).await, Some(true), "and gets a place once one has been answered");
         busy.write_all(b"cd").await.unwrap();
         assert_eq!(answered(&mut busy, Duration::from_secs(2)).await, Some(true), "the other, still under way, kept its place");
+    }
+
+    /// SEC-077 (the management host's setting): with `busy_gives_way_after`, requests that never
+    /// finish can't hold every place. With two places, both connections in the middle of a request
+    /// whose body never comes: a newcomer waits while they are younger than the limit, then the older
+    /// one is closed for it and it is answered; the younger keeps its place and is answered. Control:
+    /// with no idle connection and none past the limit, the newcomer is not answered.
+    #[tokio::test]
+    async fn on_a_side_with_a_limit_requests_that_never_finish_give_way_too() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let make = |_: ConnInfo| {
+            hyper::service::service_fn(|req: Request<Incoming>| async move {
+                let _ = http_body_util::BodyExt::collect(req.into_body()).await;
+                Ok::<_, Infallible>(Response::new(Empty::<bytes::Bytes>::new()))
+            })
+        };
+        let opts = ListenOpts { max_connections: 2, busy_gives_way_after: Some(Duration::from_millis(1500)), ..opts(4) };
+        tokio::spawn(serve(listener, None, opts, Stop::default(), TaskTracker::new(), make));
+        async fn answered(s: &mut tokio::net::TcpStream, wait: Duration) -> Option<bool> {
+            let mut buf = [0u8; 1024];
+            let n = tokio::time::timeout(wait, s.read(&mut buf)).await.ok()?.ok()?;
+            Some(buf[..n].starts_with(b"HTTP/1.1 200"))
+        }
+        let half = b"POST / HTTP/1.1\r\nhost: x\r\ncontent-length: 4\r\n\r\nab";
+
+        let mut older = tokio::net::TcpStream::connect(addr).await.unwrap();
+        older.write_all(half).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let mut younger = tokio::net::TcpStream::connect(addr).await.unwrap();
+        younger.write_all(half).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let mut newcomer = tokio::net::TcpStream::connect(addr).await.unwrap();
+        newcomer.write_all(b"GET / HTTP/1.1\r\nhost: x\r\n\r\n").await.unwrap();
+        assert_eq!(answered(&mut newcomer, Duration::from_millis(600)).await, None, "control: both are younger than the limit");
+        assert_eq!(answered(&mut newcomer, Duration::from_secs(3)).await, Some(true), "the newcomer is answered once one is past it");
+        let mut buf = [0u8; 16];
+        let closed = tokio::time::timeout(Duration::from_secs(2), older.read(&mut buf)).await;
+        assert!(matches!(closed, Ok(Ok(0)) | Ok(Err(_))), "the older request was closed: {closed:?}");
+        younger.write_all(b"cd").await.unwrap();
+        assert_eq!(answered(&mut younger, Duration::from_secs(2)).await, Some(true), "the younger kept its place");
     }
 
     #[tokio::test]
