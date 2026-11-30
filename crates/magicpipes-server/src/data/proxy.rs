@@ -109,7 +109,19 @@ async fn proxy(dp: &Arc<DataPlane>, conn: &ConnInfo, mut req: Request<Incoming>)
                 .ok_or_else(|| error_page(ErrorCode::TunnelNotFound, "There is no tunnel at this address."))?;
             match route.access.admits(&Principal::Anonymous, client_ip) {
                 true => (None, None),
-                false => (Some(gate::check(dp, &req, &host, &route)?), Some(changes)),
+                false => {
+                    let admitted = gate::check(dp, &req, &host, &route)?;
+                    // The edge rule (SEC-013): a page on a sibling tunnel or another site can make
+                    // the visitor's browser send this with their cookie, so an unsafe method or a
+                    // WebSocket from another origin is refused, unless the tunnel allows it.
+                    if !route.cross_site && gate::from_another_origin(&req) {
+                        return Err(error_page(
+                            ErrorCode::Forbidden,
+                            "This tunnel doesn't accept changes or WebSockets from pages on other sites or other tunnels.",
+                        ));
+                    }
+                    (Some(admitted), Some(changes))
+                }
             }
         }
     };
@@ -656,7 +668,7 @@ fn connection_has(headers: &HeaderMap, token: &str) -> bool {
         .any(|t| t.trim().eq_ignore_ascii_case(token))
 }
 
-fn is_upgrade(headers: &HeaderMap) -> bool {
+pub(super) fn is_upgrade(headers: &HeaderMap) -> bool {
     headers.contains_key(header::UPGRADE) && connection_has(headers, "upgrade")
 }
 

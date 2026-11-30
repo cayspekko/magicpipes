@@ -62,6 +62,10 @@ pub struct TunnelView {
     /// HTTP tunnels: the path those checks request.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub check_path: Option<String>,
+    /// Private HTTP tunnels: pages of other origins may send it unsafe requests and WebSockets as
+    /// the visitor (`add --allow-cross-site`). Said only when true.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub cross_site: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -184,6 +188,7 @@ impl ControlPlane {
             last_request_at: (last > 0).then(|| rfc3339(last)),
             checks: t.row.checks,
             check_path: t.row.kind.is_http().then(|| t.row.check_path.clone()),
+            cross_site: t.row.kind.is_http() && t.row.cross_site,
         }
     }
 

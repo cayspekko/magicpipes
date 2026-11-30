@@ -13,7 +13,8 @@
 //!   `<service>.<namespace>.svc`), and checks the Service again every minute.
 //!
 //! Annotations: `magicpipes.io/visibility` (`public` or `private`), `magicpipes.io/tags` (a
-//! comma-separated list; private), `magicpipes.io/check-path`, and `magicpipes.io/checks: off`.
+//! comma-separated list; private), `magicpipes.io/check-path`, `magicpipes.io/checks: off`, and
+//! `magicpipes.io/cross-site: allow` (`add --allow-cross-site`).
 //! What can't be served is logged, once per change. Once a rule's tunnel works, the Ingress's
 //! status says where (`status.loadBalancer.ingress[].hostname`), which `kubectl get ingress` shows.
 
@@ -201,6 +202,11 @@ fn words(ing: &Ingress, want: &Want, svc: &Service) -> Result<Vec<String>, Strin
         None | Some("on") => {}
         Some("off") => w.push("--no-check".into()),
         Some(other) => return Err(format!("magicpipes.io/checks is '{other}', not on or off")),
+    }
+    match note("cross-site").as_deref() {
+        None | Some("refuse") => {}
+        Some("allow") => w.push("--allow-cross-site".into()),
+        Some(other) => return Err(format!("magicpipes.io/cross-site is '{other}', not allow or refuse")),
     }
     Ok(w)
 }
@@ -523,6 +529,12 @@ mod tests {
         assert_eq!(want.address, Address::Name("docs".into()));
         let svc: Service = serde_json::from_str(r#"{"spec":{"clusterIP":"10.0.0.8"}}"#).unwrap();
         assert!(words(&named, &want, &svc).unwrap_err().contains("not public or private"));
+        let notes = |extra: &str| ingress(&format!(r#"{{"metadata":{{"name":"d","namespace":"n","annotations":{{"magicpipes.io/name":"docs"{extra}}}}},"spec":{{"defaultBackend":{{"service":{{"name":"s","port":{{"number":80}}}}}}}}}}"#));
+        let allowed = words(&notes(r#","magicpipes.io/cross-site":"allow""#), &want, &svc).unwrap();
+        assert!(allowed.ends_with(&["--allow-cross-site".to_string()]), "{allowed:?}");
+        assert!(crate::declared::declare(allowed).unwrap().req.allow_cross_site);
+        assert!(!words(&notes(""), &want, &svc).unwrap().contains(&"--allow-cross-site".to_string()));
+        assert!(words(&notes(r#","magicpipes.io/cross-site":"yes""#), &want, &svc).unwrap_err().contains("not allow or refuse"));
         assert!(Settings::from_env().is_ok());
         assert!(is_dns_label("magicpipes") && !is_dns_label("Magic Pipes") && !is_dns_label("-x"));
     }

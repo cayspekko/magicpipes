@@ -295,6 +295,24 @@ fn from_own_page<B>(req: &Request<B>) -> bool {
     authority.is_some_and(|a| origin.as_bytes().strip_prefix(b"https://").is_some_and(|o| o.eq_ignore_ascii_case(a.as_bytes())))
 }
 
+/// The edge rule's test (SEC-013): a request with an unsafe method (anything but `GET`, `HEAD`,
+/// `OPTIONS` and `TRACE`) or a WebSocket handshake that a browser sent from a page of another
+/// origin. Fetch Metadata decides when it's there: `same-site` (a sibling tunnel's page, since
+/// every tunnel shares the base domain) and `cross-site` are another origin; `same-origin` and
+/// `none` (the person's own action) aren't. Without it, an `Origin` other than the tunnel's own
+/// (another tunnel's, another site's, `null`) is. A client that isn't a browser says neither.
+pub(super) fn from_another_origin<B>(req: &Request<B>) -> bool {
+    let unsafe_method = !matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS | Method::TRACE);
+    if !unsafe_method && !super::proxy::is_upgrade(req.headers()) {
+        return false;
+    }
+    if let Some(site) = req.headers().get("sec-fetch-site") {
+        let site = site.as_bytes();
+        return site.eq_ignore_ascii_case(b"same-site") || site.eq_ignore_ascii_case(b"cross-site");
+    }
+    !from_own_page(req)
+}
+
 /// What `/.magicpipes/logout` shows to anything but a POST from the tunnel's own page: a button
 /// that signs out, and no change.
 fn logout_page(host: &str) -> Response<ProxyBody> {
@@ -604,6 +622,34 @@ mod tests {
             assert!(!post(&[("origin", bad)]), "{bad:?}");
         }
         assert!(!post(&[("sec-fetch-site", "same-site"), ("origin", "https://wiki.t.test:8443")]), "Fetch Metadata decides when it's there");
+    }
+
+    /// SEC-013, the edge rule's test: unsafe methods and WebSocket handshakes from another origin,
+    /// by Fetch Metadata when there is some, else by `Origin`; safe methods and clients that say
+    /// neither never count.
+    #[test]
+    fn the_edge_rule_counts_unsafe_requests_and_websockets_from_other_origins() {
+        let req = |method: Method, headers: &[(&'static str, &'static str)]| {
+            let mut b = Request::builder().method(method).uri("/x").header(header::HOST, "wiki.t.test:8443");
+            for (k, v) in headers {
+                b = b.header(*k, *v);
+            }
+            from_another_origin(&b.body(()).unwrap())
+        };
+        let ws = [("connection", "keep-alive, Upgrade"), ("upgrade", "websocket")];
+        for m in [Method::POST, Method::PUT, Method::PATCH, Method::DELETE, Method::from_bytes(b"PROPFIND").unwrap()] {
+            assert!(req(m.clone(), &[("sec-fetch-site", "same-site")]) && req(m.clone(), &[("sec-fetch-site", "Cross-Site")]), "{m}");
+            assert!(req(m.clone(), &[("origin", "https://evil.t.test:8443")]) && req(m.clone(), &[("origin", "null")]), "{m}");
+            assert!(!req(m.clone(), &[]) && !req(m.clone(), &[("origin", "https://wiki.t.test:8443")]), "{m}");
+            assert!(!req(m.clone(), &[("sec-fetch-site", "same-origin"), ("origin", "null")]), "{m}: a page with no-referrer");
+            assert!(!req(m.clone(), &[("sec-fetch-site", "none")]), "{m}: the person's own action");
+        }
+        assert!(req(Method::GET, &[ws[0], ws[1], ("sec-fetch-site", "same-site")]));
+        assert!(req(Method::GET, &[ws[0], ws[1], ("origin", "https://evil.example")]));
+        assert!(!req(Method::GET, &[ws[0], ws[1], ("origin", "https://wiki.t.test:8443")]));
+        for m in [Method::GET, Method::HEAD, Method::OPTIONS] {
+            assert!(!req(m.clone(), &[("sec-fetch-site", "cross-site"), ("origin", "https://evil.example")]), "{m}");
+        }
     }
 
     #[test]

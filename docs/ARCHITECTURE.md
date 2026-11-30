@@ -178,6 +178,19 @@ connections:
   same-origin`, or without it, with the tunnel's own `Origin` or none (a browser without Fetch
   Metadata, or a client that isn't a browser; SEC-033); anything else gets a page with a sign-out
   button, whose `Referrer-Policy: same-origin` makes its form send its real `Origin`.
+* **The edge rule** (SEC-013, the owner's choice of 2026-11-30). Every tunnel under the base domain
+  is same-site with every other, so `SameSite=Lax` doesn't stop a page on one tunnel from sending
+  another private tunnel's visitor's cookie with a `POST` or a WebSocket handshake. Once a private
+  tunnel admits a request (`gate::check`), the proxy refuses it with `403 forbidden` when
+  `gate::from_another_origin` says a browser sent an unsafe method (anything but `GET`, `HEAD`,
+  `OPTIONS`, `TRACE`) or an upgrade from another origin: `Sec-Fetch-Site: same-site` or
+  `cross-site`; without Fetch Metadata, an `Origin` other than `https://` and the request's
+  authority (`null` included). `same-origin` and `none` pass, as does a request with neither header
+  (not a browser). It reads only headers and the route's `cross_site` flag: no lock, no database.
+  The flag is the tunnel's opt-in (`add --allow-cross-site`, wire field `RegisterTunnel::cross_site`,
+  optional, absent from older agents; column `tunnels.cross_site`, migration 19, default off), so a
+  tunnel from an older agent or from before the migration has the rule on. An older server ignores
+  the field and has no rule. Public tunnels have no sign-in to borrow, and the rule doesn't apply.
 * `certs/` belongs to the control plane. The `CertResolver` it fills is read by the TLS
   acceptors in the handshake; issuance never happens on the request path, and only for
   hostnames the control plane authorized.

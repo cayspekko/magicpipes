@@ -486,7 +486,7 @@ impl ControlPlane {
             };
             let access = AccessPolicy { allow, authz: st.tunnel_authz(t) };
             let host_key = st.host_keys.get(&t.row.id).cloned();
-            let route = Arc::new(Route { tunnel_id: t.row.id.clone(), agent, stats: t.stats.clone(), access, version: t.version, host_key });
+            let route = Arc::new(Route { tunnel_id: t.row.id.clone(), agent, stats: t.stats.clone(), access, version: t.version, host_key, cross_site: t.row.cross_site });
             match (t.row.kind, t.row.public_port) {
                 (Kind::Http, _) => {
                     table.by_host.insert(t.row.hostname.clone(), route);

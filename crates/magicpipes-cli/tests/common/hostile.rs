@@ -206,6 +206,7 @@ pub fn http(name: &str) -> proto::RegisterTunnel {
         hostname: None,
         checks: Some(false),
         check_path: None,
+        cross_site: None,
     }
 }
 

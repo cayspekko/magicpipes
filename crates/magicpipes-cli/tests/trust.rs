@@ -2679,7 +2679,7 @@ async fn browser_a_sibling_reads_nothing_and_changes_nothing_on_the_management_h
 /// `POST` (no-cors) and a WebSocket from wiki's page reach ci's application with her identity.
 /// The control: Carol's own navigation reaches ci.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "SEC-013 (open, owner to decide an edge rule or an exception); needs Chrome and Node 22+"]
+#[ignore = "needs Chrome and Node 22+"]
 async fn browser_a_sibling_cannot_act_on_another_tunnel() {
     let run = isolation_in_a_browser(Worker::Plain).await;
     let mut wrong = Vec::new();
@@ -7491,7 +7491,6 @@ async fn the_edge_rule_leaves_a_tunnels_own_pages_other_clients_and_public_tunne
 /// [`the_edge_rule_leaves_a_tunnels_own_pages_other_clients_and_public_tunnels_alone`] all pass,
 /// in the same test. (The per-tunnel opt-in is not tested here: its shape is the fixer's.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "SEC-013: a sibling's unsafe request or WebSocket reaches a private tunnel's application as its visitor"]
 async fn a_sibling_or_another_site_cannot_send_unsafe_requests_or_websockets_to_a_private_tunnel() {
     let s = EdgeRule::new().await;
     let controls = s.not_allowed().await;

@@ -256,6 +256,7 @@ impl ControlPlane {
             }
             row.checks = req.checks.unwrap_or(row.checks);
             row.check_path = check_path.unwrap_or(row.check_path);
+            row.cross_site = req.cross_site.unwrap_or(row.cross_site);
             if row.kind.has_port() {
                 row.public_port = match (row.visibility, req.remote_port, row.public_port) {
                     (Visibility::Private, ..) => private_port(&row.allow, req.remote_port)?,
@@ -269,7 +270,7 @@ impl ControlPlane {
                 };
             }
             let t = st.tunnels.get_mut(&id).expect("checked above");
-            let settings = |r: &TunnelRow| (r.target.clone(), r.allow.clone(), r.public_port, r.visibility, r.tags.clone(), r.checks, r.check_path.clone());
+            let settings = |r: &TunnelRow| (r.target.clone(), r.allow.clone(), r.public_port, r.visibility, r.tags.clone(), r.checks, r.check_path.clone(), r.cross_site);
             let changed = settings(&t.row) != settings(&row);
             if changed {
                 self.store.update_tunnel(&row).map_err(internal)?;
@@ -358,6 +359,8 @@ impl ControlPlane {
             tags,
             checks: req.checks.unwrap_or(true),
             check_path: check_path.unwrap_or_else(|| "/".into()),
+            // The edge rule is on unless the machine says otherwise (SEC-013).
+            cross_site: req.cross_site.unwrap_or(false),
         };
         self.store.insert_tunnel(&row).map_err(internal)?;
         if new_cert {
@@ -569,6 +572,7 @@ fn described(row: &TunnelRow, from: &str) -> String {
     let who = match row.visibility {
         Visibility::Public if row.allow.is_empty() => "public".to_string(),
         Visibility::Public => format!("public to {}", row.allow.join(",")),
+        Visibility::Private if row.cross_site => format!("private tags={} cross-site allowed", row.tags.join(",")),
         Visibility::Private => format!("private tags={}", row.tags.join(",")),
     };
     format!("{} {at} {who} from {from}", row.name)

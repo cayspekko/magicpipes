@@ -58,6 +58,9 @@ pub struct TunnelRow {
     pub checks: bool,
     /// HTTP tunnels: the path a check requests.
     pub check_path: String,
+    /// Private HTTP tunnels: pages of other origins may send unsafe requests and WebSocket
+    /// handshakes as the visitor (`add --allow-cross-site`); off, the edge rule refuses them.
+    pub cross_site: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -497,6 +500,13 @@ const MIGRATIONS: &[&str] = &[
     r#"
     ALTER TABLE tag_rules ADD COLUMN bound_ids TEXT;
     "#,
+    // 19: the edge rule (SEC-013): a private tunnel refuses unsafe requests and WebSocket
+    // handshakes from pages of other origins unless its machine allowed them
+    // (`add --allow-cross-site`). Off for every tunnel already there, and for a tunnel a release
+    // before this one adds, which ignores the column.
+    r#"
+    ALTER TABLE tunnels ADD COLUMN cross_site INTEGER NOT NULL DEFAULT 0;
+    "#,
 ];
 
 fn migrate(conn: &mut Connection) -> anyhow::Result<()> {
@@ -522,7 +532,7 @@ fn migrate(conn: &mut Connection) -> anyhow::Result<()> {
 }
 
 const TUNNEL_COLUMNS: &str =
-    "id, name, hostname, agent_id, target, created_at, kind, public_port, allow, visibility, checks, check_path";
+    "id, name, hostname, agent_id, target, created_at, kind, public_port, allow, visibility, checks, check_path, cross_site";
 
 fn tunnel_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<TunnelRow> {
     let kind: String = r.get(6)?;
@@ -543,6 +553,7 @@ fn tunnel_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<TunnelRow> {
         tags: Vec::new(),
         checks: r.get(10)?,
         check_path: r.get(11)?,
+        cross_site: r.get(12)?,
     })
 }
 
@@ -778,7 +789,7 @@ impl Store {
         let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let tx = conn.transaction()?;
         tx.execute(
-            &format!("INSERT INTO tunnels ({TUNNEL_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)"),
+            &format!("INSERT INTO tunnels ({TUNNEL_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)"),
             params![
                 t.id,
                 t.name,
@@ -791,7 +802,8 @@ impl Store {
                 t.allow.join(" "),
                 t.visibility.as_str(),
                 t.checks,
-                t.check_path
+                t.check_path,
+                t.cross_site
             ],
         )?;
         Self::write_tags(&tx, t)?;
@@ -804,8 +816,8 @@ impl Store {
         let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let tx = conn.transaction()?;
         tx.execute(
-            "UPDATE tunnels SET target = ?1, public_port = ?2, allow = ?3, visibility = ?4, checks = ?5, check_path = ?6 WHERE id = ?7",
-            params![t.target, t.public_port, t.allow.join(" "), t.visibility.as_str(), t.checks, t.check_path, t.id],
+            "UPDATE tunnels SET target = ?1, public_port = ?2, allow = ?3, visibility = ?4, checks = ?5, check_path = ?6, cross_site = ?7 WHERE id = ?8",
+            params![t.target, t.public_port, t.allow.join(" "), t.visibility.as_str(), t.checks, t.check_path, t.cross_site, t.id],
         )?;
         Self::write_tags(&tx, t)?;
         tx.commit()?;
@@ -867,6 +879,7 @@ mod tests {
                     tags: vec![],
                     checks: true,
                     check_path: "/".into(),
+                    cross_site: false,
                 })
                 .unwrap();
         }
@@ -900,6 +913,7 @@ mod tests {
             tags: vec![],
             checks: false,
             check_path: "/".into(),
+            cross_site: false,
         };
         store.insert_tunnel(&row("tn_tcp", Kind::Tcp, 65500)).unwrap();
         store.insert_tunnel(&row("tn_udp", Kind::Udp, 65500)).unwrap();
@@ -990,6 +1004,37 @@ mod tests {
         drop(c);
         let t = Store::open(&path).unwrap().tunnels().unwrap().remove(0);
         assert_eq!((t.id.as_str(), t.checks, t.check_path.as_str()), ("tn_a", true, "/"));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// Migration 19 (SEC-013): tunnels from before the edge rule get it, and a release before it,
+    /// which writes tunnels without the column, still can.
+    #[test]
+    fn tunnels_from_before_the_edge_rule_refuse_other_origins() {
+        let dir = std::env::temp_dir().join(format!("mp-store-{}", secret::random_string(8)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("db.sqlite");
+        let mut c = Connection::open(&path).unwrap();
+        c.execute_batch("PRAGMA foreign_keys = ON").unwrap();
+        for (i, sql) in MIGRATIONS.iter().enumerate().take(18) {
+            let tx = c.transaction().unwrap();
+            tx.execute_batch(sql).unwrap();
+            tx.pragma_update(None, "user_version", i as i64 + 1).unwrap();
+            tx.commit().unwrap();
+        }
+        c.execute("INSERT INTO agents (id, name, token_hash, created_at) VALUES ('ag_a', 'old', 'x', 0)", []).unwrap();
+        c.execute("INSERT INTO tunnels (id, name, hostname, agent_id, target, created_at) VALUES ('tn_a', 'a', 'a.t.test', 'ag_a', 'x', 0)", []).unwrap();
+        drop(c);
+        let store = Store::open(&path).unwrap();
+        let mut t = store.tunnels().unwrap().remove(0);
+        assert_eq!((t.id.as_str(), t.cross_site), ("tn_a", false));
+        // The previous release's insert, without the column, on the migrated database.
+        store.with(|c| c.execute("INSERT INTO tunnels (id, name, hostname, agent_id, target, created_at, checks, check_path) VALUES ('tn_b', 'b', 'b.t.test', 'ag_a', 'x', 0, 1, '/')", [])).unwrap();
+        t.cross_site = true;
+        store.update_tunnel(&t).unwrap();
+        let mut seen: Vec<_> = store.tunnels().unwrap().into_iter().map(|t| (t.id, t.cross_site)).collect();
+        seen.sort();
+        assert_eq!(seen, [("tn_a".to_string(), true), ("tn_b".to_string(), false)]);
         std::fs::remove_dir_all(dir).ok();
     }
 
@@ -1302,6 +1347,7 @@ mod tests {
                 tags: vec!["dev".into(), "secret".into()],
                 checks: true,
                 check_path: "/".into(),
+                cross_site: false,
             })
             .unwrap();
         assert!(store.delete_tag("secret").unwrap());

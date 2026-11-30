@@ -357,6 +357,8 @@ impl Agent {
             // `add` says it all again: checks on unless `--no-check`, at `--probe-path`.
             checks: Some(!req.no_check),
             check_path: req.kind.is_http().then(|| if req.probe_path.starts_with('/') { req.probe_path.clone() } else { format!("/{}", req.probe_path) }),
+            // And the edge rule: on unless `--allow-cross-site` (SEC-013).
+            cross_site: req.kind.is_http().then_some(req.allow_cross_site),
         };
         let info: TunnelInfo = loop {
             match self.session.rpc(&Rpc::Register(rpc_req.clone()), Duration::from_secs(15)).await {

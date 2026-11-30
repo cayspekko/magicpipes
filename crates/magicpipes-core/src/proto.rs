@@ -322,6 +322,13 @@ pub struct RegisterTunnel {
     /// `/` for a new tunnel.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub check_path: Option<String>,
+    /// Private HTTP tunnels: whether pages of other origins (a sibling tunnel's, another site's)
+    /// may send it `POST`, `PUT`, `PATCH` and `DELETE` requests and WebSocket handshakes with the
+    /// visitor's sign-in (`add --allow-cross-site`). Off, the server refuses them (SEC-013). `None`:
+    /// no change, and off for a new tunnel; older agents never send it. A server that doesn't know
+    /// it ignores it, and refuses nothing anyway.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cross_site: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -622,6 +629,7 @@ mod tests {
             hostname: None,
             checks: None,
             check_path: None,
+            cross_site: None,
         });
         let json = serde_json::to_string(&r).unwrap();
         assert!(json.contains(r#""visibility":"private""#) && json.contains(r#""tags":["dev"]"#), "{json}");
@@ -630,6 +638,11 @@ mod tests {
         assert!(matches!(r_register(r#"{"op":"register","id":null,"name":"a","target":"x"}"#), RegisterTunnel { checks: None, check_path: None, .. }));
         let r = r_register(r#"{"op":"register","id":null,"name":"a","target":"x","checks":false,"check_path":"/health"}"#);
         assert_eq!((r.checks, r.check_path.as_deref()), (Some(false), Some("/health")));
+        // The edge rule's opt-in (SEC-013): absent from an older agent, which leaves the rule on
+        // for a new tunnel and changes nothing on an existing one; an older server ignores it.
+        assert!(r.cross_site.is_none());
+        let r = r_register(r#"{"op":"register","id":null,"name":"a","target":"x","cross_site":true}"#);
+        assert_eq!(r.cross_site, Some(true));
         // Protocol 5: an older peer can't read this kind, so the agent checks the version first.
         let r: Request = serde_json::from_str(r#"{"op":"register","id":null,"name":"a","target":"x","kind":"ssh"}"#).unwrap();
         assert!(matches!(r, Request::Register(RegisterTunnel { kind: Kind::Ssh, .. })));
@@ -823,6 +836,7 @@ mod mutation_tests {
             hostname: Some("shop.example.com".into()),
             checks: Some(false),
             check_path: Some("/health".into()),
+            cross_site: Some(true),
         }
     }
 
@@ -849,7 +863,7 @@ mod mutation_tests {
         vec![
             Request::Ping,
             Request::Register(register()),
-            Request::Register(RegisterTunnel { id: None, name: None, target: "x".into(), kind: Kind::Http, remote_port: None, allow: vec![], visibility: None, tags: vec![], hostname: None, checks: None, check_path: None }),
+            Request::Register(RegisterTunnel { id: None, name: None, target: "x".into(), kind: Kind::Http, remote_port: None, allow: vec![], visibility: None, tags: vec![], hostname: None, checks: None, check_path: None, cross_site: None }),
             Request::Unregister { id: "tn_1".into() },
             Request::CertStatus { hostname: "shop.t.example.com".into(), wait_ms: u64::MAX },
             Request::Check { id: "tn_2".into() },

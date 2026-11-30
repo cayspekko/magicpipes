@@ -2321,6 +2321,93 @@ async fn open_private(env: &Env, host: &str, path: &str, ui_cookie: &str) -> Res
     Ok(done.cookie("__Host-mp_tunnel").expect("tunnel cookie"))
 }
 
+/// The edge rule (SEC-013) and its opt-in: a private tunnel refuses a `POST` and a WebSocket
+/// handshake that a page on another tunnel sent with the visitor's cookie, until its machine adds it
+/// again with `--allow-cross-site`; the same `add` without the flag turns the refusal back on. Its
+/// own pages are never refused, and the API says when other origins are allowed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_private_tunnel_takes_changes_from_other_origins_only_when_added_with_allow_cross_site() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let env = Env::new(Tls::DevCa).await;
+    let admin = env.admin_token();
+    let body = serde_json::json!({ "email": "ann@example.com", "password": "correct horse battery" });
+    let (_, v) = env.api_json("POST", "/api/v1/users", Some(&admin), body).await;
+    let ann_id = v["user"]["id"].as_str().unwrap().to_string();
+    let ann = sign_in(&env, "ann@example.com", "correct horse battery").await;
+    let body = serde_json::json!({ "owner_user_id": ann_id, "allow_public": true });
+    let (_, v) = env.api_json("POST", "/api/v1/enrollments", Some(&admin), body).await;
+    let (url, ca) = (env.server_url(), env.ca_path.to_string_lossy().to_string());
+    env.cli_ok(&["login", "--server", &url, "--token", v["enrollment_token"].as_str().unwrap(), "--ca-cert", &ca, "--name", "anns-laptop"]).await;
+    let app = common::http_app(Arc::new(tokio::sync::Notify::new())).await;
+    let ws = common::ws_echo_app().await;
+    let (port, ws_port) = (app.port.to_string(), ws.port.to_string());
+    let wiki = add_json(&env, &[&port, "--name", "wiki"]).await;
+    let live = add_json(&env, &[&ws_port, "--name", "live"]).await;
+    assert_eq!((wiki["visibility"].as_str(), live["visibility"].as_str()), (Some("private"), Some("private")));
+    let (wiki_host, live_host) = (hostname(wiki["public_url"].as_str().unwrap()), hostname(live["public_url"].as_str().unwrap()));
+    let wiki_cookie = open_private(&env, &wiki_host, "/", &ann).await.unwrap();
+    let live_cookie = open_private(&env, &live_host, "/", &ann).await.unwrap();
+    let p = env.https_port;
+
+    // A POST to /echo with the visitor's cookie, from a page on `from` (Fetch Metadata `site`).
+    let post = |from: String, site: &'static str| {
+        let (env, host, cookie) = (&env, wiki_host.clone(), wiki_cookie.clone());
+        async move {
+            let req = Request::post("/echo")
+                .header(header::HOST, format!("{host}:{p}"))
+                .header(header::COOKIE, cookie)
+                .header(header::ORIGIN, format!("https://{from}:{p}"))
+                .header("sec-fetch-site", site)
+                .header("sec-fetch-mode", "cors")
+                .body(Full::new(Bytes::from_static(b"a=1")))
+                .unwrap();
+            let resp = env.send(&host, p, req).await;
+            let error = resp.headers().get("x-magicpipes-error").and_then(|v| v.to_str().ok()).map(str::to_string);
+            (resp.status(), error)
+        }
+    };
+    // A WebSocket handshake to `live` with the visitor's cookie, from a page on `from`.
+    let socket = |from: String, site: &'static str| {
+        let (env, host, cookie) = (&env, live_host.clone(), live_cookie.clone());
+        async move {
+            let head = format!(
+                "GET /ws HTTP/1.1\r\nHost: {host}:{p}\r\nCookie: {cookie}\r\nOrigin: https://{from}:{p}\r\nSec-Fetch-Site: {site}\r\nSec-Fetch-Mode: websocket\r\n\
+                 Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+            );
+            let mut tls = env.connect(&host, p).await;
+            tls.write_all(head.as_bytes()).await.unwrap();
+            let mut got = vec![0; 1024];
+            let n = tokio::time::timeout(Duration::from_secs(10), tls.read(&mut got)).await.unwrap().unwrap();
+            String::from_utf8_lossy(&got[..n]).lines().next().unwrap_or_default().to_string()
+        }
+    };
+    let sibling = || live_host.clone();
+    let (forbidden, refused_ws) = ((StatusCode::FORBIDDEN, Some("forbidden".to_string())), "HTTP/1.1 403 Forbidden");
+    assert_eq!(post(sibling(), "same-site").await, forbidden, "a sibling's POST, by default");
+    assert_eq!(post("evil.example".into(), "cross-site").await, forbidden, "another site's POST, by default");
+    assert_eq!(post(wiki_host.clone(), "same-origin").await.0, StatusCode::OK, "its own page's POST");
+    assert_eq!(socket(wiki_host.clone(), "same-site").await, refused_ws, "a sibling's WebSocket, by default");
+    assert!(socket(live_host.clone(), "same-origin").await.contains(" 101 "), "its own page's WebSocket");
+    let allowed = || async {
+        let (_, v) = env.api("GET", "/api/v1/tunnels", Some(&admin)).await;
+        v["tunnels"].as_array().unwrap().iter().filter(|t| t["cross_site"] == true).count()
+    };
+    assert_eq!(allowed().await, 0, "the API says nothing of it while it's off");
+
+    // Added again with --allow-cross-site: other origins get through, and the list says so.
+    add_json(&env, &[&port, "--name", "wiki", "--allow-cross-site"]).await;
+    add_json(&env, &[&ws_port, "--name", "live", "--allow-cross-site"]).await;
+    assert_eq!(post(sibling(), "same-site").await.0, StatusCode::OK, "a sibling's POST, allowed");
+    assert_eq!(post("evil.example".into(), "cross-site").await.0, StatusCode::OK, "another site's POST, allowed");
+    assert!(socket(wiki_host.clone(), "same-site").await.contains(" 101 "), "a sibling's WebSocket, allowed");
+    assert_eq!(allowed().await, 2, "the API says which tunnels allow it");
+
+    // The same `add` without the flag refuses them again.
+    add_json(&env, &[&port, "--name", "wiki"]).await;
+    assert_eq!(post(sibling(), "same-site").await, forbidden, "a sibling's POST, refused again");
+    assert_eq!(post(wiki_host.clone(), "same-origin").await.0, StatusCode::OK, "its own page's POST, still");
+}
+
 /// The management host on the tunnels' port, told apart by the name each connection asks for
 /// (`management.listen` = `public.https_listen`): agents, the API and private tunnels' sign-in
 /// work as they do on two ports, and neither side answers for the other's names.

@@ -75,6 +75,9 @@ pub struct Route {
     /// SSH and RDP tunnels: the key the machine showed first (its sshd's host key, or its RDP
     /// certificate's public key), kept and required since; `None` before it's been seen.
     pub host_key: Option<String>,
+    /// Private tunnels: pages of other origins may send unsafe requests and WebSocket handshakes
+    /// as the visitor (`add --allow-cross-site`); off, [`gate::from_another_origin`] refuses them.
+    pub cross_site: bool,
 }
 
 /// Who may use a route: the client's network first, then [`authz::authorize`]. The one check

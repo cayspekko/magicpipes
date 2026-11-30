@@ -273,7 +273,9 @@ rule is one tunnel, since a tunnel sends a whole hostname to one backend:
   is an alias for any host its author chose.
 * **Annotations:** `magicpipes.io/visibility` (`public` or `private`; without it, the machine's
   default), `magicpipes.io/tags` (a comma-separated list, which makes it private),
-  `magicpipes.io/check-path`, and `magicpipes.io/checks: off`.
+  `magicpipes.io/check-path`, `magicpipes.io/checks: off`, and `magicpipes.io/cross-site: allow`
+  (a private tunnel takes unsafe requests and WebSockets from pages of other origins, which it
+  otherwise refuses; README "Changes from other sites are refused").
 * **What can't be served** is logged, once each time the Ingress changes: several paths for one host,
   wildcard hosts, a host with more than one label before the base domain, a missing Service or port,
   an `ExternalName` Service. It doesn't hold up the agent's readiness, since it never could be

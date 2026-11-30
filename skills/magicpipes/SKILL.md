@@ -50,6 +50,13 @@ The server then checks the app once a minute through this machine (`GET` on `--p
 HTTP, any answer counting). If the app shouldn't get those requests, add `--no-check`; running the
 same `add` without it turns checks back on.
 
+A private tunnel refuses `POST`, `PUT`, `PATCH`, `DELETE` and WebSocket handshakes that a browser
+sends from a page of another origin (another tunnel or site): `403` with
+`X-MagicPipes-Error: forbidden`. Its own pages, `GET`s, and clients that aren't browsers (`curl`)
+are unaffected. Add `--allow-cross-site` only when the user says another site's pages must send the
+app such requests (for example a front end on another tunnel calling an API); running the same
+`add` without it refuses them again.
+
 ## On failure
 
 The exit code is nonzero and stdout holds `{"error":{"code","message","step"}}`. Don't

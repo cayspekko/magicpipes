@@ -93,6 +93,7 @@ fn http(name: &str) -> RegisterTunnel {
         hostname: None,
         checks: None,
         check_path: None,
+        cross_site: None,
     }
 }
 
@@ -1116,6 +1117,7 @@ async fn sign_in_names_are_refused_to_new_tunnels_only() {
         tags: vec![],
         checks: true,
         check_path: "/".into(),
+        cross_site: false,
     };
     f.cp.store.insert_tunnel(&row).unwrap();
     let f = fixture_in(f.stop(), "");

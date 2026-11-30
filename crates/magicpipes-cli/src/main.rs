@@ -246,6 +246,12 @@ Run it again with other options to change a tunnel.")]
         /// same command without it turns them back on).
         #[arg(long)]
         no_check: bool,
+        /// Private tunnels: let pages on other sites and on other tunnels send this app POST, PUT,
+        /// PATCH and DELETE requests and open WebSockets as the person signed in. Off, the server
+        /// refuses them; only for an app that checks `Origin` itself (the same command without it
+        /// turns the refusal back on).
+        #[arg(long, conflicts_with_all = ["udp", "tcp", "ssh", "rdp", "vnc"])]
+        allow_cross_site: bool,
         /// Overall timeout in seconds, including certificate issuance.
         #[arg(long, default_value_t = 120)]
         timeout: u64,
@@ -512,6 +518,7 @@ fn add_request(cmd: Command) -> Option<(AddRequest, Output)> {
         local_https,
         probe_path,
         no_check,
+        allow_cross_site,
         timeout,
         out,
     } = cmd
@@ -558,6 +565,7 @@ fn add_request(cmd: Command) -> Option<(AddRequest, Output)> {
         hostname,
         no_verify,
         no_check,
+        allow_cross_site,
     };
     Some((req, out))
 }

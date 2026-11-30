@@ -402,6 +402,15 @@ CONNTCP="" CONNUDP=""
 run "$MP" remove pdb
 run "$MP" remove pdns
 
+step "private tunnel that takes changes from other sites"
+# The edge rule refuses a sibling's or another site's POST and WebSocket to a private tunnel (in a
+# browser: the end-to-end and trust tests); `--allow-cross-site` turns that off, and the API says so.
+run "$MP" add "$APP" --tag smoke --name smoke-wiki --allow-cross-site --json --timeout 60
+grep -q '"visibility": "private"' cmd.out
+run api "$MGMT_URL/api/v1/tunnels"
+grep -q '"cross_site":true' cmd.out
+run "$MP" remove smoke-wiki
+
 step "ssh tunnel"
 # Registered and checked through the agent, with the echo service standing in for sshd: logging in
 # needs a key on an account, which the end-to-end tests do. This is for what differs by platform.

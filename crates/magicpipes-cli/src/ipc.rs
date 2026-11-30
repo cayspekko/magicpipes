@@ -23,8 +23,9 @@ pub const MAX_ANSWER: usize = 4 << 20;
 /// `ssh`. 8: private TCP and UDP tunnels, which an older agent refuses, or opens a public port for.
 /// 9: the kind `rdp`. 10: the kind `vnc`. 11: `local_https`, which an older agent would ignore and
 /// send plain HTTP to an app that only speaks HTTPS. 12: `hand_over`, a new agent taking over
-/// without a gap; an older agent answers `bad_request`.
-pub const IPC_VERSION: u32 = 12;
+/// without a gap; an older agent answers `bad_request`. 13: `allow_cross_site`, which an older agent
+/// would ignore and leave the server refusing what the tunnel's owner allowed.
+pub const IPC_VERSION: u32 = 13;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -111,6 +112,10 @@ pub struct AddRequest {
     /// The server doesn't check the tunnel on its own.
     #[serde(default)]
     pub no_check: bool,
+    /// Private HTTP tunnels: pages of other origins may send unsafe requests and WebSocket
+    /// handshakes with the visitor's sign-in (the server refuses them otherwise, SEC-013).
+    #[serde(default)]
+    pub allow_cross_site: bool,
 }
 
 impl AddRequest {
@@ -129,6 +134,7 @@ impl AddRequest {
             || self.no_verify
             || self.local_https
             || self.no_check
+            || self.allow_cross_site
     }
 }
 
@@ -269,6 +275,7 @@ mod tests {
             serde_json::json!({ "local_https": true }),
             serde_json::json!({ "allow": ["10.0.0.0/8"] }),
             serde_json::json!({ "no_check": true }),
+            serde_json::json!({ "allow_cross_site": true }),
         ] {
             assert!(req(extra.clone()).needs_current_agent(), "{extra}");
         }

@@ -856,16 +856,27 @@ the machine's token can't either. Remove it (`magicpipes remove <name>`) and add
 A private tunnel of a service agent carries only the tags given with `--tag` (from the agent's
 own): without one, nobody can open it.
 
-**What an application behind a tunnel still does itself.** All tunnels under the base domain are
-one site to a browser. A page on any of them (a member's public tunnel, or a script injected into
-another application) can make a visitor's browser send requests to your private tunnel with the
-visitor's tunnel cookie, and your application receives them as that visitor
-(`X-MagicPipes-User`). The page can't read the answers, but it can change things, and it can read
-a WebSocket that doesn't check `Origin`. So, as on any website: protect requests that change
-something (a CSRF token, or refuse one whose `Origin` or `Sec-Fetch-Site` isn't your own), check
-`Origin` on WebSocket handshakes, and don't trust a cookie you didn't set, since any page under the
-base domain can set one for you. (`/.magicpipes/logout` is MagicPipes' own: it signs a visitor out
-only for a `POST` from your tunnel's own pages, and shows anything else a button to do it.)
+**Changes from other sites are refused.** All tunnels under the base domain are one site to a
+browser, so a page on any of them (a member's public tunnel, or a script injected into another
+application) could make a visitor's browser send requests to your private tunnel with the visitor's
+tunnel cookie. The server therefore refuses, with `403 forbidden`, a `POST`, `PUT`, `PATCH` or
+`DELETE` request and a WebSocket handshake to a private tunnel that a browser sent from a page of
+another origin: `Sec-Fetch-Site: same-site` or `cross-site`, or, from a browser without Fetch
+Metadata, an `Origin` that isn't the tunnel's own. Your app's own pages, links and `GET` requests
+from anywhere, and clients that aren't browsers (`curl`, scripts with a cookie) are unaffected. An
+app that takes such requests from other sites on purpose, and checks `Origin` itself, can turn the
+refusal off with `magicpipes add … --allow-cross-site` (Kubernetes: the annotation
+`magicpipes.io/cross-site: allow`); the same `add` without it turns it back on, and the API's
+tunnel JSON then has `"cross_site": true`. Public tunnels refuse nothing: they have no sign-in to
+borrow.
+
+**What an application behind a tunnel still does itself.** A page under the base domain can still
+send your private tunnel `GET` requests as the visitor (it can't read the answers), and with
+`--allow-cross-site`, everything else. So, as on any website: don't change anything on a `GET`,
+check `Origin` on WebSocket handshakes if you allow other sites, and don't trust a cookie you didn't
+set, since any page under the base domain can set one for you. (`/.magicpipes/logout` is
+MagicPipes' own: it signs a visitor out only for a `POST` from your tunnel's own pages, and shows
+anything else a button to do it.)
 
 ### Your own hostnames
 
@@ -1403,6 +1414,9 @@ psql -h 127.0.0.1 -p 5432 -U me mydb    # in another terminal
   machine reached the app. Two failures in a row open a "Check failing" alert. `--no-check` turns
   them off for the tunnel; running the same `add` without it turns them back on. The tunnel's
   page shows the last check.
+* **Other origins:** a private HTTP tunnel refuses unsafe requests and WebSocket handshakes from
+  pages of other origins ("Changes from other sites are refused", above). `--allow-cross-site`
+  lets them through for the tunnel; running the same `add` without it refuses them again.
 
 ### JSON output and exit codes
 

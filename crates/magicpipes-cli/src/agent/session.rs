@@ -467,6 +467,8 @@ impl Session {
                 // The server keeps whether it checks the tunnel, and how.
                 checks: None,
                 check_path: None,
+                // And whether pages of other origins may send it unsafe requests.
+                cross_site: None,
             };
             match self.rpc(&Rpc::Register(req), Duration::from_secs(15)).await {
                 // Never let a private tunnel come back public (e.g. after a server downgrade).
