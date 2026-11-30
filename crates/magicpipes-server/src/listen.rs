@@ -1340,4 +1340,310 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(upgrade(addr).await.is_some(), "its slot is free once it closes");
     }
+
+    /// A resolver with certificates for `app.t.test` and `m.t.test` from a fresh development CA,
+    /// and a client that trusts that CA.
+    fn test_tls() -> (Arc<crate::certs::CertResolver>, tokio_rustls::TlsConnector) {
+        use rustls_pki_types::CertificateDer;
+        use rustls_pki_types::pem::PemObject;
+        let dir = std::env::temp_dir().join(format!("mp-listen-{}", magicpipes_core::secret::random_string(8)));
+        let ca = crate::certs::devca::DevCa::load_or_create(&dir, &["t.test"]).unwrap();
+        let resolver = Arc::new(crate::certs::CertResolver::default());
+        for name in ["app.t.test", "m.t.test"] {
+            let (chain, key) = ca.issue(name).unwrap();
+            resolver.insert(name, crate::certs::load_pem(chain.as_bytes(), key.as_bytes()).unwrap().key);
+        }
+        let mut roots = rustls::RootCertStore::empty();
+        for cert in CertificateDer::pem_file_iter(ca.ca_path()).unwrap() {
+            roots.add(cert.unwrap()).unwrap();
+        }
+        std::fs::remove_dir_all(&dir).ok();
+        let client = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        (resolver, tokio_rustls::TlsConnector::from(Arc::new(client)))
+    }
+
+    /// How Eve holds her places on the tunnels' side in [`tunnels_side_under`].
+    #[derive(Clone, Copy, Debug)]
+    enum Hold {
+        /// A request whose head says `content-length: 1000`, three bytes of its body, then nothing.
+        BodyThatNeverEnds,
+        /// An upgrade (101) to a tunnel of her own, whose application keeps it open.
+        Upgrade,
+    }
+
+    /// What [`tunnels_side_under`] saw.
+    struct Held {
+        /// What the newcomer from another network got while Eve held her connections, within 5 s.
+        during: Option<String>,
+        /// How many of Eve's connections were in place (her request was taken, or her upgrade answered).
+        eve_in_place: usize,
+        /// Bytes of the download that began before Eve, as its client received them to the end; an
+        /// error if it was cut.
+        download: Option<Result<usize, String>>,
+    }
+
+    /// The download's size: 30 pieces of 1 KiB, one every 200 ms (6 s in all).
+    const DOWNLOAD: usize = 30 * 1024;
+
+    /// The tunnels' side of a listener at test size (`max_connections = 4`, `max_per_client = 2`,
+    /// PROXY headers from a trusted proxy, and, as `main.rs` sets it, no `busy_gives_way_after` and
+    /// no idle timeout, `body_idle_timeout_secs` being unset by default). With `download`, a visitor
+    /// from 198.51.100.7 starts a slow download first. Then Eve opens a connection from each address
+    /// in `eve` and holds it as `hold` says; then a newcomer from 198.51.100.9 asks. Panics unless
+    /// the controls hold: the newcomer is answered before Eve and after her connections close.
+    async fn tunnels_side_under(hold: Hold, eve: [&'static str; 4], download: bool) -> Held {
+        use http_body_util::{BodyExt, Full, StreamBody};
+        use rustls_pki_types::ServerName;
+        type Out = http_body_util::combinators::UnsyncBoxBody<bytes::Bytes, Infallible>;
+
+        let (resolver, client) = test_tls();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let tunnels = |info: ConnInfo| {
+            hyper::service::service_fn(move |mut req: Request<Incoming>| {
+                let limits = info.limits.clone();
+                async move {
+                    let text = |s: &'static str| Full::new(bytes::Bytes::from_static(s.as_bytes())).boxed_unsync();
+                    let resp: Response<Out> = if req.uri().path() == "/download" {
+                        let pieces = futures_util::stream::unfold(0usize, |i| async move {
+                            if i == DOWNLOAD / 1024 {
+                                return None;
+                            }
+                            tokio::time::sleep(Duration::from_millis(200)).await;
+                            Some((Ok::<_, Infallible>(hyper::body::Frame::data(bytes::Bytes::from(vec![b'x'; 1024]))), i + 1))
+                        });
+                        Response::new(StreamBody::new(pieces).boxed_unsync())
+                    } else if req.headers().contains_key(http::header::UPGRADE) {
+                        // Eve's own application: it keeps the upgraded connection open. Like the proxy's
+                        // WebSocket bridge, the upgrade keeps the connection's limits while it lasts.
+                        let on = hyper::upgrade::on(&mut req);
+                        tokio::spawn(async move {
+                            if let Ok(io) = on.await {
+                                let _ = TokioIo::new(io).read(&mut [0u8; 1]).await;
+                            }
+                            drop(limits);
+                        });
+                        Response::builder().status(101).header("connection", "upgrade").header("upgrade", "test").body(text("")).unwrap()
+                    } else {
+                        // An application that reads the whole body before it answers.
+                        let _ = req.into_body().collect().await;
+                        Response::new(text("tunnels"))
+                    };
+                    Ok::<_, Infallible>(resp)
+                }
+            })
+        };
+        let site_answer = |_: ConnInfo| hyper::service::service_fn(|_: Request<Incoming>| async { Ok::<_, Infallible>(Response::new(Empty::<bytes::Bytes>::new())) });
+        let trusted = TrustedProxies::new(vec![magicpipes_core::cidr::Cidr::parse("127.0.0.1/32").unwrap()]);
+        let sized = ListenOpts { max_connections: 4, proxy_protocol: true, trusted_proxies: trusted, ..opts(2) };
+        let site = Site { host: "m.t.test".into(), opts: sized.clone(), make_service: site_answer };
+        let acceptor = TlsAcceptor::from(crate::certs::server_config(resolver));
+        let stop = Stop::default();
+        tokio::spawn(serve_with_site(listener, acceptor, sized, stop.clone(), TaskTracker::new(), tunnels, site));
+
+        // A TLS connection to the tunnels' side from `from` (named in a PROXY header).
+        let connect = |from: &'static str| {
+            let client = client.clone();
+            async move {
+                let mut tcp = tokio::net::TcpStream::connect(addr).await.ok()?;
+                let family = if from.contains(':') { "TCP6" } else { "TCP4" };
+                let to = if from.contains(':') { "2001:db8:ffff::1" } else { "127.0.0.1" };
+                tcp.write_all(format!("PROXY {family} {from} {to} 40000 443\r\n").as_bytes()).await.ok()?;
+                tokio::time::timeout(Duration::from_secs(2), client.connect(ServerName::try_from("app.t.test").unwrap(), tcp)).await.ok()?.ok()
+            }
+        };
+        // A plain request from `from`: its answer's body, within `wait`.
+        let ask = |from: &'static str, wait: Duration| async move {
+            let work = async {
+                let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(connect(from).await?)).await.ok()?;
+                tokio::spawn(conn);
+                let req = Request::get("/").header("host", "app.t.test").body(Empty::<bytes::Bytes>::new()).unwrap();
+                let body = sender.send_request(req).await.ok()?.into_body().collect().await.ok()?.to_bytes();
+                Some(String::from_utf8_lossy(&body).into_owned())
+            };
+            tokio::time::timeout(wait, work).await.ok()?
+        };
+        assert_eq!(ask("198.51.100.9", Duration::from_secs(2)).await.as_deref(), Some("tunnels"), "control: the newcomer is answered before Eve");
+
+        // An innocent download that began before Eve: its client reads every byte as it comes.
+        let download = if download {
+            let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(connect("198.51.100.7").await.expect("the download connects"))).await.unwrap();
+            tokio::spawn(conn);
+            let req = Request::get("/download").header("host", "app.t.test").body(Empty::<bytes::Bytes>::new()).unwrap();
+            let resp = tokio::time::timeout(Duration::from_secs(2), sender.send_request(req)).await.expect("the download starts").unwrap();
+            Some(tokio::spawn(async move {
+                let body = resp.into_body().collect().await.map_err(|e| e.to_string())?;
+                drop(sender);
+                Ok::<_, String>(body.to_bytes().len())
+            }))
+        } else {
+            None
+        };
+
+        let mut held = Vec::new();
+        for from in eve {
+            let Some(mut s) = connect(from).await else { continue };
+            match hold {
+                Hold::BodyThatNeverEnds => {
+                    let _ = s.write_all(b"POST /up HTTP/1.1\r\nhost: app.t.test\r\ncontent-length: 1000\r\n\r\nabc").await;
+                    let _ = s.flush().await;
+                }
+                Hold::Upgrade => {
+                    let _ = s.write_all(b"GET /ws HTTP/1.1\r\nhost: app.t.test\r\nconnection: upgrade\r\nupgrade: test\r\n\r\n").await;
+                    let _ = s.flush().await;
+                }
+            }
+            held.push(s);
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        // Hers is in place if the listener kept it: an upgrade has its 101; a body that never ends
+        // has no answer and no close.
+        let mut eve_in_place = 0;
+        for s in &mut held {
+            let mut buf = [0u8; 64];
+            match tokio::time::timeout(Duration::from_millis(200), s.read(&mut buf)).await {
+                Ok(Ok(n)) if n > 0 && buf[..n].starts_with(b"HTTP/1.1 101") => eve_in_place += 1,
+                Err(_) if matches!(hold, Hold::BodyThatNeverEnds) => eve_in_place += 1,
+                _ => {}
+            }
+        }
+
+        let during = ask("198.51.100.9", Duration::from_secs(5)).await;
+        drop(held);
+        let mut after = None;
+        for _ in 0..20 {
+            after = ask("198.51.100.9", Duration::from_secs(2)).await;
+            if after.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(after.as_deref(), Some("tunnels"), "control: the newcomer is answered once Eve's connections close");
+        let download = match download {
+            Some(task) => Some(tokio::time::timeout(Duration::from_secs(15), task).await.map_err(|_| "never finished".to_string()).and_then(|r| r.map_err(|e| e.to_string())).and_then(|r| r)),
+            None => None,
+        };
+        stop.shutdown.cancel();
+        stop.nobody_takes_over.cancel();
+        Held { during, eve_in_place, download }
+    }
+
+    /// Two /64s of one IPv6 /48 (2001:db8:1::/48), Eve's ordinary allocation.
+    const ONE_SLASH_48: [&str; 4] = ["2001:db8:1:1::1", "2001:db8:1:1::2", "2001:db8:1:2::1", "2001:db8:1:2::2"];
+
+    /// SEC-077 (tunnels' side), ISO-Q1, ISO-Q5, at test size (4 places, 2 a client, as 10,000 and
+    /// 64): two client addresses in different /64s of one IPv6 /48 each keep two connections with a
+    /// request under way that never finishes (a head with `content-length`, part of the body, then
+    /// nothing). A visitor from another network must be answered within 5 s. Controls: answered
+    /// before Eve and after her connections close; a download from a third network that began before
+    /// her is served to its end, so a fix that cuts innocent requests fails here too.
+    #[tokio::test]
+    #[ignore = "SEC-077: requests that never finish from one /48 hold every place on the tunnels' side"]
+    async fn one_network_cannot_hold_every_tunnel_place_with_requests_that_never_finish() {
+        let held = tunnels_side_under(Hold::BodyThatNeverEnds, ONE_SLASH_48, true).await;
+        let download = held.download.expect("a download");
+        assert_eq!(download, Ok(DOWNLOAD), "control: the download that began before Eve is served to its end");
+        assert!(held.eve_in_place >= 2, "control: Eve's connections were taken ({} in place)", held.eve_in_place);
+        assert_eq!(held.during.as_deref(), Some("tunnels"), "one /48 held every place of the tunnels' side ({} of Eve's in place)", held.eve_in_place);
+    }
+
+    /// SEC-077 (tunnels' side, upgrades), ISO-Q1, ISO-Q5: as above, with each of Eve's connections an
+    /// upgraded (101) stream to a tunnel of her own, which `attach` takes out of both lists for good.
+    /// Same controls.
+    #[tokio::test]
+    #[ignore = "SEC-077: upgrades from one /48 to a tunnel of its own hold every place on the tunnels' side"]
+    async fn one_network_cannot_hold_every_tunnel_place_with_upgrades_of_its_own() {
+        let held = tunnels_side_under(Hold::Upgrade, ONE_SLASH_48, true).await;
+        let download = held.download.expect("a download");
+        assert_eq!(download, Ok(DOWNLOAD), "control: the download that began before Eve is served to its end");
+        assert!(held.eve_in_place >= 2, "control: Eve's upgrades were answered ({} in place)", held.eve_in_place);
+        assert_eq!(held.during.as_deref(), Some("tunnels"), "one /48's upgrades held every place of the tunnels' side ({} of Eve's in place)", held.eve_in_place);
+    }
+
+    /// SEC-077's remainder, a record (not a fix target): four clients on four different networks
+    /// (four IPv4 addresses), each within its share, keep every place of the tunnels' side with a
+    /// request that never finishes. Today a newcomer from a fifth network is not answered while they
+    /// hold; this pins that edge so a change to it is seen. Control: answered before and after.
+    #[tokio::test]
+    async fn four_networks_within_their_shares_still_hold_every_tunnel_place() {
+        let held = tunnels_side_under(Hold::BodyThatNeverEnds, ["203.0.113.1", "203.0.113.2", "203.0.113.3", "203.0.113.4"], false).await;
+        assert_eq!(held.eve_in_place, 4, "control: all four were taken");
+        assert_eq!(held.during, None, "the record changed: a newcomer was answered while four networks held every place");
+    }
+
+    /// SEC-083, T08-R-1, ISO-Q1, ISO-Q5: on a side with `busy_gives_way_after` (the management host's
+    /// setting), two places, 1.5 s. Two kept connections each send `POST` with `content-length: 4`
+    /// and `ab`, then every second `cd` and the next half request in one write, so each request is
+    /// always younger than the limit and no new connection is needed. A newcomer must still be
+    /// answered within 5 s. Controls: answered before and after; each of the two was answered at
+    /// least once while it renewed (so the renewal is real requests, not a stuck connection).
+    #[tokio::test]
+    #[ignore = "SEC-083: requests renewed on kept connections hold every place on the management side"]
+    async fn requests_renewed_on_kept_connections_cannot_hold_every_place_of_the_management_side() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let make = |_: ConnInfo| {
+            hyper::service::service_fn(|req: Request<Incoming>| async move {
+                let _ = http_body_util::BodyExt::collect(req.into_body()).await;
+                Ok::<_, Infallible>(Response::new(Empty::<bytes::Bytes>::new()))
+            })
+        };
+        let opts = ListenOpts { max_connections: 2, busy_gives_way_after: Some(Duration::from_millis(1500)), ..opts(4) };
+        tokio::spawn(serve(listener, None, opts, Stop::default(), TaskTracker::new(), make));
+        let ask = |wait: Duration| async move {
+            let mut s = tokio::net::TcpStream::connect(addr).await.ok()?;
+            s.write_all(b"GET / HTTP/1.1\r\nhost: x\r\n\r\n").await.ok()?;
+            let mut buf = [0u8; 64];
+            let n = tokio::time::timeout(wait, s.read(&mut buf)).await.ok()?.ok()?;
+            Some(buf[..n].starts_with(b"HTTP/1.1 200"))
+        };
+        assert_eq!(ask(Duration::from_secs(2)).await, Some(true), "control: answered before");
+
+        let half = b"POST / HTTP/1.1\r\nhost: x\r\ncontent-length: 4\r\n\r\nab";
+        let stop = CancellationToken::new();
+        let answers: Arc<[AtomicU64; 2]> = Arc::new([AtomicU64::new(0), AtomicU64::new(0)]);
+        for i in 0..2 {
+            let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+            s.write_all(half).await.unwrap();
+            let (stop, answers) = (stop.clone(), answers.clone());
+            tokio::spawn(async move {
+                let (mut r, mut w) = s.into_split();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    while let Ok(k) = r.read(&mut buf).await {
+                        if k == 0 {
+                            break;
+                        }
+                        let n = buf[..k].windows(12).filter(|w| w == b"HTTP/1.1 200").count() as u64;
+                        answers[i].fetch_add(n, Ordering::Relaxed);
+                    }
+                });
+                while !stop.is_cancelled() {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    if w.write_all(&[b"cd".as_slice(), half].concat()).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        // Control: the renewal is real requests, answered, on both connections, before the newcomer.
+        let renewing = async {
+            while answers.iter().any(|a| a.load(Ordering::Relaxed) < 2) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        assert!(tokio::time::timeout(Duration::from_secs(5), renewing).await.is_ok(), "control: each of Eve's connections had two answers");
+        let during = ask(Duration::from_secs(5)).await;
+        let answered: Vec<u64> = answers.iter().map(|a| a.load(Ordering::Relaxed)).collect();
+        stop.cancel();
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        // Her connections are still open (only their writers stopped): their requests age past the
+        // limit, and a newcomer gets a place once one is.
+        assert_eq!(ask(Duration::from_secs(4)).await, Some(true), "control: answered once they stop renewing");
+        assert_eq!(during, Some(true), "two kept connections renewing a request every second held every place ({answered:?} answers)");
+    }
 }
