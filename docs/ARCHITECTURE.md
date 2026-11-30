@@ -1453,7 +1453,10 @@ minutes, doubling after each further failure up to a day (`agent/upgrades.rs`, S
 * Certificates: the control plane tells the certificate manager which hostnames it serves on
   every publish, registered custom hostnames included (with or without a tunnel). Others are no
   longer renewed, and are forgotten (resolver and cache) after a week, so a hostname removed and
-  added again soon keeps its certificate. Registering a custom hostname orders its certificate
+  added again soon keeps its certificate; at most 256 such names are kept, and past that the one
+  given up longest ago is forgotten at once (`MAX_UNWANTED`): with a CA on the server a name costs
+  no ACME order, and one machine renaming a tunnel in a loop kept every certificate and key for the
+  week (SEC-089). Registering a custom hostname orders its certificate
   at once, so it can be ready before traffic moves over. Your own certificates are bounded too: 64
   on the Settings page, 64 in the configuration file, 64 KiB of PEM each.
 * Secrets are never logged. The bootstrap admin token goes to a 0600 file, not to the log.

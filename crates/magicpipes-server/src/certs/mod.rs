@@ -271,6 +271,11 @@ pub struct AuthorityView {
 /// A hostname no tunnel uses is no longer renewed, and is forgotten (resolver, cache) after this
 /// long, so a tunnel removed and added again soon keeps its certificate.
 const FORGET_UNWANTED_AFTER: Duration = Duration::from_secs(7 * 24 * 3600);
+/// At most this many hostnames no tunnel uses are kept for that week; past it, those given up
+/// longest ago are forgotten at once. With a CA on this server a name costs no ACME order, so
+/// nothing else limits how fast one machine churns names through, and each kept a certificate and
+/// its key for the week (SEC-089).
+const MAX_UNWANTED: usize = 256;
 /// How soon a certificate file another tool renewed is used.
 const PROVIDED_FILES_CHECK: Duration = Duration::from_secs(300);
 
@@ -645,24 +650,43 @@ impl CertManager {
     /// called on every publish. Others are no longer renewed, and are forgotten after a while.
     pub fn set_wanted(&self, wanted: &HashSet<&str>) {
         let wanted: HashSet<String> = wanted.iter().map(|h| self.key(h)).collect();
-        for (host, h) in self.hosts.lock().unwrap_or_else(PoisonError::into_inner).iter_mut() {
+        let mut hosts = self.hosts.lock().unwrap_or_else(PoisonError::into_inner);
+        for (host, h) in hosts.iter_mut() {
             if wanted.contains(host) {
                 h.unwanted_since = None;
             } else if h.unwanted_since.is_none() {
                 h.unwanted_since = Some(Instant::now());
             }
         }
+        self.forget_unwanted(&mut hosts, |_| false);
     }
 
     /// Forgets hostnames unused for `forget_after`; returns the wanted ones due for renewal.
     fn maintain(&self, forget_after: Duration) -> Vec<String> {
         let mut hosts = self.hosts.lock().unwrap_or_else(PoisonError::into_inner);
-        let stale: Vec<String> = hosts
+        self.forget_unwanted(&mut hosts, |since| since.elapsed() >= forget_after);
+        hosts
             .iter()
-            .filter(|(_, h)| !h.issuing && h.unwanted_since.is_some_and(|t| t.elapsed() >= forget_after))
+            .filter(|(_, h)| h.unwanted_since.is_none() && matches!(*h.status.borrow(), CertStatus::Ready) && needs_renewal(h.not_before, h.not_after))
             .map(|(k, _)| k.clone())
-            .collect();
-        for host in stale {
+            .collect()
+    }
+
+    /// Forgets the hostnames no tunnel uses (resolver, cache) that `stale` says have waited long
+    /// enough, and past [`MAX_UNWANTED`], those given up longest ago. One being issued is left until
+    /// it's done.
+    fn forget_unwanted(&self, hosts: &mut HashMap<String, HostCert>, stale: impl Fn(Instant) -> bool) {
+        let mut unwanted: Vec<(Instant, String)> =
+            hosts.iter().filter(|(_, h)| !h.issuing).filter_map(|(k, h)| h.unwanted_since.map(|t| (t, k.clone()))).collect();
+        if unwanted.len() <= MAX_UNWANTED && !unwanted.iter().any(|(t, _)| stale(*t)) {
+            return;
+        }
+        unwanted.sort();
+        let over = unwanted.len().saturating_sub(MAX_UNWANTED);
+        for (i, (since, host)) in unwanted.into_iter().enumerate() {
+            if i >= over && !stale(since) {
+                continue;
+            }
             tracing::info!(%host, "forgetting the certificate of a hostname no tunnel uses");
             hosts.remove(&host);
             self.resolver.remove(&host);
@@ -670,11 +694,6 @@ impl CertManager {
             let _ = std::fs::remove_file(crt);
             let _ = std::fs::remove_file(key);
         }
-        hosts
-            .iter()
-            .filter(|(_, h)| h.unwanted_since.is_none() && matches!(*h.status.borrow(), CertStatus::Ready) && needs_renewal(h.not_before, h.not_after))
-            .map(|(k, _)| k.clone())
-            .collect()
     }
 
     /// Starts certificates for wanted hostnames waiting on one, now that fewer names are covered
@@ -797,7 +816,6 @@ mod tests {
     /// a fixed bound (256 here; none is documented), whatever the churn. The control: the name in
     /// use has its certificate throughout, and the last one is served.
     #[tokio::test]
-    #[ignore = "SEC candidate T09-3: a churn of names grows the certificate map, the resolver and the cache for a week"]
     async fn a_churn_of_names_keeps_a_bounded_number_of_unused_certificates() {
         let dir = std::env::temp_dir().join(format!("mp-certs-{}", magicpipes_core::secret::random_string(8)));
         let cfg: TlsConfig = toml::from_str("mode = \"dev-ca\"").unwrap();
