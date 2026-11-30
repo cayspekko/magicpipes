@@ -21,6 +21,7 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 use crate::forwarded::{TrustedProxies, network_key};
+use magicpipes_core::mux::Patient;
 use crate::proxy_header;
 
 #[derive(Clone, Debug)]
@@ -504,12 +505,12 @@ pub async fn serve<F, S, B>(
             let (header_timeout, idle_timeout) = (opts.header_read_timeout, opts.idle_timeout);
             match tls {
                 Some(acceptor) => {
-                    let Some(stream) = gave_way_or(&ticket, handshake(&acceptor, tcp, peer)).await else { return };
+                    let Some(stream) = gave_way_or(&ticket, handshake(&acceptor, Patient::new(tcp), peer)).await else { return };
                     let sni = stream.get_ref().1.server_name().map(str::to_ascii_lowercase);
                     let svc = make_service(ConnInfo { peer, sni, limits: limits.clone() });
                     serve_conn(stream, svc, header_timeout, idle_timeout, stop, ticket).await
                 }
-                None => serve_conn(tcp, make_service(ConnInfo { peer, sni: None, limits: limits.clone() }), header_timeout, idle_timeout, stop, ticket).await,
+                None => serve_conn(Patient::new(tcp), make_service(ConnInfo { peer, sni: None, limits: limits.clone() }), header_timeout, idle_timeout, stop, ticket).await,
             }
         });
     }
@@ -578,7 +579,7 @@ pub async fn serve_with_site<F, S, B, G, T, C>(
         tracker.spawn(async move {
             let handshaken = async {
                 let (tcp, peer, pending) = admit(tcp, peer, permit, &opts, &setting_up).await?;
-                Some((handshake(&tls, tcp, peer).await?, peer, pending))
+                Some((handshake(&tls, Patient::new(tcp), peer).await?, peer, pending))
             };
             let Some((stream, peer, pending)) = gave_way_or(&ticket, handshaken).await else { return };
             // Its handshake is done, so it leaves those that may give way while setting up: an
@@ -709,7 +710,9 @@ fn client_slot(peer: SocketAddr, opts: &ListenOpts, counts: &Counts) -> Option<O
     slot.map(Some)
 }
 
-async fn handshake(acceptor: &TlsAcceptor, tcp: TcpStream, peer: SocketAddr) -> Option<tokio_rustls::server::TlsStream<TcpStream>> {
+/// Every connection a listener serves rides out a passing shortage of network buffers ([`Patient`]):
+/// an agent's session most of all, since it carries every tunnel of its machine (SEC-088).
+async fn handshake(acceptor: &TlsAcceptor, tcp: Patient<TcpStream>, peer: SocketAddr) -> Option<tokio_rustls::server::TlsStream<Patient<TcpStream>>> {
     match tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(tcp)).await {
         Ok(Ok(stream)) => Some(stream),
         Ok(Err(e)) => {

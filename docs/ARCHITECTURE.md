@@ -243,6 +243,17 @@ shared by the streams placed on it, and three things decide how well each carrie
   ends, and macOS agents). Unlimited, it grows to about 4 MB, which on a slow link is seconds of a
   download that every other request on the session has to wait behind.
 
+A session ends on the first I/O error of its connection, and with it every tunnel of the machine
+until it reconnects. One error isn't the connection's fault: ENOBUFS, a passing shortage of the
+kernel's network buffers, which one public tunnel flooded in both directions caused on macOS
+(SEC-088). Every connection the server's listeners accept, and the agent's to the server, is
+`mux::Patient` directly around its TCP stream: a read or write failing with ENOBUFS waits 5 ms,
+doubling to 200 ms, and tries again, for up to 10 s, before the error stands. It sits below TLS
+because rustls has taken the bytes it was given by the time its socket fails, so only the socket's
+own write can be repeated. A session that does end on an error says why at the default log level:
+the server's `agent connection failed` and the agent's `the connection to the server failed`
+(`MuxHandle::failure`).
+
 ### Several connections per agent (protocol 9)
 
 One connection was one queue for everything an agent carried, capped at 224 public streams, and its

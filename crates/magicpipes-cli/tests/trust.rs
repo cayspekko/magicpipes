@@ -7127,7 +7127,6 @@ async fn every_buffer_full_holds_no_more_than_the_documented_bound() {
 /// while they are held, and the server never logs `agent disconnected`. The controls: both tunnels
 /// answer before. Prints the server's growth and both logs' lines from the flood on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "SEC candidate T09-2: on macOS loopback the flood exhausts the kernel's mbufs and both muxes end on ENOBUFS (a flood, run alone)"]
 async fn both_directions_full_on_one_tunnel_do_not_end_its_machines_session() {
     use tokio::io::AsyncWriteExt;
     let mut env = server().await;

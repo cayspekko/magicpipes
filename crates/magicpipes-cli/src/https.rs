@@ -1,5 +1,6 @@
 //! Minimal HTTPS client built on hyper + rustls (Mozilla roots plus an optional extra CA).
 
+use magicpipes_core::mux::Patient;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
@@ -66,7 +67,7 @@ pub fn parse_server(url: &str) -> anyhow::Result<(String, u16)> {
 
 /// Opens a TLS connection to `host:port`, verifying the certificate for `host`.
 /// `addr` overrides DNS resolution (connects to that IP, still verifying `host`).
-pub async fn connect(host: &str, port: u16, tls: &Arc<ClientConfig>, addr: Option<IpAddr>) -> anyhow::Result<TlsStream<TcpStream>> {
+pub async fn connect(host: &str, port: u16, tls: &Arc<ClientConfig>, addr: Option<IpAddr>) -> anyhow::Result<TlsStream<Patient<TcpStream>>> {
     let tcp = tokio::time::timeout(CONNECT_TIMEOUT, async {
         match addr {
             Some(ip) => TcpStream::connect(SocketAddr::new(ip, port)).await,
@@ -79,7 +80,8 @@ pub async fn connect(host: &str, port: u16, tls: &Arc<ClientConfig>, addr: Optio
     let _ = tcp.set_nodelay(true);
     crate::platform::limit_send_queue(&tcp, magicpipes_core::mux::SEND_QUEUE);
     let name = ServerName::try_from(host.to_string()).map_err(|_| anyhow!("invalid server name {host}"))?;
-    let stream = tokio::time::timeout(CONNECT_TIMEOUT, TlsConnector::from(tls.clone()).connect(name, tcp))
+    // A passing shortage of network buffers doesn't end the agent's session (SEC-088).
+    let stream = tokio::time::timeout(CONNECT_TIMEOUT, TlsConnector::from(tls.clone()).connect(name, Patient::new(tcp)))
         .await
         .map_err(|_| anyhow!("TLS handshake with {host}:{port} timed out"))?
         .with_context(|| format!("TLS handshake with {host}:{port}"))?;
@@ -87,7 +89,7 @@ pub async fn connect(host: &str, port: u16, tls: &Arc<ClientConfig>, addr: Optio
 }
 
 /// Sends one request over a fresh connection. The connection task supports upgrades.
-pub async fn send(stream: TlsStream<TcpStream>, req: Request<Full<Bytes>>) -> anyhow::Result<Response<Incoming>> {
+pub async fn send(stream: TlsStream<Patient<TcpStream>>, req: Request<Full<Bytes>>) -> anyhow::Result<Response<Incoming>> {
     let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
     tokio::spawn(async move {
         let _ = conn.with_upgrades().await;

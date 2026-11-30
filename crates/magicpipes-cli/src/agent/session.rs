@@ -440,6 +440,9 @@ impl Session {
         }
         handle.close();
         fwd.abort();
+        if let Some(why) = handle.failure() {
+            tracing::warn!(lane, error = why, "the connection to the server failed");
+        }
         self.down(lane, &handle);
         Served::Ended
     }

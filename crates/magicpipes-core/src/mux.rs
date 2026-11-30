@@ -84,6 +84,129 @@ pub const COPY_BUFFER: usize = 64 * 1024;
 /// costs no throughput; on a fast link it was measured to make no difference.
 pub const SEND_QUEUE: u32 = 128 * 1024;
 
+/// How long a connection may go on failing for want of the kernel's network buffers (ENOBUFS)
+/// before the error stands ([`Patient`]).
+const SHORTAGE_LIMIT: Duration = Duration::from_secs(10);
+/// The first wait before trying again after such a failure, doubled each time up to the last.
+const SHORTAGE_WAITS: (Duration, Duration) = (Duration::from_millis(5), Duration::from_millis(200));
+
+/// A socket that rides out a passing shortage of the kernel's network buffers. A read or write
+/// that fails with ENOBUFS ("No buffer space available") is tried again after a short wait,
+/// doubling, for up to [`SHORTAGE_LIMIT`]; meanwhile it is pending, as a full socket is. Without
+/// it, one public tunnel flooded in both directions made macOS run short, and the first ENOBUFS
+/// ended the whole session, every tunnel of the machine with it (SEC-088). It goes directly
+/// around the TCP stream, below TLS: rustls has taken what it was given by the time its socket
+/// fails, so only the socket's own write may be tried again.
+pub struct Patient<T> {
+    io: T,
+    read: Shortage,
+    write: Shortage,
+}
+
+impl<T> Patient<T> {
+    pub fn new(io: T) -> Self {
+        Self { io, read: Shortage::default(), write: Shortage::default() }
+    }
+
+    pub fn get_ref(&self) -> &T {
+        &self.io
+    }
+}
+
+/// One direction's shortage of buffers: since when, and the wait under way.
+#[derive(Default)]
+struct Shortage {
+    since: Option<tokio::time::Instant>,
+    wait: Duration,
+    retry: Option<Pin<Box<tokio::time::Sleep>>>,
+}
+
+impl Shortage {
+    /// Pending while a wait is under way.
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        if let Some(sleep) = &mut self.retry {
+            ready!(sleep.as_mut().poll(cx));
+            self.retry = None;
+        }
+        Poll::Ready(())
+    }
+
+    /// What the caller gets for `res`: a passing shortage is a wait (with its wake-up booked).
+    fn after<R>(&mut self, cx: &mut Context<'_>, res: Poll<io::Result<R>>) -> Poll<io::Result<R>> {
+        match res {
+            Poll::Ready(Err(e)) if is_shortage(&e) => {
+                let now = tokio::time::Instant::now();
+                if now.saturating_duration_since(*self.since.get_or_insert(now)) >= SHORTAGE_LIMIT {
+                    return Poll::Ready(Err(e));
+                }
+                self.wait = (self.wait * 2).clamp(SHORTAGE_WAITS.0, SHORTAGE_WAITS.1);
+                let mut sleep = Box::pin(tokio::time::sleep(self.wait));
+                match sleep.as_mut().poll(cx) {
+                    Poll::Ready(()) => cx.waker().wake_by_ref(),
+                    Poll::Pending => self.retry = Some(sleep),
+                }
+                Poll::Pending
+            }
+            Poll::Pending => Poll::Pending,
+            done => {
+                (self.since, self.wait) = (None, Duration::ZERO);
+                done
+            }
+        }
+    }
+}
+
+/// ENOBUFS: the kernel is short of network buffers for now.
+fn is_shortage(e: &io::Error) -> bool {
+    #[cfg(unix)]
+    const ENOBUFS: i32 = libc::ENOBUFS;
+    #[cfg(windows)]
+    const ENOBUFS: i32 = 10055; // WSAENOBUFS
+    #[cfg(not(any(unix, windows)))]
+    const ENOBUFS: i32 = -1;
+    e.raw_os_error() == Some(ENOBUFS)
+}
+
+impl<T: AsyncRead + Unpin> AsyncRead for Patient<T> {
+    fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        ready!(this.read.poll_ready(cx));
+        let res = Pin::new(&mut this.io).poll_read(cx, buf);
+        this.read.after(cx, res)
+    }
+}
+
+impl<T: AsyncWrite + Unpin> AsyncWrite for Patient<T> {
+    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, data: &[u8]) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        ready!(this.write.poll_ready(cx));
+        let res = Pin::new(&mut this.io).poll_write(cx, data);
+        this.write.after(cx, res)
+    }
+
+    fn poll_write_vectored(self: Pin<&mut Self>, cx: &mut Context<'_>, bufs: &[io::IoSlice<'_>]) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        ready!(this.write.poll_ready(cx));
+        let res = Pin::new(&mut this.io).poll_write_vectored(cx, bufs);
+        this.write.after(cx, res)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.io.is_write_vectored()
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        ready!(this.write.poll_ready(cx));
+        let res = Pin::new(&mut this.io).poll_flush(cx);
+        this.write.after(cx, res)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().io).poll_shutdown(cx)
+    }
+}
+
 type OpenReply = oneshot::Sender<io::Result<MuxStream>>;
 
 #[derive(Clone, Debug)]
@@ -94,6 +217,8 @@ pub struct MuxHandle {
     streams: Arc<AtomicUsize>,
     /// What this session shares with the agent's others ([`MuxHandle::join`]).
     group: Arc<Group>,
+    /// Why the session ended, if it ended on an error of its connection.
+    failed: Arc<std::sync::OnceLock<String>>,
 }
 
 /// What an agent's sessions count together: each client's uses, and the pool's connections on
@@ -283,6 +408,12 @@ impl MuxHandle {
         self.closed.is_cancelled()
     }
 
+    /// Once the session has ended: the error of its connection that ended it, if one did (an I/O
+    /// error, or the peer breaking the protocol), for whoever logs the end (SEC-088).
+    pub fn failure(&self) -> Option<&str> {
+        self.failed.get().map(String::as_str)
+    }
+
     /// Terminates the session (all streams are reset).
     pub fn close(&self) {
         self.closed.cancel()
@@ -310,11 +441,15 @@ struct Batched<T> {
     written: usize,
     /// There is something the peer may not have been sent yet: in `batch`, or inside `io`.
     unsent: bool,
+    /// A write or flush failed. Nothing is written after that: TLS may have taken part of what the
+    /// failed write was given, so writing the batch again (yamux's close after the error) would
+    /// repeat those bytes, and the peer would read a frame out of the middle of another (SEC-088).
+    failed: bool,
 }
 
 impl<T> Batched<T> {
     fn new(io: T) -> Self {
-        Self { io, batch: Vec::with_capacity(WRITE_BATCH), written: 0, unsent: false }
+        Self { io, batch: Vec::with_capacity(WRITE_BATCH), written: 0, unsent: false, failed: false }
     }
 }
 
@@ -322,6 +457,15 @@ impl<T: AsyncWrite + Unpin> Batched<T> {
     /// Hands the batch to the connection and flushes it. While this is pending, the caller's waker
     /// is registered for when the connection can take more.
     fn poll_send(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.failed {
+            return Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, "the connection failed")));
+        }
+        let res = ready!(self.poll_send_batch(cx));
+        self.failed = res.is_err();
+        Poll::Ready(res)
+    }
+
+    fn poll_send_batch(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         while self.written < self.batch.len() {
             let n = ready!(Pin::new(&mut self.io).poll_write(cx, &self.batch[self.written..]))?;
             if n == 0 {
@@ -392,7 +536,8 @@ where
     let (open_tx, mut open_rx) = mpsc::channel::<OpenReply>(32);
     let (inbound_tx, inbound_rx) = mpsc::channel(INBOUND_QUEUE);
     let token = CancellationToken::new();
-    let handle = MuxHandle { open_tx, closed: token.clone(), streams: Arc::default(), group: Arc::default() };
+    let failed = Arc::new(std::sync::OnceLock::new());
+    let handle = MuxHandle { open_tx, closed: token.clone(), streams: Arc::default(), group: Arc::default(), failed: failed.clone() };
 
     tokio::spawn(async move {
         let mut pending: Option<OpenReply> = None;
@@ -428,6 +573,7 @@ where
             res = drive => {
                 if let Err(e) = res {
                     tracing::debug!(error = %e, "mux session ended with error");
+                    let _ = failed.set(e.to_string());
                 }
             }
             _ = token.cancelled() => {
@@ -444,6 +590,113 @@ where
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// A socket whose writes fail for want of buffers `short` times, then take everything; or fail
+    /// with `other` once.
+    struct Short {
+        short: usize,
+        other: Option<io::ErrorKind>,
+        out: Vec<u8>,
+        tries: usize,
+    }
+
+    impl AsyncRead for Short {
+        fn poll_read(self: Pin<&mut Self>, _: &mut Context<'_>, _: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+    }
+
+    impl AsyncWrite for Short {
+        fn poll_write(self: Pin<&mut Self>, _: &mut Context<'_>, data: &[u8]) -> Poll<io::Result<usize>> {
+            let this = self.get_mut();
+            this.tries += 1;
+            if let Some(kind) = this.other.take() {
+                return Poll::Ready(Err(kind.into()));
+            }
+            if this.short > 0 {
+                this.short -= 1;
+                #[cfg(unix)]
+                return Poll::Ready(Err(io::Error::from_raw_os_error(libc::ENOBUFS)));
+                #[cfg(windows)]
+                return Poll::Ready(Err(io::Error::from_raw_os_error(10055)));
+            }
+            this.out.extend_from_slice(data);
+            Poll::Ready(Ok(data.len()))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// SEC-088: a write that fails for want of the kernel's buffers is tried again after a wait,
+    /// and its bytes go out once, in order; a shortage that lasts past the limit, and any other
+    /// error, still end it.
+    #[tokio::test(start_paused = true)]
+    async fn a_passing_shortage_of_buffers_is_waited_out() {
+        let mut p = Patient::new(Short { short: 6, other: None, out: Vec::new(), tries: 0 });
+        let started = tokio::time::Instant::now();
+        p.write_all(b"hello").await.unwrap();
+        p.write_all(b" again").await.unwrap();
+        assert_eq!((p.io.out.as_slice(), p.io.tries), (b"hello again".as_slice(), 8));
+        assert!(started.elapsed() < Duration::from_secs(1), "{:?}", started.elapsed());
+
+        let mut lasting = Patient::new(Short { short: usize::MAX, other: None, out: Vec::new(), tries: 0 });
+        let started = tokio::time::Instant::now();
+        let e = lasting.write_all(b"x").await.unwrap_err();
+        assert!(is_shortage(&e) && started.elapsed() >= SHORTAGE_LIMIT, "{e} after {:?}", started.elapsed());
+        assert!(lasting.io.tries < 100, "it waits between tries: {}", lasting.io.tries);
+
+        let mut broken = Patient::new(Short { short: 0, other: Some(io::ErrorKind::ConnectionReset), out: Vec::new(), tries: 0 });
+        assert_eq!(broken.write_all(b"x").await.unwrap_err().kind(), io::ErrorKind::ConnectionReset);
+        assert_eq!(broken.io.tries, 1);
+    }
+
+    /// SEC-088: once a write has failed, nothing more goes out, since TLS may have taken part of
+    /// it: writing the batch again would repeat those bytes in the middle of the stream.
+    #[tokio::test]
+    async fn nothing_is_written_after_a_write_fails() {
+        let mut b = Batched::new(Short { short: 0, other: Some(io::ErrorKind::ConnectionReset), out: Vec::new(), tries: 0 });
+        b.write_all(b"frame").await.unwrap();
+        assert!(poll_fn(|cx| b.poll_send(cx)).await.is_err());
+        assert_eq!(poll_fn(|cx| b.poll_send(cx)).await.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+        assert!(b.shutdown().await.is_err());
+        assert_eq!((b.io.tries, b.io.out.len()), (1, 0), "tried once, and nothing written since");
+    }
+
+    /// SEC-088: a session whose connection fails says why; one closed on purpose doesn't.
+    #[tokio::test]
+    async fn a_session_that_fails_says_why() {
+        let (a, b) = tokio::io::duplex(1 << 16);
+        let (client, _in) = spawn(a, Mode::Client);
+        let (_server, _server_in) = spawn(b, Mode::Server);
+        client.close();
+        tokio::time::timeout(Duration::from_secs(5), client.closed()).await.unwrap();
+        assert_eq!(client.failure(), None, "closed on purpose");
+
+        struct Reset;
+        impl AsyncRead for Reset {
+            fn poll_read(self: Pin<&mut Self>, _: &mut Context<'_>, _: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Err(io::ErrorKind::ConnectionReset.into()))
+            }
+        }
+        impl AsyncWrite for Reset {
+            fn poll_write(self: Pin<&mut Self>, _: &mut Context<'_>, data: &[u8]) -> Poll<io::Result<usize>> {
+                Poll::Ready(Ok(data.len()))
+            }
+            fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+        let (failing, _failing_in) = spawn(Reset, Mode::Client);
+        tokio::time::timeout(Duration::from_secs(5), failing.closed()).await.unwrap();
+        assert!(failing.failure().is_some_and(|why| why.contains("reset")), "{:?}", failing.failure());
+    }
 
     #[tokio::test]
     async fn streams_both_directions() {

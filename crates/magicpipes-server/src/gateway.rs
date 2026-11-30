@@ -118,6 +118,11 @@ async fn run_session(control: Arc<ControlPlane>, agent_id: String, peer: SocketA
         }
     }
     handle.close();
+    // Said at the default level: a session that ends on an error takes the machine's tunnels with
+    // it until it reconnects (SEC-088).
+    if let Some(why) = handle.failure() {
+        tracing::warn!(agent = %agent_id, conn_id, %peer, error = why, "agent connection failed");
+    }
     control.detach_session(&agent_id, conn_id);
 }
 
