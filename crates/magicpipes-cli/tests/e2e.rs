@@ -6610,6 +6610,60 @@ async fn the_server_hands_over_to_a_new_process_without_dropping_a_request() {
     assert_eq!(tcp_roundtrip(port, b"after").await, b"after");
 }
 
+/// At a handover the new process takes no connection before it has its certificates. While they're
+/// held back, the old process answers every client; with the old one stopped too, a client's
+/// handshake waits in the kernel's queue and gets the new process's certificate once it's in. (The
+/// new process used to start accepting first, and refused the odd handshake with "no server
+/// certificate chain resolved" when the machine was busy.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_server_process_takes_no_connection_before_its_certificates_are_in() {
+    let mut env = Env::new(Tls::DevCa).await;
+    let release = env.root.join("release-certificates");
+    env.stop_server().await;
+    env.server_env.push(("MAGICPIPESD_TEST_HOLD_CERTIFICATES".into(), release.display().to_string()));
+    env.start_server().await;
+    env.login().await;
+    let app = common::http_app(Arc::new(tokio::sync::Notify::new())).await;
+    let web = add_json(&env, &[&app.port.to_string(), "--public", "--name", "web"]).await;
+    let host = hostname(web["public_url"].as_str().unwrap());
+    let old = env.server_pid().expect("the server writes its pid");
+    // What the server logs from the handover on.
+    let from = env.server_log().len();
+    let log = || env.server_log().get(from..).unwrap_or_default().to_string();
+
+    let meanwhile = async {
+        env.eventually("the new process to hold back its certificates", Duration::from_secs(60), || async { log().contains("holding back certificates for a test") }).await;
+        // Each request has a new connection, which either process could take from the queue.
+        for i in 0..40 {
+            if let Err(why) = env.public_status_or_why(&host).await {
+                panic!("request {i}, with the certificates held back: {why}\nserver log:\n{}", log());
+            }
+        }
+        // Nobody to take it: connected, its handshake waits until the certificates are in.
+        unsafe { libc::kill(old, libc::SIGSTOP) };
+        let waiting = tokio::net::TcpStream::connect(("127.0.0.1", env.https_port)).await;
+        let name = rustls_pki_types::ServerName::try_from(host.clone()).unwrap();
+        let handshake = waiting.map(|tcp| tokio::spawn(tokio_rustls::TlsConnector::from(env.tls()).connect(name, tcp)));
+        std::fs::write(&release, b"").unwrap();
+        let done = match handshake {
+            Ok(h) => tokio::time::timeout(common::STEP_TIMEOUT, h).await.map_err(|_| "timed out".to_string()).and_then(|r| r.unwrap().map_err(|e| e.to_string())),
+            Err(e) => Err(format!("connect: {e}")),
+        };
+        unsafe { libc::kill(old, libc::SIGCONT) };
+        if let Err(why) = done {
+            panic!("the handshake that waited: {why}\nserver log:\n{}", log());
+        }
+    };
+    let (out, ()) = tokio::join!(env.server_cli(&["--upgrade", "--restart", "--json"], &[]), meanwhile);
+
+    let log = log();
+    assert!(out.status.success(), "{}\n{}\nserver log:\n{log}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    let said: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(said["upgraded"] == true && said["pid"].as_i64() != Some(i64::from(old)), "{said}");
+    assert!(!log.contains("no server certificate chain resolved"), "{log}");
+    assert_eq!(env.public_status(&host).await, Some(StatusCode::OK));
+}
+
 /// `magicpipes --upgrade --restart` has a new agent take over from the running one while
 /// requests keep coming: none fails, a response under way on the old agent finishes there, and
 /// commands reach the new agent from then on.

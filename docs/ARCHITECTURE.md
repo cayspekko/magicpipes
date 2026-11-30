@@ -1148,10 +1148,14 @@ request file and sends `SIGUSR2`, the pid from `magicpipesd.pid`), the Settings 
 reload`. The old process backs up the database (`VACUUM INTO`, newest 5 kept), has the new binary
 read the configuration and migrate a copy (`magicpipesd rehearse`), then starts it with every
 listening socket inherited, ports included, and a Unix socket of their own. The new process adopts
-the sockets instead of binding (a listener the configuration moved is bound anew), migrates the
-database, loads every HTTP tunnel's certificate, and says ready; only then does the old one stop
-accepting, so the kernel queues every new connection on sockets the new process accepts from, and
-none is refused. The old process then asks each agent at protocol 12 to reconnect (`Reconnect`):
+the sockets instead of binding (a listener the configuration moved is bound anew) and migrates the
+database. It accepts on its TLS listeners only once it has every HTTP tunnel's certificate and the
+management hostname's: until then the old one, which has them, takes every new connection from the
+sockets they share, since one the new process took would be refused its handshake. It waits at most
+10 s, since a certificate slower than that is being ordered from an ACME CA, for a name the old
+process has none for either. Listeners without TLS (port 80, SSH, the DNS-01 responder) start at
+once. Then it says ready; only then does the old one stop accepting, so the kernel queues every new
+connection on sockets the new process accepts from, and none is refused. The old process then asks each agent at protocol 12 to reconnect (`Reconnect`):
 the agent dials new connections, which reach the new process, and leaves the old ones to the old
 process, which closes each once it carries no stream (`MuxHandle::data_streams`, its pool of idle
 connections emptied and closed first). Older agents' connections are closed once idle, and they
@@ -1168,7 +1172,12 @@ server for its whole 15 s, which was then the outage of every restart behind Doc
 `Type=notify`: the old process says so, and the new one too where `NotifyAccess=all` lets it). Background work (certificate renewals, sweeps, checks,
 alerts) runs in one process at a time: the new one starts its own when the old one stops accepting.
 Tested end to end with requests, TCP round trips and a slow response going on through it
-(`the_server_hands_over_to_a_new_process_without_dropping_a_request`).
+(`the_server_hands_over_to_a_new_process_without_dropping_a_request`), and with the new process's
+certificates held back (`a_new_server_process_takes_no_connection_before_its_certificates_are_in`,
+through `MAGICPIPESD_TEST_HOLD_CERTIFICATES`, which only debug builds read): every handshake in
+that window is the old process's, and with the old one stopped too, a handshake waits in the queue
+until the new one has its certificates. Accepting first, the new process used to refuse one now and
+then on a busy machine.
 
 Costs left in place: one relaxed load per request on every connection (`FirstRequest`), and two
 atomic additions per agent stream (counting what a take-over waits for). A route with no agent
