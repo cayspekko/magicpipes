@@ -145,7 +145,7 @@ fn option_chips(p: &ProviderView) -> String {
 fn settings_page(user: &UiUser, app: &AppState, error: Option<&str>, typed: Option<(&str, &str)>) -> Response {
     // Empty rules on this page would be saved as empty rules.
     let (Ok(providers), Ok(rules)) = (app.control.oidc_provider_views(&user.who), app.control.sign_in_rules(&user.who)) else {
-        return failed(user, StatusCode::INTERNAL_SERVER_ERROR, "/", "Tunnels", "The settings can't be read right now. The server's log says why.");
+        return failed(user, StatusCode::INTERNAL_SERVER_ERROR, "/", "Apps", "The settings can't be read right now. The server's log says why.");
     };
     let mut rows = String::new();
     for p in &providers {

@@ -58,6 +58,10 @@ pub struct TunnelRow {
     pub checks: bool,
     /// HTTP tunnels: the path a check requests.
     pub check_path: String,
+    /// What Apps calls it, if not its name; set by whoever manages it.
+    pub title: Option<String>,
+    /// A line under its title in Apps.
+    pub description: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -490,6 +494,12 @@ const MIGRATIONS: &[&str] = &[
     r#"
     ALTER TABLE agents ADD COLUMN replicas INTEGER NOT NULL DEFAULT 0;
     "#,
+    // 18: how a tunnel looks in Apps: a title in place of its name, and a line under it. Set by
+    // whoever manages it, never by its agent, so registering it again keeps them.
+    r#"
+    ALTER TABLE tunnels ADD COLUMN title TEXT;
+    ALTER TABLE tunnels ADD COLUMN description TEXT;
+    "#,
 ];
 
 fn migrate(conn: &mut Connection) -> anyhow::Result<()> {
@@ -515,7 +525,7 @@ fn migrate(conn: &mut Connection) -> anyhow::Result<()> {
 }
 
 const TUNNEL_COLUMNS: &str =
-    "id, name, hostname, agent_id, target, created_at, kind, public_port, allow, visibility, checks, check_path";
+    "id, name, hostname, agent_id, target, created_at, kind, public_port, allow, visibility, checks, check_path, title, description";
 
 fn tunnel_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<TunnelRow> {
     let kind: String = r.get(6)?;
@@ -536,6 +546,8 @@ fn tunnel_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<TunnelRow> {
         tags: Vec::new(),
         checks: r.get(10)?,
         check_path: r.get(11)?,
+        title: r.get(12)?,
+        description: r.get(13)?,
     })
 }
 
@@ -771,7 +783,7 @@ impl Store {
         let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let tx = conn.transaction()?;
         tx.execute(
-            &format!("INSERT INTO tunnels ({TUNNEL_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)"),
+            &format!("INSERT INTO tunnels ({TUNNEL_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)"),
             params![
                 t.id,
                 t.name,
@@ -784,7 +796,9 @@ impl Store {
                 t.allow.join(" "),
                 t.visibility.as_str(),
                 t.checks,
-                t.check_path
+                t.check_path,
+                t.title,
+                t.description
             ],
         )?;
         Self::write_tags(&tx, t)?;
@@ -803,6 +817,12 @@ impl Store {
         Self::write_tags(&tx, t)?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// Saves how a tunnel looks in Apps. `false` if there's no such tunnel.
+    pub fn set_tunnel_appearance(&self, id: &str, title: Option<&str>, description: Option<&str>) -> anyhow::Result<bool> {
+        let n = self.with(|c| c.execute("UPDATE tunnels SET title = ?1, description = ?2 WHERE id = ?3", params![title, description, id]))?;
+        Ok(n > 0)
     }
 
     pub fn delete_tunnel(&self, id: &str) -> anyhow::Result<()> {
@@ -860,6 +880,8 @@ mod tests {
                     tags: vec![],
                     checks: true,
                     check_path: "/".into(),
+                    title: None,
+                    description: None,
                 })
                 .unwrap();
         }
@@ -893,6 +915,8 @@ mod tests {
             tags: vec![],
             checks: false,
             check_path: "/".into(),
+            title: None,
+            description: None,
         };
         store.insert_tunnel(&row("tn_tcp", Kind::Tcp, 65500)).unwrap();
         store.insert_tunnel(&row("tn_udp", Kind::Udp, 65500)).unwrap();
@@ -1208,6 +1232,36 @@ mod tests {
     }
 
     #[test]
+    fn tunnels_from_before_have_no_title_until_one_is_set() {
+        let dir = std::env::temp_dir().join(format!("mp-store-{}", secret::random_string(8)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("db.sqlite");
+        let mut c = Connection::open(&path).unwrap();
+        for (i, sql) in MIGRATIONS.iter().enumerate().take(17) {
+            let tx = c.transaction().unwrap();
+            tx.execute_batch(sql).unwrap();
+            tx.pragma_update(None, "user_version", i as i64 + 1).unwrap();
+            tx.commit().unwrap();
+        }
+        c.execute("INSERT INTO agents (id, name, token_hash, created_at) VALUES ('ag_1', 'laptop', 'x', 100)", []).unwrap();
+        c.execute("INSERT INTO tunnels (id, name, hostname, agent_id, target, created_at) VALUES ('tn_1', 'grafana', 'grafana.t.test', 'ag_1', 'http://127.0.0.1:3000', 100)", [])
+            .unwrap();
+        drop(c);
+        let store = Store::open(&path).unwrap();
+        let first = || store.tunnels().unwrap().into_iter().next().unwrap();
+        assert_eq!((first().title, first().description), (None, None), "as it was: shown by its name");
+        assert!(store.set_tunnel_appearance("tn_1", Some("Grafana"), Some("Team dashboards")).unwrap());
+        assert_eq!((first().title.as_deref(), first().description.as_deref()), (Some("Grafana"), Some("Team dashboards")));
+        // What an agent changes leaves it alone.
+        store.update_tunnel(&TunnelRow { target: "http://127.0.0.1:3001".into(), ..first() }).unwrap();
+        assert_eq!(first().title.as_deref(), Some("Grafana"));
+        assert!(store.set_tunnel_appearance("tn_1", None, None).unwrap());
+        assert_eq!((first().title, first().description), (None, None));
+        assert!(!store.set_tunnel_appearance("tn_none", Some("x"), None).unwrap());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
     fn ssh_keys_stand_for_one_person_and_are_limited() {
         let dir = std::env::temp_dir().join(format!("mp-store-{}", secret::random_string(8)));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1263,6 +1317,8 @@ mod tests {
                 tags: vec!["dev".into(), "secret".into()],
                 checks: true,
                 check_path: "/".into(),
+                title: None,
+                description: None,
             })
             .unwrap();
         assert!(store.delete_tag("secret").unwrap());

@@ -15,6 +15,12 @@ use crate::data::Outcome;
 pub struct TunnelView {
     pub id: String,
     pub name: String,
+    /// What Apps calls it in place of its name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// The line under its title in Apps.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
     pub hostname: String,
     pub public_url: String,
     pub kind: Kind,
@@ -141,7 +147,9 @@ pub struct PrivateReach {
 }
 
 impl ControlPlane {
-    fn view(&self, st: &State, t: &TunnelRecord) -> TunnelView {
+    /// How a tunnel is doing: `connected`, `disconnected` or `error`, and why its public port
+    /// couldn't be opened, if that's the error.
+    pub(super) fn condition(&self, st: &State, t: &TunnelRecord) -> (&'static str, Option<String>) {
         let connected = st.sessions.get(&t.row.agent_id).is_some_and(|l| !l.is_closed());
         let port_error = t.row.public_port.and_then(|p| self.data.bind_error(t.row.kind, p));
         // Taken while holding `state`; nothing takes `checks` and then `state`.
@@ -153,11 +161,18 @@ impl ControlPlane {
             _ if check_failed => "error",
             (true, _) => "connected",
         };
+        (status, port_error)
+    }
+
+    fn view(&self, st: &State, t: &TunnelRecord) -> TunnelView {
+        let (status, port_error) = self.condition(st, t);
         let cert = if t.row.kind.is_http() { Some(self.certs.status(&t.row.hostname)) } else { None };
         let last = t.stats.last_request_at.load(std::sync::atomic::Ordering::Relaxed);
         TunnelView {
             id: t.row.id.clone(),
             name: t.row.name.clone(),
+            title: t.row.title.clone(),
+            description: t.row.description.clone(),
             hostname: t.row.hostname.clone(),
             public_url: self.public_url(&t.row),
             kind: t.row.kind,

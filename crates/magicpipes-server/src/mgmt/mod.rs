@@ -13,6 +13,7 @@
 //! * `/api/v1/agent/connect`: `Authorization: Bearer <agent token>`.
 
 mod accounts;
+mod apps;
 mod api;
 mod certificates;
 mod chart;
@@ -115,7 +116,8 @@ pub fn router(control: Arc<ControlPlane>) -> Router {
         router = router.route(path, get(move || async move { ui::icon(body, kind) }));
     }
     router
-        .route("/", get(ui::index))
+        .route("/", get(apps::index))
+        .route("/tunnels", get(ui::index))
         .route("/login", get(ui::login_form).post(ui::login))
         .route("/login/email", get(email::ask_form).post(email::ask))
         .route("/login/link", get(email::link_form).post(email::use_link))
@@ -130,6 +132,7 @@ pub fn router(control: Arc<ControlPlane>) -> Router {
         .route("/health", get(health::health))
         .route("/tunnels/{id}", get(ui::tunnel_detail))
         .route("/tunnels/{id}/delete", post(ui::delete_tunnel))
+        .route("/tunnels/{id}/appearance", post(apps::save_appearance))
         .route("/tunnels/{id}/host-key/forget", post(terminal::forget_host_key))
         .route("/terminal/{name}", get(terminal::page))
         .route("/terminal/{name}/ws", get(terminal::socket))
@@ -197,7 +200,8 @@ pub fn router(control: Arc<ControlPlane>) -> Router {
         .route("/api/v1/status", get(api::status))
         .route("/api/v1/tunnels", get(api::list_tunnels))
         .route("/api/v1/shared", get(api::shared_tunnels))
-        .route("/api/v1/tunnels/{id}", get(api::get_tunnel).delete(api::delete_tunnel))
+        .route("/api/v1/tunnels/{id}", get(api::get_tunnel).patch(api::change_tunnel).delete(api::delete_tunnel))
+        .route("/api/v1/apps", get(api::list_apps))
         .route("/api/v1/probes", post(api::report_probes))
         .route("/api/v1/agents", get(api::list_agents))
         .route("/api/v1/agents/{id}", axum::routing::delete(api::revoke_agent).patch(api::update_agent))

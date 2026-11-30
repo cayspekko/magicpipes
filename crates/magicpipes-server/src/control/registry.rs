@@ -304,6 +304,8 @@ impl ControlPlane {
             tags,
             checks: req.checks.unwrap_or(true),
             check_path: check_path.unwrap_or_else(|| "/".into()),
+            title: None,
+            description: None,
         };
         self.store.insert_tunnel(&row).map_err(internal)?;
         if new_cert {

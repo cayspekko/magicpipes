@@ -1,0 +1,250 @@
+//! Apps: everything a person may open, and how each tunnel looks there (docs/ROADMAP.md, "Apps").
+
+use magicpipes_core::error::ErrorCode;
+use magicpipes_core::proto::{ErrorBody, Kind, Visibility};
+use serde::Serialize;
+
+use super::{ControlPlane, State, TunnelRecord, err, internal};
+use crate::authz::{Action, Principal};
+
+/// The longest title, in characters: about what a tile shows on two lines.
+pub const MAX_TITLE: usize = 40;
+/// The longest description, in characters.
+pub const MAX_DESCRIPTION: usize = 100;
+
+/// TCP ports that are almost always a database, for the database icon.
+const DATABASE_PORTS: [u16; 10] = [1433, 1521, 3306, 5432, 5984, 6379, 7687, 9042, 26257, 27017];
+
+/// Which group of Apps a tunnel belongs to, for the filters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Category {
+    Web,
+    Files,
+    Terminal,
+    Desktop,
+    Port,
+}
+
+impl Category {
+    pub const ALL: [Category; 5] = [Category::Web, Category::Desktop, Category::Terminal, Category::Files, Category::Port];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Category::Web => "web",
+            Category::Files => "files",
+            Category::Terminal => "terminal",
+            Category::Desktop => "desktop",
+            Category::Port => "port",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Category> {
+        Category::ALL.into_iter().find(|c| c.as_str() == s)
+    }
+}
+
+/// The generic icon a tile shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Glyph {
+    Web,
+    Files,
+    Terminal,
+    Ssh,
+    Rdp,
+    Vnc,
+    Tcp,
+    Udp,
+    Database,
+}
+
+/// How a tunnel is doing, as Apps says it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AppStatus {
+    Ok,
+    /// Its machine isn't connected.
+    Offline,
+    /// The machine is, but the app didn't answer it, or failed the server's check.
+    AppUnreachable,
+    /// A port tunnel whose public port couldn't be opened.
+    PortClosed,
+}
+
+/// One tile in Apps: what someone who may open a tunnel needs, and nothing about its machine.
+#[derive(Debug, Clone, Serialize)]
+pub struct AppView {
+    pub name: String,
+    /// Its title, or its name without one.
+    pub title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub kind: Kind,
+    pub category: Category,
+    /// What opens it in a browser, where something does.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// What to run or connect to instead: an address, `magicpipes connect …` or `ssh -J …`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    /// A terminal anyone may type into opens only from the full link its machine prints.
+    pub needs_link: bool,
+    pub status: AppStatus,
+    /// On a machine of yours.
+    pub mine: bool,
+    pub visibility: Visibility,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner_email: Option<String>,
+    #[serde(skip)]
+    pub glyph: Glyph,
+}
+
+/// A title or description as given: trimmed, `None` when empty, refused when too long or holding
+/// control characters.
+fn cleaned(value: Option<&str>, what: &str, max: usize) -> Result<Option<String>, ErrorBody> {
+    let Some(v) = value.map(str::trim).filter(|v| !v.is_empty()) else { return Ok(None) };
+    if v.chars().count() > max {
+        return Err(err(ErrorCode::InvalidRequest, format!("a {what} is at most {max} characters")));
+    }
+    if v.chars().any(char::is_control) {
+        return Err(err(ErrorCode::InvalidRequest, format!("a {what} is one line of text")));
+    }
+    Ok(Some(v.to_string()))
+}
+
+impl ControlPlane {
+    /// Every tunnel `who` may open, whoever's machine serves it, by title. Machines that were
+    /// revoked or whose owner is disabled serve nothing, so theirs are left out; offline ones stay,
+    /// marked.
+    pub fn apps(&self, who: &Principal) -> Vec<AppView> {
+        let me = match who {
+            Principal::User { id, .. } => Some(id.as_str()),
+            _ => None,
+        };
+        let terminals = self.data.ssh_ca_public().is_some();
+        let st = self.state.lock().unwrap();
+        let mut apps: Vec<AppView> = st
+            .tunnels
+            .values()
+            .filter(|t| st.dir.agent_active(&t.row.agent_id) && st.may(who, Action::Connect, t))
+            .map(|t| self.app(&st, t, me, terminals))
+            .collect();
+        drop(st);
+        apps.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase()).then_with(|| a.name.cmp(&b.name)));
+        apps
+    }
+
+    fn app(&self, st: &State, t: &TunnelRecord, me: Option<&str>, terminals: bool) -> AppView {
+        let row = &t.row;
+        let public_url = self.public_url(row);
+        let writable_shell = row.target.starts_with("shell:") && row.target.ends_with("(read-write)");
+        let (category, glyph) = match row.kind {
+            Kind::Http if row.target.starts_with("static:") => (Category::Files, Glyph::Files),
+            Kind::Http if row.target.starts_with("shell:") => (Category::Terminal, Glyph::Terminal),
+            Kind::Http => (Category::Web, Glyph::Web),
+            Kind::Ssh => (Category::Terminal, Glyph::Ssh),
+            Kind::Rdp => (Category::Desktop, Glyph::Rdp),
+            Kind::Vnc => (Category::Desktop, Glyph::Vnc),
+            Kind::Tcp if target_port(&row.target).is_some_and(|p| DATABASE_PORTS.contains(&p)) => (Category::Port, Glyph::Database),
+            Kind::Tcp => (Category::Port, Glyph::Tcp),
+            Kind::Udp => (Category::Port, Glyph::Udp),
+        };
+        let (url, command) = match row.kind {
+            Kind::Http if writable_shell => (None, None),
+            Kind::Http => (Some(public_url), None),
+            Kind::Ssh if terminals => (Some(format!("{}/terminal/{}", self.cfg.management_url(), row.name)), None),
+            Kind::Ssh => (None, Some(public_url)),
+            Kind::Rdp | Kind::Vnc => (Some(public_url), None),
+            Kind::Tcp | Kind::Udp => (None, Some(public_url)),
+        };
+        let (status, port_error) = self.condition(st, t);
+        let status = match status {
+            "disconnected" => AppStatus::Offline,
+            "error" if port_error.is_some() => AppStatus::PortClosed,
+            "error" => AppStatus::AppUnreachable,
+            _ => AppStatus::Ok,
+        };
+        let owner = st.dir.owner(&row.agent_id);
+        AppView {
+            name: row.name.clone(),
+            title: row.title.clone().unwrap_or_else(|| row.name.clone()),
+            description: row.description.clone(),
+            kind: row.kind,
+            category,
+            url,
+            command,
+            needs_link: writable_shell,
+            status,
+            mine: me.is_some() && owner == me,
+            visibility: row.visibility,
+            owner_email: owner.and_then(|o| st.dir.email(o)).map(str::to_string),
+            glyph,
+        }
+    }
+
+    /// How a tunnel `who` manages looks in Apps, whether or not `who` may open it.
+    pub fn app_preview(&self, who: &Principal, id: &str) -> Option<AppView> {
+        let me = match who {
+            Principal::User { id, .. } => Some(id.as_str()),
+            _ => None,
+        };
+        let terminals = self.data.ssh_ca_public().is_some();
+        let st = self.state.lock().unwrap();
+        let t = st.tunnels.get(id).filter(|t| st.may(who, Action::Manage, t))?;
+        Some(self.app(&st, t, me, terminals))
+    }
+
+    /// Sets how a tunnel `who` manages looks in Apps; `None` or blank clears either. `false` if
+    /// there's no such tunnel `who` may manage.
+    pub fn set_tunnel_appearance(&self, who: &Principal, id: &str, title: Option<&str>, description: Option<&str>) -> Result<bool, ErrorBody> {
+        let title = cleaned(title, "title", MAX_TITLE)?;
+        let description = cleaned(description, "description", MAX_DESCRIPTION)?;
+        let mut st = self.state.lock().unwrap();
+        let Some(t) = st.tunnels.get(id).filter(|t| st.may(who, Action::Manage, t)) else { return Ok(false) };
+        if t.row.title == title && t.row.description == description {
+            return Ok(true);
+        }
+        self.store.set_tunnel_appearance(id, title.as_deref(), description.as_deref()).map_err(internal)?;
+        // Nothing routes by them, so there's nothing to publish.
+        let t = st.tunnels.get_mut(id).expect("checked above");
+        t.row.title.clone_from(&title);
+        t.row.description.clone_from(&description);
+        drop(st);
+        let detail = format!("title={:?} description={:?}", title.as_deref().unwrap_or(""), description.as_deref().unwrap_or(""));
+        self.audit(who, "tunnel.appearance", id, &detail);
+        Ok(true)
+    }
+}
+
+/// The port of a `host:port` target, if it has one.
+fn target_port(target: &str) -> Option<u16> {
+    target.rsplit_once(':')?.1.parse().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn titles_are_one_short_line() {
+        assert_eq!(cleaned(Some("  Grafana "), "title", MAX_TITLE).unwrap().as_deref(), Some("Grafana"));
+        assert_eq!(cleaned(Some("   "), "title", MAX_TITLE).unwrap(), None);
+        assert_eq!(cleaned(None, "title", MAX_TITLE).unwrap(), None);
+        assert!(cleaned(Some(&"x".repeat(MAX_TITLE)), "title", MAX_TITLE).unwrap().is_some());
+        assert!(cleaned(Some(&"x".repeat(MAX_TITLE + 1)), "title", MAX_TITLE).is_err());
+        // Characters, not bytes.
+        assert!(cleaned(Some(&"é".repeat(MAX_TITLE)), "title", MAX_TITLE).unwrap().is_some());
+        assert!(cleaned(Some("two\nlines"), "title", MAX_TITLE).is_err());
+        assert!(cleaned(Some("a\u{7}bell"), "description", MAX_DESCRIPTION).is_err());
+    }
+
+    #[test]
+    fn database_ports_are_read_from_the_target() {
+        assert_eq!(target_port("127.0.0.1:5432"), Some(5432));
+        assert_eq!(target_port("db.lan:27017"), Some(27017));
+        assert_eq!(target_port("[::1]:3306"), Some(3306));
+        assert_eq!(target_port("unix:/run/pg.sock"), None);
+        assert_eq!(Category::parse("desktop"), Some(Category::Desktop));
+        assert_eq!(Category::parse("nope"), None);
+    }
+}

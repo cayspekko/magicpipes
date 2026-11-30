@@ -464,9 +464,17 @@ Server-rendered pages (`mgmt/`) with one small script, which only enhances them.
 someone can always tell where they are, whether things are working, and what their last action did.
 
 * **Where you are:** the navigation marks the current section (`aria-current`).
-* **Whether things are working:** the home page leads with one line, such as "All 5 tunnels are
-  healthy" or "1 machine offline · 1 certificate failed". A machine with no tunnels isn't a problem
-  for being off. From nothing, it shows the three steps to a first tunnel instead.
+* **Where people land:** **Apps** (`/`, `mgmt/apps.rs`), everything they may open as tiles:
+  `control.apps` lists every tunnel `authorize` lets them Connect to, offline machines included and
+  marked, and leaves out revoked or disabled ones. Each kind opens as it does elsewhere (a web app's
+  address, `/terminal/<name>`, `/desktop/<name>`), and ports show what to copy. Titles and
+  descriptions are the server's (`tunnels.title`, `tunnels.description`), set by whoever manages
+  the tunnel; an agent registering again leaves them alone, and nothing routes by them, so saving
+  one publishes nothing. The generic icons are drawn on Lucide's grid at the UI's stroke, on a tile
+  tinted with `--tile`.
+* **Whether things are working:** the Tunnels page (`/tunnels`) leads with one line, such as "All
+  5 tunnels are healthy" or "1 machine offline · 1 certificate failed". A machine with no tunnels
+  isn't a problem for being off. From nothing, it and Apps show the three steps to a first tunnel.
 * **What just happened:** a change redirects to `?done=<key>`, and that page shows the key's fixed
   message. Keys rather than text, so a link can't put words on the page; `ui.js` then drops it from
   the address, so reloading doesn't repeat it. This keeps the redirect after a POST that makes

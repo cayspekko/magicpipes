@@ -129,6 +129,38 @@ pub async fn get_tunnel(Caller(who): Caller, State(app): State<AppState>, Path(i
         .ok_or_else(|| api_err(ErrorCode::NotFound, "no such tunnel"))
 }
 
+/// A field that's either left out (`None`), `null` (`Some(None)`) or a value.
+fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Option<Option<T>>, D::Error> {
+    Option::<T>::deserialize(d).map(Some)
+}
+
+/// What `PATCH /api/v1/tunnels/{id}` changes: how the tunnel looks in Apps. A field left out
+/// stays as it is; `null` or `""` clears it.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TunnelChanges {
+    #[serde(default, deserialize_with = "present")]
+    title: Option<Option<String>>,
+    #[serde(default, deserialize_with = "present")]
+    description: Option<Option<String>>,
+}
+
+pub async fn change_tunnel(Caller(who): Caller, State(app): State<AppState>, Path(id): Path<String>, Json(req): Json<TunnelChanges>) -> Result<impl IntoResponse, ApiError> {
+    let t = app.control.tunnel(&who, &id).ok_or_else(|| api_err(ErrorCode::NotFound, "no such tunnel"))?;
+    let title = req.title.unwrap_or(t.title);
+    let description = req.description.unwrap_or(t.description);
+    match app.control.set_tunnel_appearance(&who, &t.id, title.as_deref(), description.as_deref()) {
+        Ok(true) => app.control.tunnel(&who, &t.id).map(|t| Json(json!({ "tunnel": t }))).ok_or_else(|| api_err(ErrorCode::NotFound, "no such tunnel")),
+        Ok(false) => Err(api_err(ErrorCode::NotFound, "no such tunnel")),
+        Err(e) => Err(ApiError(e)),
+    }
+}
+
+/// Everything the caller may open, as Apps shows it.
+pub async fn list_apps(Caller(who): Caller, State(app): State<AppState>) -> impl IntoResponse {
+    Json(json!({ "apps": app.control.apps(&who) }))
+}
+
 /// Idempotent: deleting a missing tunnel returns 404 but changes nothing.
 pub async fn delete_tunnel(Caller(who): Caller, State(app): State<AppState>, Path(id): Path<String>) -> Result<StatusCode, ApiError> {
     let id = app.control.tunnel(&who, &id).map(|t| t.id).unwrap_or(id);

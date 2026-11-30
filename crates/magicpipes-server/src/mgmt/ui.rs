@@ -102,6 +102,7 @@ done_messages! {
     AlertEmailOff "alert-email-off" "Saved. Alerts no longer come by email.",
     WebhookRemoved "webhook-removed" "Webhook removed.",
     WebhookTested "webhook-tested" "The test arrived.",
+    AppearanceSaved "appearance-saved" "Saved. Apps shows it this way now.",
 }
 
 /// The address of `to`, saying what a change did.
@@ -170,7 +171,8 @@ pub fn icon(body: &'static [u8], kind: &'static str) -> Response {
 /// Which navigation link a page belongs under.
 fn nav_section(path: &str) -> &'static str {
     match path.split('/').nth(1).unwrap_or("") {
-        "" | "tunnels" => "/",
+        "" => "/",
+        "tunnels" => "/tunnels",
         "machines" | "agents" | "enrollments" => "/machines",
         "health" => "/health",
         "users" | "invitations" => "/users",
@@ -187,9 +189,9 @@ pub(super) fn page(title: &str, user: Option<&UiUser>, body: &str) -> Response {
     let nav = user
         .map(|u| {
             let links: &[(&str, &str)] = if u.who.is_admin() {
-                &[("/", "Tunnels"), ("/machines", "Machines"), ("/health", "Health"), ("/users", "Users"), ("/tags", "Tags"), ("/hostnames", "Hostnames"), ("/audit", "Audit log"), ("/settings", "Settings"), ("/account", "Account")]
+                &[("/", "Apps"), ("/tunnels", "Tunnels"), ("/machines", "Machines"), ("/health", "Health"), ("/users", "Users"), ("/tags", "Tags"), ("/hostnames", "Hostnames"), ("/audit", "Audit log"), ("/settings", "Settings"), ("/account", "Account")]
             } else {
-                &[("/", "Tunnels"), ("/machines", "Machines"), ("/health", "Health"), ("/account", "Account")]
+                &[("/", "Apps"), ("/tunnels", "Tunnels"), ("/machines", "Machines"), ("/health", "Health"), ("/account", "Account")]
             };
             let section = nav_section(&u.path);
             let nav: String = links
@@ -226,7 +228,7 @@ pub(super) fn page(title: &str, user: Option<&UiUser>, body: &str) -> Response {
     Html(format!(
         r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="color-scheme" content="light dark"><title>{} · MagicPipes</title>
-<link rel="icon" href="/favicon.ico" sizes="32x32"><link rel="icon" href="/favicon.svg" type="image/svg+xml"><link rel="apple-touch-icon" href="/apple-touch-icon.png"><style>{STYLE}{icon_style}{picker}{shared}{charts}</style><script src="{script}" defer></script></head><body>
+<link rel="icon" href="/favicon.ico" sizes="32x32"><link rel="icon" href="/favicon.svg" type="image/svg+xml"><link rel="apple-touch-icon" href="/apple-touch-icon.png"><style>{STYLE}{icon_style}{picker}{shared}{charts}{apps}</style><script src="{script}" defer></script></head><body>
 <header class="top"><div class="top-in"><a class="brand" href="/">{GLYPH}MagicPipes</a>{nav}</div></header>
 <main>{done}{body}</main><footer class="foot">MagicPipes {version} · self-hosted HTTPS tunnels</footer></body></html>"#,
         esc(title),
@@ -234,6 +236,7 @@ pub(super) fn page(title: &str, user: Option<&UiUser>, body: &str) -> Response {
         picker = picker::STYLE,
         shared = html::STYLE,
         charts = super::chart::STYLE,
+        apps = super::apps::STYLE,
         script = SCRIPT_URL.as_str(),
         version = esc(magicpipes_core::VERSION),
     ))
@@ -246,7 +249,7 @@ pub async fn not_found(uri: Uri) -> Response {
         let error = ErrorBody::new(ErrorCode::NotFound, "there is no such API path");
         return (StatusCode::NOT_FOUND, axum::Json(serde_json::json!({ "error": error }))).into_response();
     }
-    let body = r#"<div class="auth"><h1>Not <em>found</em></h1><p class="lede">There's nothing at this address. <a href="/">Go to your tunnels</a>.</p></div>"#;
+    let body = r#"<div class="auth"><h1>Not <em>found</em></h1><p class="lede">There's nothing at this address. <a href="/">Go to Apps</a>.</p></div>"#;
     (StatusCode::NOT_FOUND, page("Not found", None, body)).into_response()
 }
 
@@ -340,7 +343,7 @@ fn health_line(tunnels: &[TunnelView], offline_machines: usize, certificates_exp
 }
 
 /// The way from nothing to a working tunnel.
-fn first_steps(app: &AppState, user: &UiUser) -> String {
+pub(super) fn first_steps(app: &AppState, user: &UiUser) -> String {
     let server = esc(&server_url(app));
     // An admin token has no account for `magicpipes login` to sign in to.
     let sign_in = if user.user.is_some() {
@@ -487,12 +490,17 @@ pub async fn machines(user: UiUser, State(app): State<AppState>) -> Response {
 }
 
 pub async fn tunnel_detail(user: UiUser, State(app): State<AppState>, Path(id): Path<String>, Query(q): Query<super::health::PeriodQuery>) -> Response {
+    tunnel_page(&app, &user, &id, &q, None)
+}
+
+/// A tunnel's page; with what someone typed into "How it looks in Apps" and why it wasn't saved.
+pub(super) fn tunnel_page(app: &AppState, user: &UiUser, id: &str, q: &super::health::PeriodQuery, attempt: Option<&super::apps::Attempt<'_>>) -> Response {
     let gone = "There is no tunnel with that id or name. It may have been deleted.";
-    let Some(t) = app.control.tunnel(&user.who, &id) else {
-        return not_there(&user, "/", "Tunnels", gone);
+    let Some(t) = app.control.tunnel(&user.who, id) else {
+        return not_there(user, "/tunnels", "Tunnels", gone);
     };
-    let Some(series) = app.control.tunnel_history(&user.who, &t.id, q.period(&app)) else {
-        return not_there(&user, "/", "Tunnels", gone);
+    let Some(series) = app.control.tunnel_history(&user.who, &t.id, q.period(app)) else {
+        return not_there(user, "/tunnels", "Tunnels", gone);
     };
     let history_days = app.control.config().monitoring.history_days;
     let traffic = super::health::traffic_section(&format!("/tunnels/{}", t.id), &series, t.kind.is_http(), history_days);
@@ -504,8 +512,9 @@ pub async fn tunnel_detail(user: UiUser, State(app): State<AppState>, Path(id): 
     let people = app.control.people(&user.who);
     let ssh_ca = app.control.ssh_ca();
     let viewer_email = user.user.as_ref().map(|u| u.email.as_str()).unwrap_or("you@example.com");
-    let parts = Parts { notices: &notices, traffic: &traffic, check: &check, outside: outside.as_deref() };
-    page(&t.name, Some(&user), &detail_body(&t, &agent, &user.csrf_field(), &people, ssh_ca.as_deref(), viewer_email, &parts))
+    let appearance = super::apps::appearance_card(app, user, &t.id, attempt);
+    let parts = Parts { notices: &notices, traffic: &traffic, check: &check, outside: outside.as_deref(), appearance: &appearance };
+    page(&t.name, Some(user), &detail_body(&t, &agent, &user.csrf_field(), &people, ssh_ca.as_deref(), viewer_email, &parts))
 }
 
 /// What a tunnel's page shows about its health, ready.
@@ -515,10 +524,12 @@ struct Parts<'a> {
     check: &'a str,
     /// For a tunnel `magicpipes probe` checks.
     outside: Option<&'a str>,
+    /// How it looks in Apps.
+    appearance: &'a str,
 }
 
 fn detail_body(t: &TunnelView, agent: &str, csrf: &str, people: &HashMap<String, String>, ssh_ca: Option<&str>, viewer_email: &str, parts: &Parts<'_>) -> String {
-    let Parts { notices, traffic, check, outside } = *parts;
+    let Parts { notices, traffic, check, outside, appearance } = *parts;
     let field = |k: &str, v: &str| format!("<dt>{}</dt><dd>{}</dd>", esc(k), v);
     let mut dl = String::new();
     dl.push_str(&field("Target", &format!("<code>{}</code>", esc(&t.target))));
@@ -599,9 +610,10 @@ fn detail_body(t: &TunnelView, agent: &str, csrf: &str, people: &HashMap<String,
 {traffic}
 <div class="section"><h2>Details</h2></div>
 <div class="card"><dl>{dl}</dl></div>
+{appearance}
 <div class="card panel danger spaced"><div><h3>Delete tunnel</h3><p>The public URL stops working at once and the agent stops serving it. In-flight requests finish.</p></div>
 <form method="post" action="/tunnels/{id}/delete" data-confirm="Delete {name}? Its address stops working at once.">{csrf}<button class="btn danger">Delete tunnel</button></form></div>"#,
-        back = back("/", "Tunnels"),
+        back = back("/tunnels", "Tunnels"),
         name = esc(&t.name),
         address = public_address(t, ""),
         requests_label = if t.kind.is_http() { "Requests" } else { "Connections" },
@@ -613,7 +625,7 @@ fn detail_body(t: &TunnelView, agent: &str, csrf: &str, people: &HashMap<String,
 }
 
 pub async fn delete_tunnel(State(app): State<AppState>, Path(id): Path<String>, Posted(user, _): Posted<NoFields>) -> Response {
-    outcome(&user, app.control.delete_tunnel(&user.who, &id), "/", "Tunnels", Done::TunnelDeleted, "That tunnel is already gone.")
+    outcome(&user, app.control.delete_tunnel(&user.who, &id), "/tunnels", "Tunnels", Done::TunnelDeleted, "That tunnel is already gone.")
 }
 
 /// Without scripts, an agent's Edit link opens this page of checkboxes.
@@ -1089,7 +1101,8 @@ mod tests {
     #[test]
     fn pages_belong_under_their_navigation_link() {
         assert_eq!(nav_section("/"), "/");
-        assert_eq!(nav_section("/tunnels/tn_a"), "/");
+        assert_eq!(nav_section("/tunnels"), "/tunnels");
+        assert_eq!(nav_section("/tunnels/tn_a"), "/tunnels");
         assert_eq!(nav_section("/agents/ag_a/tags"), "/machines");
         assert_eq!(nav_section("/enrollments"), "/machines");
         assert_eq!(nav_section("/password"), "/account");
