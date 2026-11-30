@@ -6799,15 +6799,17 @@ async fn a_config_json_error_does_not_quote_a_token_written_as_a_number() {
 
 /// An application that answers every request's head at once and never reads its body: with
 /// `writes`, a body that never ends, as fast as it is taken (as [`firehose`]); without, nothing
-/// after the head. Its port, and how many bytes it has written.
-async fn deaf_app(writes: bool) -> (u16, std::sync::Arc<std::sync::atomic::AtomicU64>) {
+/// after the head. Its port, how many bytes it has written, and how many connections it accepted.
+async fn deaf_app(writes: bool) -> (u16, std::sync::Arc<std::sync::atomic::AtomicU64>, std::sync::Arc<std::sync::atomic::AtomicU64>) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = l.local_addr().unwrap().port();
     let written = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let w = written.clone();
+    let accepted = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let (w, a) = (written.clone(), accepted.clone());
     tokio::spawn(async move {
         while let Ok((mut c, _)) = l.accept().await {
+            a.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let w = w.clone();
             tokio::spawn(async move {
                 // The head, a byte at a time, so nothing of the body is read with it.
@@ -6832,7 +6834,7 @@ async fn deaf_app(writes: bool) -> (u16, std::sync::Arc<std::sync::atomic::Atomi
             });
         }
     });
-    (port, written)
+    (port, written, accepted)
 }
 
 /// LR-49, SEC-082, EXC-22, ISO-Q3: [`one_agent_connection_makes_the_server_hold_no_more_than_its_receive_window`]
@@ -6845,7 +6847,7 @@ async fn what_one_connection_holds_with_uploads(app_writes: bool) -> u64 {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let env = server().await;
     let cast = Cast::new(&env).await;
-    let (port, written) = deaf_app(app_writes).await;
+    let (port, written, _) = deaf_app(app_writes).await;
     let agent = HostileAgent::connect(&env, &cast.laptop_m.token, Hello::instance("mmmmmmmmmmmmmmmmmmmmmmmm")).await.unwrap();
     let t = info(agent.rpc(&Rpc::Register(RegisterTunnel { visibility: Some(Visibility::Public), ..hostile::http("sink") })).await);
     agent.serve(&t.id, port);
@@ -6943,6 +6945,101 @@ async fn uploads_nobody_reads_hold_no_more_than_the_documented_bound() {
 async fn every_buffer_full_holds_no_more_than_the_documented_bound() {
     let grown = what_one_connection_holds_with_uploads(true).await;
     assert!(grown <= 184, "both directions full made the server hold {grown} MiB more (about 184 MiB documented)");
+}
+
+/// T09-2 with the real agent (`magicpipes login` and `add`), ISO-Q5, ISO-Q3, `CLAUDE.md` "Public
+/// traffic can't starve control traffic". The machine serves a public tunnel `sink` whose
+/// application answers each head at once, sends without end and never reads ([`deaf_app`]), and a
+/// public tunnel `next` beside it. Eve opens 224 `POST`s that upload without end and read nothing.
+/// The machine's session must carry them: at least 200 reach the application, `next` still answers
+/// while they are held, and the server never logs `agent disconnected`. The controls: both tunnels
+/// answer before. Prints the server's growth and both logs' lines from the flood on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "SEC candidate T09-2: on macOS loopback the flood exhausts the kernel's mbufs and both muxes end on ENOBUFS (a flood, run alone)"]
+async fn both_directions_full_on_one_tunnel_do_not_end_its_machines_session() {
+    use tokio::io::AsyncWriteExt;
+    let mut env = server().await;
+    // The core mux's own word on why a connection ended, on the server's side as on the agent's.
+    env.stop_server().await;
+    env.server_env.push(("MAGICPIPESD_LOG".into(), "info,magicpipesd=debug,magicpipes_core=debug".into()));
+    env.start_server().await;
+    env.login().await;
+    let (port, written, accepted) = deaf_app(true).await;
+    let next = CountingApp::start("next").await;
+    let sink = env.cli_json(&["add", &port.to_string(), "--public", "--name", "sink", "--json"]).await;
+    env.cli_json(&["add", &next.port.to_string(), "--public", "--name", "next", "--json"]).await;
+    let (sink_host, next_host) = (format!("sink.{BASE}"), format!("next.{BASE}"));
+    assert!(sink["public_url"].as_str().is_some_and(|u| u.contains(&sink_host)), "{sink}");
+    env.eventually("both tunnels answer (the control)", Duration::from_secs(30), || async {
+        env.public_status(&next_host).await == Some(StatusCode::OK)
+    })
+    .await;
+    let control = env.get_public(&next_host, "/").await;
+    assert_eq!(control.0, StatusCode::OK, "the control: next answers before");
+    // The agent's own check of the application's port when it was added is a connection too.
+    let probes = accepted.load(std::sync::atomic::Ordering::Relaxed);
+    let p = env.https_port;
+    let (server_from, agent_from) = (env.server_log().len(), env.agent_log().len());
+    let pid = env.server_pid().expect("the server's pid");
+    let before = resident_kib(pid);
+    let started = std::time::Instant::now();
+    let uploaded = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let mut held = Vec::new();
+    for c in 1..=4 {
+        for _ in 0..56 {
+            let mut tls = env.connect(&sink_host, p).await;
+            let head = format!("POST / HTTP/1.1\r\nHost: {sink_host}:{p}\r\nX-Forwarded-For: 203.0.113.{c}\r\nContent-Length: 1000000000000\r\n\r\n");
+            tls.write_all(head.as_bytes()).await.unwrap();
+            let up = uploaded.clone();
+            held.push(tokio::spawn(async move {
+                let chunk = vec![b'u'; 64 * 1024];
+                while tls.write_all(&chunk).await.is_ok() {
+                    up.fetch_add(chunk.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                }
+            }));
+        }
+    }
+    let until = std::time::Instant::now() + Duration::from_secs(60);
+    let disconnected = |env: &Env| env.server_log().get(server_from..).is_some_and(|l| l.contains("agent disconnected"));
+    while accepted.load(std::sync::atomic::Ordering::Relaxed) - probes < 200 && !disconnected(&env) && std::time::Instant::now() < until {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let reached = accepted.load(std::sync::atomic::Ordering::Relaxed) - probes;
+    let after_flood = started.elapsed();
+    let during = tokio::time::timeout(Duration::from_secs(10), env.public_status_or_why(&next_host)).await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let after = resident_kib(pid);
+    let server_lines: Vec<String> = env.server_log().get(server_from..).unwrap_or_default().lines().filter(|l| l.contains("agent") || l.contains("session") || l.contains("WARN") || l.contains("ERROR")).map(str::to_string).collect();
+    let agent_lines: Vec<String> = env.agent_log().get(agent_from..).unwrap_or_default().lines().map(str::to_string).collect();
+    println!(
+        "T09-2, real agent: {reached} of Eve's 224 requests reached the application after {after_flood:?}; next while they are held: {during:?}; server RSS {} MiB before, {} MiB after; Eve uploaded {} MiB, the application wrote {} MiB\nserver log from the flood on (agent, session, WARN, ERROR):\n{}\nagent log from the flood on (first 60 lines of {}):\n{}",
+        before >> 10,
+        after >> 10,
+        uploaded.load(std::sync::atomic::Ordering::Relaxed) >> 20,
+        written.load(std::sync::atomic::Ordering::Relaxed) >> 20,
+        server_lines.join("\n"),
+        agent_lines.len(),
+        agent_lines.iter().take(60).cloned().collect::<Vec<_>>().join("\n")
+    );
+    if let Ok(to) = std::env::var("MP_KEEP_SERVER_LOG") {
+        let _ = std::fs::write(&to, env.server_log());
+        let _ = std::fs::write(format!("{to}.agent"), env.agent_log());
+    }
+    for h in held {
+        h.abort();
+    }
+    let _ = env.cli(&["agent", "stop"]).await;
+    let mut wrong = Vec::new();
+    if server_lines.iter().any(|l| l.contains("agent disconnected")) {
+        wrong.push("the server logged `agent disconnected` while Eve's requests were held".to_string());
+    }
+    if reached < 200 {
+        wrong.push(format!("only {reached} of Eve's 224 requests reached the application"));
+    }
+    if !matches!(during, Ok(Ok(StatusCode::OK))) {
+        wrong.push(format!("next, the machine's other tunnel, while they were held: {during:?}"));
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 /// The status line's code for `GET path` to `host` on `port` with a `Cookie` header of `kib` KiB

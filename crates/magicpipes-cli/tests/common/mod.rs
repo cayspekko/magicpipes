@@ -307,8 +307,9 @@ udp_idle_timeout_secs = 5
         let child = std::process::Command::new(self.server_bin.clone().unwrap_or_else(|| bin("magicpipesd")))
             .arg("--config")
             .arg(self.root.join("server.toml"))
-            .envs(self.server_env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+            // `server_env` may set its own `MAGICPIPESD_LOG`.
             .env("MAGICPIPESD_LOG", "info,magicpipesd=debug")
+            .envs(self.server_env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
             .stdout(log.try_clone().unwrap())
             .stderr(log)
             .spawn()
