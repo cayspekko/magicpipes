@@ -6356,7 +6356,7 @@ async fn one_agent_connection_makes_the_server_hold_no_more_than_its_receive_win
     drop(held);
     tokio::time::sleep(Duration::from_secs(5)).await;
     println!("LR-40: server RSS {} MiB 5 s after the visitors closed", resident_kib(pid) >> 10);
-    assert!(grown <= 160, "one agent connection made the server hold {grown} MiB more (EXC-22 names 128 MiB)");
+    assert!(grown <= 184, "one agent connection made the server hold {grown} MiB more (EXC-22 names 128 MiB)");
 }
 
 /// LR-41, ISO-Q3, L29. One agent's flood of registrations and removals can't make another agent or
@@ -7324,4 +7324,184 @@ async fn an_applications_response_head_too_large_is_an_upstream_error() {
     for (kib, status, error, cookies) in &seen {
         assert!(status == "200" && *cookies == kib / 4 || status == "502" && error == "upstream_error", "{kib} KiB: a cut or unexplained answer: {seen:?}");
     }
+}
+
+// ---- T09: SEC-013, the edge rule the owner chose -----------------------------------------------
+
+/// The methods a browser may send to another origin with credentials, and that the edge rule
+/// refuses on a private tunnel when a sibling or another site sends them.
+const UNSAFE_METHODS: [&str; 4] = ["POST", "PUT", "PATCH", "DELETE"];
+
+/// The SEC-013 stage: Alice's private `wiki` (team:a) and Mallory's public `evil`, each served by
+/// an `evil-app` that records what reaches it and switches `/ws...` to a WebSocket, and Carol
+/// signed in to `wiki` with her tunnel cookie.
+struct EdgeRule {
+    _cast: Cast,
+    wiki_app: EvilApp,
+    evil_app: EvilApp,
+    wiki: String,
+    evil: String,
+    carol: String,
+    env: Env,
+}
+
+impl EdgeRule {
+    async fn new() -> EdgeRule {
+        let env = server().await;
+        let cast = Cast::new(&env).await;
+        let (wiki_app, evil_app) = (EvilApp::start(with_upgrades("wiki")).await, EvilApp::start(with_upgrades("evil")).await);
+        let wiki = hostname(cast.add(&env, &cast.laptop_a, &[&wiki_app.port.to_string(), "--name", "wiki", "--tag", TEAM_A]).await["public_url"].as_str().unwrap());
+        let evil = hostname(cast.add(&env, &cast.laptop_m, &[&evil_app.port.to_string(), "--name", "evil", "--public"]).await["public_url"].as_str().unwrap());
+        let carol = tunnel_cookie(&env, &wiki, &cast.carol.cookie).await.unwrap();
+        EdgeRule { _cast: cast, wiki_app, evil_app, wiki, evil, carol, env }
+    }
+
+    /// The headers a browser adds to a request from a page on `from` (its origin) to `to`, as
+    /// `Sec-Fetch-Site` and `Origin`; `mode` is `Sec-Fetch-Mode`.
+    fn from(&self, from: &str, site: &str, mode: &str) -> String {
+        format!("Origin: https://{from}:{}\r\nSec-Fetch-Site: {site}\r\nSec-Fetch-Mode: {mode}\r\n", self.env.https_port)
+    }
+
+    /// Sends `method` (or `WS`, a WebSocket handshake) to `host` with `cookie` (or none) and
+    /// `headers`, on a path of its own: the status the client got (none if the connection closed
+    /// without one), whether the request reached the application, and the response's first line.
+    async fn send(&self, host: &str, cookie: &str, method: &str, headers: &str) -> (Option<u16>, bool, String) {
+        static N: AtomicU32 = AtomicU32::new(0);
+        let (env, p) = (&self.env, self.env.https_port);
+        let n = N.fetch_add(1, Ordering::Relaxed);
+        let app = if host == self.wiki { &self.wiki_app } else { &self.evil_app };
+        let (path, text) = if method == "WS" {
+            let path = format!("/ws/edge-{n}");
+            let (_tls, head) = raw_head(env, host, p, upgrade_request(host, p, &path, cookie, headers).as_bytes()).await;
+            (path, head)
+        } else {
+            let path = format!("/edge-{n}");
+            let cookie = if cookie.is_empty() { String::new() } else { format!("Cookie: {cookie}\r\n") };
+            let body = if method == "DELETE" { "" } else { "a=1" };
+            let request = format!(
+                "{method} {path} HTTP/1.1\r\nHost: {host}:{p}\r\n{cookie}{headers}Content-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            (path, raw(env, host, p, request.as_bytes()).await)
+        };
+        let reached = app.seen().iter().any(|s| s.path == path);
+        (statuses(&text).first().copied(), reached, text.lines().next().unwrap_or_default().to_string())
+    }
+
+    /// What must reach the application today and once the edge rule is built: on the private
+    /// `wiki` with Carol's cookie, every unsafe method and a WebSocket handshake from wiki's own
+    /// page (`Sec-Fetch-Site: same-origin` with its `Origin`, or its `Origin` alone) and from a
+    /// client that isn't a browser (neither header); a `GET` from a sibling's page (a `fetch` and a
+    /// link); and on the public `evil`, everything, including what the rule refuses on `wiki`. Each
+    /// as `(what, host, cookie, method, headers)`.
+    fn allowed(&self) -> Vec<(String, String, String, &'static str, String)> {
+        let (wiki, evil, carol, p) = (&self.wiki, &self.evil, &self.carol, self.env.https_port);
+        let own_origin_only = format!("Origin: https://{wiki}:{p}\r\n");
+        let mut cases = Vec::new();
+        for method in UNSAFE_METHODS.into_iter().chain(["WS"]) {
+            for (how, headers) in [
+                ("from wiki's own page", self.from(wiki, "same-origin", if method == "WS" { "websocket" } else { "cors" })),
+                ("with wiki's own Origin alone", own_origin_only.clone()),
+                ("from a client that isn't a browser", String::new()),
+            ] {
+                cases.push((format!("wiki: {method} {how}"), wiki.clone(), carol.clone(), method, headers));
+            }
+        }
+        cases.push(("wiki: a GET fetch from evil's page".into(), wiki.clone(), carol.clone(), "GET", self.from(evil, "same-site", "cors")));
+        cases.push((
+            "wiki: a GET link from evil's page".into(),
+            wiki.clone(),
+            carol.clone(),
+            "GET",
+            "Sec-Fetch-Site: same-site\r\nSec-Fetch-Mode: navigate\r\nSec-Fetch-Dest: document\r\n".to_string(),
+        ));
+        for (what, _, _, method, headers) in self.refused_on(evil, wiki) {
+            cases.push((format!("public evil: {what}"), evil.clone(), String::new(), method, headers));
+        }
+        cases
+    }
+
+    /// What the edge rule refuses on a private tunnel `to` with a visitor's cookie: every unsafe
+    /// method from a page on the sibling `from` (`fetch`, and a form for `POST`), from another site,
+    /// and with the sibling's `Origin` alone; and a WebSocket handshake with the sibling's or
+    /// another site's `Origin`.
+    fn refused_on(&self, to: &str, from: &str) -> Vec<(String, String, String, &'static str, String)> {
+        let p = self.env.https_port;
+        let cookie = if to == self.wiki { self.carol.clone() } else { String::new() };
+        let mut cases = Vec::new();
+        for method in UNSAFE_METHODS {
+            let mut sets = vec![
+                ("a fetch from a sibling's page", self.from(from, "same-site", "cors")),
+                ("a fetch from another site", self.from("evil.example", "cross-site", "cors")),
+                ("with a sibling's Origin alone", format!("Origin: https://{from}:{p}\r\n")),
+                ("with Sec-Fetch-Site: same-site alone", "Sec-Fetch-Site: same-site\r\n".to_string()),
+            ];
+            if method == "POST" {
+                sets.push(("a form on a sibling's page", self.from(from, "same-site", "navigate")));
+                sets.push(("a form on another site", self.from("evil.example", "cross-site", "navigate")));
+            }
+            for (how, headers) in sets {
+                cases.push((format!("{method} {how}"), to.to_string(), cookie.clone(), method, headers));
+            }
+        }
+        for (how, headers) in [
+            ("a WebSocket from a sibling's page", self.from(from, "same-site", "websocket")),
+            ("a WebSocket with a sibling's Origin alone", format!("Origin: https://{from}:{p}\r\n")),
+            ("a WebSocket from another site", self.from("evil.example", "cross-site", "websocket")),
+        ] {
+            cases.push((how.to_string(), to.to_string(), cookie.clone(), "WS", headers));
+        }
+        cases
+    }
+
+    /// Sends every allowed request: those that got no success (200, or 101 for a WebSocket) or
+    /// didn't reach the application.
+    async fn not_allowed(&self) -> Vec<String> {
+        let mut wrong = Vec::new();
+        for (what, host, cookie, method, headers) in self.allowed() {
+            let (status, reached, line) = self.send(&host, &cookie, method, &headers).await;
+            let ok = if method == "WS" { 101 } else { 200 };
+            if status != Some(ok) || !reached {
+                wrong.push(format!("{what}: got {line:?}, reached the application: {reached}"));
+            }
+        }
+        wrong
+    }
+}
+
+/// SEC-013, ISO-B3, S1 (controls for the edge rule). What the edge rule the owner chose must leave
+/// alone, and what works today: on a private tunnel with a visitor's cookie, unsafe methods and
+/// WebSocket handshakes from the tunnel's own page (`Sec-Fetch-Site: same-origin`, or its own
+/// `Origin`) and from clients that aren't browsers (neither header); a `GET` from a sibling's page;
+/// and on a public tunnel, everything, including the requests the rule refuses on a private one.
+/// Each answered 200 (101) by the application, which saw it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_edge_rule_leaves_a_tunnels_own_pages_other_clients_and_public_tunnels_alone() {
+    let s = EdgeRule::new().await;
+    let wrong = s.not_allowed().await;
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// SEC-013, ISO-B3, S1, ASVS V3 and V4, the edge rule the owner chose on 2026-11-30: on a private
+/// tunnel, a request with Carol's cookie whose method is `POST`, `PUT`, `PATCH` or `DELETE`, or a
+/// WebSocket handshake, never reaches the application when the browser marks it as coming from
+/// another origin: `Sec-Fetch-Site: same-site` (a sibling tunnel's page) or `cross-site`, or an
+/// `Origin` that is another tunnel's (Mallory's public `evil`) or another site's. The client gets
+/// a refusal (4xx), not a 2xx or 101. The controls: the requests in
+/// [`the_edge_rule_leaves_a_tunnels_own_pages_other_clients_and_public_tunnels_alone`] all pass,
+/// in the same test. (The per-tunnel opt-in is not tested here: its shape is the fixer's.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "SEC-013: a sibling's unsafe request or WebSocket reaches a private tunnel's application as its visitor"]
+async fn a_sibling_or_another_site_cannot_send_unsafe_requests_or_websockets_to_a_private_tunnel() {
+    let s = EdgeRule::new().await;
+    let controls = s.not_allowed().await;
+    assert!(controls.is_empty(), "the controls: {}", controls.join("\n"));
+    let mut wrong = Vec::new();
+    for (what, host, cookie, method, headers) in s.refused_on(&s.wiki, &s.evil) {
+        let (status, reached, line) = s.send(&host, &cookie, method, &headers).await;
+        if reached || !matches!(status, None | Some(400..=499)) {
+            wrong.push(format!("wiki: {what}: got {line:?}, reached the application: {reached}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

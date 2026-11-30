@@ -341,3 +341,47 @@ between 110 and 120 KiB (about 28 cookies).
   with its exit status and log.
 - The test `the_settings_page_says_when_mail_crosses_the_network_in_clear` saves its two pages to
   `MP_SAVE_PAGE=<dir>` for a look in a browser.
+
+## After the owner's decision on SEC-013 (third test author)
+
+Written after the owner chose the edge rule (the assignment's "Owner approvals in force"), on
+`30e2e01`. Only these three things; nothing above was redone.
+
+| Test | Where | Covers | Result |
+|---|---|---|---|
+| `a_sibling_or_another_site_cannot_send_unsafe_requests_or_websockets_to_a_private_tunnel` | `crates/magicpipes-cli/tests/trust.rs` | SEC-013 (the edge rule), ISO-B3, S1 | fails: SEC-013 (ignored), all 21 refusals reach the app today; its controls pass |
+| `the_edge_rule_leaves_a_tunnels_own_pages_other_clients_and_public_tunnels_alone` | `trust.rs` | SEC-013's controls, ISO-B3 | passes (not ignored: it must pass today and after the fix) |
+
+The stage (`EdgeRule` in `trust.rs`): Alice's private `wiki` (team:a) and Mallory's public `evil`,
+each an `evil-app` that records requests and switches `/ws...` to a WebSocket; Carol's real tunnel
+cookie for `wiki`. Every request goes on a path of its own, so "reached the application" is exact.
+
+- **Refused** on `wiki` with Carol's cookie (21 cases): `POST`, `PUT`, `PATCH`, `DELETE` each as a
+  `fetch` from `evil`'s page (`Origin: https://evil…`, `Sec-Fetch-Site: same-site`), from another
+  site (`cross-site`), with `evil`'s `Origin` alone, and with `Sec-Fetch-Site: same-site` alone;
+  `POST` also as a form (`Sec-Fetch-Mode: navigate`) from `evil` and from another site; a WebSocket
+  handshake from `evil`'s page, with `evil`'s `Origin` alone, and from another site. Each must not
+  reach the application and must get a 4xx (or no answer). Today every one gets 200 or 101 and
+  reaches it.
+- **Allowed**, today and after the fix (38 cases, asserted in both tests): on `wiki` with Carol's
+  cookie, each unsafe method and a WebSocket from `wiki`'s own page (`same-origin` with its
+  `Origin`), with its own `Origin` alone, and with neither header (a client that isn't a browser);
+  a `GET` from `evil`'s page as a `fetch` and as a link; and on the public `evil`, without a
+  cookie, all 21 refused shapes, with `wiki`'s `Origin` as the sibling.
+- Command: `cargo test --locked -p magicpipes-cli --test trust -- --include-ignored edge_rule a_sibling_or_another_site`.
+- Not written, on purpose: the per-tunnel opt-in (its shape is the fixer's; the fixer adds that
+  test), and the logout path (already `only_the_tunnels_own_page_signs_its_visitor_out`, SEC-021).
+- `magicpipes connect` was not added: its pass upgrades a `GET` on the management host
+  (`/api/v1/connect/<name>`, `data::connect`), never a tunnel host, so the edge rule doesn't touch
+  it; `e2e` `connect` tests and `an_open_terminal_desktop_or_connection_ends_with_the_credential_that_opened_it`
+  already fail if a fix breaks it. A browser run of the rule stays with
+  `browser_a_sibling_cannot_act_on_another_tunnel`.
+
+**SEC-082's number (LR-49), the auditor's decision**: in
+`one_agent_connection_makes_the_server_hold_no_more_than_its_receive_window` the assertion's bound
+is now `grown <= 184` (the documented ~184 MiB a connection) instead of 160, and nothing else in
+the test changed. Its doc comment still reads "128 MiB … plus 32 MiB", which no longer adds up to
+the bound; left as instructed, for the auditor to word.
+
+Gates: `cargo clippy --locked --workspace --all-targets -- -D warnings` clean;
+`cargo test --locked --workspace`: passes (server unit 323 / 7 ignored, `trust` 107 / 19, `e2e` 86 / 8, CLI 66, core 51), one run.
