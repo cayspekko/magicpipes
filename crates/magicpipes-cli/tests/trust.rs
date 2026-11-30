@@ -6990,3 +6990,69 @@ async fn a_requests_head_may_carry_100_kib_of_cookies_and_not_128() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+/// An application that answers every request with `kib` KiB of `Set-Cookie` headers (4 KiB each)
+/// and a short body: its port.
+async fn cookie_heavy_app(kib: usize) -> u16 {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut c, _)) = l.accept().await {
+            tokio::spawn(async move {
+                let mut head = Vec::new();
+                let mut buf = [0u8; 4096];
+                while !head.windows(4).any(|x| x == b"\r\n\r\n") && head.len() < 1 << 20 {
+                    match c.read(&mut buf).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => head.extend_from_slice(&buf[..n]),
+                    }
+                }
+                let mut resp = String::from("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n");
+                for i in 0..kib / 4 {
+                    resp.push_str(&format!("Set-Cookie: c{i}={}; Path=/\r\n", "b".repeat(4000)));
+                }
+                resp.push_str("\r\nok");
+                let _ = c.write_all(resp.as_bytes()).await;
+                let _ = c.read(&mut buf).await;
+            });
+        }
+    });
+    port
+}
+
+/// LR-51, SEC-082's side effect: what a visitor gets when an application answers with a large
+/// response head (many `Set-Cookie` headers). Records, for 40, 72, 100 and 200 KiB of headers,
+/// the status and `x-magicpipes-error` the visitor saw. Asserts the control (40 KiB passes with the
+/// application's 200) and that a head too large for the server is reported as an error of the
+/// application's (`upstream_error`, 502), never as a 200 with the headers cut.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_applications_response_head_too_large_is_an_upstream_error() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let env = server().await;
+    let cast = Cast::new(&env).await;
+    let agent = HostileAgent::connect(&env, &cast.laptop_m.token, Hello::instance("mmmmmmmmmmmmmmmmmmmmmmmm")).await.unwrap();
+    let mut seen = Vec::new();
+    for kib in [40, 72, 100, 200] {
+        let port = cookie_heavy_app(kib).await;
+        let t = info(agent.rpc(&Rpc::Register(RegisterTunnel { visibility: Some(Visibility::Public), ..hostile::http(&format!("heavy{kib}")) })).await);
+        agent.serve(&t.id, port);
+        agent.cert_ready(&t.hostname).await;
+        let p = env.https_port;
+        let mut tls = env.connect(&t.hostname, p).await;
+        tls.write_all(format!("GET / HTTP/1.1\r\nHost: {}:{p}\r\nX-Forwarded-For: {}\r\nConnection: close\r\n\r\n", t.hostname, fresh_client()).as_bytes()).await.unwrap();
+        let mut got = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(70), tls.read_to_end(&mut got)).await;
+        let text = String::from_utf8_lossy(&got);
+        let status = text.get(9..12).unwrap_or("none").to_string();
+        let error = text.lines().find_map(|l| l.strip_prefix("x-magicpipes-error: ")).unwrap_or("-").to_string();
+        let cookies = text.lines().filter(|l| l.to_ascii_lowercase().starts_with("set-cookie:")).count();
+        println!("LR-51: {kib} KiB of Set-Cookie: status {status}, x-magicpipes-error {error}, {cookies} Set-Cookie lines of {}", kib / 4);
+        seen.push((kib, status, error, cookies));
+    }
+    let (_, status, _, cookies) = &seen[0];
+    assert!(status == "200" && *cookies == 10, "the control: 40 KiB of headers pass: {seen:?}");
+    for (kib, status, error, cookies) in &seen {
+        assert!(status == "200" && *cookies == kib / 4 || status == "502" && error == "upstream_error", "{kib} KiB: a cut or unexplained answer: {seen:?}");
+    }
+}
