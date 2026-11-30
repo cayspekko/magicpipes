@@ -6677,6 +6677,31 @@ async fn a_provider_that_never_answers_holds_up_no_other_providers_sign_in() {
     assert!(s.during.4, "Bob's sign-in through idp2 failed while {} sign-ins waited at idp", s.at_the_provider);
 }
 
+/// SEC-073, ASVS 12.2.1: mail set to cross the network in clear (`tls = "none"` to a host that
+/// isn't this machine) is named on the Settings page, in the Email section, with what it means.
+/// The control: the same section for mail to this machine says nothing of it. With
+/// `MP_SAVE_PAGE=<dir>`, both pages are saved there (`mail-in-clear.html`, `mail-local.html`) for
+/// a look in a browser.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_settings_page_says_when_mail_crosses_the_network_in_clear() {
+    let mut pages = Vec::new();
+    for (name, host) in [("mail-in-clear", "mail.example.test"), ("mail-local", "127.0.0.1")] {
+        let smtp = format!("[smtp]\nhost = \"{host}\"\nport = 25\ntls = \"none\"\nfrom = \"MagicPipes <magicpipes@example.test>\"\n");
+        let env = Env::with_settings(Tls::DevCa, "trusted_proxies = [\"127.0.0.1/32\"]", &smtp).await;
+        let cast = Cast::new(&env).await;
+        let page = env.ui("/settings", Some(&cast.root.cookie), None).await;
+        assert_eq!(page.status, StatusCode::OK, "the control: the Settings page opens: {}", page.html);
+        if let Ok(dir) = std::env::var("MP_SAVE_PAGE") {
+            std::fs::write(std::path::Path::new(&dir).join(format!("{name}.html")), &page.html).unwrap();
+        }
+        let email = page.html.split_once(r#"id="email""#).map(|(_, rest)| visible_text(rest)).unwrap_or_default();
+        pages.push((host, email));
+    }
+    let (elsewhere, here) = (&pages[0].1, &pages[1].1);
+    assert!(here.contains("no encryption") && !here.contains("Not encrypted"), "the control: mail to this machine gets no warning: {here}");
+    assert!(elsewhere.contains("Not encrypted") && elsewhere.contains("can be read on their way"), "mail in clear to another host isn't named: {elsewhere}");
+}
+
 /// The words of a page's body, without its markup.
 fn visible_text(html: &str) -> String {
     let body = html.split_once("<body").map_or(html, |(_, b)| b);
