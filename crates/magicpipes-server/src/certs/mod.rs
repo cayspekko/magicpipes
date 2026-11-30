@@ -786,4 +786,38 @@ mod tests {
         assert!(certs.resolver.lookup("b.t.test").is_none() && certs.resolver.lookup("a.t.test").is_some());
         std::fs::remove_dir_all(dir).ok();
     }
+
+    /// LR-47, ISO-Q3. With a certificate authority on this server (here the dev CA; the same for
+    /// `[[tls.authorities]]`) a new name costs no ACME order, so `max_new_certificates_per_day` does
+    /// not count it, and nothing limits how fast one machine registers and removes names. Each name
+    /// churned through leaves an entry in `hosts` and a certificate with its key in the resolver
+    /// (names issued here are not cached in files) for `FORGET_UNWANTED_AFTER` (a week). 1,000
+    /// names, each wanted alone and then given up,
+    /// as one machine with one tunnel renaming it: the names kept that no tunnel uses must stay under
+    /// a fixed bound (256 here; none is documented), whatever the churn. The control: the name in
+    /// use has its certificate throughout, and the last one is served.
+    #[tokio::test]
+    #[ignore = "SEC candidate T09-3: a churn of names grows the certificate map, the resolver and the cache for a week"]
+    async fn a_churn_of_names_keeps_a_bounded_number_of_unused_certificates() {
+        let dir = std::env::temp_dir().join(format!("mp-certs-{}", magicpipes_core::secret::random_string(8)));
+        let cfg: TlsConfig = toml::from_str("mode = \"dev-ca\"").unwrap();
+        let certs = CertManager::new(&cfg, &dir, &["t.test"]).unwrap();
+        let mut last = String::new();
+        for i in 0..1000 {
+            last = format!("churn-{i}.t.test");
+            certs.ensure(&last);
+            assert_eq!(certs.wait(&last, Duration::from_secs(10)).await, CertStatus::Ready, "the control: {last} gets its certificate");
+            certs.set_wanted(&HashSet::from([last.as_str()]));
+            // The hourly round, as `spawn_renewal` runs it.
+            certs.maintain(FORGET_UNWANTED_AFTER);
+        }
+        assert!(certs.resolver.lookup(&last).is_some(), "the control: the name in use is served");
+        let kept = certs.hosts.lock().unwrap().len();
+        let served = certs.resolver.exact.read().unwrap().len();
+        let files = std::fs::read_dir(dir.join("certs")).map_or(0, |d| d.count());
+        let bytes: usize = certs.resolver.exact.read().unwrap().values().map(|k| k.cert.iter().map(|c| c.len()).sum::<usize>()).sum();
+        println!("LR-47: after 1,000 names churned, {kept} entries in hosts, {served} certificates in the resolver ({} KiB of DER), {files} cache files", bytes >> 10);
+        std::fs::remove_dir_all(&dir).ok();
+        assert!(kept <= 256 + 1, "{kept} names kept, {} of them used by no tunnel", kept - 1);
+    }
 }
