@@ -209,8 +209,11 @@ spec:
     # Only the kubelet's probes, which most clusters let through anyway.
     - ports: [{port: 9090}]
   egress:
-    # The MagicPipes server (HTTPS; add its address range with ipBlock if you can).
-    - ports: [{port: 443, protocol: TCP}]
+    # The MagicPipes server, over HTTPS, and nowhere else on 443: without `to`, the rule would also
+    # let the pod reach the cluster's own API and every other HTTPS service. Put the server's
+    # address here (a /32, or the range its load balancer uses).
+    - to: [{ipBlock: {cidr: 203.0.113.10/32}}]
+      ports: [{port: 443, protocol: TCP}]
     # Cluster DNS.
     - to: [{namespaceSelector: {}, podSelector: {matchLabels: {k8s-app: kube-dns}}}]
       ports: [{port: 53, protocol: UDP}, {port: 53, protocol: TCP}]
@@ -343,7 +346,8 @@ spec:
 In the [gateway](#a-gateway) Deployment, add `serviceAccountName: magicpipes-gateway` and
 `automountServiceAccountToken: true` to the pod and `{name: MAGICPIPES_INGRESS_CLASS, value:
 magicpipes}` to its environment; the ConfigMap of declared tunnels becomes optional. Its network
-policy then also needs egress to the Kubernetes API server. To watch one namespace, set
+policy then also needs egress to the Kubernetes API server: a second `ipBlock` rule with the
+address `kubectl get endpoints kubernetes` shows, and its port. To watch one namespace, set
 `MAGICPIPES_INGRESS_NAMESPACE` and use a Role and RoleBinding there instead, as above.
 
 Anyone who can create an Ingress of the class in a watched namespace can publish that namespace's
