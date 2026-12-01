@@ -5,29 +5,24 @@ first. If this file and anything else disagree, this file is wrong: fix it befor
 
 ## Now
 
-- **Turn**: T10 in progress. Step 4: the fixer (SEC-092, SEC-093; `turns/T10/ASSIGNMENT.md`).
-  T09 is closed (`turns/T09/VERDICT.md`). **T10 is the last turn, and it is a real turn, not
-  only closure**: one of the auditor's three full test runs on T09's head failed (below), so
-  the gate criterion isn't met cleanly, and T09's review left three findings without a test.
-  T10: settle the flaky run, tests and small fixes for SEC-092 and SEC-093, a test for
-  SEC-091, SEC-082's figure with the stand-in agent fixed; then the final gates and
-  `FINAL-REPORT.md`. The audit stops after T10 whatever is open.
-- **No Critical or High finding is open.** SEC-013 (the owner chose the edge rule on
-  2026-11-30) and SEC-077 are verified. Both changed behaviour: see "For the owner" 2 and 9m.
-- **Medium findings open, each with its reason**: SEC-091 (raw ports share one pool: found in
-  the last fix turn, needs the owner's number, no test); SEC-007 and SEC-009 (the owner's
-  decisions); SEC-050 and the Windows half of SEC-051 (deferred: no Windows machine); SEC-014
-  (EXC-13, proposed). SEC-082 is fixed and its figure holds on macOS, not verified on Linux.
-- **Every exception is `proposed`**: none is accepted until the owner signs (10).
-- **Gates on T09's head** (`171f677`, run by the auditor 2026-11-30, macOS): clippy clean;
-  `cargo deny check` passes; the six browser sign-in tests pass; `cargo test --locked
-  --workspace` passes in two of three full runs (server unit 333 / 2 ignored, `trust` 110 / 16,
-  `e2e` 87 / 8, CLI 67, core 54) and **failed once** on `trust`
-  `magicpipes_upgrade_replaces_only_its_own_binary_whatever_the_socket_says`, in its control:
-  the download from the test's own release server broke mid-body. Not reproduced in five
-  runs beside the flood test T09 un-ignored, which is the suspect (lead LR-61). The ignored
-  tests fail as recorded (ten in `trust`, two server unit tests); six ignored `trust` tests
-  pass (five in Chrome, SEC-013's among them, and one measurement).
+- **The audit is finished.** T01 to T10 are closed, each with a verdict (`turns/TNN/VERDICT.md`),
+  and `FINAL-REPORT.md` is the summary: what was checked, found, changed, still open, and what
+  the owner must decide. Nothing was pushed: every commit is local to this branch.
+- **No Critical or High finding is open.** All four High findings (SEC-012, SEC-013, SEC-064,
+  SEC-077) are verified. Three behaviours changed to close them, for the owner to confirm
+  ("For the owner" 2 and 9m).
+- **Medium findings open, each with its reason**: SEC-091 (raw ports share one pool: needs the
+  owner's number; a test records it); SEC-007 and SEC-009 (the owner's decisions); SEC-050 and
+  the Windows half of SEC-051 (deferred: no Windows machine); SEC-014 (EXC-13, proposed).
+  SEC-082 is fixed and its documented figure held on macOS; not measured on Linux.
+- **Every exception is `proposed`** (EXC-01 to EXC-26): none is accepted until the owner signs.
+- **Gates at the end** (`bfe474e`, the last product commit; run by the auditor 2026-11-30,
+  macOS, Rust 1.99.1): clippy clean; `cargo deny check` passes;
+  `cargo test --locked --workspace` passes in three of three full runs (server unit 336 / 3
+  ignored, `trust` 110 / 17, `flood` 1, `e2e` 87 / 8, CLI 67, core 54); the six browser
+  sign-in tests pass; of the ignored tests, five Chrome trust tests and two measurements
+  pass, and thirteen fail as recorded (ten in `trust`, three server unit tests), each the
+  record of an open finding or of what an exception costs (`turns/T10/VERDICT.md`).
 - **Branch**: `claude/magicpipes-security-audit-d49c74`, in the worktree
   `.claude/worktrees/magicpipes-security-audit-d49c74`. The plan was committed on
   `claude/security-audit-sase-plan-4e61ec` (`2c5803b`, on top of release 0.2.0, `cb242fe`); the
@@ -55,7 +50,7 @@ first. If this file and anything else disagree, this file is wrong: fix it befor
 | T07 | W7 and more of W6 | `3be90a4` | 8 tests for open findings, 5 for W6's rest, 10 for W7 (outbound requests, mail, file modes, versions); the fixer added 12 | SEC-069 to SEC-078 | SEC-048 (rest), 049 (base domain), 065, 068, 069, 071 to 074, 076; SEC-066 and SEC-070 fixed with tests to correct | Outbound requests, secret files, mail transport and logging content hold. The release pipeline trusts mutable tags (SEC-075, for the owner). **SEC-064's fix doesn't work on a live server, and a cheaper variant (SEC-077) holds the management host with 16 addresses: both High, open.** The workspace test gate fails on two timing tests. Some of W6 is still untested and goes to T09 (`turns/T07/VERDICT.md`) |
 | T08 | W8, with T07's remainders | `8ad36ce` | 6 tests corrected, 6 for open findings and leads, 10 for W6's rest (ISO-Q3, ISO-Q5, the gateway, terminals); the fixer added 3 | SEC-079 to SEC-086 | SEC-064, 066, 070, 072, 074, 076, 079, 081 (one provider), 086; SEC-077 for the management host; SEC-082 fixed, its number open | The listeners no longer give every place to connections that are silent, idle or still in their handshake, and the management host gives way under pressure; the tunnels' side still holds no place against requests that never finish (SEC-077, High, open). Parity with Zscaler Private Access, Cloudflare Access and ngrok: 5 rows hold, 7 gaps worth closing, 3 exceptions (`turns/T08/PARITY.md`). See `turns/T08/VERDICT.md` |
 | T09 | Regression | `5f8b571` | 3 test-author runs: 20 tests added (SEC-013's rule, SEC-077, SEC-083, SEC-085, LR-47 to LR-52), 5 runs of each suite, every verified finding's test checked; the harness fixed twice; the fixer added 10 | SEC-087 to SEC-093 | SEC-013, 077, 083, 085, 087, 088, 089 | Both High findings are closed: private tunnels refuse changes from other tunnels' pages (the owner's choice), and one network can no longer hold the public listener. The whole change of the audit read as one: no fix undoes another, one wire field and two migrations, all additive. Three findings from the last review stay open (SEC-091 Medium). See `turns/T09/VERDICT.md` |
-| T10 | Closure | `1efb5a7` | | | | |
+| T10 | Closure | `1efb5a7` | 4 tests added (SEC-091, SEC-092, SEC-093, LR-57), the flood test moved to its own binary, the stand-in agent given the real one's patience; the fixer added 2 | none | SEC-092, SEC-093 | The suite is reliable again (the T09 failure was a flood test starving its neighbours of buffers); the last review's two small findings are fixed; SEC-091 (Medium) is confirmed by a test and left for the owner. The audit ends: see `FINAL-REPORT.md` |
 
 ## Findings
 
@@ -135,10 +130,10 @@ why).
 | SEC-067 | Low | Spending a blocked bucket's one attempt as it opens keeps clients that never failed locked out | ISO-Q4 | T06, review (T06-R-1, on SEC-057's fix) | open: not fixed, no fix found; proposed under EXC-26; a share per account is the owner's | `mgmt/mod.rs` `an_attempt_spent_as_it_opens_does_not_keep_an_innocent_client_out` |
 | SEC-068 | Low | The sign-in links' own share of the mail is used up by thirty addresses | ISO-Q4 | T06, review (on SEC-058's fix) | verified (T07) | `control/email.rs` `an_account_with_no_link_this_hour_gets_one_after_thirty_addresses_used_the_share` |
 | SEC-069 | Medium | About 157 client addresses hold every connection place of the public listener | ISO-Q1 | T07, test (LR-42) | verified (T07) for silent connections; left: SEC-077; `needs-bench` (new connections 4% slower on macOS, not run again) | `listen.rs` `a_few_addresses_cannot_hold_every_established_connection` |
-| SEC-070 | Low | A burst of gateway, terminal, desktop or `connect` reports drops audit entries silently | ASVS V16 | T07, test (LR-26) | verified (T08); `session.ended` still written as `anonymous` (LR-52, T09) | `data/ssh.rs` `a_burst_of_reports_while_the_control_threads_are_busy_loses_no_audit_entry`, `control/tests.rs` `the_record_of_lost_reports_outlasts_a_flood_of_failed_sign_ins` |
+| SEC-070 | Low | A burst of gateway, terminal, desktop or `connect` reports drops audit entries silently | ASVS V16 | T07, test (LR-26) | verified (T08); its sibling `session.ended` is SEC-087 (verified, T09) | `data/ssh.rs` `a_burst_of_reports_while_the_control_threads_are_busy_loses_no_audit_entry`, `control/tests.rs` `the_record_of_lost_reports_outlasts_a_flood_of_failed_sign_ins` |
 | SEC-071 | Low | Pre-release versions compare as text: `-rc.10` sorts before `-rc.9` | ISO-A1 | T07, test (LR-38) | verified (T07) | core `release.rs` `a_tenth_release_candidate_is_newer_than_the_ninth` |
 | SEC-072 | Low | A webhook's error text tells an administrator which ports behind the server are open | API7 | T07, test (L36) | verified (T08); timing still differs (accepted) | `control/notify.rs` `a_failed_webhook_does_not_tell_an_open_port_from_a_closed_one`, `a_failed_webhook_does_not_tell_a_silent_port_from_a_closed_or_open_one` |
-| SEC-073 | Info | Mail can be configured to cross the network in clear, without a word | ASVS V12 | T07, reading (L36) | verified (T07); the page not looked at in a browser (T09) | none yet |
+| SEC-073 | Info | Mail can be configured to cross the network in clear, without a word | ASVS V12 | T07, reading (L36) | verified (T07); the page looked at in Chrome in T09 (1180 and 1024 px, light and dark; not at 320 px) | none yet |
 | SEC-074 | Low | Each refused connection to a port or the gateway writes a warning: a flood sets the log's volume | ASVS V16 | T07, reading (L38) | verified (T08) | `control/device.rs` `a_device_logins_machine_name_cannot_turn_the_prompt_or_the_audit_line_around`, `control/sso.rs` `a_mail_servers_reply_cannot_write_a_line_of_the_log` |
 | SEC-075 | Low | The release pipeline trusts mutable tags: actions, the build cache and base images; no SBOM, provenance or image signature | CI/CD Top 10 | T07, reading (L35) | listed for the owner (a workflow can't be tested here) | none (by reading) |
 | SEC-076 | Low | The Kubernetes examples leave out the usual restrictions | Kubernetes Top 10 | T07, reading | verified (T08) by reading; not applied to a cluster | none (documentation) |
@@ -157,8 +152,8 @@ why).
 | SEC-089 | Low | One machine's churn of tunnel names makes the server keep every name's certificate for a week (server-issued certificates only) | ISO-Q3 | T09, test (T09-3; LR-47) | verified (T09) | `certs/mod.rs` `a_churn_of_names_keeps_a_bounded_number_of_unused_certificates` |
 | SEC-090 | Info | A TCP stream a hostile server keeps open still reaches a target after its user removed the tunnel | ISO-A1 | T09, test (T09-4; LR-48) | listed for the owner (a documented design choice) | `trust` `a_kept_tcp_stream_reaches_nothing_once_its_tunnel_is_removed_and_added_again` (stays ignored) |
 | SEC-091 | Medium | Raw TCP port tunnels share one pool of connections with no share per client or machine: one member's machines can hold them all | ISO-Q1 | T09, fixer and review (T09-R-2) | open, deferred for the owner (a new documented number); a test records it (T10, fails, stays ignored) | `trust` `one_members_port_tunnel_cannot_hold_every_port_connection` |
-| SEC-092 | Low | A sign-in that finishes while its provider is being removed still marks the email verified and re-enables the account | ASVS 6.8 | T09, review (T09-R-1; LR-43) | open (T10 fix list) | `control/oidc.rs` `a_sign_in_refused_as_its_provider_goes_changes_nothing` |
-| SEC-093 | Info | A sign-in rule of a kind this release doesn't know is read as an allowed email domain | CLAUDE.md fail closed | T09, review (T09-R-3; LR-22) | open (T10 fix list) | `store/settings.rs` `a_sign_in_rule_of_an_unknown_kind_is_not_an_allowed_domain` |
+| SEC-092 | Low | A sign-in that finishes while its provider is being removed still marks the email verified and re-enables the account | ASVS 6.8 | T09, review (T09-R-1; LR-43) | verified (T10) by the fixer's test and the reviewer; the test author's own test fails at its stage (a trigger now inside the transaction) and stays ignored: to rewrite | `control/oidc.rs` `a_sign_in_whose_provider_goes_inside_its_transaction_changes_nothing`; `a_sign_in_refused_as_its_provider_goes_changes_nothing` (ignored: its stage no longer holds) |
+| SEC-093 | Info | A sign-in rule of a kind this release doesn't know is read as an allowed email domain | CLAUDE.md fail closed | T09, review (T09-R-3; LR-22) | verified (T10) | `store/settings.rs` `a_sign_in_rule_of_an_unknown_kind_is_not_an_allowed_domain`, `saving_the_sign_in_rules_keeps_a_rule_of_an_unknown_kind` |
 
 ## Leads
 
@@ -261,6 +256,9 @@ From `AUDIT-PLAN.md`. Each ends as a finding, an exception, or dismissed with th
 | LR-59 (T09 fixes, review U-2) | T10: the stand-in agent now waits out a shortage as the real one does, and `every_buffer_full_holds_no_more_than_the_documented_bound` passes alone: 112, 103, 111 MiB against 184 (macOS; it stays ignored as a measurement that floods the machine). Linux: still not measured, the owner's | SEC-082's figure is not verified on Linux. The fixer saw the server grow 238 to 257 MiB there in a test with the real agent (four connections) and 224 visitors; that is not one connection's figure, and musl keeps more memory resident. The one-connection test can't run both directions until the test's stand-in agent retries on a shortage of buffers (`every_buffer_full_holds_no_more_than_the_documented_bound` stays ignored) |
 | LR-60 (T09 review) | owner (Info) | From the review of the whole change: SEC-089's cleanup deletes cache files while holding the certificate map's lock on every publish (control thread, bounded); the edge rule's 403 isn't counted in a tunnel's statistics, so an owner can't see how often it fires; the SSH gateway's 8 unauthenticated connections per client are per /48 too since SEC-077, which the README doesn't say |
 | LR-61 (T09 gates) | T10: confirmed and fixed in the tests. The flood makes other senders on loopback fail with ENOBUFS: a 64 MiB download beside it was cut 12 times, each time with ENOBUFS; no other test causes one. The flood test now runs alone in its own test binary (`tests/flood.rs`), still not ignored, no assertion changed. Five full runs then passed for the test author | `trust` `magicpipes_upgrade_replaces_only_its_own_binary_whatever_the_socket_says` failed once in the auditor's three full runs on `171f677`: in its control, `magicpipes --upgrade` got "error reading a body from connection" from the test's own release server. It ended four tests before `both_directions_full_on_one_tunnel_do_not_end_its_machines_session`, the flood test the T09 fix un-ignored (its old reason said "a flood, run alone"), which uses up this Mac's network buffers for a moment. Suspected: the flood disturbs whatever else runs beside it. Not reproduced in five runs of the two together |
+| LR-62 (T10 fixes) | owner (Info) | The shape of SEC-093 elsewhere, not changed: a stored tunnel of a kind this release doesn't know is read as HTTP (`store/mod.rs` `tunnel_row`; its visibility is still read as private), and an unknown role is read as Member (`store/users.rs` `user_row`, `store/email.rs` `invitation_row`), so a later, narrower role would be widened by an older release on the same database. Failing closed there (skip the tunnel, deny the account) is a product decision |
+| LR-63 (T10 tests and review) | owner (Info) | On a Mac, traffic driven through one tunnel on loopback can use up the machine's network buffers, and then other senders fail with ENOBUFS (shown in T10: a 64 MiB download beside the flood was cut 12 times). Sessions and visitors' connections wait it out since SEC-088's fix; an agent's connection to its local application still ends. A macOS server or agent only; Linux did not show it |
+| LR-64 (T09 and T10 gates) | owner (Info) | The test harness's wait for a test's server to listen (15 s) ran out a few times while the machine was busy: twice in the T09 test author's five regression runs, once in the T10 fixer's two runs ("port … never opened"), never in the auditor's runs. The harness now reports the server's exit and log when it happens; nobody has caught one with that output yet |
 | LR-15 (T03 tests) | T06: finding SEC-058 | About 50 addresses asking for sign-in links to about 40 real accounts use up the server's 500 messages an hour, and then no sign-in link or invitation goes out for an hour (`control/email.rs:49-56`); not run |
 | LR-16 (T03 tests) | T08: the tests' fault (they asked before their tunnels' certificates were issued); fixed in `pooled_connections_carry_only_their_own_tunnels_requests` and five other places (`HostileAgent::cert_ready`) | `pooled_connections_carry_only_their_own_tunnels_requests` failed once in a TLS connect while the whole suite ran, and passed alone and on the rerun: a flaky test, or a server that refuses a connection under load |
 | LR-14 (T02 review, ASVS) | T08: under EXC-24 (proposed) | No OCSP stapling (12.1.4), no ECH (12.1.5), no CSP `report-to` (3.4.7), no COOP on the callback page (3.4.8), no inactivity timeout on the tunnel cookie (7.3.1), HSTS without `includeSubDomains` (3.4.1): decide each as a finding, an exception or n/a |
@@ -512,6 +510,11 @@ dependencies, design changes, wire or schema changes), fixes marked `needs-bench
     tests (a paused clock for SEC-088's test). No new crate, license or source.
 9ad. **The Lima VM was used again in T09**, for the Linux-only checks the assignment allowed
     (SEC-088 on Linux, benchmarks), and stopped afterwards (`limactl list`: every VM stopped).
+9ae. **From T10**: SEC-092's original test stays ignored with a reason that is out of date (its
+    stage can't hold once the fix is in): rewrite it to delete the provider before the call.
+    Two places read an unknown stored value as a known one (LR-62): a tunnel of an unknown
+    kind as HTTP, an unknown role as Member; failing closed there is a product decision. On a
+    Mac, one tunnel's flood can starve other senders of network buffers (LR-63).
 10. **Exceptions proposed, for your signature** (`EXCEPTIONS.md`): EXC-01, EXC-02, EXC-03,
     EXC-04, EXC-05, EXC-06, EXC-07, EXC-08, EXC-09, EXC-10, EXC-12, EXC-13, EXC-14, EXC-15,
     EXC-16, EXC-17, EXC-18, EXC-19, EXC-20, EXC-21, EXC-22 (figures corrected in T08), EXC-23,
@@ -654,3 +657,8 @@ What a turn skipped and why (a browser test with no Chrome, a Windows path with 
   for 15.3.6, did not go through V1 requirement by requirement for `mgmt/chart.rs` and
   `control/checks.rs`, and checked the exceptions' "Told where" through a read-only helper
   with spot checks. The `wan` bench suite and a build with T08's wrapper alone were not run.
+- T10: SEC-092's own test was not rewritten after its fix (no test author ran after the
+  fixer); its cross-connection case was checked against SQLite by the reviewer, not through
+  two servers. Nothing on Linux or Windows; no browser but Chrome; no benchmark (nothing in
+  T10 is on the data path). The harness's "port never opened" (LR-64) was not caught with its
+  new output.
