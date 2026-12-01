@@ -270,7 +270,7 @@ mod tests {
         c.execute("INSERT INTO memberships (org_id, user_id, role, created_at) VALUES ('org_default', 'us_ann', 'member', 100)", []).unwrap();
         c.execute("INSERT INTO identities (issuer, subject, user_id, last_login_at) VALUES (?1, 'ann', 'us_ann', 1000)", [issuer]).unwrap();
         drop(c);
-        let made = f.cp.store.create_session_through("us_ann", 86_400, issuer, Some(b"sealed with a key nobody has"), true, &[issuer.to_string()]).unwrap();
+        let made = f.cp.store.create_session_through("us_ann", 86_400, issuer, Some(b"sealed with a key nobody has"), true, false, &[issuer.to_string()]).unwrap();
         assert!(made.is_some(), "control: Ann has a session through her provider");
         let c = rusqlite::Connection::open(dir.join("db.sqlite")).unwrap();
         c.execute("UPDATE sessions SET checked_at = 1 WHERE user_id = 'us_ann'", []).unwrap();

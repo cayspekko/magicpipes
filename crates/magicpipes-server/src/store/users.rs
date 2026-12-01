@@ -84,6 +84,15 @@ pub(super) fn user_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<UserRow> {
     })
 }
 
+/// A session [`Store::create_session_through`] made, and what the sign-on changed.
+pub struct SsoSession {
+    pub cookie: String,
+    /// The account's email counts as verified from now on, and didn't before.
+    pub verified: bool,
+    /// The account was disabled for going idle, and is enabled again.
+    pub woke: bool,
+}
+
 /// A session to check with its provider.
 #[derive(Debug, Clone)]
 pub struct RecheckRow {
@@ -251,18 +260,12 @@ impl Store {
         Ok(n == 1)
     }
 
-    /// Records a single sign-on, which vouches for the account: one disabled for going without
-    /// ([`Self::disable_idle`]) is enabled again, and `true` says so. A temporary password an
-    /// administrator set stops working here: its owner no longer needs it, and nobody else should
-    /// keep a way in.
+    /// What [`Self::create_session_through`] records of a single sign-on, without the session.
+    #[cfg(test)]
     pub fn finish_sso_login(&self, user_id: &str, issuer: &str) -> anyhow::Result<bool> {
         let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let tx = conn.transaction()?;
-        let now = unix_now();
-        tx.execute("UPDATE identities SET last_login_at = ?1 WHERE user_id = ?2 AND issuer = ?3", params![now, user_id, issuer])?;
-        tx.execute("DELETE FROM passwords WHERE user_id = ?1 AND must_change = 1", [user_id])?;
-        let woke = tx.execute("UPDATE users SET disabled_at = NULL, disabled_reason = NULL WHERE id = ?1 AND disabled_reason = ?2", params![user_id, IDLE])? == 1;
-        tx.execute("UPDATE users SET vouched_at = ?1 WHERE id = ?2", params![now, user_id])?;
+        let woke = record_sso_login(&tx, user_id, issuer)?;
         tx.commit()?;
         Ok(woke)
     }
@@ -448,23 +451,33 @@ impl Store {
         self.with(|c| insert_session(c, user_id, ttl_secs))
     }
 
-    /// A single sign-on's session (see [`Self::set_session_source`]), made only if a provider for
-    /// `issuer` is there in the same transaction: one in `fixed` (the configuration file's, the
-    /// authenticating proxy's) or one added in the UI. So a sign-in that was under way while its
-    /// provider was removed makes nothing (SEC-046). `None` when there's no such provider.
-    pub fn create_session_through(&self, user_id: &str, ttl_secs: u64, issuer: &str, tokens: Option<&[u8]>, rechecks: bool, fixed: &[String]) -> anyhow::Result<Option<(String, String)>> {
+    /// A single sign-on's session (see [`Self::set_session_source`]), and what the sign-on vouches
+    /// for: the email counts as verified if `verify_email`, and the account is recorded as signed in
+    /// ([`record_sso_login`]). All of it in one transaction that commits only if a provider for
+    /// `issuer` is there at its end: one in `fixed` (the configuration file's, the authenticating
+    /// proxy's) or one added in the UI. So a sign-in that was under way while its provider was
+    /// removed makes and changes nothing (SEC-046, SEC-092). `None` when there's no such provider.
+    #[allow(clippy::too_many_arguments)] // one sign-on's parts
+    pub fn create_session_through(&self, user_id: &str, ttl_secs: u64, issuer: &str, tokens: Option<&[u8]>, rechecks: bool, verify_email: bool, fixed: &[String]) -> anyhow::Result<Option<SsoSession>> {
         let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let tx = conn.transaction()?;
         if !has_provider(&tx, issuer, fixed)? {
             return Ok(None);
         }
-        let (cookie, csrf) = insert_session(&tx, Some(user_id), ttl_secs)?;
+        let verified = verify_email
+            && tx.execute("UPDATE users SET email_verified_at = ?1 WHERE id = ?2 AND email_verified_at IS NULL", params![unix_now(), user_id])? == 1;
+        let woke = record_sso_login(&tx, user_id, issuer)?;
+        let (cookie, _) = insert_session(&tx, Some(user_id), ttl_secs)?;
         tx.execute(
             "UPDATE sessions SET source = ?2, tokens = ?3, checked_at = ?4 WHERE id_hash = ?1",
             params![secret::sha256_hex(&cookie), issuer, tokens, rechecks.then(unix_now)],
         )?;
+        // Checked again last, after every write: dropping the transaction undoes them all.
+        if !has_provider(&tx, issuer, fixed)? {
+            return Ok(None);
+        }
         tx.commit()?;
-        Ok(Some((cookie, csrf)))
+        Ok(Some(SsoSession { cookie, verified, woke }))
     }
 
     /// Whether a sign-in through `issuer` has a provider now (see [`Self::create_session_through`]).
@@ -719,6 +732,19 @@ fn insert_session(c: &rusqlite::Connection, user_id: Option<&str>, ttl_secs: u64
         )?;
     }
     Ok((cookie, csrf))
+}
+
+/// Records a single sign-on, which vouches for the account: one disabled for going without
+/// ([`Store::disable_idle`]) is enabled again, and `true` says so. A temporary password an
+/// administrator set stops working here: its owner no longer needs it, and nobody else should keep
+/// a way in.
+fn record_sso_login(c: &rusqlite::Connection, user_id: &str, issuer: &str) -> rusqlite::Result<bool> {
+    let now = unix_now();
+    c.execute("UPDATE identities SET last_login_at = ?1 WHERE user_id = ?2 AND issuer = ?3", params![now, user_id, issuer])?;
+    c.execute("DELETE FROM passwords WHERE user_id = ?1 AND must_change = 1", [user_id])?;
+    let woke = c.execute("UPDATE users SET disabled_at = NULL, disabled_reason = NULL WHERE id = ?1 AND disabled_reason = ?2", params![user_id, IDLE])? == 1;
+    c.execute("UPDATE users SET vouched_at = ?1 WHERE id = ?2", params![now, user_id])?;
+    Ok(woke)
 }
 
 /// Whether `issuer` has a provider: one in `fixed`, or one added in the UI.

@@ -215,38 +215,37 @@ impl ControlPlane {
     /// `tokens`: what the provider gave, kept encrypted with the session for re-checks and signing
     /// out there.
     fn sso_session(&self, source: &Source, user: &UserRow, person: &Person, tokens: Option<&Tokens>) -> Result<Login, SignInError> {
-        // A sign-in that was under way while its provider was removed gives nothing: not even an
-        // account enabled again. The session's creation checks this once more, in its transaction.
+        // A sign-in that was under way while its provider was removed gives nothing: no session, no
+        // verified email, no account enabled again. Checked here so that nothing is prepared for it,
+        // and once more in the transaction that makes all three (SEC-046, SEC-092).
         if !self.store.has_provider(source.issuer, &self.fixed_issuers()).map_err(logged(SignInError::Internal))? {
             tracing::info!(source = %source.name, "a sign-in finished after its provider was removed");
             return Err(SignInError::Refused);
         }
-        if person.vouched_for && !user.email_verified && person.verified_email.as_deref().and_then(normalize_email).as_deref() == Some(user.email.as_str()) {
-            self.store.mark_email_verified(&user.id).map_err(logged(SignInError::Internal))?;
-            // An email-domain tag rule now counts for them (SEC-026).
-            self.refresh();
-        }
-        if self.store.finish_sso_login(&user.id, source.issuer).map_err(logged(SignInError::Internal))? {
-            self.audit_as(&user.id, "user.enable", &user.id, &format!("signed in again through {}", source.name));
-            // Their machines serve again.
-            self.refresh();
-        }
+        let verify_email = person.vouched_for && !user.email_verified && person.verified_email.as_deref().and_then(normalize_email).as_deref() == Some(user.email.as_str());
         let kept = tokens.filter(|t| !t.is_empty());
         let sealed = kept.and_then(|t| serde_json::to_vec(t).ok()).map(|plain| self.data.signer().encrypt(&plain));
         let rechecks = kept.is_some_and(|t| t.refresh.is_some()) && self.cfg.users.sso_recheck_secs > 0;
         let ttl = self.cfg.users.session_max_age_secs;
-        let made = self.store.create_session_through(&user.id, ttl, source.issuer, sealed.as_deref(), rechecks, &self.fixed_issuers());
-        let Some((cookie, _)) = made.map_err(logged(SignInError::Internal))? else {
+        let made = self.store.create_session_through(&user.id, ttl, source.issuer, sealed.as_deref(), rechecks, verify_email, &self.fixed_issuers());
+        let Some(made) = made.map_err(logged(SignInError::Internal))? else {
             tracing::info!(source = %source.name, "a sign-in finished after its provider was removed");
             return Err(SignInError::Refused);
         };
+        if made.woke {
+            self.audit_as(&user.id, "user.enable", &user.id, &format!("signed in again through {}", source.name));
+        }
+        if made.verified || made.woke {
+            // An email-domain tag rule now counts for them (SEC-026); their machines serve again.
+            self.refresh();
+        }
         // After the session, so that a removal in between ends it and its matches; a match made
         // after that counts for nothing (`Store::set_rule_matches_through`).
         self.match_tag_rules(source.issuer, &user.id, &person.claims);
         let who = Principal::User { id: user.id.clone(), role: user.role, tags: Vec::new() };
         self.audit(&who, "session.login", &user.id, &source.name);
         // Finishing can have removed a temporary password, which was forcing a change.
-        Ok(Login { cookie, must_change_password: false })
+        Ok(Login { cookie: made.cookie, must_change_password: false })
     }
 
     /// The account `person` signs in to.
@@ -412,6 +411,39 @@ mod tests {
                 assert!(signed_in.is_ok() && after.email_verified && !after.disabled, "the control: through {id}, still there: {signed_in:?}, {after:?}");
             }
         }
+    }
+
+    /// SEC-092's fix, staged as its trust test above is, by a trigger that deletes the provider's
+    /// row as the sign-in's first write to `users` starts. The verification, the re-enabling and
+    /// the session are one transaction now, so that trigger runs inside it: the check at its end
+    /// finds no provider and undoes everything, the removal with it (which is why the trust test's
+    /// "the provider went" can't hold: in the server, a removal is a call on the same connection
+    /// and can't run inside the sign-in's transaction at all). What this test holds: refused, and
+    /// nothing changed.
+    #[test]
+    fn a_sign_in_whose_provider_goes_inside_its_transaction_changes_nothing() {
+        let f = with_saved_providers(&[("idp", "https://idp.example.test")], "");
+        let provider = f.cp.oidc_provider("idp").expect("the provider");
+        let email = "dee@example.org";
+        let user_id = f.cp.store.create_sso_user(email, "", Role::Member, &provider.issuer, "dee").unwrap().unwrap();
+        f.cp.store.disable_idle(unix_now_for_tests() + 60, "idle").unwrap();
+        let db = rusqlite::Connection::open(f.cp.cfg.data_dir.join("db.sqlite")).unwrap();
+        db.execute_batch(&format!(
+            "CREATE TRIGGER provider_goes BEFORE UPDATE ON users WHEN NEW.id = '{user_id}'
+             BEGIN DELETE FROM oidc_providers WHERE issuer = '{}'; END",
+            provider.issuer
+        ))
+        .unwrap();
+        let signed_in = finish_after_the_exchange(&f.cp, &provider, None, &person("dee", email)).map(|_| ());
+        assert!(signed_in.is_err(), "no session after the provider went: {signed_in:?}");
+        let after = f.cp.store.user(&user_id).unwrap().unwrap();
+        assert!(!after.email_verified && after.disabled && after.disabled_idle, "a refused sign-in changed the account: {after:?}");
+        let sessions: i64 = db.query_row("SELECT COUNT(*) FROM sessions WHERE user_id = ?1", [&user_id], |r| r.get(0)).unwrap();
+        assert_eq!(sessions, 0);
+        db.execute_batch("DROP TRIGGER provider_goes").unwrap();
+        let signed_in = finish_after_the_exchange(&f.cp, &provider, None, &person("dee", email)).map(|_| ());
+        let after = f.cp.store.user(&user_id).unwrap().unwrap();
+        assert!(signed_in.is_ok() && after.email_verified && !after.disabled, "the control: {signed_in:?}, {after:?}");
     }
 
     fn unix_now_for_tests() -> i64 {
