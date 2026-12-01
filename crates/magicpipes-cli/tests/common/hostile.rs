@@ -60,28 +60,7 @@ impl Drop for HostileAgent {
 impl HostileAgent {
     /// Connects to the agent gateway with `token`; the status the server refused it with otherwise.
     pub async fn connect(env: &Env, token: &str, hello: Hello) -> Result<HostileAgent, StatusCode> {
-        let tls = env.connect(&env.mgmt_host, env.mgmt_port).await;
-        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls)).await.unwrap();
-        tokio::spawn(async move {
-            let _ = conn.with_upgrades().await;
-        });
-        let mut b = Request::get(AGENT_CONNECT_PATH)
-            .header(header::HOST, format!("{}:{}", env.mgmt_host, env.mgmt_port))
-            .header(header::CONNECTION, "upgrade")
-            .header(header::UPGRADE, UPGRADE_PROTOCOL)
-            .header(header::AUTHORIZATION, format!("Bearer {token}"))
-            .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string());
-        if let Some(i) = &hello.instance {
-            b = b.header(INSTANCE_HEADER, i);
-        }
-        if let Some(r) = &hello.replaces {
-            b = b.header(REPLACES_HEADER, r);
-        }
-        let resp = sender.send_request(b.body(Empty::<Bytes>::new()).unwrap()).await.unwrap();
-        if resp.status() != StatusCode::SWITCHING_PROTOCOLS {
-            return Err(resp.status());
-        }
-        let upgraded = hyper::upgrade::on(resp).await.unwrap();
+        let upgraded = upgrade(env, token, &hello).await?;
         let (handle, mut inbound) = mux::spawn(TokioIo::new(upgraded), Mode::Client);
         let targets: Arc<Mutex<HashMap<String, u16>>> = Arc::default();
         let opened: Arc<Mutex<HashMap<String, usize>>> = Arc::default();
@@ -154,6 +133,52 @@ impl HostileAgent {
     pub fn is_closed(&self) -> bool {
         self.handle.is_closed()
     }
+}
+
+/// The agent gateway's upgrade with `token` and `hello`, on a socket that waits out a passing
+/// shortage of buffers; the status the server refused it with otherwise.
+async fn upgrade(env: &Env, token: &str, hello: &Hello) -> Result<hyper::upgrade::Upgraded, StatusCode> {
+    // As the real agent (`magicpipes-cli/src/https.rs`): the socket waits out a passing
+    // shortage of the kernel's network buffers (ENOBUFS) instead of ending the session (LR-59).
+    let tcp = tokio::net::TcpStream::connect(("127.0.0.1", env.mgmt_port)).await.unwrap();
+    tcp.set_nodelay(true).unwrap();
+    let name = rustls::pki_types::ServerName::try_from(env.mgmt_host.clone()).unwrap();
+    let tls = tokio_rustls::TlsConnector::from(env.tls()).connect(name, mux::Patient::new(tcp)).await.unwrap();
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls)).await.unwrap();
+    tokio::spawn(async move {
+        let _ = conn.with_upgrades().await;
+    });
+    let mut b = Request::get(AGENT_CONNECT_PATH)
+        .header(header::HOST, format!("{}:{}", env.mgmt_host, env.mgmt_port))
+        .header(header::CONNECTION, "upgrade")
+        .header(header::UPGRADE, UPGRADE_PROTOCOL)
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string());
+    if let Some(i) = &hello.instance {
+        b = b.header(INSTANCE_HEADER, i);
+    }
+    if let Some(r) = &hello.replaces {
+        b = b.header(REPLACES_HEADER, r);
+    }
+    let resp = sender.send_request(b.body(Empty::<Bytes>::new()).unwrap()).await.unwrap();
+    if resp.status() != StatusCode::SWITCHING_PROTOCOLS {
+        return Err(resp.status());
+    }
+    Ok(hyper::upgrade::on(resp).await.unwrap())
+}
+
+/// A session that ends on an I/O error (LR-57): connects to the agent gateway with `token` and
+/// `hello`, waits until the server has logged `agent connected` `connected` times in all, then
+/// drops the connection with a reset (SO_LINGER 0), so the server's next read fails with
+/// ECONNRESET. No mux runs on this side, so nothing is sent after the upgrade.
+pub async fn reset_session(env: &Env, token: &str, hello: Hello, connected: usize) -> Result<(), StatusCode> {
+    let upgraded = upgrade(env, token, &hello).await?;
+    env.eventually("the server attached the session", Duration::from_secs(10), || async { env.server_log().matches("agent connected").count() >= connected }).await;
+    let parts = upgraded.downcast::<TokioIo<tokio_rustls::client::TlsStream<mux::Patient<tokio::net::TcpStream>>>>().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let tls = parts.io.into_inner();
+    tls.get_ref().0.get_ref().set_zero_linger().unwrap();
+    drop(tls);
+    Ok(())
 }
 
 async fn rpc_on(handle: &MuxHandle, req: &Rpc) -> std::io::Result<RpcResponse> {

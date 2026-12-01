@@ -5,6 +5,7 @@
 
 pub mod cast;
 pub mod entry;
+pub mod flood;
 pub mod hostile;
 pub mod routes;
 

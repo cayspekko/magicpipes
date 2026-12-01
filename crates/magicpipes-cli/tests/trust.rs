@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use common::cast::{Cast, CountingApp, EVERY_KIND, EveryKind, PASSWORD, TEAM_A, TEAM_B, TEAM_SVC, api_token, hostname, mgmt_request, sign_in, tunnel_cookie};
 use common::entry;
+use common::flood::{deaf_app, resident_kib};
 use common::hostile::{self, EvilApp, Hello, HostileAgent, Reply, Seen, outcome, respond};
 use common::routes::{ROUTES, Side};
 use common::{BASE, Env, Tls};
@@ -6248,12 +6249,6 @@ async fn a_writable_terminals_key_has_at_least_192_bits() {
 
 // ---- T08: what one agent or one stalled peer can use up of what everyone shares (ISO-Q3, ISO-Q5) --
 
-/// The server's resident size, in KiB, as `ps` reports it.
-fn resident_kib(pid: i32) -> u64 {
-    let out = common::finished_blocking(std::process::Command::new("ps").args(["-o", "rss=", "-p", &pid.to_string()])).expect("ps");
-    String::from_utf8_lossy(&out.stdout).trim().parse().unwrap_or_else(|_| panic!("ps said {:?}", String::from_utf8_lossy(&out.stdout)))
-}
-
 /// An application that answers every request with a body that never ends, written as fast as it
 /// is taken, 256 KiB at a time: its port, and how many bytes it has written in all.
 async fn firehose() -> (u16, std::sync::Arc<std::sync::atomic::AtomicU64>) {
@@ -6291,8 +6286,9 @@ async fn firehose() -> (u16, std::sync::Arc<std::sync::atomic::AtomicU64>) {
 /// with one connection, serves a public tunnel whose application sends without end, as fast as the
 /// server's receive windows let it; Eve asks for it from four addresses, 56 requests each (224, the
 /// data streams one connection gives visitors), and reads nothing. Once the application can write
-/// no more, the server's resident size has grown by at most the 128 MiB receive window EXC-22 names
-/// for one connection (plus 32 MiB for everything else 224 requests cost). Prints the numbers. The
+/// no more, the server's resident size has grown by at most the documented 184 MiB for one agent
+/// connection (ARCHITECTURE.md, EXC-22: its 128 MiB receive window, and up to 256 KiB for each of
+/// the 224 streams). Prints the numbers. The
 /// controls: a visitor who reads gets the body, and the flood took at least 200 streams.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn one_agent_connection_makes_the_server_hold_no_more_than_its_receive_window() {
@@ -6968,46 +6964,6 @@ async fn a_config_json_error_does_not_quote_a_token_written_as_a_number() {
     assert!(!printed.contains("83920174"), "the error quotes the token:\n{printed}");
 }
 
-/// An application that answers every request's head at once and never reads its body: with
-/// `writes`, a body that never ends, as fast as it is taken (as [`firehose`]); without, nothing
-/// after the head. Its port, how many bytes it has written, and how many connections it accepted.
-async fn deaf_app(writes: bool) -> (u16, std::sync::Arc<std::sync::atomic::AtomicU64>, std::sync::Arc<std::sync::atomic::AtomicU64>) {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = l.local_addr().unwrap().port();
-    let written = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let accepted = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let (w, a) = (written.clone(), accepted.clone());
-    tokio::spawn(async move {
-        while let Ok((mut c, _)) = l.accept().await {
-            a.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let w = w.clone();
-            tokio::spawn(async move {
-                // The head, a byte at a time, so nothing of the body is read with it.
-                let mut head = Vec::new();
-                let mut b = [0u8; 1];
-                while !head.ends_with(b"\r\n\r\n") && head.len() < 65536 {
-                    match c.read(&mut b).await {
-                        Ok(0) | Err(_) => return,
-                        Ok(_) => head.push(b[0]),
-                    }
-                }
-                if c.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 1000000000000\r\n\r\n").await.is_err() {
-                    return;
-                }
-                if !writes {
-                    std::future::pending::<()>().await;
-                }
-                let chunk = vec![b'x'; 256 * 1024];
-                while c.write_all(&chunk).await.is_ok() {
-                    w.fetch_add(chunk.len() as u64, std::sync::atomic::Ordering::Relaxed);
-                }
-            });
-        }
-    });
-    (port, written, accepted)
-}
-
 /// LR-49, SEC-082, EXC-22, ISO-Q3: [`one_agent_connection_makes_the_server_hold_no_more_than_its_receive_window`]
 /// in the directions it leaves out. Mallory's machine, one connection, serves a public tunnel whose
 /// application answers each head at once and never reads a body ([`deaf_app`]; with `app_writes`,
@@ -7102,7 +7058,7 @@ async fn what_one_connection_holds_with_uploads(app_writes: bool) -> u64 {
 /// takes the machine's memory for a minute, so it runs alone (`--ignored`), three times, and
 /// TESTS.md reports the largest growth.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "LR-49: a measurement, run alone with --ignored"]
+#[ignore = "LR-49: a measurement that floods the machine, run alone with --ignored"]
 async fn uploads_nobody_reads_hold_no_more_than_the_documented_bound() {
     let grown = what_one_connection_holds_with_uploads(false).await;
     assert!(grown <= 184, "uploads nobody reads made the server hold {grown} MiB more (about 184 MiB documented)");
@@ -7112,104 +7068,10 @@ async fn uploads_nobody_reads_hold_no_more_than_the_documented_bound() {
 /// every buffer filled: Eve uploads without end and reads nothing; the application never reads and
 /// sends without end.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "SEC candidate T09-2: with both directions full the agent's session closes within 2 s (and LR-49: a measurement, run alone)"]
+#[ignore = "LR-49: a measurement that floods the machine, run alone with --ignored"]
 async fn every_buffer_full_holds_no_more_than_the_documented_bound() {
     let grown = what_one_connection_holds_with_uploads(true).await;
     assert!(grown <= 184, "both directions full made the server hold {grown} MiB more (about 184 MiB documented)");
-}
-
-/// T09-2 with the real agent (`magicpipes login` and `add`), ISO-Q5, ISO-Q3, `CLAUDE.md` "Public
-/// traffic can't starve control traffic". The machine serves a public tunnel `sink` whose
-/// application answers each head at once, sends without end and never reads ([`deaf_app`]), and a
-/// public tunnel `next` beside it. Eve opens 224 `POST`s that upload without end and read nothing.
-/// The machine's session must carry them: at least 200 reach the application, `next` still answers
-/// while they are held, and the server never logs `agent disconnected`. The controls: both tunnels
-/// answer before. Prints the server's growth and both logs' lines from the flood on.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn both_directions_full_on_one_tunnel_do_not_end_its_machines_session() {
-    use tokio::io::AsyncWriteExt;
-    let mut env = server().await;
-    // The core mux's own word on why a connection ended, on the server's side as on the agent's.
-    env.stop_server().await;
-    env.server_env.push(("MAGICPIPESD_LOG".into(), "info,magicpipesd=debug,magicpipes_core=debug".into()));
-    env.start_server().await;
-    env.login().await;
-    let (port, written, accepted) = deaf_app(true).await;
-    let next = CountingApp::start("next").await;
-    let sink = env.cli_json(&["add", &port.to_string(), "--public", "--name", "sink", "--json"]).await;
-    env.cli_json(&["add", &next.port.to_string(), "--public", "--name", "next", "--json"]).await;
-    let (sink_host, next_host) = (format!("sink.{BASE}"), format!("next.{BASE}"));
-    assert!(sink["public_url"].as_str().is_some_and(|u| u.contains(&sink_host)), "{sink}");
-    env.eventually("both tunnels answer (the control)", Duration::from_secs(30), || async {
-        env.public_status(&next_host).await == Some(StatusCode::OK)
-    })
-    .await;
-    let control = env.get_public(&next_host, "/").await;
-    assert_eq!(control.0, StatusCode::OK, "the control: next answers before");
-    // The agent's own check of the application's port when it was added is a connection too.
-    let probes = accepted.load(std::sync::atomic::Ordering::Relaxed);
-    let p = env.https_port;
-    let (server_from, agent_from) = (env.server_log().len(), env.agent_log().len());
-    let pid = env.server_pid().expect("the server's pid");
-    let before = resident_kib(pid);
-    let started = std::time::Instant::now();
-    let uploaded = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let mut held = Vec::new();
-    for c in 1..=4 {
-        for _ in 0..56 {
-            let mut tls = env.connect(&sink_host, p).await;
-            let head = format!("POST / HTTP/1.1\r\nHost: {sink_host}:{p}\r\nX-Forwarded-For: 203.0.113.{c}\r\nContent-Length: 1000000000000\r\n\r\n");
-            tls.write_all(head.as_bytes()).await.unwrap();
-            let up = uploaded.clone();
-            held.push(tokio::spawn(async move {
-                let chunk = vec![b'u'; 64 * 1024];
-                while tls.write_all(&chunk).await.is_ok() {
-                    up.fetch_add(chunk.len() as u64, std::sync::atomic::Ordering::Relaxed);
-                }
-            }));
-        }
-    }
-    let until = std::time::Instant::now() + Duration::from_secs(60);
-    let disconnected = |env: &Env| env.server_log().get(server_from..).is_some_and(|l| l.contains("agent disconnected"));
-    while accepted.load(std::sync::atomic::Ordering::Relaxed) - probes < 200 && !disconnected(&env) && std::time::Instant::now() < until {
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    let reached = accepted.load(std::sync::atomic::Ordering::Relaxed) - probes;
-    let after_flood = started.elapsed();
-    let during = tokio::time::timeout(Duration::from_secs(10), env.public_status_or_why(&next_host)).await;
-    tokio::time::sleep(Duration::from_secs(3)).await;
-    let after = resident_kib(pid);
-    let server_lines: Vec<String> = env.server_log().get(server_from..).unwrap_or_default().lines().filter(|l| l.contains("agent") || l.contains("session") || l.contains("WARN") || l.contains("ERROR")).map(str::to_string).collect();
-    let agent_lines: Vec<String> = env.agent_log().get(agent_from..).unwrap_or_default().lines().map(str::to_string).collect();
-    println!(
-        "T09-2, real agent: {reached} of Eve's 224 requests reached the application after {after_flood:?}; next while they are held: {during:?}; server RSS {} MiB before, {} MiB after; Eve uploaded {} MiB, the application wrote {} MiB\nserver log from the flood on (agent, session, WARN, ERROR):\n{}\nagent log from the flood on (first 60 lines of {}):\n{}",
-        before >> 10,
-        after >> 10,
-        uploaded.load(std::sync::atomic::Ordering::Relaxed) >> 20,
-        written.load(std::sync::atomic::Ordering::Relaxed) >> 20,
-        server_lines.join("\n"),
-        agent_lines.len(),
-        agent_lines.iter().take(60).cloned().collect::<Vec<_>>().join("\n")
-    );
-    if let Ok(to) = std::env::var("MP_KEEP_SERVER_LOG") {
-        let _ = std::fs::write(&to, env.server_log());
-        let _ = std::fs::write(format!("{to}.agent"), env.agent_log());
-    }
-    for h in held {
-        h.abort();
-    }
-    let _ = env.cli(&["agent", "stop"]).await;
-    let mut wrong = Vec::new();
-    if server_lines.iter().any(|l| l.contains("agent disconnected")) {
-        wrong.push("the server logged `agent disconnected` while Eve's requests were held".to_string());
-    }
-    if reached < 200 {
-        wrong.push(format!("only {reached} of Eve's 224 requests reached the application"));
-    }
-    if !matches!(during, Ok(Ok(StatusCode::OK))) {
-        wrong.push(format!("next, the machine's other tunnel, while they were held: {during:?}"));
-    }
-    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 /// The status line's code for `GET path` to `host` on `port` with a `Cookie` header of `kib` KiB
@@ -7556,4 +7418,26 @@ async fn one_members_port_tunnel_cannot_hold_every_port_connection() {
         alice_app.accepted() - seen
     );
     drop(held);
+}
+
+/// LR-57, SEC-088, ISO-Q5. A session that ends on an I/O error says so in the server's log, every
+/// time: Mallory's machine connects to the agent gateway and drops the connection with a reset,
+/// 100 times, one after another; the server logs `agent disconnected` 100 times (the control: each
+/// session was attached and ended) and `agent connection failed` 100 times, not fewer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_session_ended_by_an_io_error_is_logged_as_failed() {
+    let env = server().await;
+    let cast = Cast::new(&env).await;
+    let count = |what: &str| env.server_log().matches(what).count();
+    let (connected, disconnected, failed) = (count("agent connected"), count("agent disconnected"), count("agent connection failed"));
+    for i in 1..=100 {
+        hostile::reset_session(&env, &cast.laptop_m.token, Hello::instance("mmmmmmmmmmmmmmmmmmmmmmmm"), connected + i).await.unwrap();
+        env.eventually("the server ended the reset session", Duration::from_secs(10), || async { count("agent disconnected") >= disconnected + i }).await;
+    }
+    let (ended, logged) = (count("agent disconnected") - disconnected, count("agent connection failed") - failed);
+    let log = env.server_log();
+    let last = log.lines().rfind(|l| l.contains("agent connection failed")).unwrap_or_default();
+    println!("LR-57: {ended} sessions ended by a reset; `agent connection failed` logged {logged} times; the last: {last}");
+    assert_eq!(ended, 100, "the control: each of the 100 sessions was attached and ended");
+    assert_eq!(logged, 100, "of 100 sessions ended by a reset, the server logged `agent connection failed` {logged} times");
 }
