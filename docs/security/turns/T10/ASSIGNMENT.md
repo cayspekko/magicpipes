@@ -77,3 +77,18 @@ as a concern and that this turn's tests now show to be wrong? Nothing else: the 
   `every_buffer_full_holds_no_more_than_the_documented_bound` (item 2); server unit
   `a_panic_under_the_registry_lock_does_not_stop_every_registration` (SEC-062),
   `an_attempt_spent_as_it_opens_does_not_keep_an_innocent_client_out` (SEC-067).
+
+## Fix list
+
+Added by the auditor at triage, on `fb5f342`. Both tests were reproduced failing by the auditor
+on that commit. One commit per finding. Nothing here touches the data path.
+
+| # | Finding | Severity | Test | Notes |
+|---|---|---|---|---|
+| 1 | SEC-092 | Low | `control/oidc.rs` `a_sign_in_refused_as_its_provider_goes_changes_nothing` | A sign-in that is refused changes nothing: the email's verification and the account's re-enabling happen inside the session's transaction, or are undone with it. Correct the comment near `control/oidc.rs:218` if it still says what the code doesn't do |
+| 2 | SEC-093 | Info | `store/settings.rs` `a_sign_in_rule_of_an_unknown_kind_is_not_an_allowed_domain` | An unknown kind is skipped and logged (CLAUDE.md "Fail closed"). Look for the same shape in the other stores that read a kind or a role from the database |
+
+Not on the list: SEC-091 (Medium): its test `one_members_port_tunnel_cannot_hold_every_port_connection`
+fails and stays ignored as the record; a share per client and per machine of `[ports]
+max_connections` is a new documented number, which is the owner's. Lead LR-57 (the warning
+missed by a race) was not hit in 100 tries and stays a lead.

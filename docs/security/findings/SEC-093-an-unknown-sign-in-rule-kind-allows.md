@@ -1,7 +1,7 @@
 # SEC-093 A sign-in rule of a kind this release doesn't know is read as an allowed email domain
 
 - **Severity**: Info (no path today: it opens when a later release adds a rule kind and an older release runs on the same database, during an upgrade without downtime or after a rollback)
-- **Status**: open; listed. **No test yet**: found by reading
+- **Status**: open (T10 fix list)
 - **Found**: T09, by the reviewer (candidate T09-R-3; lead LR-22, first seen in T03)
 - **Breaks**: `CLAUDE.md` "Fail closed" · ASVS 16.5.3 · CWE-636
 - **Attacker**: none today
@@ -13,7 +13,11 @@ A stored rule whose kind is unknown falls into the default arm and becomes an al
 
 ## How to see it
 
-No test yet. Proposed: a store test that inserts `kind = 'future'` and asserts that `sign_in_rules().email_domains` doesn't contain its value.
+```bash
+cargo test --locked -p magicpipes-server --bin magicpipesd -- --ignored a_sign_in_rule_of_an_unknown_kind
+```
+
+Reproduced by the auditor on `fb5f342` (T10). The table has a CHECK on the kind, so an unknown kind can only be there after a later release rebuilds the table; the test does that rebuild first. As first written: No test yet. Proposed: a store test that inserts `kind = 'future'` and asserts that `sign_in_rules().email_domains` doesn't contain its value.
 
 ## What it should do
 

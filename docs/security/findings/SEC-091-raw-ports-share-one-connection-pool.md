@@ -1,7 +1,7 @@
 # SEC-091 Raw TCP port tunnels share one pool of connections with no share per client or per machine: one member's machines can hold them all
 
 - **Severity**: Medium (one member stops every other tenant's TCP port tunnels for as long as they hold the connections; HTTP tunnels, SSH and the management host are not affected)
-- **Status**: open, deferred for the owner: a share per client and per machine of `[ports] max_connections` is a new documented number. **No test yet**: found by reading in the last fix turn
+- **Status**: open, deferred for the owner: a share per client and per machine of `[ports] max_connections` is a new documented number. A test records it since T10 (it fails and stays ignored)
 - **Found**: T09, by the fixer (a sibling of SEC-077) and confirmed by the reviewer (candidate T09-R-2)
 - **Breaks**: ISO-Q1 · ASVS 15.2.2, 2.4.1 · API Security API4 · CWE-770
 - **Attacker**: T2, a member with a few enrolled machines; or T1 against a member's `--allow-any` port tunnel whose application holds connections
@@ -13,7 +13,11 @@ There is no share per client of the port connections. What limits a client is on
 
 ## How to see it
 
-No test yet (by the fixer's and the reviewer's reading). Proposed by the reviewer: `trust`, with `[ports] max_connections = 8` and two members: Eve adds a TCP tunnel whose application accepts and never closes, and holds 8 connections to it; Ann's TCP tunnel must still accept a connection within a few seconds. Control: Ann connects before Eve's 8.
+```bash
+cargo test --locked -p magicpipes-cli --test trust -- --ignored one_members_port_tunnel_cannot_hold_every_port_connection
+```
+
+Reproduced by the auditor on `fb5f342` (T10): it fails, and stays ignored as the record. As first written: No test yet (by the fixer's and the reviewer's reading). Proposed by the reviewer: `trust`, with `[ports] max_connections = 8` and two members: Eve adds a TCP tunnel whose application accepts and never closes, and holds 8 connections to it; Ann's TCP tunnel must still accept a connection within a few seconds. Control: Ann connects before Eve's 8.
 
 ## What it should do
 
