@@ -280,7 +280,9 @@ recorded here changes no code by itself.
 |---|---|---|---|
 | 2026-12-02 | 1. The edge rule as built (SEC-013): 403 for changes and WebSockets from other tunnels' pages on every private tunnel; the opt-out `--allow-cross-site`; one optional wire field, migration 19, IPC version 13, the Kubernetes annotation | **confirmed as built** | "confirm" |
 | 2026-12-02 | 2. `max_connections_per_client` counts an IPv6 /48 as one client (SEC-077) | **skipped for now**: not confirmed, not changed; the behaviour stays as built until decided | "Skip for now" |
+| 2026-12-02 | 4. The smaller changed behaviours (ledger 3 to 6h), and 6a: a `connect` connection opened with an API token is cut after 5 to 15 minutes (SEC-032) | **6a: a longer pass for API tokens, 8 hours** (option (b)). Not built: a follow-up. The auditor's further suggestion (connections that follow the token itself, option (c), on the roadmap) was not decided. The other changes were explained and no objection was raised; they stay as built | "Longer pass, 8 hours" |
 | 2026-12-02 | 3. The management site gives way when full: the longest-idle connection, then the one busy longest past 2 s; agents' sessions, terminals and desktops never (SEC-077, SEC-083) | **skipped for now**: not confirmed, not changed; stays as built until decided | "Skip for now" |
+| 2026-12-02 | 4. The smaller changed behaviours (ledger 3 to 6h), and 6a: a `connect` connection opened with an API token is cut after 5 to 15 minutes (SEC-032) | **6a: a longer pass for API tokens, 8 hours** (option (b)). Not built: a follow-up. The auditor's further suggestion (connections that follow the token itself, option (c), on the roadmap) was not decided. The other changes were explained and no objection was raised; they stay as built | "Longer pass, 8 hours" |
 
 **The two that matter most (SEC-013 is High and open until decided; SEC-012 was High):**
 
