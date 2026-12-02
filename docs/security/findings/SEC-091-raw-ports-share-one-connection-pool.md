@@ -1,7 +1,7 @@
 # SEC-091 Raw TCP port tunnels share one pool of connections with no share per client or per machine: one member's machines can hold them all
 
 - **Severity**: Medium (one member stops every other tenant's TCP port tunnels for as long as they hold the connections; HTTP tunnels, SSH and the management host are not affected)
-- **Status**: open, deferred for the owner: a share per client and per machine of `[ports] max_connections` is a new documented number. A test records it since T10 (it fails and stays ignored)
+- **Status**: open. **The owner decided on 2026-12-02 to add the limits** (a share per member and a limit per visitor address, as settings; ledger "Decided after the final report"); not built yet. A test records the finding since T10 (it fails and stays ignored)
 - **Found**: T09, by the fixer (a sibling of SEC-077) and confirmed by the reviewer (candidate T09-R-2)
 - **Breaks**: ISO-Q1 · ASVS 15.2.2, 2.4.1 · API Security API4 · CWE-770
 - **Attacker**: T2, a member with a few enrolled machines; or T1 against a member's `--allow-any` port tunnel whose application holds connections
