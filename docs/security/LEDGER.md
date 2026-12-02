@@ -270,6 +270,16 @@ From `AUDIT-PLAN.md`. Each ends as a finding, an exception, or dismissed with th
 Decisions only the owner can make, added as they come up: exceptions to sign, proposals (new
 dependencies, design changes, wire or schema changes), fixes marked `needs-bench`.
 
+### Decided after the final report
+
+The owner went through `FINAL-REPORT.md`'s decisions with the auditor, one at a time, each
+explained in plain terms first. Each answer is recorded here in the owner's words. A decision
+recorded here changes no code by itself.
+
+| Date | Decision (final report's number) | Answer | In the owner's words |
+|---|---|---|---|
+| 2026-12-02 | 1. The edge rule as built (SEC-013): 403 for changes and WebSockets from other tunnels' pages on every private tunnel; the opt-out `--allow-cross-site`; one optional wire field, migration 19, IPC version 13, the Kubernetes annotation | **confirmed as built** | "confirm" |
+
 **The two that matter most (SEC-013 is High and open until decided; SEC-012 was High):**
 
 1. **SEC-012: what a name's next holder inherits (T02 to T04).** Verified in Chrome since T04:

@@ -33,6 +33,9 @@ behind every sentence here is `docs/security/`: `LEDGER.md` first.
 In the order the auditor would take them. Each says what it is in plain terms, what the choices
 are, and where the detail is (`LEDGER.md`, "For the owner", by number).
 
+**Answers given after this report was written are in `LEDGER.md`, "Decided after the final
+report".** This list is as it stood at the end of the audit.
+
 **Confirm, change or undo: behaviour the audit changed**
 
 1. **Private tunnels refuse changes that come from other tunnels' pages** (SEC-013; ledger 2).
