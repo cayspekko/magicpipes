@@ -279,6 +279,7 @@ recorded here changes no code by itself.
 | Date | Decision (final report's number) | Answer | In the owner's words |
 |---|---|---|---|
 | 2026-12-02 | 1. The edge rule as built (SEC-013): 403 for changes and WebSockets from other tunnels' pages on every private tunnel; the opt-out `--allow-cross-site`; one optional wire field, migration 19, IPC version 13, the Kubernetes annotation | **confirmed as built** | "confirm" |
+| 2026-12-02 | 2. `max_connections_per_client` counts an IPv6 /48 as one client (SEC-077) | **skipped for now**: not confirmed, not changed; the behaviour stays as built until decided | "Skip for now" |
 
 **The two that matter most (SEC-013 is High and open until decided; SEC-012 was High):**
 
