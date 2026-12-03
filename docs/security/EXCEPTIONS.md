@@ -40,22 +40,22 @@ really bounded as the documentation says, is the person told, and does a test ho
 
 | Id | Candidate | Turn | Status |
 |---|---|---|---|
-| EXC-01 | Public tunnels are anonymous: anyone with the address gets in, subject only to an allow-list on ports | T01 | proposed (T01), below |
+| EXC-01 | Public tunnels are anonymous: anyone with the address gets in, subject only to an allow-list on ports | T01 | **accepted by the owner, 2026-12-03**; was: proposed (T01), below |
 | EXC-02 | The server ends TLS for HTTP tunnels, browser terminals and desktops, so its operator can read that traffic, a writable terminal's key included. End to end only: `ssh -J` through the gateway, native clients through `magicpipes connect`, port tunnels whose own protocol is encrypted | T08 | proposed (T08), below |
-| EXC-03 | A writable web terminal (`--shell --write`) is a shell as the agent's user for whoever holds the link | T05 | proposed (T05), below |
-| EXC-04 | Read-only web terminals are anonymous: anyone with the link holds a session and can start up to 60 programs a minute | T05 | proposed (T05), below |
+| EXC-03 | A writable web terminal (`--shell --write`) is a shell as the agent's user for whoever holds the link | T05 | **accepted by the owner, 2026-12-03**; was: proposed (T05), below |
+| EXC-04 | Read-only web terminals are anonymous: anyone with the link holds a session and can start up to 60 programs a minute | T05 | **accepted by the owner, 2026-12-03**; was: proposed (T05), below |
 | EXC-05 | The admin token always works, takes no second factor and has no control in the UI | T03 | proposed (T03), below |
 | EXC-06 | That a private tunnel exists is visible: a sign-in redirect where an unknown name gets 404, and "no access" against "not found" once signed in | T01 | proposed (T01), below |
 | EXC-07 | With per-name ACME certificates, every tunnel hostname is in public certificate logs | T07 | proposed (T07), below |
 | EXC-08 | A UDP allow-list is not authentication: a source address can be forged | T04 | proposed (T04), below |
-| EXC-09 | The agent reaches sockets and folders as its own user; file permissions don't carry through. `--allow-sensitive-socket` and `--allow-sensitive-root` lift the refusals | T05 | proposed (T05), below |
+| EXC-09 | The agent reaches sockets and folders as its own user; file permissions don't carry through. `--allow-sensitive-socket` and `--allow-sensitive-root` lift the refusals | T05 | **accepted by the owner, 2026-12-03**; was: proposed (T05), below |
 | EXC-10 | Trust on first use: `--local-https` certificates, RDP certificates, SSH host keys for the browser terminal | T04, T05 | proposed (T04, T05), below |
 | EXC-11 | Windows: the IPC pipe's default ACL, state files under the profile's ACL, only the last path component protected against symlinks | T05 | proposed (T08) with an honest text, below; nothing on Windows was tested, and SEC-050 and SEC-051 stay open (deferred) |
 | EXC-12 | Browser RDP and VNC sessions are readable by the server; VNC also through `magicpipes connect`, since most VNC servers don't encrypt | T04 | proposed (T04), below |
 | EXC-13 | Tunnels and the management host share a registrable domain, so browsers treat them as one site, unless the base domain is on the Public Suffix List. `public.allow_cookie_domain` removes one of the mitigations | T02 | proposed (T02), below |
 | EXC-14 | Removal at the identity provider lags: up to `sso_recheck_secs` with a refresh token, up to `session_max_age_secs` without. No SCIM, no back-channel logout. API tokens and machines outlive it until the account is disabled | T03 | proposed (T03), below |
 | EXC-15 | No device posture: access is who you are and your tags, plus the network for ports | T08 | proposed (T08), below |
-| EXC-16 | Where a machine's user opted in (`--upgrade --allow-remote`), the server can have it install a genuine newer release | T05 | proposed (T05), below; SEC-054 is its open edge |
+| EXC-16 | Where a machine's user opted in (`--upgrade --allow-remote`), the server can have it install a genuine newer release | T05 | **accepted by the owner, 2026-12-03**; was: proposed (T05), below; SEC-054 is its open edge |
 | EXC-17 | Visitors of one tunnel share pooled connections to its application, so an application must not tie identity to a connection | T02 | proposed (T02), below |
 | EXC-18 | Four client addresses can hold one agent connection's 224 data streams, and 14 all four connections' | T06 | proposed (T06), below; covers SEC-055 |
 | EXC-19 | Plain HTTP to this machine is allowed for providers and webhooks, and debug builds trust `MAGICPIPES_TEST_RELEASE_KEY`, both for tests | T07 | proposed (T07), below, with its text corrected: plain HTTP to this machine is allowed in release builds too. Covers SEC-078 |
@@ -70,7 +70,7 @@ really bounded as the documentation says, is the person told, and does a test ho
 ## Proposed and decided
 
 ### EXC-01 Public tunnels are anonymous
-- **Status**: proposed (T01)
+- **Status**: **accepted by the owner, 2026-12-03** ("accept"). Before that: proposed (T01)
 - **What isn't met**: authentication for a public tunnel (ASVS V6, V8 don't apply to it by
   design); parity row "Access per application" holds only for private tunnels
 - **Why**: publishing a local service to anyone with the address is what a public tunnel is for
@@ -313,7 +313,7 @@ really bounded as the documentation says, is the person told, and does a test ho
 - **Look again**: T08; T09 if another browser can be driven
 
 ### EXC-03 A writable web terminal is a shell as the agent's user for whoever holds the link
-- **Status**: proposed (T05)
+- **Status**: **accepted by the owner, 2026-12-03** ("accept"). Before that: proposed (T05)
 - **What isn't met**: ASVS 6.x for that entry point (no account, no second factor, no lock-out
   beyond the start rate): the key in the link is the only credential
 - **Why**: the feature is "share a terminal with a link"; the user turns it on per tunnel
@@ -337,7 +337,7 @@ really bounded as the documentation says, is the person told, and does a test ho
 - **Look again**: T08 (the README should say a key holder has everything the agent's user has)
 
 ### EXC-04 Read-only web terminals are anonymous
-- **Status**: proposed (T05)
+- **Status**: **accepted by the owner, 2026-12-03** ("accept"). Before that: proposed (T05)
 - **What isn't met**: authentication for a session that starts a program on the user's machine
 - **Why**: a read-only terminal is for showing output (a log, a monitor) to anyone with the address
 - **Which tunnels**: only a terminal on a **public** tunnel is anonymous. On a private tunnel
@@ -354,7 +354,7 @@ really bounded as the documentation says, is the person told, and does a test ho
 - **Look again**: T08
 
 ### EXC-09 The agent reaches sockets and folders as its own user
-- **Status**: proposed (T05)
+- **Status**: **accepted by the owner, 2026-12-03** ("accept"). Before that: proposed (T05)
 - **What isn't met**: file permissions and socket ownership don't carry through a tunnel: a
   visitor reads what the agent's user can read in a served folder, and talks to a Unix socket as
   the agent's user
@@ -388,7 +388,7 @@ really bounded as the documentation says, is the person told, and does a test ho
 - **Look again**: T06 (the test), T08
 
 ### EXC-16 With `--upgrade --allow-remote`, the server can have a machine install a newer release
-- **Status**: proposed (T05)
+- **Status**: **accepted by the owner, 2026-12-03** ("accept"). Before that: proposed (T05)
 - **What isn't met**: ISO-A1's "no message from the server makes the agent run anything", by
   the user's own opt-in
 - **Why**: an administrator keeping a fleet of machines current
