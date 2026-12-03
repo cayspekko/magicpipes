@@ -657,7 +657,9 @@ really bounded as the documentation says, is the person told, and does a test ho
   files outside it (SEC-050)
 - **Edges**: nothing remote; a machine with one user, or only trusted ones, is not exposed
 - **Pinned by**: none (no Windows machine; the release smoke test is the only Windows run)
-- **Told where**: ARCHITECTURE.md (the pipe and ACL parts); **not** SEC-050, and not the README
+- **Told where**: the README, under "Get the binaries" (added 2026-12-03 on the owner's decision:
+  run the agent on Windows only where every local user is trusted, and what another local user
+  can do); ARCHITECTURE.md (the pipe and ACL parts)
 - **Compensating controls**: run the agent on Windows only on a machine with no other local
   users you don't trust
 - **Look again**: when SEC-050 and SEC-051 are tested on the Windows machine

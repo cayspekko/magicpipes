@@ -63,6 +63,11 @@ Prebuilt archives are attached to each
 | Linux x86-64 (static) | `magicpipes-v<version>-x86_64-unknown-linux-musl.tar.gz` |
 | Linux ARM64 (static) | `magicpipes-v<version>-aarch64-unknown-linux-musl.tar.gz` |
 
+**On Windows, run the agent only on a machine where you trust every local user account.** On macOS
+and Linux the agent is protected from other users of the same machine; on Windows it isn't yet:
+another local user can answer the `magicpipes` command in the agent's place, and can change what a
+served folder serves if they can write to it. A Windows machine that only you use is not affected.
+
 Or build from source:
 
 ```bash
