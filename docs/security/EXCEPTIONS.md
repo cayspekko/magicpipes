@@ -41,17 +41,17 @@ really bounded as the documentation says, is the person told, and does a test ho
 | Id | Candidate | Turn | Status |
 |---|---|---|---|
 | EXC-01 | Public tunnels are anonymous: anyone with the address gets in, subject only to an allow-list on ports | T01 | **accepted by the owner, 2026-12-03**; was: proposed (T01), below |
-| EXC-02 | The server ends TLS for HTTP tunnels, browser terminals and desktops, so its operator can read that traffic, a writable terminal's key included. End to end only: `ssh -J` through the gateway, native clients through `magicpipes connect`, port tunnels whose own protocol is encrypted | T08 | proposed (T08), below |
+| EXC-02 | The server ends TLS for HTTP tunnels, browser terminals and desktops, so its operator can read that traffic, a writable terminal's key included. End to end only: `ssh -J` through the gateway, native clients through `magicpipes connect`, port tunnels whose own protocol is encrypted | T08 | **accepted by the owner, 2026-12-03**; was: proposed (T08), below |
 | EXC-03 | A writable web terminal (`--shell --write`) is a shell as the agent's user for whoever holds the link | T05 | **accepted by the owner, 2026-12-03**; was: proposed (T05), below |
 | EXC-04 | Read-only web terminals are anonymous: anyone with the link holds a session and can start up to 60 programs a minute | T05 | **accepted by the owner, 2026-12-03**; was: proposed (T05), below |
 | EXC-05 | The admin token always works, takes no second factor and has no control in the UI | T03 | proposed (T03), below |
-| EXC-06 | That a private tunnel exists is visible: a sign-in redirect where an unknown name gets 404, and "no access" against "not found" once signed in | T01 | proposed (T01), below |
-| EXC-07 | With per-name ACME certificates, every tunnel hostname is in public certificate logs | T07 | proposed (T07), below |
+| EXC-06 | That a private tunnel exists is visible: a sign-in redirect where an unknown name gets 404, and "no access" against "not found" once signed in | T01 | **accepted by the owner, 2026-12-03**; was: proposed (T01), below |
+| EXC-07 | With per-name ACME certificates, every tunnel hostname is in public certificate logs | T07 | **accepted by the owner, 2026-12-03**; was: proposed (T07), below |
 | EXC-08 | A UDP allow-list is not authentication: a source address can be forged | T04 | proposed (T04), below |
 | EXC-09 | The agent reaches sockets and folders as its own user; file permissions don't carry through. `--allow-sensitive-socket` and `--allow-sensitive-root` lift the refusals | T05 | **accepted by the owner, 2026-12-03**; was: proposed (T05), below |
 | EXC-10 | Trust on first use: `--local-https` certificates, RDP certificates, SSH host keys for the browser terminal | T04, T05 | proposed (T04, T05), below |
 | EXC-11 | Windows: the IPC pipe's default ACL, state files under the profile's ACL, only the last path component protected against symlinks | T05 | proposed (T08) with an honest text, below; nothing on Windows was tested, and SEC-050 and SEC-051 stay open (deferred) |
-| EXC-12 | Browser RDP and VNC sessions are readable by the server; VNC also through `magicpipes connect`, since most VNC servers don't encrypt | T04 | proposed (T04), below |
+| EXC-12 | Browser RDP and VNC sessions are readable by the server; VNC also through `magicpipes connect`, since most VNC servers don't encrypt | T04 | **accepted by the owner, 2026-12-03**; was: proposed (T04), below |
 | EXC-13 | Tunnels and the management host share a registrable domain, so browsers treat them as one site, unless the base domain is on the Public Suffix List. `public.allow_cookie_domain` removes one of the mitigations | T02 | proposed (T02), below |
 | EXC-14 | Removal at the identity provider lags: up to `sso_recheck_secs` with a refresh token, up to `session_max_age_secs` without. No SCIM, no back-channel logout. API tokens and machines outlive it until the account is disabled | T03 | proposed (T03), below |
 | EXC-15 | No device posture: access is who you are and your tags, plus the network for ports | T08 | proposed (T08), below |
@@ -93,7 +93,7 @@ really bounded as the documentation says, is the person told, and does a test ho
 - **Look again**: when SEC-007 and SEC-008 close (T02), and at T08
 
 ### EXC-06 That a private tunnel exists is visible
-- **Status**: proposed (T01)
+- **Status**: **accepted by the owner, 2026-12-03** ("Accept"). Before that: proposed (T01)
 - **What isn't met**: ISO-C4 and ISO-C6 for the bare fact that a name is in use ("a refusal about
   someone else's object is indistinguishable from not found")
 - **Why**: a browser has to be sent to sign in for a private name, and names, hostnames and ports
@@ -263,7 +263,7 @@ really bounded as the documentation says, is the person told, and does a test ho
 - **Look again**: T05 (`--local-https`), T08
 
 ### EXC-12 Browser RDP and VNC sessions are readable by the server
-- **Status**: proposed (T04)
+- **Status**: **accepted by the owner, 2026-12-03** ("Accept"). Before that: proposed (T04)
 - **What isn't met**: ASVS 11.7.1, 12.3.1, 12.3.3 (the server, zone Z5, is trusted with the
   session's content); VNC also in transit between the agent and the VNC server, and through
   `magicpipes connect`, since most VNC servers don't encrypt
@@ -476,7 +476,7 @@ really bounded as the documentation says, is the person told, and does a test ho
   member (SEC-080)
 
 ### EXC-07 With per-name certificates, every tunnel's hostname is public
-- **Status**: proposed (T07)
+- **Status**: **accepted by the owner, 2026-12-03** ("Accept"). Before that: proposed (T07)
 - **What isn't met**: ISO-C6 for names: a tunnel's hostname, private ones too, is published in
   certificate transparency logs when the server orders one certificate per name
 - **Why**: that is how publicly trusted certificates work; a wildcard needs DNS-01
@@ -565,7 +565,7 @@ really bounded as the documentation says, is the person told, and does a test ho
 - **Look again**: T08
 
 ### EXC-02 The server ends TLS, so its operator can read tunnel traffic
-- **Status**: proposed (T08). The candidate's text was too narrow ("nothing is end to end
+- **Status**: **accepted by the owner, 2026-12-03** ("Accept"). Before that: proposed (T08). The candidate's text was too narrow ("nothing is end to end
   except SSH through the gateway"); corrected from the reviewer's reading
 - **What isn't met**: parity row "The operator cannot read traffic"; NIST SP 800-207 tenet 2
   only up to the server
