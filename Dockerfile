@@ -1,4 +1,4 @@
-# syntax=docker/dockerfile:1
+# syntax=docker/dockerfile:1@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183
 #
 # Build: static musl binaries in the official Rust Alpine image.
 # Run:   FROM scratch with just the binaries, a CA bundle (ACME needs to verify the CA's
@@ -8,9 +8,13 @@
 #   docker build --target agent -t magicpipes-agent .    the agent alone, for containers and
 #                                                        Kubernetes (docs/KUBERNETES.md)
 
-ARG RUST_VERSION=1.99
+# Images are named by tag and digest: the digest decides what is pulled, and the tag only says what
+# it was (rust:1.99-alpine was Rust 1.99.1 on Alpine 3.24 when pinned; the first line's
+# docker/dockerfile:1 is the build's own front end). The README's "CI and releases" says how to
+# move a pin.
+ARG RUST_IMAGE=rust:1.99-alpine@sha256:44819b27be4c97b0e4d7203bd2e02c4820f97700211b6a37fb4c246a2de59383
 
-FROM rust:${RUST_VERSION}-alpine AS build
+FROM ${RUST_IMAGE} AS build
 # C toolchain for ring and bundled SQLite; ca-certificates is copied into the final image.
 RUN apk add --no-cache musl-dev ca-certificates
 WORKDIR /src

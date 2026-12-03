@@ -698,10 +698,11 @@ files, and pass it with `--config`; its providers are then locked on that server
 
 ### Docker
 
-The [`Dockerfile`](Dockerfile) builds static musl binaries in `rust:1.99-alpine` and copies
-them into a `FROM scratch` image (~30 MB). The image contains only both binaries, a CA bundle
-(ACME has to verify the CA's HTTPS endpoint) and `/data`. It runs as UID 65532. Its `agent` target
-is the agent alone ([in a container or Kubernetes](#in-a-container-or-kubernetes)).
+The [`Dockerfile`](Dockerfile) builds static musl binaries in `rust:1.99-alpine` (pinned by
+digest) and copies them into a `FROM scratch` image (~30 MB). The image contains only both
+binaries, a CA bundle (ACME has to verify the CA's HTTPS endpoint) and `/data`. It runs as UID
+65532. Its `agent` target is the agent alone
+([in a container or Kubernetes](#in-a-container-or-kubernetes)).
 
 ```bash
 $EDITOR docker/magicpipesd.toml        # base_domain, management.hostname, acme_email
@@ -1894,6 +1895,24 @@ to decide whether to upgrade), then create a GitHub release with the tag `v` and
 as `v0.2.0`, on a commit from `main`. The workflow refuses tags without the `v`, tags that aren't on
 `main`, and tags that don't match `Cargo.toml`. Release notes that contain `[security]` mark it as a
 security fix. The toolchain is pinned to Rust 1.99.
+
+Everything the workflows and the Dockerfiles fetch by name is pinned: an action by the commit its
+tag pointed to, with the tag in a comment (`actions/checkout@11d5960… # v4`), and an image by tag
+and digest (`alpine:3@sha256:…`). A tag can be moved to other code; a commit or a digest can't. The
+jobs that build what a release ships restore no build cache. A pin never moves by itself, so a fix
+to an action or a base image arrives only when someone moves its pin. To move one, look up what its
+tag points to now:
+
+```bash
+git ls-remote https://github.com/actions/checkout 'refs/tags/v4' 'refs/tags/v4^{}'   # an action
+docker buildx imagetools inspect alpine:3                                            # an image
+```
+
+For an action, take the line ending in `^{}` if there is one, else the only line; for an image,
+take `Digest`. Read what changed (`https://github.com/<owner>/<action>/compare/<old>...<new>`), put
+the new value wherever the old one stands (`grep -rn <old> .github Dockerfile docker`), and try it
+with a dry run (below) before the next release. `dtolnay/rust-toolchain` is pinned to a commit of
+its `1.99` branch (`refs/heads/1.99`), which also decides the exact Rust release (1.99.1).
 
 To try all of it first, choose **Run workflow** on the workflow's page under Actions: a dry run
 runs the same tests, builds, smoke tests and images, and publishes and pushes nothing.

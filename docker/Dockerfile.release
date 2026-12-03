@@ -1,4 +1,4 @@
-# syntax=docker/dockerfile:1
+# syntax=docker/dockerfile:1@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183
 #
 # A release's container images: the same images as the Dockerfile at the top of the repository, but
 # made from the static Linux binaries the release has already built and smoke-tested, so the images
@@ -8,7 +8,9 @@
 #   --target agent   the agent alone, for containers and Kubernetes (docs/KUBERNETES.md)
 #   (no --target)    the server
 
-ARG BASE=alpine:3
+# Named by tag and digest: the digest decides what is pulled, and the tag only says what it was
+# (alpine:3 was 3.24.4 when pinned). The README's "CI and releases" says how to move a pin.
+ARG BASE=alpine:3@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
 
 # Runs on the machine doing the build, whatever the target platform: it only provides the CA bundle
 # and the directories.
