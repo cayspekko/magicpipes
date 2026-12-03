@@ -2,7 +2,7 @@
 
 - **Severity**: Medium (needs an earlier compromise of the account's session or API token; then
   access outlives the documented way to take the account back)
-- **Status**: open: what a reset removes is the owner's decision; `agent.enroll` is now audited (T02)
+- **Status**: open. **The owner decided on 2026-12-03**: after a reset, list the account's SSH keys and machines for review with a way to remove each, and always delete unused enrollment tokens (ledger "Decided after the final report"); not built yet. `agent.enroll` is audited since T02
 - **Found**: T01, by review (candidate T01-R-3); no test yet
 - **Breaks**: ISO-I7 · ASVS V6, V7 (credentials and sessions ended on recovery) · CWE-613
 - **Attacker**: whoever briefly held Alice's session or one of her API tokens
