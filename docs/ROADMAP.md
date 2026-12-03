@@ -628,6 +628,34 @@ nothing more.
   it. *Built so that it stays within the rule: the message (`ServerOpen::Upgrade`) carries nothing
   for the agent to act on, and the agent chooses the release and its source.*
 
+## Security: what the 2026-11 audit proposed
+
+A security audit ran in November 2026 ([final report](security/FINAL-REPORT.md)). Besides its
+fixes, it compared MagicPipes with Zscaler Private Access, Cloudflare Access and ngrok
+([the comparison](security/turns/T08/PARITY.md)) and proposed six features, in this order:
+
+1. **A second factor administrators can require.** Sign-in codes are each person's choice today;
+   an organization setting requires them for everyone who signs in with a password.
+2. **API tokens that can't create lasting access.** A token today can add an SSH key, enroll a
+   machine or make another token, so stealing one can outlast its revocation. A token without
+   those powers limits what a theft is worth.
+3. **A signed identity for applications.** Beside the plain `X-MagicPipes-User` header, a
+   short-lived signed token with the tunnel's hostname as its audience, for applications that can
+   be reached some other way than through their tunnel.
+4. **An export of the audit log.** A stream of audit entries to a file or a webhook, private
+   tunnels' refusals included, so a copy exists outside the server's own database.
+5. **An IP allow-list for HTTP tunnels.** `--allow-cidr` exists for ports only.
+6. **Separate browser sites for public deployments.** How to put a base domain on the Public
+   Suffix List, so that browsers treat each tunnel as its own site.
+
+Decided with the audit and still to build (the audit's ledger has each decision,
+[`security/LEDGER.md`](security/LEDGER.md) "Decided after the final report"): an 8-hour pass for
+`magicpipes connect` with an API token; a share per member and a limit per visitor address for port
+connections; a released name held for its last owner for 30 days; SSH keys and machines listed for
+review after a password reset; limits per member for ports, sign-in exchanges and registrations;
+the agent ending a removed tunnel's raw connections; the release pipeline pinned, then an SBOM,
+provenance and signed images; the two Windows findings fixed and tested on Windows.
+
 ## Compatibility
 
 - New protocol fields default so old agents keep working (missing `kind` = `http`).
@@ -674,3 +702,6 @@ Each phase ships on its own with end-to-end tests and a case in the cross-platfo
 | 12c | Upgrades, machines: `magicpipes --upgrade`, a new run taking over from the old without cutting its streams | yes | done (background agents on Linux and macOS) |
 | 12d | Upgrades from the UI: the server itself, by administrators; and asking a machine to upgrade itself, where its own user turned that on (`--allow-remote`) | yes | done |
 | 12e | One port: the management host as a second site on the tunnels' 443, chosen by SNI (`management.listen` = `public.https_listen`), so nothing has to split the port in front | yes | done |
+| 13 | Security, decided with the 2026-11 audit ([list](#security-what-the-2026-11-audit-proposed)): limits per member and per visitor for ports, sign-in exchanges and registrations; a 30-day hold on released names; a review list after a password reset; an 8-hour pass for API tokens' `connect`; `remove` ends raw connections; the Windows findings | yes | planned |
+| 13b | Security, proposed by the audit: a required second factor; API tokens that can't create lasting access; a signed identity for applications; an audit log export; an IP allow-list for HTTP tunnels; Public Suffix List guidance | yes | planned, in that order |
+| 13c | The release pipeline: actions and base images pinned, no restored cache in release builds; then an SBOM, provenance and signed images | none | planned |

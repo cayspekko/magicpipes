@@ -635,8 +635,8 @@ really bounded as the documentation says, is the person told, and does a test ho
   own: 2.4.1 and 15.2.2 (the resource findings), 3.5.x (SEC-013, fixed in T09), 7.2.1, 12.3.1 and 12.3.3
   (EXC-21, EXC-12), 13.2.4 and 13.2.5 (SEC-049, SEC-078), 16.4.2 (SEC-066)
 - **Pinned by**: none (absent features)
-- **Told where**: nowhere yet; the draft `SECURITY.md` says which level the product was
-  checked against
+- **Told where**: `SECURITY.md` at the repository's root (since 2026-12-03) says which level
+  the product was checked against and points here
 - **Compensating controls**: the operator's own vault, log shipping and password policy at
   the identity provider (single sign-on avoids the password requirements)
 - **Look again**: each release; 15.1.1 closes with `SECURITY.md`, 15.1.2 with SEC-075
