@@ -1,7 +1,7 @@
 # SEC-090 A TCP stream a hostile server keeps open still reaches a target after its user removed the tunnel
 
 - **Severity**: Info (the target was the user's choice when the stream opened; what is lost is that `magicpipes remove` cuts a hostile server off at once)
-- **Status**: listed for the owner (a design choice written in ARCHITECTURE.md "Lifecycle policies"); not on a fix list
+- **Status**: open. **The owner decided on 2026-12-03**: the agent ends a removed tunnel's raw TCP connections itself (ledger "Decided after the final report"); not built yet
 - **Found**: T09, by test (candidate T09-4; lead LR-48)
 - **Breaks**: ISO-A1 at its edge · CWE-672
 - **Attacker**: T6, a hostile or compromised server, through streams it opened before the removal
