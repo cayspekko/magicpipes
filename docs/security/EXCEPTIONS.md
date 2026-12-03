@@ -318,8 +318,12 @@ really bounded as the documentation says, is the person told, and does a test ho
   beyond the start rate): the key in the link is the only credential
 - **Why**: the feature is "share a terminal with a link"; the user turns it on per tunnel
   (`--shell --write`)
+- **Which tunnels**: a terminal is a web tunnel like any other. **On a public one, the link is
+  all it takes. On a private one, a visitor must first sign in and share a tag with the tunnel,
+  and then still needs the link**: the key alone gets nobody in (clarified with the owner,
+  2026-12-03)
 - **Who is exposed, to whom**: the agent's machine and everything its user can read or run, to
-  whoever holds the link: files, `config.json` (the agent's token), `SSH_AUTH_SOCK`, cloud
+  whoever holds the link (and, on a private tunnel, is also admitted to it): files, `config.json` (the agent's token), `SSH_AUTH_SOCK`, cloud
   credentials in the environment. On Linux also the agent's own environment (SEC-053)
 - **Edges**: nothing starts without the key (no key, a wrong one and an empty one start no
   program); the key is in the URL's fragment, never in a query string or a log; the handshake's
@@ -336,6 +340,9 @@ really bounded as the documentation says, is the person told, and does a test ho
 - **Status**: proposed (T05)
 - **What isn't met**: authentication for a session that starts a program on the user's machine
 - **Why**: a read-only terminal is for showing output (a log, a monitor) to anyone with the address
+- **Which tunnels**: only a terminal on a **public** tunnel is anonymous. On a private tunnel
+  only people who signed in and share a tag with it reach the terminal, as for any private
+  tunnel, and this exception doesn't apply (clarified with the owner, 2026-12-03)
 - **Who is exposed, to whom**: the program's output, and the machine's capacity for up to 60
   program starts a minute, to anyone who can reach the tunnel
 - **Edges**: input is discarded; `--max-clients` (5 by default) and 60 starts a minute bound it;
