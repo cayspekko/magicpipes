@@ -1,7 +1,7 @@
 # SEC-091 Raw TCP port tunnels share one pool of connections with no share per client or per machine: one member's machines can hold them all
 
 - **Severity**: Medium (one member stops every other tenant's TCP port tunnels for as long as they hold the connections; HTTP tunnels, SSH and the management host are not affected)
-- **Status**: open. **The owner decided on 2026-12-02 to add the limits** (a share per member and a limit per visitor address, as settings; ledger "Decided after the final report"); not built yet. A test records the finding since T10 (it fails and stays ignored)
+- **Status**: fixed after the audit (not reviewed by the audit's reviewer). The owner decided on 2026-12-02 to add the limits (ledger "Decided after the final report", 5); built on 2026-12-03, see "Fix"
 - **Found**: T09, by the fixer (a sibling of SEC-077) and confirmed by the reviewer (candidate T09-R-2)
 - **Breaks**: ISO-Q1 · ASVS 15.2.2, 2.4.1 · API Security API4 · CWE-770
 - **Attacker**: T2, a member with a few enrolled machines; or T1 against a member's `--allow-any` port tunnel whose application holds connections
@@ -25,4 +25,17 @@ One client address, and one machine's tunnels, hold at most a share of the serve
 
 ## Fix
 
+Fixed after the audit (not reviewed by the audit's reviewer), commit `COMMIT-SEC-091`: two shares of `[ports] max_connections`, both settings (`data/ports.rs` `Shares`).
+
+- `max_connections_per_member`: what one member's port tunnels may hold, counted across all their machines; a service agent, which nobody owns, has a share of its own. Unset: a quarter of `max_connections` (2,500 at the default).
+- `max_connections_per_client`: what one client address may hold (an IPv6 /48 counts as one, as on the other listeners). Default 256.
+
+A connection past either share is closed at once, counted as refused on the tunnel, and logged at most once every 10 s with a count. README (the limits table), ARCHITECTURE.md ("Security", raw ports) and both example configurations say so.
+
+What it leaves: four members who each fill their quarter, or 40 addresses at 256 each, still fill the pool at the defaults. `magicpipes connect` connections take places from the same pool under their own limit of 64 per person, not under a member's share.
+
+**The test's control changed.** As written in T10, `one_members_port_tunnel_cannot_hold_every_port_connection` required Mallory to hold all 8 of 8 places before Alice tried, which is the finding itself and can't hold once a member has a share. The control now is that Mallory tries for all 8 and holds her share (2); what the test asserts about Alice is unchanged.
+
 ## Verification
+
+Not reviewed by the audit's reviewer. By the fixer, 2026-12-03, macOS: `trust` `one_members_port_tunnel_cannot_hold_every_port_connection` (no longer ignored) and the new `one_address_holds_only_its_share_of_port_connections` pass; unit tests `data::ports` `a_member_and_an_address_hold_a_share_of_the_port_connections`, `a_members_share_spans_their_machines_and_comes_back` pass.

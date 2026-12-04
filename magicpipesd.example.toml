@@ -121,6 +121,9 @@ acme_directory = "letsencrypt"
 # public_host = "example.com"          # host in tcp:// and udp:// URLs (default: management.hostname)
 # proxy_protocol = false               # as in [public]; the proxy must be in trusted_proxies
 # max_connections = 10000              # open TCP connections across all port tunnels
+# max_connections_per_member = 2500     # of those, one member's tunnels across all their machines (default: a quarter
+#                                       # of max_connections); a service agent has a share of its own
+# max_connections_per_client = 256      # of those, one client address (per /48 for IPv6)
 # tcp_idle_timeout_secs = 3600          # close a TCP connection after this long with no byte moving. Off by default
 # udp_idle_timeout_secs = 60
 # udp_max_flows = 128                  # UDP clients tracked at once per tunnel; one address may hold an eighth

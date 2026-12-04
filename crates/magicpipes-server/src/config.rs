@@ -872,6 +872,12 @@ pub struct PortsConfig {
     pub proxy_protocol: bool,
     /// Open TCP connections across all port tunnels.
     pub max_connections: usize,
+    /// Of those, what one member's tunnels may hold, across all their machines (a service agent
+    /// counts as a member of its own). Unset: a quarter of `max_connections` (SEC-091).
+    pub max_connections_per_member: Option<usize>,
+    /// Of those, what one client address may hold (an IPv6 /48 counts as one, as on the other
+    /// listeners).
+    pub max_connections_per_client: usize,
     /// Close a TCP connection after this long with no byte moving in either direction. Off by
     /// default: plenty of protocols keep a quiet connection open on purpose.
     pub tcp_idle_timeout_secs: Option<u64>,
@@ -889,6 +895,8 @@ impl Default for PortsConfig {
             public_host: None,
             proxy_protocol: false,
             max_connections: 10_000,
+            max_connections_per_member: None,
+            max_connections_per_client: 256,
             tcp_idle_timeout_secs: None,
             udp_idle_timeout_secs: 60,
             udp_max_flows: 128,
@@ -1355,6 +1363,7 @@ mode = "dev-ca"
 [ports]
 range = "65500-65535"
 tcp_idle_timeout_secs = 600
+max_connections_per_member = 300
 [users]
 bootstrap_admins = ["ann@example.com"]
 allowed_email_domains = ["example.com"]
@@ -1407,7 +1416,7 @@ key_file = "/data/provided-certs/abc.key"
         c.validate().unwrap();
         let written = c.to_toml().unwrap();
         assert_eq!(c.tls.certificates.len(), 2);
-        for line in ["kind = \"github\"", "[[tls.certificates]]", "cert_file = \"/data/provided-certs/abc.crt\"", "client_secret_file = \"/data/oidc-secrets/authentik\"", "trust_email = true", "allow_unverified_admin = true", "body_idle_timeout_secs = 90", "allow_cookie_domain = true", "max_connections = 100", "max_connections_per_client = 10", "tcp_idle_timeout_secs = 600", "max_agents_per_user = 3", "jwks_url = \"https://team.example.com/certs\"", "auto_create = true", "sign_out_url = \"https://team.example.com/logout\"", "[smtp]", "password_file = \"/data/smtp-password\""] {
+        for line in ["kind = \"github\"", "[[tls.certificates]]", "cert_file = \"/data/provided-certs/abc.crt\"", "client_secret_file = \"/data/oidc-secrets/authentik\"", "trust_email = true", "allow_unverified_admin = true", "body_idle_timeout_secs = 90", "allow_cookie_domain = true", "max_connections = 100", "max_connections_per_client = 10", "tcp_idle_timeout_secs = 600", "max_connections_per_member = 300", "max_connections_per_client = 256", "max_agents_per_user = 3", "jwks_url = \"https://team.example.com/certs\"", "auto_create = true", "sign_out_url = \"https://team.example.com/logout\"", "[smtp]", "password_file = \"/data/smtp-password\""] {
             assert!(written.contains(line), "{line} in {written}");
         }
         assert_eq!(written.matches("kind = ").count(), 1, "a provider that speaks OpenID Connect doesn't say so: {written}");

@@ -301,6 +301,8 @@ pub struct DataPlane {
     /// Ports in the route table that could not be bound, with the reason.
     bind_errors: Mutex<HashMap<(Kind, u16), String>>,
     tcp_permits: Arc<Semaphore>,
+    /// What one member's tunnels and one client address hold of them, on the public ports.
+    port_shares: ports::Shares,
     /// Cancelled at shutdown: closes every port listener.
     shutdown: CancellationToken,
     me: Weak<DataPlane>,
@@ -350,6 +352,7 @@ impl DataPlane {
         let dp = Arc::new_cyclic(|me| Self {
             routes: RwLock::new(Arc::new(RouteTable::default())),
             tcp_permits: Arc::new(Semaphore::new(settings.ports.max_connections)),
+            port_shares: ports::Shares::default(),
             settings,
             listeners: Mutex::default(),
             bind_errors: Mutex::default(),

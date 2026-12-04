@@ -7380,12 +7380,16 @@ async fn echoed_port_connection(port: u16) -> Option<tokio::net::TcpStream> {
 
 /// SEC-091, ISO-Q1, CWE-770. One member's TCP port tunnel can't take every place of the server's
 /// port connections from another member's: with `[ports] max_connections = 8`, Mallory's
-/// `--allow-any` TCP tunnel, whose application never closes a connection, holds 8 connections
-/// (each echoed, so each is through to her application); Alice's `--allow-any` TCP tunnel must
-/// still take a connection and echo it, and her application see it. The controls: Alice's tunnel
-/// echoes before Mallory's 8, and all 8 of Mallory's got through.
+/// `--allow-any` TCP tunnel, whose application never closes a connection, tries to hold 8
+/// connections (each echoed, so each is through to her application); Alice's `--allow-any` TCP
+/// tunnel must still take a connection and echo it, and her application see it. The controls:
+/// Alice's tunnel echoes before Mallory's connections; Mallory's got through to her application
+/// up to her share (a quarter of the pool, 2) and no further.
+///
+/// As first written (T10) the control was that all 8 of Mallory's got through, which is the
+/// finding itself: with a share per member she can't hold 8 of 8, so the control now says what
+/// she holds after trying for all of them. What the test asserts about Alice is unchanged.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "SEC-091 (open, the owner's number): one member's port tunnel holds every place of [ports] max_connections"]
 async fn one_members_port_tunnel_cannot_hold_every_port_connection() {
     let env = Env::with_settings(Tls::DevCa, "trusted_proxies = [\"127.0.0.1/32\"]", "max_connections = 8\n").await;
     let cast = Cast::new(&env).await;
@@ -7397,27 +7401,65 @@ async fn one_members_port_tunnel_cannot_hold_every_port_connection() {
         let control = echoed_port_connection(alices).await;
         assert!(control.is_some(), "the control: Alice's port tunnel echoes before Mallory's connections");
     }
-    // The control's connection is closed; its place may take a moment to come back, so Mallory
-    // tries again until she holds 8 (at most 30 s).
-    let mut held = Vec::new();
-    let until = std::time::Instant::now() + Duration::from_secs(30);
-    while held.len() < 8 {
-        assert!(std::time::Instant::now() < until, "the control: Mallory got only {} connections through", held.len());
+    // Mallory tries for all 8 places and keeps every connection she gets; five tries in a row
+    // that the server turns away are where she stops.
+    let (mut held, mut turned_away) = (Vec::new(), 0);
+    while held.len() < 8 && turned_away < 5 {
         match echoed_port_connection(mallorys).await {
-            Some(c) => held.push(c),
-            None => tokio::time::sleep(Duration::from_millis(100)).await,
+            Some(c) => {
+                held.push(c);
+                turned_away = 0;
+            }
+            None => {
+                turned_away += 1;
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
         }
     }
-    assert!(mallory_app.accepted() >= 8, "the control: Mallory's application holds {} connections", mallory_app.accepted());
+    assert_eq!(held.len(), 2, "the control: of the 8 places Mallory tried for, her tunnel holds her share, a quarter");
+    assert!(mallory_app.accepted() >= 2, "the control: Mallory's application holds {} connections", mallory_app.accepted());
     let seen = alice_app.accepted();
     let alice = echoed_port_connection(alices).await;
     assert!(
         alice.is_some() && alice_app.accepted() > seen,
-        "with Mallory holding 8 connections, Alice's port tunnel took none: echoed {}, her application saw {} new",
+        "with Mallory holding all she can, Alice's port tunnel took none: echoed {}, her application saw {} new",
         alice.is_some(),
         alice_app.accepted() - seen
     );
+    // A place Mallory gives back is hers to take again: the share counts open connections.
+    held.pop();
+    env.eventually("a place Mallory gave back can be taken again", Duration::from_secs(10), || async { echoed_port_connection(mallorys).await.is_some() }).await;
     drop(held);
+}
+
+/// SEC-091, ISO-Q1, CWE-770. One client address can't take every place of the server's port
+/// connections either: with `[ports] max_connections = 8`, a member's share of all 8 and
+/// `max_connections_per_client = 2`, the address 203.0.113.7 (named by a trusted proxy's PROXY
+/// header) holds 2 connections to Alice's `--allow-any` TCP tunnel and its third is turned away;
+/// 203.0.113.8 still gets one through. The controls: the first two echoed, and a place the
+/// address gives back is its to take again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_address_holds_only_its_share_of_port_connections() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let ports = "max_connections = 8\nmax_connections_per_member = 8\nmax_connections_per_client = 2\nproxy_protocol = true\n";
+    let env = Env::with_settings(Tls::DevCa, "trusted_proxies = [\"127.0.0.1/32\"]", ports).await;
+    let cast = Cast::new(&env).await;
+    let app = entry::CountingTcp::start().await;
+    let port = cast.add(&env, &cast.laptop_a, &[&app.port.to_string(), "--tcp", "--allow-any", "--name", "adb"]).await["public_port"].as_u64().unwrap() as u16;
+    let from = |client: &'static str| async move {
+        let mut tcp = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.ok()?;
+        tcp.write_all(format!("PROXY TCP4 {client} 127.0.0.1 40000 {port}\r\nping").as_bytes()).await.ok()?;
+        let mut got = [0u8; 4];
+        tokio::time::timeout(Duration::from_secs(5), tcp.read_exact(&mut got)).await.ok()?.ok()?;
+        (&got == b"ping").then_some(tcp)
+    };
+    let mut held = vec![from("203.0.113.7").await, from("203.0.113.7").await];
+    assert!(held.iter().all(Option::is_some), "the control: the address's first two connections echo");
+    assert!(from("203.0.113.7").await.is_none(), "a third connection from one address got through, past max_connections_per_client = 2");
+    let other = from("203.0.113.8").await;
+    assert!(other.is_some(), "with one address at its limit, another address's connection was turned away");
+    held.pop();
+    env.eventually("a place the address gave back can be taken again", Duration::from_secs(10), || async { from("203.0.113.7").await.is_some() }).await;
 }
 
 /// LR-57, SEC-088, ISO-Q5. A session that ends on an I/O error says so in the server's log, every

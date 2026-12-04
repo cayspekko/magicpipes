@@ -80,6 +80,11 @@ acme_directory = "letsencrypt-staging"   # switch to "letsencrypt" once it works
 # docker-compose.yml.
 # [ports]
 # range = "65500-65535"
+# Open TCP connections across all port tunnels, and of those, what one member's tunnels (a quarter
+# unless set) and one client address may hold.
+# max_connections = 10000
+# max_connections_per_member = 2500
+# max_connections_per_client = 256
 
 # The SSH gateway (`magicpipes add 22 --ssh`, `ssh -J`). Also publish the port in docker-compose.yml.
 # [ssh]

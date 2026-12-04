@@ -1405,7 +1405,18 @@ minutes, doubling after each further failure up to a day (`agent/upgrades.rs`, S
   enforces allow-lists on every connection, and an allow-list it cannot read keeps the tunnel
   unpublished (fail closed); behind a TCP proxy, only `proxy_protocol` with `trusted_proxies`
   makes the checked address the client's. Raw ports are bounded by `[ports] max_connections`
-  (TCP), `udp_max_flows` per tunnel and `max_ports_per_agent`.
+  (TCP), `udp_max_flows` per tunnel and `max_ports_per_agent`. That pool is one for every port
+  tunnel of every machine, and a raw connection has no request that ends and, by default, no idle
+  time-out, so two shares apply to public ports' connections (`ports::Shares`, SEC-091): one
+  member's tunnels, across all their machines, hold at most `max_connections_per_member` (a
+  quarter of the pool unless set; a service agent, which nobody owns, has a share of its own),
+  and one client address (`forwarded::network_key`, as on the listeners) at most
+  `max_connections_per_client` (256). Both are counted when a connection opens (the address
+  once the PROXY header has named it, the member once the route is known) and given back when
+  it ends: two brief locks per connection, none per byte. What they leave: four members who
+  each fill their quarter, or 40 addresses at 256 each, still fill the pool at the defaults;
+  `magicpipes connect` connections take places from the same pool under their own limit of 64
+  per person, not under a member's share.
 * No open proxy: `CONNECT` is refused, absolute-form URIs must match `Host`, and the TLS SNI must
   equal the `Host` header (421 otherwise). Unknown hostnames get no certificate at all, since
   certificates are never issued on demand from SNI.
