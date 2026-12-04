@@ -435,6 +435,12 @@ gets in; `docs/ARCHITECTURE.md` lists its limits.
 - **Machines per member.** `[users] max_agents_per_user` (25) bounds the machines a member enrolls
   themself, counting tokens not used yet, since limits per agent would otherwise multiply with
   every machine. Administrators aren't limited, for themselves or on someone's behalf.
+- **Tunnels, ports and new hostnames per member.** For the same reason a member's machines are
+  counted together: `[users] max_tunnels_per_user` (100), `max_ports_per_user` (a quarter of the
+  `[ports]` range, or a machine's share if that is more) and `max_new_certificates_per_user_per_day`
+  (20, with ACME). A new tunnel past one is refused with `limit_reached`; existing ones stay. New
+  hostnames are counted per member apart from their machines, so removing a machine gives none
+  back. Administrators' machines and service agents have only the limits per agent.
 - **The first admin.** `[users] bootstrap_admins` lists verified emails that become admin when
   their account is created at their first SSO login. It doesn't change an existing account's
   role. Without it, the first user is created with the admin token.

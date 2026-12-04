@@ -1540,12 +1540,15 @@ async fn a_removed_provider_is_not_left_on_offer_when_the_settings_reload_fails(
 
 /// L29, ISO-Q3. Each change one agent makes to its tunnels rebuilds the whole route table once
 /// (`publish`, under the registry lock), and an unchanged registration none
-/// (`registering_again_with_one_run_publishes_nothing`). Nothing else limits how often: this pins
-/// that a churn of register and unregister from one agent publishes once per change, with 200
-/// other tunnels in the table, and prints what it costs (not asserted).
+/// (`registering_again_with_one_run_publishes_nothing`). How often is limited since the audit
+/// (`[agents] max_registrations_per_minute`, `a_machines_registrations_have_a_rate`); this turns the
+/// rate off and pins that a churn of register and unregister from one agent publishes once per
+/// change, with 200 other tunnels in the table, and prints what it costs (not asserted).
 #[tokio::test]
 async fn one_agents_registration_churn_publishes_once_per_change() {
-    let f = fixture();
+    let dir = std::env::temp_dir().join(format!("mp-control-{}", secret::random_string(8)));
+    std::fs::create_dir_all(&dir).unwrap();
+    let f = fixture_in(dir, "max_registrations_per_minute = 0");
     for i in 0..100 {
         let other = f.agent(&format!("other-{i}"));
         for j in 0..2 {
@@ -1604,7 +1607,7 @@ async fn a_panic_under_the_registry_lock_does_not_stop_every_registration() {
 
 /// SEC-066, ISO-Q3: what one machine writes to the audit log can't push out what others wrote.
 /// An administrator's entry, then one agent's register and unregister churn through the real
-/// registry (500 cycles, with no rate limit in the way), then, to reach `MAX_AUDIT_ROWS` (100,000;
+/// registry (500 cycles, with the rate limit of SEC-066's rest turned off), then, to reach `MAX_AUDIT_ROWS` (100,000;
 /// a constant, so no test-sized limit without product code) in seconds, the same agent's rows
 /// copied in one transaction; then the hourly `prune`. Control: the entry is there before.
 #[tokio::test]
@@ -1612,7 +1615,7 @@ async fn one_machines_registrations_cannot_push_an_administrators_entry_out_of_t
     use crate::authz::Role;
     let dir = std::env::temp_dir().join(format!("mp-control-{}", secret::random_string(8)));
     std::fs::create_dir_all(&dir).unwrap();
-    let f = fixture_in(dir.clone(), "");
+    let f = fixture_in(dir.clone(), "max_registrations_per_minute = 0");
     let admin = Principal::AdminToken;
     let (ann, _) = f.cp.create_user(&admin, "ann@example.com", "", Role::Member, Some("correct horse battery")).await.unwrap();
     let kept = || f.cp.store.audit_entries(1_000_000).unwrap().iter().any(|a| a.action == "user.create" && a.resource == ann.id);
@@ -1679,4 +1682,78 @@ async fn the_record_of_lost_reports_outlasts_a_flood_of_failed_sign_ins() {
     f.cp.prune();
     assert!(failed() < 100_001, "control: the prune trimmed the failed sign-ins");
     assert!(kept(), "a flood of failed sign-ins pushed the record of lost connection reports out of the audit log");
+}
+
+/// SEC-080, ISO-Q3: a member's tunnels are counted across their machines. With
+/// `max_tunnels_per_user = 3` (and 2 per machine, the fixture's), Ann's two machines hold three
+/// tunnels and her fourth is refused, on either machine and on a third; registering one she has
+/// again still works, and removing one makes room. Bob's machine, an administrator's two machines
+/// and a service agent aren't held to Ann's count or, the last two, to any count per member.
+#[tokio::test]
+async fn a_members_tunnels_are_counted_across_their_machines() {
+    use crate::authz::Role;
+    use crate::control::EnrollmentOptions;
+    let f = fixture_in(fixture().stop(), "[users]\nmax_tunnels_per_user = 3");
+    let admin = Principal::AdminToken;
+    let (ann, _) = f.cp.create_user(&admin, "ann@example.com", "", Role::Member, Some("correct horse battery")).await.unwrap();
+    let (bob, _) = f.cp.create_user(&admin, "bob@example.com", "", Role::Member, Some("correct horse battery")).await.unwrap();
+    let (root, _) = f.cp.create_user(&admin, "root@example.com", "", Role::Admin, Some("correct horse battery")).await.unwrap();
+    let machine_of = |owner: &str, name: &str| {
+        let opts = EnrollmentOptions { owner_user_id: Some(owner.to_string()), ..Default::default() };
+        f.cp.enroll(&EnrollRequest { enrollment_token: f.cp.create_enrollment(&admin, opts).unwrap(), agent_name: name.into() }).unwrap().agent_id
+    };
+    let (a1, a2, a3) = (machine_of(&ann.id, "a1"), machine_of(&ann.id, "a2"), machine_of(&ann.id, "a3"));
+    let first = f.cp.register(&a1, None, &http("ann-1")).unwrap();
+    f.cp.register(&a1, None, &http("ann-2")).unwrap();
+    f.cp.register(&a2, None, &http("ann-3")).unwrap();
+    for (machine, what) in [(&a2, "her second machine"), (&a3, "a third machine")] {
+        let e = f.cp.register(machine, None, &http("ann-4")).unwrap_err();
+        assert!(e.is(ErrorCode::LimitReached) && e.message.contains("at most 3 tunnels"), "a fourth tunnel on {what}: {e:?}");
+    }
+    f.cp.register(&a1, None, &RegisterTunnel { id: Some(first.id.clone()), ..http("ann-1") }).expect("one she has, registered again");
+    f.cp.register(&machine_of(&bob.id, "b1"), None, &http("bob-1")).expect("another member's machine");
+    let (r1, r2) = (machine_of(&root.id, "r1"), machine_of(&root.id, "r2"));
+    for (machine, name) in [(&r1, "root-1"), (&r1, "root-2"), (&r2, "root-3"), (&r2, "root-4")] {
+        f.cp.register(machine, None, &http(name)).expect("an administrator's machines aren't limited per member");
+    }
+    let (ci1, ci2) = (f.agent("ci1"), f.agent("ci2"));
+    for (machine, name) in [(&ci1, "ci-1"), (&ci1, "ci-2"), (&ci2, "ci-3"), (&ci2, "ci-4")] {
+        f.cp.register(machine, None, &http(name)).expect("service agents have the limits per agent only");
+    }
+    f.cp.unregister(&a1, None, &first.id).unwrap();
+    f.cp.register(&a3, None, &http("ann-4")).expect("room again once she removed one");
+}
+
+/// SEC-066's rest, ISO-Q3: a machine adds, changes or removes at most
+/// `max_registrations_per_minute` tunnels a minute (4 here), each of which is an audit row and a
+/// new route table for everyone. The fifth is refused with `rate_limited` and writes nothing;
+/// registering a tunnel again as it is, which a reconnecting agent does, is never counted or
+/// refused; a removal is never refused; another machine isn't affected; the allowance comes back
+/// with time. The control: the first four are accepted and audited.
+#[tokio::test]
+async fn a_machines_registrations_have_a_rate() {
+    let f = fixture_in(fixture().stop(), "max_registrations_per_minute = 4");
+    let (m, other) = (f.agent("mallory"), f.agent("other"));
+    let rows = || f.cp.store.audit_entries(1_000_000).unwrap().into_iter().filter(|a| a.action.starts_with("tunnel.")).count();
+    let kept = f.cp.register(&m, None, &http("kept")).unwrap();
+    let churn = f.cp.register(&m, None, &http("churn")).unwrap();
+    f.cp.unregister(&m, None, &churn.id).unwrap();
+    f.cp.register(&m, None, &RegisterTunnel { target: "http://127.0.0.1:4000".into(), ..http("kept") }).expect("the fourth: a change");
+    assert_eq!(rows(), 4, "the control: two added, one removed, one changed");
+    let again = RegisterTunnel { id: Some(kept.id.clone()), target: "http://127.0.0.1:4000".into(), ..http("kept") };
+    for _ in 0..50 {
+        f.cp.register(&m, None, &again).expect("a tunnel registered again as it is");
+    }
+    let fifth = f.cp.register(&m, None, &http("churn")).unwrap_err();
+    assert!(fifth.is(ErrorCode::RateLimited), "{fifth:?}");
+    let changed = f.cp.register(&m, None, &RegisterTunnel { target: "http://127.0.0.1:5000".into(), ..again.clone() }).unwrap_err();
+    assert!(changed.is(ErrorCode::RateLimited), "{changed:?}");
+    assert_eq!(rows(), 4, "what was refused wrote nothing");
+    f.cp.register(&other, None, &http("theirs")).expect("another machine has its own allowance");
+    f.cp.unregister(&m, None, &kept.id).expect("a removal is never refused");
+    assert!(f.data.lookup(&kept.hostname).is_none(), "the tunnel is gone");
+    // A quarter of a minute later one more fits (4 a minute); set back rather than waited for.
+    f.cp.state.lock().unwrap().registrations.get_mut(&m).unwrap().at -= Duration::from_secs(16);
+    f.cp.register(&m, None, &http("later")).expect("the allowance comes back");
+    assert!(f.cp.register(&m, None, &http("later-2")).unwrap_err().is(ErrorCode::RateLimited));
 }

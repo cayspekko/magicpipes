@@ -720,6 +720,12 @@ pub struct AgentsConfig {
     /// have up to 128 MiB of data on its way to the server. An agent asking for more goes on with
     /// these.
     pub max_connections: usize,
+    /// Tunnels one agent may add, change or remove per minute: each is a row in the audit log
+    /// and a new route table for everyone (SEC-066). Registering a tunnel again as it is, which
+    /// is what an agent does when it reconnects, isn't counted, and a removal is counted but
+    /// never refused. Unset: 60, or `max_tunnels_per_agent` if that is more, so an agent can
+    /// always bring all its tunnels back at once. 0: no limit.
+    pub max_registrations_per_minute: Option<u32>,
 }
 
 impl Default for AgentsConfig {
@@ -731,6 +737,7 @@ impl Default for AgentsConfig {
             max_new_certificates_per_day: 20,
             enrollment_ttl_secs: 3600,
             max_connections: 4,
+            max_registrations_per_minute: None,
         }
     }
 }
@@ -802,6 +809,22 @@ pub struct UsersConfig {
     /// Machines a member may enroll for themself, counting tokens not used yet, since limits per
     /// agent would otherwise multiply with every machine. 0: no limit. Administrators aren't limited.
     pub max_agents_per_user: usize,
+    /// Tunnels a member may have across all their machines, since `max_tunnels_per_agent` would
+    /// otherwise multiply with every machine (SEC-080). 0: no limit. Administrators aren't
+    /// limited, and a service agent has only the limits per agent.
+    pub max_tunnels_per_user: usize,
+    /// Public TCP/UDP ports a member may hold across all their machines. Unset: a quarter of the
+    /// `[ports] range`, or `max_ports_per_agent` if that is more, so one member's machines can't
+    /// take the whole range. 0: no limit. Administrators aren't limited.
+    pub max_ports_per_user: Option<usize>,
+    /// With ACME, new HTTPS hostnames (certificate orders) a member's machines may add per 24
+    /// hours, together. 0: no limit. Administrators aren't limited.
+    pub max_new_certificates_per_user_per_day: usize,
+    /// Single sign-ons being finished with their providers at once (the code exchange). Each
+    /// provider may hold an equal share of them, at most half, so providers that stop answering
+    /// hold up only their own sign-ins (SEC-081); with more providers than places each holds
+    /// one, and that no longer follows.
+    pub max_sign_in_exchanges: usize,
     /// How often a single sign-on's session is checked with its provider, through the refresh token
     /// it gave: a refusal ends the session, and an answer updates tag rules. 0: never.
     pub sso_recheck_secs: u64,
@@ -820,6 +843,10 @@ impl Default for UsersConfig {
             bootstrap_admins: Vec::new(),
             allowed_email_domains: Vec::new(),
             max_agents_per_user: 25,
+            max_tunnels_per_user: 100,
+            max_ports_per_user: None,
+            max_new_certificates_per_user_per_day: 20,
+            max_sign_in_exchanges: 16,
             sso_recheck_secs: 3600,
             disable_idle_after_days: 0,
         }
@@ -1031,6 +1058,9 @@ impl Config {
         if !(1..=magicpipes_core::proto::MAX_CONNECTIONS).contains(&self.agents.max_connections) {
             bail!("agents.max_connections must be between 1 and {}", magicpipes_core::proto::MAX_CONNECTIONS);
         }
+        if !(2..=256).contains(&self.users.max_sign_in_exchanges) {
+            bail!("users.max_sign_in_exchanges must be between 2 and 256");
+        }
         if self.tls.mode == TlsMode::Files && (self.tls.cert_file.is_none() || self.tls.key_file.is_none()) {
             bail!("tls.mode = \"files\" requires tls.cert_file and tls.key_file");
         }
@@ -1102,6 +1132,26 @@ impl Config {
     /// The configured port range, or `None` when port tunnels are off.
     pub fn port_range(&self) -> Option<PortRange> {
         self.ports.range.as_deref().and_then(|r| PortRange::parse(r).ok())
+    }
+
+    /// Public ports one member may hold across their machines (`users.max_ports_per_user`);
+    /// `None`: no limit.
+    pub fn max_ports_per_user(&self) -> Option<usize> {
+        let max = match self.users.max_ports_per_user {
+            Some(n) => n,
+            None => self.port_range().map_or(0, |r| (r.len() / 4).max(self.agents.max_ports_per_agent)),
+        };
+        (max > 0).then_some(max)
+    }
+
+    /// Tunnels one agent may add, change or remove per minute
+    /// (`agents.max_registrations_per_minute`); `None`: no limit.
+    pub fn registrations_per_minute(&self) -> Option<u32> {
+        let max = match self.agents.max_registrations_per_minute {
+            Some(n) => n,
+            None => 60.max(u32::try_from(self.agents.max_tunnels_per_agent).unwrap_or(u32::MAX)),
+        };
+        (max > 0).then_some(max)
     }
 
     /// `tcp://host:port` or `udp://host:port`.
@@ -1420,6 +1470,27 @@ key_file = "/data/provided-certs/abc.key"
             assert!(written.contains(line), "{line} in {written}");
         }
         assert_eq!(written.matches("kind = ").count(), 1, "a provider that speaks OpenID Connect doesn't say so: {written}");
+    }
+
+    /// SEC-080, SEC-066's rest: the limits per member and the registration rate when the file
+    /// doesn't set them. Ports follow the range (a quarter, or a machine's share if that is
+    /// more); the rate is 60 a minute, or a machine's tunnels if that is more; 0 turns each off.
+    #[test]
+    fn limits_per_member_and_the_registration_rate_have_defaults() {
+        let with = |extra: &str| toml::from_str::<Config>(&format!("base_domain = \"t.example.com\"\n[management]\nhostname = \"example.com\"\n{extra}")).unwrap();
+        let c = with("");
+        assert_eq!((c.users.max_tunnels_per_user, c.users.max_new_certificates_per_user_per_day, c.users.max_sign_in_exchanges), (100, 20, 16));
+        assert_eq!((c.max_ports_per_user(), c.registrations_per_minute()), (None, Some(60)), "no port range: nothing to share");
+        assert_eq!(with("[ports]\nrange = \"65500-65535\"").max_ports_per_user(), Some(10), "a quarter of 36 is less than a machine's 10");
+        assert_eq!(with("[ports]\nrange = \"60000-60999\"").max_ports_per_user(), Some(250));
+        assert_eq!(with("[ports]\nrange = \"60000-60007\"\n[agents]\nmax_ports_per_agent = 3").max_ports_per_user(), Some(3));
+        assert_eq!(with("[ports]\nrange = \"60000-60999\"\n[users]\nmax_ports_per_user = 40").max_ports_per_user(), Some(40));
+        assert_eq!(with("[ports]\nrange = \"60000-60999\"\n[users]\nmax_ports_per_user = 0").max_ports_per_user(), None);
+        assert_eq!(with("[agents]\nmax_tunnels_per_agent = 200").registrations_per_minute(), Some(200));
+        assert_eq!(with("[agents]\nmax_registrations_per_minute = 30").registrations_per_minute(), Some(30));
+        assert_eq!(with("[agents]\nmax_registrations_per_minute = 0").registrations_per_minute(), None);
+        let mut few = with("[users]\nmax_sign_in_exchanges = 1");
+        assert!(few.validate().unwrap_err().to_string().contains("max_sign_in_exchanges"));
     }
 
     /// LR-44, ASVS 14.2 / 16.2, CWE-532: an administrator writes a secret inline by mistake (an

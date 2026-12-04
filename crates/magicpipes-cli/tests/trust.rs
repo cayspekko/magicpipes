@@ -6361,10 +6361,13 @@ async fn one_agent_connection_makes_the_server_hold_no_more_than_its_receive_win
 /// own), connecting again whenever a connection closes, while Alice's machine pings and Alice
 /// reads her tunnels through the API. Each of Alice's requests is answered within 10 s (a bound
 /// that names a hang, not a speed); the times before and during are printed. The controls: they
-/// are answered before, and the flood made at least 1,000 registrations.
+/// are answered before, and the flood made at least 1,000 registrations. The rate on a machine's
+/// registrations (`[agents] max_registrations_per_minute`, on since the audit: SEC-066) is turned
+/// off here, so that the flood is what it was when this was written: with the rate on, nearly all
+/// of it is refused, and how many calls find a tunnel there depends on timing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn one_agents_flood_of_registrations_leaves_others_their_pings_and_pages() {
-    let env = server().await;
+    let env = Env::with_agent_settings(Tls::DevCa, "trusted_proxies = [\"127.0.0.1/32\"]", "max_registrations_per_minute = 0", "").await;
     let cast = Cast::new(&env).await;
     let alice = HostileAgent::connect(&env, &cast.laptop_a.token, Hello::instance("aaaaaaaaaaaaaaaaaaaaaaaa")).await.unwrap();
     let sample = |what: &'static str| {
@@ -6520,12 +6523,12 @@ async fn one_machine_holds_at_most_its_share_of_ports_and_tunnels() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// ISO-Q3, the same per member: one member with several machines (25 by default,
-/// `max_agents_per_user`) holds `max_ports_per_agent` ports on each, and nothing counts them
-/// together. Mallory's three machines, 3 ports each, against a range of 8: Alice's machine must
-/// still get a port. The control: Alice's first port, taken before, works.
+/// SEC-080, ISO-Q3, the same per member: one member with several machines (25 by default,
+/// `max_agents_per_user`) holds `max_ports_per_agent` ports on each, and they are counted
+/// together (`users.max_ports_per_user`: unset, a quarter of the range or a machine's share if
+/// that is more, 3 here). Mallory's three machines, 3 ports each, against a range of 8: Alice's
+/// machine must still get a port. The control: Alice's first port, taken before, works.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "SEC candidate T08-2: one member's machines take every public port; ports are limited per machine only"]
 async fn one_member_cannot_take_every_public_port_with_several_machines() {
     let env = Env::with_agent_settings(Tls::DevCa, "trusted_proxies = [\"127.0.0.1/32\"]", "max_ports_per_agent = 3", "").await;
     let cast = Cast::new(&env).await;
@@ -6546,6 +6549,40 @@ async fn one_member_cannot_take_every_public_port_with_several_machines() {
     }
     let alices = a.rpc(&Rpc::Register(public_port("aport-1"))).await;
     assert_eq!(outcome(&alices), "tunnel", "Mallory's {} machines took {taken} of the 8 ports and Alice's machine got: {alices:?}", machines.len());
+    assert_eq!(taken, 3, "Mallory's machines hold a member's share of the ports together");
+}
+
+/// SEC-080, ISO-Q3, new certificates per member. In ACME mode every new hostname costs an order
+/// from a certificate authority whose limits everyone shares. With
+/// `max_new_certificates_per_user_per_day = 3`, Mallory's two machines add three new names between
+/// them; the fourth is refused with `limit_reached` on either machine, and on a third machine
+/// enrolled afterwards; Alice's machine still adds a name. (The ACME server here is down, as in
+/// `one_machine_orders_at_most_its_share_of_new_certificates`: the order asked for is counted.)
+/// The control: the first three are accepted, on two machines.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_members_machines_order_at_most_their_share_of_new_certificates() {
+    let env = Env::with_settings(Tls::BrokenAcme, "trusted_proxies = [\"127.0.0.1/32\"]", "[users]\nmax_new_certificates_per_user_per_day = 3\n").await;
+    let cast = Cast::new(&env).await;
+    let web = |name: &str| Rpc::Register(RegisterTunnel { visibility: Some(Visibility::Public), ..hostile::http(name) });
+    let m1 = HostileAgent::connect(&env, &cast.laptop_m.token, Hello::default()).await.unwrap();
+    let m2 = HostileAgent::connect(&env, &machine_token(&env, &cast.admin, &cast.mallory.id, "laptop-m2").await, Hello::default()).await.unwrap();
+    for (m, name) in [(&m1, "new-0"), (&m1, "new-1"), (&m2, "new-2")] {
+        assert_eq!(outcome(&m.rpc(&web(name)).await), "tunnel", "the control: {name}");
+    }
+    let m3 = HostileAgent::connect(&env, &machine_token(&env, &cast.admin, &cast.mallory.id, "laptop-m3").await, Hello::default()).await.unwrap();
+    let mut wrong = Vec::new();
+    for (m, what) in [(&m1, "her first machine"), (&m2, "her second"), (&m3, "a third, enrolled afterwards")] {
+        let r = m.rpc(&web("new-3")).await;
+        if outcome(&r) != "limit_reached" {
+            wrong.push(format!("a fourth new name on {what}: {r:?}"));
+        }
+    }
+    let a = HostileAgent::connect(&env, &cast.laptop_a.token, Hello::default()).await.unwrap();
+    let alices = a.rpc(&web("alices-new")).await;
+    if outcome(&alices) != "tunnel" {
+        wrong.push(format!("Alice's machine got no new name once Mallory's had their share: {alices:?}"));
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 /// ISO-Q3, certificates and ACME orders. In ACME mode every new hostname costs an order from a
@@ -6716,14 +6753,18 @@ fn visible_text(html: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// SEC-081's rest, ISO-Q5, a record of what the owner decides (ledger 9s). Two identity providers,
-/// `idp` and `idp3`, never answer their token endpoints while 16 sign-ins through each wait on them
-/// (each provider may hold 8 of the server's 16 exchanges). Bob's sign-in through `idp2`, which
-/// answers, must still work within 10 s. Prints what Bob got and how long it took, and once the
-/// providers are let go, whether `idp2` works again. The controls: `idp2` signs Bob in before, and
-/// both stalled providers have sign-ins waiting at their token endpoints.
+/// SEC-081's rest, ISO-Q5 (the owner's decision 9: a share that shrinks as providers are added).
+/// Two identity providers, `idp` and `idp3`, never answer their token endpoints while 16 sign-ins
+/// through each are sent to them (with three providers each may hold 5 of the server's 16
+/// exchanges). Bob's sign-in through `idp2`, which answers, must still work within 10 s. Prints
+/// what Bob got and how long it took, and once the providers are let go, whether `idp2` works
+/// again. The controls: `idp2` signs Bob in before, and both stalled providers have sign-ins
+/// waiting at their token endpoints, each its whole share.
+///
+/// As first written (T08) the control waited for 8 sign-ins at each stalled provider, the share
+/// of that time, which two providers can't both hold once the third keeps its own; it now waits
+/// for 5 at each. What the test asserts about Bob is unchanged.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "SEC-081: two stalled providers still hold every code exchange (the owner's, ledger 9s)"]
 async fn two_providers_that_never_answer_hold_up_no_third_providers_sign_in() {
     use std::sync::atomic::Ordering::SeqCst;
     let env = server().await;
@@ -6751,7 +6792,7 @@ async fn two_providers_that_never_answer_hold_up_no_third_providers_sign_in() {
     let callbacks = futures_util::future::join_all(pending.iter().map(|(callback, attempt)| env.ui(callback, Some(attempt), None)));
     let probe = async {
         let until = std::time::Instant::now() + Duration::from_secs(10);
-        while idp.token_requests.load(SeqCst) < 8000 || idp3.token_requests.load(SeqCst) < 8000 {
+        while idp.token_requests.load(SeqCst) < 5000 || idp3.token_requests.load(SeqCst) < 5000 {
             assert!(std::time::Instant::now() < until, "the control: sign-ins didn't wait at both providers ({}, {})", idp.token_requests.load(SeqCst) / 1000, idp3.token_requests.load(SeqCst) / 1000);
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -6772,6 +6813,7 @@ async fn two_providers_that_never_answer_hold_up_no_third_providers_sign_in() {
     println!("SEC-081's rest: {} and {} sign-ins waiting at idp and idp3; Bob through idp2 during: {what} after {took:?}; once they answer: cookie {}", waiting.0, waiting.1, after.cookie.is_some());
     assert!(after.cookie.is_some(), "the control: idp2 signs Bob in once the stalled providers answer");
     assert!(during.is_ok_and(|r| r.cookie.is_some()), "Bob's sign-in through idp2 failed while {} and {} sign-ins waited at two other providers: {what}", waiting.0, waiting.1);
+    assert_eq!(waiting, (5, 5), "each stalled provider holds its share of the exchanges, a third of 16");
 }
 
 /// LR-34, ISO-Q3 (the agent's side), `CLAUDE.md` "The agent stays small". A writable terminal's

@@ -234,7 +234,8 @@ range = "65500-65535"        # each port is usable for TCP and for UDP
 Every port in the range must reach `magicpipesd` from the internet, for both TCP and UDP (cloud
 firewall, router forwarding). Ports are bound when a tunnel claims them, so the range may
 overlap ports other programs use; those are skipped. Each agent may hold up to
-`agents.max_ports_per_agent` ports (default 10).
+`agents.max_ports_per_agent` ports (default 10), and a member's machines together up to
+`users.max_ports_per_user` (a quarter of the range, or a machine's share if that is more).
 
 **One port for everything.** Give `management.listen` the same address as `public.https_listen`,
 and the management UI, API and agent endpoint share port 443 with the tunnels: a connection that
@@ -434,6 +435,9 @@ The defaults are the safe ones. These turn something on, or tighten it further, 
 | `[management] max_connections`, `max_connections_per_client` | 1024, 64 | The same for the management listener. An agent's session stops counting once it has signed in. When every place is taken, a connection with no request under way, or one busy for over 2 s (its requests counted together unless 2 s apart), is closed for the newcomer. A request has 15 s and 64 KiB for its body, and an answer nobody reads is closed after 30 s without a byte moving |
 | `[ssh] max_connections`, `max_connections_per_client` | 1024, 32 | Open connections to the SSH gateway (per client address, or IPv6 /48) |
 | `[users] max_agents_per_user` | 25 | Machines a member may enroll themself (0: no limit) |
+| `[users] max_tunnels_per_user`, `max_ports_per_user`, `max_new_certificates_per_user_per_day` | 100, a quarter of the `[ports]` range (or `max_ports_per_agent` if that is more), 20 | What a member may have across all their machines: tunnels, public TCP/UDP ports, and with ACME new hostnames per 24 hours. The limits per agent (`[agents] max_tunnels_per_agent` 50, `max_ports_per_agent` 10, `max_new_certificates_per_day` 20) still apply to each machine. Past one, a new tunnel is refused with `limit_reached`; tunnels that exist stay. 0: no limit. Administrators' machines and service agents have only the limits per agent |
+| `[agents] max_registrations_per_minute` | 60, or `max_tunnels_per_agent` if that is more | Tunnels one machine may add, change or remove a minute; past it `magicpipes add` answers `rate_limited` for a moment. Reconnecting, which registers every tunnel again as it is, isn't counted, and `magicpipes remove` is never refused. 0: no limit |
+| `[users] max_sign_in_exchanges` | 16 | Single sign-ons being finished with their providers at once. Each provider may hold an equal share (half with one or two providers, 5 with three, 4 with four), so providers that stop answering hold up only their own sign-ins; set it to at least the number of providers |
 
 ### Single sign-on
 
@@ -1472,7 +1476,9 @@ On failure:
 
 `name_conflict`: one of your own tunnels already uses the name for another target. `name_taken`:
 another machine's agent owns it. `busy`: the local agent is in the middle of a conflicting operation.
-`rate_limited`: too many failed attempts from this client. Codes are listed in
+`rate_limited`: too many failed attempts from this client, or a machine added, changed and removed
+tunnels too often within a minute (try again shortly). `limit_reached`: a limit per machine or per
+member (tunnels, ports, new hostnames a day). Codes are listed in
 `crates/magicpipes-core/src/error.rs`; new ones may appear in later versions, so treat an unknown
 code like `internal`.
 

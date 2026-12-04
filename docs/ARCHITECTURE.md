@@ -1264,8 +1264,11 @@ minutes, doubling after each further failure up to a day (`agent/upgrades.rs`, S
     (`azp` too when there are several), expiry and nonce. Metadata is fetched on first use and
     kept for an hour, at most once a minute while it's in hand (every 5 s while it isn't). Each
     request to a provider has 4 s and 256 KiB, redirects aren't followed, at most 16 code
-    exchanges run at once and 8 with any one provider (so one that stops answering holds only its
-    own sign-ins), and a failed exchange counts against the client's failure limit, which
+    exchanges run at once (`users.max_sign_in_exchanges`) and each provider may hold an equal share
+    of them, at most half: 8 with one or two providers, 5 with three, 4 with four
+    (`control/oidc.rs` `share_of`), so however many providers stop answering, they hold only their
+    own sign-ins and the last one keeps its share (SEC-081; with more providers than places each
+    holds one and that no longer follows), and a failed exchange counts against the client's failure limit, which
     is checked before the next one. Providers must be HTTPS (plain HTTP to this machine only, for
     tests). GitHub (`github.rs`) is the same flow without the OpenID Connect parts: there's no ID
     token, so who someone is comes from its API over TLS with the token the code buys, which isn't
@@ -1444,7 +1447,15 @@ minutes, doubling after each further failure up to a day (`agent/upgrades.rs`, S
   connection of which public traffic may use 224 (64 streams or in-flight requests per client
   across the agent's connections; idle pooled HTTP connections count toward the 224, see
   "Upstream connection reuse"), so pings and RPCs always get through; `agents.max_connections`
-  connections per agent (4 by default, 8 at most); one 64 KiB write batch per session and 64 KiB copy buffers per direction per connection; `max_tunnels_per_agent`, `max_new_certificates_per_day` per agent, at most two
+  connections per agent (4 by default, 8 at most); one 64 KiB write batch per session and 64 KiB copy buffers per direction per connection; `max_tunnels_per_agent`, `max_new_certificates_per_day` per agent, and for a member's machines
+  together `users.max_tunnels_per_user`, `max_ports_per_user` and
+  `max_new_certificates_per_user_per_day` (SEC-080: the limits per agent multiplied with every
+  machine; administrators and service agents have only those; new hostnames are counted per member
+  in a list of their own, so removing a machine gives nothing back); `agents.max_registrations_per_minute`
+  tunnels added, changed or removed per agent a minute (SEC-066: each is an audit row and a
+  publish; an allowance that refills evenly, kept for agents that changed something in the last
+  minute; registering a tunnel again as it is costs nothing and isn't counted, and a removal is
+  counted but never refused); at most two
   concurrent ACME orders, per-hostname failure backoff (renewals included); for email, 4 messages
   being sent at once (8 s per step and 12 s per message), a queue of 256 requests for sign-in links
   answered one at a time, 3 links per account per 15 minutes, 10 requests per client per hour, 100

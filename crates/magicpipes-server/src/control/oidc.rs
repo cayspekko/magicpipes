@@ -28,11 +28,14 @@ use crate::oidc::{Attempt, Person, Provider, Tokens};
 use crate::proxy_auth::ProxyAuth;
 use crate::store::UserRow;
 
-/// Code exchanges under way at once; more wait for a retry rather than pile up on the provider.
-pub(super) const MAX_EXCHANGES: usize = 16;
-/// Those one provider may have: a provider that stops answering holds only its own sign-ins, and
-/// the other half stays for everyone else's (SEC-081).
-const MAX_EXCHANGES_PER_PROVIDER: usize = MAX_EXCHANGES / 2;
+/// Of the code exchanges under way at once (`users.max_sign_in_exchanges`, 16; more are told to
+/// retry rather than pile up on the provider), those one provider may have: an equal share for
+/// each provider configured, and never more than half. However many providers stop answering,
+/// they hold only their own shares, and the rest stays for everyone else's sign-ins (SEC-081).
+/// With more providers than places each has one, and that no longer follows.
+fn share_of(exchanges: usize, providers: usize) -> usize {
+    (exchanges / providers.max(1)).clamp(1, (exchanges / 2).max(1))
+}
 
 /// Code exchanges under way per provider; an entry per provider with one under way, so bounded by
 /// the providers configured.
@@ -46,10 +49,10 @@ pub(super) struct ProviderPlace<'a> {
 }
 
 impl PerProvider {
-    fn take(&self, provider: &str) -> Option<ProviderPlace<'_>> {
+    fn take(&self, provider: &str, share: usize) -> Option<ProviderPlace<'_>> {
         let mut map = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         let n = map.entry(provider.to_string()).or_insert(0);
-        if *n >= MAX_EXCHANGES_PER_PROVIDER {
+        if *n >= share {
             return None;
         }
         *n += 1;
@@ -183,7 +186,8 @@ impl ControlPlane {
         if provider.kind.is_oidc() && iss.is_some_and(|i| i != provider.issuer) {
             return Err(SignInError::Refused);
         }
-        let _place = self.oidc_per_provider.take(&provider.id).ok_or(SignInError::Busy)?;
+        let share = share_of(self.cfg.users.max_sign_in_exchanges, self.sign_in().providers.len());
+        let _place = self.oidc_per_provider.take(&provider.id, share).ok_or(SignInError::Busy)?;
         let _permit = self.oidc_exchanges.try_acquire().map_err(|_| SignInError::Busy)?;
         let wanted = self.wanted_claims(&provider.issuer);
         let (person, tokens) = match tokio::time::timeout(FINISH_TIMEOUT, provider.finish(attempt, code, redirect_uri, &wanted)).await {
@@ -310,6 +314,27 @@ impl ControlPlane {
 mod tests {
     use super::*;
     use crate::control::tests::with_saved_providers;
+
+    /// SEC-081's rest: a provider's share of the code exchanges shrinks as providers are added,
+    /// so that all of them but one, stalled, still leave the last one its share. With one or two
+    /// providers it is half, as before; past as many providers as places, one each.
+    #[test]
+    fn a_providers_share_of_the_exchanges_follows_how_many_there_are() {
+        assert_eq!([1, 2, 3, 4, 5, 8, 16, 17, 40].map(|n| share_of(16, n)), [8, 8, 5, 4, 3, 2, 1, 1, 1]);
+        assert_eq!(share_of(16, 0), 8, "no provider configured: nothing to share");
+        assert_eq!((share_of(2, 1), share_of(2, 3)), (1, 1));
+        for providers in 1..=16 {
+            let share = share_of(16, providers);
+            assert!((providers - 1) * share + share <= 16, "with {providers} providers, the others' {share} each leave the last its {share}");
+        }
+        // Each provider's count is its own.
+        let per = PerProvider::default();
+        let held: Vec<_> = (0..5).map(|_| per.take("idp", 5).expect("within its share")).collect();
+        assert!(per.take("idp", 5).is_none(), "a sixth for a provider whose share is 5");
+        let _other = per.take("idp2", 5).expect("another provider's first");
+        drop(held);
+        assert!(per.take("idp", 5).is_some(), "its places come back");
+    }
 
     /// What `oidc_finish` does once the provider's token endpoint has answered (`provider.finish`),
     /// in its order: an invitation's code accepts the invitation, otherwise the account rules find or

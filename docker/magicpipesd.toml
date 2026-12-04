@@ -40,6 +40,13 @@ acme_directory = "letsencrypt-staging"   # switch to "letsencrypt" once it works
 # members_can_publish = true
 # bootstrap_admins = ["you@example.com"]
 # allowed_email_domains = ["example.com"]
+# What a member may have across all their machines (0: no limit; administrators aren't limited).
+# Ports default to a quarter of the [ports] range, or a machine's share if that is more.
+# max_tunnels_per_user = 100
+# max_ports_per_user = 9
+# max_new_certificates_per_user_per_day = 20
+# Single sign-ons being finished with their providers at once; each provider holds an equal share.
+# max_sign_in_exchanges = 16
 
 # Single sign-on with an OpenID Connect provider; mount the secret into the container. Or add
 # providers on the Settings page, which keeps their secrets in the data volume.
@@ -95,6 +102,8 @@ acme_directory = "letsencrypt-staging"   # switch to "letsencrypt" once it works
 # visitors who read slowly.
 # [agents]
 # max_connections = 4
+# Tunnels one agent may add, change or remove a minute (0: no limit). Reconnecting isn't counted.
+# max_registrations_per_minute = 60
 
 # Days of 5-minute history the Health page and the charts on tunnel and machine pages keep (1 to 30),
 # and the server's own checks of each tunnel's app, once a minute unless an agent turned them off.

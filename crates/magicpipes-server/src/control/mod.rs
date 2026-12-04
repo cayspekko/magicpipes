@@ -132,6 +132,11 @@ struct State {
     next_conn_id: u64,
     /// Per agent: when each of its recent tunnels needed a new certificate order.
     cert_orders: HashMap<String, Vec<Instant>>,
+    /// The same per member, across their machines, kept apart so that removing a machine gives
+    /// its member nothing back (SEC-080). An entry per member with an order in the last day.
+    member_cert_orders: HashMap<String, Vec<Instant>>,
+    /// Per agent: what it may still add, change or remove this minute ([`registry::Allowance`]).
+    registrations: HashMap<String, registry::Allowance>,
     dir: directory::Directory,
     /// SSH tunnels' host keys, by tunnel id (`store::ssh_host_keys`).
     host_keys: HashMap<String, String>,
@@ -341,6 +346,7 @@ impl ControlPlane {
         let effective = settings::effective_config(&cfg, &store, &certs)?;
         let sign_in = RwLock::new(Arc::new(settings::SignIn::new(&effective, &file_providers, file_mailer.as_ref())));
         settings::write_generated(&effective);
+        let oidc_exchanges = Semaphore::new(cfg.users.max_sign_in_exchanges);
         let cp = Arc::new(Self {
             cfg,
             store,
@@ -356,7 +362,7 @@ impl ControlPlane {
             file_mailer,
             sign_in,
             settings_lock: Mutex::new(()),
-            oidc_exchanges: Semaphore::new(oidc::MAX_EXCHANGES),
+            oidc_exchanges,
             oidc_per_provider: oidc::PerProvider::default(),
             proxy_auth,
             mail: email::MailState::default(),
