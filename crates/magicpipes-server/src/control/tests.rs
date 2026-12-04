@@ -775,6 +775,53 @@ async fn api_tokens_end_when_an_account_is_taken_back() {
     assert!(!works(&four) && works(&bobs));
 }
 
+/// SEC-009 (decided after the audit). A password reset deletes the enrollment tokens of the account
+/// that nobody used yet: the ones that would make a machine of theirs (an administrator's for them
+/// included) and the ones they made. Tokens already used, other people's and an administrator's
+/// own stay, and so do the account's machines and SSH keys, which `left_after_reset` lists for an
+/// administrator and for nobody else. An administrator deletes one of the keys; a member can't.
+#[tokio::test]
+async fn a_password_reset_deletes_unused_enrollment_tokens_and_lists_what_stays() {
+    use crate::authz::Role;
+    use crate::control::EnrollmentOptions;
+    let f = fixture();
+    let admin = Principal::AdminToken;
+    let (ann, _) = f.cp.create_user(&admin, "ann@example.com", "", Role::Member, Some("correct horse battery")).await.unwrap();
+    let (bob, _) = f.cp.create_user(&admin, "bob@example.com", "", Role::Member, Some("correct horse battery")).await.unwrap();
+    let as_ann = Principal::User { id: ann.id.clone(), role: Role::Member, tags: Vec::new() };
+    let as_bob = Principal::User { id: bob.id.clone(), role: Role::Member, tags: Vec::new() };
+    let enroll = |token: &str, name: &str| f.cp.enroll(&EnrollRequest { enrollment_token: token.into(), agent_name: name.into() });
+
+    let used = f.cp.create_enrollment(&as_ann, EnrollmentOptions::default()).unwrap();
+    let laptop = enroll(&used, "laptop").unwrap().agent_id;
+    let kept = f.cp.create_enrollment(&as_ann, EnrollmentOptions::default()).unwrap();
+    let for_ann = f.cp.create_enrollment(&admin, EnrollmentOptions { owner_user_id: Some(ann.id.clone()), ..Default::default() }).unwrap();
+    let bobs = f.cp.create_enrollment(&as_bob, EnrollmentOptions::default()).unwrap();
+    let service = f.cp.create_enrollment(&admin, EnrollmentOptions::default()).unwrap();
+    let key = f.cp.add_ssh_key(&as_ann, "laptop key", "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl laptop").unwrap();
+
+    let reset = f.cp.reset_password(&admin, &ann.id).await.unwrap();
+    assert_eq!(reset.enrollment_tokens_deleted, 2, "hers and the one made for her");
+    assert!(enroll(&kept, "later").is_err(), "a token she made and nobody used still enrolls");
+    assert!(enroll(&for_ann, "later").is_err(), "a token made for a machine of hers still enrolls");
+    assert!(enroll(&bobs, "bobs").is_ok(), "the control: Bob's token is his");
+    assert!(enroll(&service, "ci").is_ok(), "the control: a service agent's token is nobody's");
+
+    let left = f.cp.left_after_reset(&admin, &ann.id).unwrap();
+    assert_eq!(left.machines.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(), [laptop.as_str()], "her machine stays, and only hers is listed");
+    assert_eq!(left.ssh_keys.iter().map(|k| k.id.as_str()).collect::<Vec<_>>(), [key.id.as_str()]);
+    assert!(!left.machines[0].created_at.is_empty() && !left.ssh_keys[0].created_at.is_empty(), "each says when it was added");
+    assert!(f.cp.left_after_reset(&admin, "us_nobody").unwrap_err().is(ErrorCode::NotFound));
+    assert!(f.cp.left_after_reset(&as_bob, &ann.id).is_err(), "a member reads another's list");
+    assert!(f.cp.left_after_reset(&as_ann, &ann.id).is_err(), "the list is an administrator's");
+
+    assert!(f.cp.delete_ssh_key_of(&as_bob, &ann.id, &key.id).is_err(), "a member deletes another's key");
+    assert!(!f.cp.delete_ssh_key_of(&admin, &bob.id, &key.id).unwrap(), "a key is deleted only as its owner's");
+    assert!(f.cp.delete_ssh_key_of(&admin, &ann.id, &key.id).unwrap());
+    assert!(f.cp.left_after_reset(&admin, &ann.id).unwrap().ssh_keys.is_empty());
+    assert!(!f.cp.delete_ssh_key_of(&admin, &ann.id, &key.id).unwrap(), "already gone");
+}
+
 #[tokio::test]
 async fn members_have_a_limited_number_of_machines() {
     use crate::authz::Role;

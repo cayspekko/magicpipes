@@ -2330,7 +2330,7 @@ async fn a_registration_never_widens_a_ports_allow_list() {
 /// resets her password, the key is gone and the machine no longer connects. (The SSH gateway's
 /// half is T04's; here the key's presence is read from the API.) The controls: both worked before.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "SEC-009 (open): a password reset leaves the SSH keys and machines an intruder added"]
+#[ignore = "SEC-009: the strict reading, which the owner did not choose (decision 7): a reset keeps SSH keys and machines and lists them; see a_password_reset_lists_what_an_intruder_added_and_an_administrator_removes_it"]
 async fn a_password_reset_ends_what_an_intruder_added() {
     let env = server().await;
     let cast = Cast::new(&env).await;
@@ -2357,6 +2357,159 @@ async fn a_password_reset_ends_what_an_intruder_added() {
     }
     if machine.is_ok() {
         wrong.push("laptop-x still connects with its token".to_string());
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// SEC-009 as the owner decided it (ledger, decision 7): "Reset password" keeps an account's SSH
+/// keys and machines, since most are the person's own, and shows them to the administrator with
+/// when each was added and a way to remove each; enrollment tokens nobody used yet always go. An
+/// intruder who held Alice's API token added an SSH key, enrolled `laptop-x` and kept an enrollment
+/// token for later. The reset's answer lists the key and the machine with their dates, beside her
+/// own laptop; the kept token enrolls nothing; the page lists both too; and once the administrator
+/// removes the two (the key through the API, the machine with the page's form), the key is gone and
+/// `laptop-x` no longer connects, while her own laptop still does. The page's form removes only a
+/// machine of hers. The controls: both worked before, and the kept token was a real one.
+/// (`a_password_reset_ends_what_an_intruder_added` asserts the stricter reading, which was not
+/// chosen.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_password_reset_lists_what_an_intruder_added_and_an_administrator_removes_it() {
+    let env = server().await;
+    let cast = Cast::new(&env).await;
+    let (s, v) = env.api_json("POST", "/api/v1/ssh-keys", Some(&cast.alice.api), json!({ "name": "intruder", "public_key": ssh_public_key() })).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let (s, v) = env.api_json("POST", "/api/v1/enrollments", Some(&cast.alice.api), json!({})).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let (s, v) = env.api_json("POST", "/api/v1/enroll", None, json!({ "enrollment_token": v["enrollment_token"], "agent_name": "laptop-x" })).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let token = v["agent_token"].as_str().unwrap().to_string();
+    {
+        let x = HostileAgent::connect(&env, &token, Hello::default()).await.expect("the control: laptop-x connects");
+        assert_eq!(outcome(&x.rpc(&Rpc::Register(private("xwiki", &[]))).await), "tunnel", "the control: it publishes as Alice");
+    }
+    let (s, kept) = env.api_json("POST", "/api/v1/enrollments", Some(&cast.alice.api), json!({})).await;
+    assert_eq!(s, StatusCode::CREATED, "the control: a token kept for later: {kept}");
+
+    let (s, reset) = env.api("POST", &format!("/api/v1/users/{}/password", cast.alice.id), Some(&cast.root.api)).await;
+    assert_eq!(s, StatusCode::OK, "{reset}");
+    let named = |list: &serde_json::Value, name: &str| list.as_array().and_then(|l| l.iter().find(|x| x["name"] == name).cloned());
+    let mut wrong = Vec::new();
+    let key = named(&reset["ssh_keys"], "intruder");
+    let machine = named(&reset["machines"], "laptop-x");
+    for (what, row) in [("the SSH key", &key), ("laptop-x", &machine)] {
+        match row {
+            None => wrong.push(format!("the reset's answer doesn't list {what}: {reset}")),
+            Some(row) if row["created_at"].as_str().is_none_or(str::is_empty) => wrong.push(format!("{what} is listed without when it was added: {row}")),
+            Some(_) => {}
+        }
+    }
+    if named(&reset["machines"], cast.laptop_a.name).is_none() {
+        wrong.push(format!("her own laptop isn't listed beside it: {}", reset["machines"]));
+    }
+    if reset["enrollment_tokens_deleted"].as_u64() != Some(1) {
+        wrong.push(format!("the kept enrollment token wasn't counted as deleted: {}", reset["enrollment_tokens_deleted"]));
+    }
+    let (s, v) = env.api_json("POST", "/api/v1/enroll", None, json!({ "enrollment_token": kept["enrollment_token"], "agent_name": "laptop-y" })).await;
+    if s.is_success() {
+        wrong.push(format!("the enrollment token kept from before the reset still enrolls a machine: {v}"));
+    }
+    let (s, access) = env.api("GET", &format!("/api/v1/users/{}/access", cast.alice.id), Some(&cast.root.api)).await;
+    if s != StatusCode::OK || named(&access["ssh_keys"], "intruder").is_none() || named(&access["machines"], "laptop-x").is_none() {
+        wrong.push(format!("GET /api/v1/users/<id>/access doesn't list them: {s} {access}"));
+    }
+    let path = format!("/users/{}/access", cast.alice.id);
+    let page = env.ui(&path, Some(&cast.root.cookie), None).await;
+    if page.status != StatusCode::OK || !page.html.contains("intruder") || !page.html.contains("laptop-x") {
+        wrong.push(format!("the page doesn't list them: {}", page.status));
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    let (key, machine) = (key.unwrap(), machine.unwrap());
+
+    // The form removes only a machine of this user's: Bob's laptop named on Alice's page stays.
+    let csrf = page.csrf();
+    env.ui(&path, Some(&cast.root.cookie), Some(&[("csrf", &csrf), ("machine", &cast.laptop_b.id)])).await;
+    let (_, agents) = env.api("GET", "/api/v1/agents", Some(&cast.admin)).await;
+    assert!(agents["agents"].as_array().is_some_and(|l| l.iter().any(|a| a["id"] == cast.laptop_b.id.as_str())), "Bob's laptop was revoked from Alice's page: {agents}");
+
+    let (s, v) = env.api("DELETE", &format!("/api/v1/users/{}/ssh-keys/{}", cast.alice.id, key["id"].as_str().unwrap()), Some(&cast.root.api)).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{v}");
+    let done = env.ui(&path, Some(&cast.root.cookie), Some(&[("csrf", &csrf), ("machine", machine["id"].as_str().unwrap())])).await;
+    assert!(done.location.as_deref().is_some_and(|l| l.contains("done=")), "revoking laptop-x from the page: {} {:?} {}", done.status, done.location, done.html);
+
+    let session = sign_in(&env, &cast.alice.email, reset["password"].as_str().unwrap()).await;
+    let api = api_token(&env, &session, "after").await;
+    let (_, keys) = env.api("GET", "/api/v1/ssh-keys", Some(&api)).await;
+    if keys["ssh_keys"].as_array().is_none_or(|k| !k.is_empty()) {
+        wrong.push(format!("the intruder's SSH key is still hers after the administrator deleted it: {keys}"));
+    }
+    if HostileAgent::connect(&env, &token, Hello::default()).await.is_ok() {
+        wrong.push("laptop-x still connects after the administrator revoked it".to_string());
+    }
+    if HostileAgent::connect(&env, &cast.laptop_a.token, Hello::default()).await.is_err() {
+        wrong.push("the control: her own laptop, which nobody removed, no longer connects".to_string());
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// SEC-009 as the owner decided it: the pages. After "Reset password" on the Users page, the page
+/// that shows the new password once also lists the account's SSH keys and machines, and leads to
+/// the page that removes them in a new tab (a form there would leave the password behind). That
+/// page has a button for each key and each machine, and for someone with neither it says so. With
+/// `MP_SAVE_PAGE=<dir>`, more keys and machines with the longest names allowed are added first and
+/// the pages are saved there (`reset.html`, `access.html`, `reset-none.html`, `access-none.html`)
+/// for a look in a browser.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_page_after_a_password_reset_lists_ssh_keys_and_machines_and_leads_to_removing_them() {
+    let ssh = format!("[ssh]\nlisten = \"127.0.0.1:{}\"\n", common::free_port());
+    let env = Env::with_settings(Tls::DevCa, "trusted_proxies = [\"127.0.0.1/32\"]", &ssh).await;
+    let cast = Cast::new(&env).await;
+    let save = std::env::var("MP_SAVE_PAGE").ok();
+    let (s, v) = env.api_json("POST", "/api/v1/ssh-keys", Some(&cast.bob.api), json!({ "name": "work laptop", "public_key": ssh_public_key() })).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    if save.is_some() {
+        let long = "a key with the longest name that a key may have, 64 characters..";
+        for name in [long, "phone", "ci", "old desktop", "tablet", "backup", "yubikey 5c", "yubikey nano"] {
+            let (s, v) = env.api_json("POST", "/api/v1/ssh-keys", Some(&cast.bob.api), json!({ "name": name, "public_key": ssh_public_key() })).await;
+            assert_eq!(s, StatusCode::CREATED, "{v}");
+        }
+        for name in ["the-machine-with-the-longest-name-a-machine-may-have-64-chars-ok", "desktop", "nas", "build-box-1", "build-box-2", "pi-garage", "pi-attic"] {
+            machine_token(&env, &cast.admin, &cast.bob.id, name).await;
+        }
+    }
+    let users = env.ui("/users", Some(&cast.root.cookie), None).await;
+    let mut wrong = Vec::new();
+    for (who, file) in [(&cast.bob, "reset"), (&cast.carol, "reset-none")] {
+        let shown = env.ui(&format!("/users/{}", who.id), Some(&cast.root.cookie), Some(&[("csrf", &users.csrf()), ("action", "reset")])).await;
+        assert_eq!(shown.status, StatusCode::OK, "{}", shown.html);
+        let access = env.ui(&format!("/users/{}/access", who.id), Some(&cast.root.cookie), None).await;
+        assert_eq!(access.status, StatusCode::OK, "{}", access.html);
+        if let Some(dir) = &save {
+            std::fs::write(std::path::Path::new(dir).join(format!("{file}.html")), &shown.html).unwrap();
+            std::fs::write(std::path::Path::new(dir).join(file.replace("reset", "access") + ".html"), &access.html).unwrap();
+        }
+        let (text, review) = (visible_text(&shown.html), format!(r#"href="/users/{}/access" target="_blank""#, who.id));
+        let removes = access.html.matches(&format!(r#"action="/users/{}/access""#, who.id)).count();
+        if who.id == cast.bob.id {
+            for name in ["work laptop", cast.laptop_b.name] {
+                if !text.contains(name) {
+                    wrong.push(format!("the page with Bob's new password doesn't list {name}: {text}"));
+                }
+            }
+            if !shown.html.contains(&review) || shown.html.contains(r#"name="ssh_key""#) || shown.html.contains(r#"name="machine""#) {
+                wrong.push("the page with Bob's new password should lead to the review page in a new tab, with no form that would leave the password".to_string());
+            }
+            if removes < 2 || !access.html.contains(r#"name="ssh_key""#) || !access.html.contains(r#"name="machine""#) {
+                wrong.push(format!("Bob's review page has {removes} forms: one for each key and machine was expected"));
+            }
+        } else {
+            if !text.contains("no SSH keys and no machines") || shown.html.contains(&review) {
+                wrong.push(format!("the page with Carol's new password should say that nothing else acts as her: {text}"));
+            }
+            let text = visible_text(&access.html);
+            if removes != 0 || !text.contains("No SSH keys") || !text.contains("No machines") {
+                wrong.push(format!("Carol's review page should say she has neither: {text}"));
+            }
+        }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
@@ -4207,7 +4360,7 @@ async fn an_address_confirmed_by_its_emailed_link_gets_its_domain_tag_at_once() 
 /// The controls: the key opened `box` as Carol before. Needs the owner's decision (SEC-009, "What
 /// it should do"); this is the strict reading.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "SEC-009 (open, owner to decide): a password reset leaves the SSH keys an intruder added"]
+#[ignore = "SEC-009: the strict reading, which the owner did not choose (decision 7): a reset keeps SSH keys and lists them; see an_ssh_key_listed_after_a_password_reset_ends_when_an_administrator_deletes_it"]
 async fn a_password_reset_ends_an_ssh_key_an_intruder_added() {
     let Some(w) = w4(None, "", "", "").await else { return };
     let (env, cast) = (&w.env, &w.cast);
@@ -4224,6 +4377,38 @@ async fn a_password_reset_ends_an_ssh_key_an_intruder_added() {
     let (_, err, ok) = intruder.ssh(&["box", "true"]).await;
     if ok {
         wrong.push(format!("the intruder's key still opens box as Carol after the reset {err}"));
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// SEC-009 as the owner decided it (the SSH gateway's half; ledger, decision 7). A reset keeps
+/// Carol's SSH keys and names each to the administrator with when it was added. The key an
+/// intruder added through her API token is in that list; once the administrator deletes it there,
+/// the session it had open ends and the key no longer opens the gateway as Carol. The control: it
+/// opened `box` as Carol before. (`a_password_reset_ends_an_ssh_key_an_intruder_added` asserts the
+/// stricter reading, which was not chosen.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_ssh_key_listed_after_a_password_reset_ends_when_an_administrator_deletes_it() {
+    let Some(w) = w4(None, "", "", "").await else { return };
+    let (env, cast) = (&w.env, &w.cast);
+    let intruder = w.sshd.person("intruder", w.gateway, true).await;
+    let (s, v) = env.api_json("POST", "/api/v1/ssh-keys", Some(&cast.carol.api), json!({ "name": "laptop", "public_key": intruder.public })).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let mut held = ssh_held(&intruder, "box").await.expect("the control: the intruder's key opens box as Carol");
+    let (s, reset) = env.api("POST", &format!("/api/v1/users/{}/password", cast.carol.id), Some(&cast.admin)).await;
+    assert_eq!(s, StatusCode::OK);
+    let listed = reset["ssh_keys"].as_array().and_then(|k| k.iter().find(|k| k["name"] == "laptop").cloned());
+    let listed = listed.unwrap_or_else(|| panic!("the reset's answer doesn't list the SSH key the intruder added: {reset}"));
+    assert!(listed["created_at"].as_str().is_some_and(|at| !at.is_empty()), "the key is listed without when it was added: {listed}");
+    let (s, v) = env.api("DELETE", &format!("/api/v1/users/{}/ssh-keys/{}", cast.carol.id, listed["id"].as_str().unwrap()), Some(&cast.admin)).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{v}");
+    let mut wrong = Vec::new();
+    if !ssh_ends(&mut held).await {
+        wrong.push("the intruder's open session outlived the key the administrator deleted".to_string());
+    }
+    let (_, err, ok) = intruder.ssh(&["box", "true"]).await;
+    if ok {
+        wrong.push(format!("the deleted key still opens box as Carol {err}"));
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

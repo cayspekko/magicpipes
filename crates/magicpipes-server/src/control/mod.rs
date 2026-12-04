@@ -78,7 +78,7 @@ pub use settings::{CertificateView, GENERATED_CONFIG, NewProvider, NewSmtp, Prov
 pub use ssh::looks_private as looks_like_private_key;
 pub use tags::{EnrollmentOptions, TagView};
 pub use totp::{CodeError, SignedIn, TotpSetup};
-pub use users::{Login, LoginError, MIN_PASSWORD_CHARS, UserView};
+pub use users::{Login, LoginError, MIN_PASSWORD_CHARS, StillTheirs, UserView};
 pub use views::{AgentView, TunnelView};
 
 pub struct ControlPlane {

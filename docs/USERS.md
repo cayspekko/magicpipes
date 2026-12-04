@@ -344,7 +344,13 @@ The methods ship in this order, each usable on its own.
   - **Limits.** Wrong codes count against the client like any credential, and per account: after
     5 in 15 minutes the account takes none until they're over. That is a few hundred guesses a
     day at most, each needing the password first.
-  - **Taking an account back.** An administrator's "Reset password" also turns codes off.
+  - **Taking an account back.** An administrator's "Reset password" also turns codes off, and
+    deletes the enrollment tokens of theirs that nobody used yet. It keeps their SSH keys and
+    machines, which are usually their own, and lists them on the page that shows the new password,
+    each with when it was added; "SSH keys and machines" in the person's row menu
+    (`/users/{id}/access`) removes one. Removing them is the administrator's call, not the
+    reset's: a reset that revoked every machine would take a person's tunnels down each time they
+    forgot a password.
 
 ### 2. Authenticating proxy (forward auth)
 

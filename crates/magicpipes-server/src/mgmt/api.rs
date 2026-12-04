@@ -323,10 +323,31 @@ pub async fn update_user(
     app.control.update_user(&who, &id, role, req.disabled).map(Json).map_err(ApiError)
 }
 
-/// Sets a generated password, returned once; the user must change it at the next login.
+/// Sets a generated password, returned once; the user must change it at the next login. With it,
+/// what a reset leaves for review: the user's SSH keys and machines, each with when it was added.
 pub async fn reset_password(Caller(who): Caller, State(app): State<AppState>, Path(id): Path<String>) -> Result<impl IntoResponse, ApiError> {
-    let password = app.control.reset_password(&who, &id).await.map_err(ApiError)?;
-    Ok(Json(json!({ "password": password })))
+    let reset = app.control.reset_password(&who, &id).await.map_err(ApiError)?;
+    let left = app.control.left_after_reset(&who, &id).map_err(ApiError)?;
+    Ok(Json(json!({
+        "password": reset.password,
+        "enrollment_tokens_deleted": reset.enrollment_tokens_deleted,
+        "ssh_keys": left.ssh_keys,
+        "machines": left.machines,
+    })))
+}
+
+/// A user's SSH keys and machines, for an administrator.
+pub async fn user_access(Caller(who): Caller, State(app): State<AppState>, Path(id): Path<String>) -> Result<impl IntoResponse, ApiError> {
+    app.control.left_after_reset(&who, &id).map(Json).map_err(ApiError)
+}
+
+/// Deletes one of a user's SSH keys, for an administrator.
+pub async fn delete_user_ssh_key(Caller(who): Caller, State(app): State<AppState>, Path((id, key)): Path<(String, String)>) -> Result<StatusCode, ApiError> {
+    match app.control.delete_ssh_key_of(&who, &id, &key) {
+        Ok(true) => Ok(StatusCode::NO_CONTENT),
+        Ok(false) => Err(api_err(ErrorCode::NotFound, "no such SSH key")),
+        Err(e) => Err(ApiError(e)),
+    }
 }
 
 /// Takes a user's password away, so they sign in only through single sign-on.

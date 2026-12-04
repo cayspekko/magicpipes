@@ -644,6 +644,13 @@ impl Store {
         Ok(n as usize)
     }
 
+    /// Deletes the enrollment tokens that would make a machine of `user_id`'s, or that they
+    /// created, and that nobody has used yet: how many. A password reset does this (SEC-009):
+    /// whoever held the account may have kept one for later.
+    pub fn delete_unused_enrollments(&self, user_id: &str) -> anyhow::Result<usize> {
+        self.with(|c| c.execute("DELETE FROM enrollments WHERE used_at IS NULL AND (owner_user_id = ?1 OR created_by = ?1)", [user_id]))
+    }
+
     /// Creates a single-use enrollment token; the agent enrolled with it gets `spec`'s owner,
     /// tags and visibility settings.
     pub fn create_enrollment(&self, ttl_secs: u64, spec: &EnrollmentSpec) -> anyhow::Result<String> {

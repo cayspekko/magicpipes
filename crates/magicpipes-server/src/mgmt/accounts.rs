@@ -11,10 +11,11 @@ use super::AppState;
 use super::extract::{AdminPosted, AdminUser, Fields, NoFields, Posted, UiUser};
 use super::html::{Actions, Number, Text, alert, back, badge, chips, count, esc, form_alert, invalid, menu_post, one_of, row_menu, table, title_of, when};
 use super::picker::{self, Holder, Submitted};
+use super::icons::OPENS_ELSEWHERE;
 use super::ui::{Done, done, done_url, failed, logged_in_to, not_there, outcome, page, server_url};
 use crate::authz::{Principal, Role};
 use crate::control::rules::TagRuleView;
-use crate::control::{HostnameView, InvitationView, MIN_PASSWORD_CHARS, Purpose, TagView, TunnelSignIn, UserView};
+use crate::control::{HostnameView, InvitationView, MIN_PASSWORD_CHARS, Purpose, StillTheirs, TagView, TunnelSignIn, UserView};
 use crate::store::ANY_SOURCE;
 use crate::tunnel_auth::safe_path;
 
@@ -309,7 +310,10 @@ fn users_page(user: &UiUser, app: &AppState, error: Option<&str>, attempt: Optio
             });
             if passwords {
                 let codes = if u.has_totp { " their sign-in codes are turned off," } else { "" };
-                let reset = format!("Reset the password of {}? Their sessions end, their API tokens are revoked,{codes} and they must replace the new password when they next sign in.", u.email);
+                let reset = format!(
+                    "Reset the password of {}? Their sessions end, their API tokens are revoked, enrollment tokens they haven't used are deleted,{codes} and they must replace the new password when they next sign in. Their SSH keys and machines stay: the next page lists them.",
+                    u.email
+                );
                 items.push(post("reset", "Reset password", false, Some(reset)));
                 // Only where a single sign-on would still reach them.
                 let sign_ons = if u.has_password { app.control.sign_ons_of(u) } else { Vec::new() };
@@ -320,6 +324,7 @@ fn users_page(user: &UiUser, app: &AppState, error: Option<&str>, attempt: Optio
             }
             let revoke = format!("Revoke every API token of {}? Anything using them stops working.", u.email);
             items.push(post("revoke-tokens", "Revoke API tokens", false, Some(revoke)));
+            items.push(format!(r#"<a class="menu-item" href="/users/{}/access">SSH keys and machines</a>"#, esc(&u.id)));
             items.push("<hr>".into());
             items.push(if u.disabled {
                 post("enable", "Enable", false, None)
@@ -520,16 +525,16 @@ pub struct UserActionForm {
 pub async fn update_user(State(app): State<AppState>, Path(id): Path<String>, Posted(user, f): Posted<UserActionForm>) -> Response {
     let (result, what) = match f.action.as_str() {
         "reset" => match app.control.reset_password(&user.who, &id).await {
-            Ok(password) => {
+            Ok(reset) => {
                 let email = app.control.user(&user.who, &id).map(|u| u.email).unwrap_or_default();
-                return shown_once(
-                    &user,
-                    &format!("New password for {email}"),
-                    "Their sessions have ended, their API tokens are revoked and any sign-in codes are off. They must replace this password when they next sign in.",
-                    &password,
-                    &invitation(&app, &email, &password),
-                    "/users",
-                );
+                let tokens = match reset.enrollment_tokens_deleted {
+                    0 => String::new(),
+                    n => format!(" {} they hadn't used {} deleted.", count(n, "enrollment token", "enrollment tokens"), if n == 1 { "was" } else { "were" }),
+                };
+                let lede = format!("Their sessions have ended, their API tokens are revoked and any sign-in codes are off.{tokens} They must replace this password when they next sign in.");
+                let left = app.control.left_after_reset(&user.who, &id).map(|left| after_reset(&user, &app, &id, &left)).unwrap_or_default();
+                let more = format!("{}{left}", invitation(&app, &email, &reset.password));
+                return shown_once(&user, &format!("New password for {email}"), &lede, &reset.password, &more, "/users");
             }
             Err(e) => return (StatusCode::BAD_REQUEST, users_page(&user, &app, Some(&e.message), None)).into_response(),
         },
@@ -547,6 +552,122 @@ pub async fn update_user(State(app): State<AppState>, Path(id): Path<String>, Po
         Ok(()) => done("/users", what),
         Err(e) => (StatusCode::BAD_REQUEST, users_page(&user, &app, Some(&e.message), None)).into_response(),
     }
+}
+
+/// A user's SSH keys and machines as two lists, each row with when it was added. `removable`:
+/// with a button on each row; without, for the page that shows a new password once, which a
+/// button would leave. No SSH list where the server has no gateway and they have no key.
+fn still_theirs(user: &UiUser, app: &AppState, id: &str, email: &str, left: &StillTheirs, removable: bool) -> String {
+    let button = |field: &str, value: &str, label: &str, name: &str, question: &str| {
+        if !removable {
+            return String::new();
+        }
+        format!(
+            r#"<td class="num"><form method="post" action="/users/{id}/access" data-confirm="{question}">{csrf}<input type="hidden" name="{field}" value="{value}"><button class="btn danger small" aria-label="{label} {name}">{label}</button></form></td>"#,
+            id = esc(id),
+            question = esc(question),
+            csrf = user.csrf_field(),
+            value = esc(value),
+            name = esc(name),
+        )
+    };
+    let never = || r#"<span class="when">never</span>"#.to_string();
+    let mut keys = String::new();
+    for k in &left.ssh_keys {
+        let question = format!("Delete the SSH key {} of {email}? It stops opening the SSH gateway as them, and connections using it end now.", k.name);
+        keys.push_str(&format!(
+            r#"<tr><td><span class="name">{name}</span><code class="sub">{fingerprint}</code></td><td>{added}</td><td>{used}</td>{remove}</tr>"#,
+            name = esc(&k.name),
+            fingerprint = esc(&k.fingerprint),
+            added = when(&k.created_at),
+            used = k.last_used_at.as_deref().map(when).unwrap_or_else(never),
+            remove = button("ssh_key", &k.id, "Delete", &k.name, &question),
+        ));
+    }
+    let mut machines = String::new();
+    for a in &left.machines {
+        let tunnels = match a.tunnels {
+            0 => "Any tunnel it adds is".to_string(),
+            1 => "Its tunnel is".to_string(),
+            n => format!("Its {n} tunnels are"),
+        };
+        let question = format!("Revoke the machine {} of {email}? {tunnels} deleted, and it can't connect again until it is enrolled again.", a.name);
+        machines.push_str(&format!(
+            r#"<tr><td>{name}<code class="sub">{id}</code></td><td>{added}</td><td>{seen}</td><td class="num">{tunnels}</td>{remove}</tr>"#,
+            id = esc(&a.id),
+            // No link beside a password shown once: following it would leave the password behind.
+            name = if removable { format!(r#"<a class="name" href="/machines/{}">{}</a>"#, esc(&a.id), esc(&a.name)) } else { format!(r#"<span class="name">{}</span>"#, esc(&a.name)) },
+            added = when(&a.created_at),
+            seen = a.last_seen_at.as_deref().map(when).unwrap_or_else(never),
+            tunnels = a.tunnels,
+            remove = button("machine", &a.id, "Revoke", &a.name, &question),
+        ));
+    }
+    let actions: &[super::html::Th] = if removable { &[Actions] } else { &[] };
+    let ssh = if left.ssh_keys.is_empty() && app.control.ssh_gateway().is_none() {
+        String::new()
+    } else {
+        format!(
+            r#"<div class="section"><h2>SSH keys</h2></div>{}"#,
+            table(&[&[Text("Key"), Text("Added"), Text("Last used")], actions].concat(), &keys, "No SSH keys: nothing opens the SSH gateway as them.")
+        )
+    };
+    format!(
+        r#"{ssh}<div class="section"><h2>Machines</h2></div>{}"#,
+        table(&[&[Text("Machine"), Text("Added"), Text("Last seen"), Number("Tunnels")], actions].concat(), &machines, "No machines: nothing publishes tunnels as them.")
+    )
+}
+
+/// Under a new password: what the reset left in place, to look through, and where to remove it.
+fn after_reset(user: &UiUser, app: &AppState, id: &str, left: &StillTheirs) -> String {
+    if left.ssh_keys.is_empty() && left.machines.is_empty() {
+        return r#"<p class="note spaced">They have no SSH keys and no machines, so nothing else acts as them.</p>"#.to_string();
+    }
+    format!(
+        r#"<p class="note spaced">A reset leaves their SSH keys and machines in place. If someone else may have used this account, check when each was added and remove any that isn't theirs.</p>
+<p class="spaced"><a class="btn" href="/users/{id}/access" target="_blank" rel="noopener noreferrer">Review and remove {OPENS_ELSEWHERE}</a></p>
+<p class="note">It opens in a new tab, so the password stays on this page.</p>
+{lists}"#,
+        lists = still_theirs(user, app, id, "", left, false),
+        id = esc(id),
+    )
+}
+
+/// A user's SSH keys and machines, for an administrator to remove what isn't theirs: where
+/// "Reset password" sends them, and a row menu's entry at any other time.
+pub async fn user_access_page(AdminUser(user): AdminUser, State(app): State<AppState>, Path(id): Path<String>) -> Response {
+    let (Some(u), Ok(left)) = (app.control.user(&user.who, &id), app.control.left_after_reset(&user.who, &id)) else {
+        return not_there(&user, "/users", "Users", "There is no user with that id.");
+    };
+    let body = format!(
+        r#"{back}<h1>SSH keys and machines of <em>{email}</em></h1>
+<p class="lede">Each of these acts as them, and a password reset leaves it in place. Remove any that isn't theirs.</p>
+{lists}"#,
+        back = back("/users", "Users"),
+        email = esc(&u.email),
+        lists = still_theirs(&user, &app, &u.id, &u.email, &left, true),
+    );
+    page("SSH keys and machines", Some(&user), &body)
+}
+
+#[derive(Deserialize)]
+pub struct AccessForm {
+    #[serde(default)]
+    ssh_key: String,
+    #[serde(default)]
+    machine: String,
+}
+
+/// Removes one SSH key or one machine of a user, from the page above.
+pub async fn user_access(State(app): State<AppState>, Path(id): Path<String>, AdminPosted(user, f): AdminPosted<AccessForm>) -> Response {
+    let to = format!("/users/{id}/access");
+    if !f.ssh_key.is_empty() {
+        return outcome(&user, app.control.delete_ssh_key_of(&user.who, &id, &f.ssh_key), &to, "SSH keys and machines", Done::SshKeyDeleted, "That SSH key is already gone.");
+    }
+    // Only a machine of this user's: the page is about them.
+    let theirs = app.control.left_after_reset(&user.who, &id).is_ok_and(|left| left.machines.iter().any(|a| a.id == f.machine));
+    let result = if theirs { app.control.revoke_agent(&user.who, &f.machine) } else { Ok(false) };
+    outcome(&user, result, &to, "SSH keys and machines", Done::MachineRevoked, "That machine is already gone.")
 }
 
 /// Without scripts, a user's Edit link opens this page of checkboxes.

@@ -401,6 +401,12 @@ gives them one again.
 * **API tokens** (Account page) act as their user with the user's current role:
   `Authorization: Bearer tok_…`. Disabling the user stops them. "Reset password" revokes them, and
   so does "Revoke API tokens" on the Users page; signing out everywhere doesn't.
+* **Taking an account back**: an administrator's **Reset password** (Users page) gives the person
+  a new password, shown once, ends their sessions, revokes their API tokens, turns their sign-in
+  codes off and deletes the enrollment tokens of theirs that nobody has used yet. Their SSH keys
+  and machines stay, because most are their own: the page with the new password lists each with
+  when it was added, and **SSH keys and machines** in the person's row menu removes any that
+  isn't theirs. If someone else may have held the account, look through both.
 * **Audit log**: sign-ins (including failed ones), account changes, deletions, revocations and
   enrollment tokens and their use (`agent.enroll`, with the machine's owner), kept for
   `[users] audit_retention_days` (90). What machines do to their own tunnels is there too, with
@@ -1650,9 +1656,11 @@ answer `403 forbidden` to members.
 | POST | `/api/v1/users` | 201 `{"user", "password"?}`; body `{"email", "display_name"?, "role"?, "password"?, "sign_in"?}`. Without `password` one is generated and returned once. `"sign_in": "sso"` makes an account with no password, which the first single sign-on through a provider with `link_by_email` (or the proxy) opens; `400 invalid_request` with a `password`, or where no provider would open it. `409 email_taken` if the email has an account |
 | GET | `/api/v1/users/{id}` | One user |
 | PATCH | `/api/v1/users/{id}` | `{"role"?: "admin" \| "member", "disabled"?: bool, "tags"?: [...]}`; role and status not for your own account |
-| POST | `/api/v1/users/{id}/password` | `{"password"}`: a new generated password the user must change; ends their sessions and revokes their API tokens |
+| POST | `/api/v1/users/{id}/password` | `{"password", "enrollment_tokens_deleted", "ssh_keys", "machines"}`: a new generated password the user must change; ends their sessions, revokes their API tokens and deletes their unused enrollment tokens. `ssh_keys` and `machines` are what stays and still acts as them, each with `created_at`, to review |
 | DELETE | `/api/v1/users/{id}/password` | `{"user"}`: removes the password, so they sign in only through single sign-on; ends their sessions, keeps their API tokens. `404 not_found` if they have none; `400 invalid_request` where no single sign-on would reach them |
 | DELETE | `/api/v1/users/{id}/tokens` | `{"revoked": n}`: revokes all of a user's API tokens (your own, or anyone's for an administrator) |
+| GET | `/api/v1/users/{id}/access` | `{"ssh_keys", "machines"}`: a user's SSH keys and machines, each with when it was added (administrators) |
+| DELETE | `/api/v1/users/{id}/ssh-keys/{key}` | 204; deletes one of a user's SSH keys, and connections using it end (administrators). A machine goes with `DELETE /api/v1/agents/{id}` |
 | GET | `/api/v1/invitations` | `{"invitations": [...]}`, newest first (administrators) |
 | POST | `/api/v1/invitations` | 201 `{"invitation"}`, once the mail server has taken the message; body `{"email", "display_name"?, "role"?, "tags"?}`. Replaces any invitation for that address. `409 email_taken`, `409 mail_not_configured`, `502 mail_failed` |
 | POST | `/api/v1/invitations/{id}/resend` | `{"invitation"}`: sends it again with a new link, for another 7 days. The old link stops working once this one has gone out |
