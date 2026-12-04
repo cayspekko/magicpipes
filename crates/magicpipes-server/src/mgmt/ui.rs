@@ -14,7 +14,7 @@ use magicpipes_core::theme::{GLYPH, STYLE};
 use magicpipes_core::url;
 use serde::Deserialize;
 
-use super::extract::{Fields, NoFields, Posted, SignOut, UiUser};
+use super::extract::{AdminPosted, AdminUser, Fields, NoFields, Posted, SignOut, UiUser};
 use super::html::{self, Actions, Number, Text, alert, back, badge, chips, count, esc, form_alert, menu_post, row_menu, table, tag_chip, title_of, tone, when};
 use super::icons::{self, CHECK, GLOBE, LOCK, OPENS_ELSEWHERE};
 use super::picker::{self, Holder, Submitted};
@@ -84,6 +84,7 @@ done_messages! {
     HostnameFromAuthority "hostname-from-authority" "Hostname registered. Its certificate is from this server's CA.",
     WildcardRegistered "wildcard-registered" "Wildcard registered. Each name under it gets a certificate when a tunnel takes it.",
     HostnameRemoved "hostname-removed" "Registration removed, with the tunnels it allowed.",
+    NameReleased "name-released" "Name released. Anyone may take it now.",
     SignInSaved "sign-in-saved" "Saved. It applies from the next sign-in.",
     ProviderAdded "provider-added" "Provider added. Try it from a private window.",
     ProviderSaved "provider-saved" "Provider saved.",
@@ -399,14 +400,72 @@ pub async fn index(user: UiUser, State(app): State<AppState>) -> Response {
 <div class="stat"><div class="k">Couldn't reach app</div><div class="v">{errors}</div></div>
 </div>
 <p class="note">Requests are counted since the server last started.</p>
-<div class="spaced" id="tunnels">{list}</div>
+<div class="spaced" id="tunnels">{list}</div>{kept}
 {shared}"#,
+        kept = match app.control.held_names_count(&user.who) {
+            0 => String::new(),
+            n => format!(r#"<p class="note"><a href="/tunnels/released">{}</a> {} kept for whoever had {}.</p>"#, count(n, "removed name", "removed names"), if n == 1 { "is" } else { "are" }, if n == 1 { "it" } else { "them" }),
+        },
         health = health_line(&tunnels, offline_with_tunnels, app.control.certificates_expiring(&user.who)).unwrap_or_default(),
         list = table(&[Text("Tunnel"), Text("Who can open it"), Text("Machine"), Text("Status"), Number("Requests")], &rows, "No tunnels yet. Run <code>magicpipes add 8080</code> on one of your machines."),
         n = tunnels.len(),
         agents_total = agents.len(),
     );
     page("Tunnels", Some(&user), &body)
+}
+
+/// Names of removed tunnels that are kept for whoever had them, for an administrator to release
+/// sooner (SEC-007, SEC-012's remainder).
+pub async fn released_names(AdminUser(user): AdminUser, State(app): State<AppState>) -> Response {
+    let (held, total) = match app.control.held_names(&user.who) {
+        Ok(held) => held,
+        Err(e) => return failed(&user, StatusCode::BAD_REQUEST, "/", "Tunnels", &e.message),
+    };
+    let days = app.control.config().agents.name_hold_days;
+    let mut rows = String::new();
+    for h in &held {
+        let kept_for = match (&h.holder_email, &h.holder_agent_name) {
+            (Some(email), _) => format!(r#"{} <span class="sub">their machines</span>"#, esc(email)),
+            (None, Some(agent)) => format!(r#"{} <span class="sub">service agent</span>"#, esc(agent)),
+            // The account or the machine is gone: nobody takes it until it is released.
+            (None, None) => r#"Nobody <span class="sub">whoever had it is gone</span>"#.to_string(),
+        };
+        let (private, public_too) = if h.was_private { (r#"<span class="sub">only as a private tunnel</span>"#, ", and it may be a public tunnel") } else { ("", "") };
+        let question = format!("Release the name {}? Anyone may take it then{public_too}.", h.name);
+        rows.push_str(&format!(
+            r#"<tr><td class="wrap"><span class="name">{name}</span><span class="sub">{host}</span></td><td>{kept_for}{private}</td><td>{removed}</td><td>{until}</td><td class="num"><form method="post" action="/tunnels/released" data-confirm="{question}">{csrf}<input type="hidden" name="name" value="{name}"><button class="btn danger small" aria-label="Release {name}">Release</button></form></td></tr>"#,
+            name = esc(&h.name),
+            host = esc(&h.hostname),
+            removed = when(&h.released_at),
+            until = when(&h.held_until),
+            question = esc(&question),
+            csrf = user.csrf_field(),
+        ));
+    }
+    let more = if total > held.len() { format!(r#"<p class="note">The {} removed latest, of {total}.</p>"#, held.len()) } else { String::new() };
+    let body = format!(
+        r#"{back}<h1>Removed names</h1>
+<p class="lede">A removed tunnel's name is kept for whoever had it for {days}, and a private one comes back only as private.</p>
+<div class="spaced">{list}</div>{more}"#,
+        back = back("/", "Tunnels"),
+        days = count(days as usize, "day", "days"),
+        list = table(
+            &[Text("Name"), Text("Kept for"), Text("Removed"), Text("Until"), Actions],
+            &rows,
+            "No names are being kept. A tunnel's name comes here when the tunnel is removed."
+        ),
+    );
+    page("Removed names", Some(&user), &body)
+}
+
+#[derive(Deserialize)]
+pub struct ReleaseForm {
+    name: String,
+}
+
+/// Releases a kept name, from the page above.
+pub async fn release_name(State(app): State<AppState>, AdminPosted(user, f): AdminPosted<ReleaseForm>) -> Response {
+    outcome(&user, app.control.release_name(&user.who, &f.name), "/tunnels/released", "Removed names", Done::NameReleased, "That name is no longer kept.")
 }
 
 /// What the enrollment form submitted, to show it again with an error.

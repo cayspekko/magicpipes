@@ -239,8 +239,12 @@ An email typed in by an admin is not verified.
     member's machine registers a tunnel, so turning it off applies to machines enrolled before;
     their existing public tunnels stay until removed.
   - A registration may make a public tunnel private, never a private one public
-    (`public_not_allowed`): the machine removes it and registers it again. Otherwise a copy of
-    the machine's token could open a tunnel its owner's colleagues trust as private to anyone.
+    (`public_not_allowed`). Otherwise a copy of the machine's token could open a tunnel its
+    owner's colleagues trust as private to anyone. Removing it and registering it again doesn't
+    get round that (SEC-007): a removed tunnel's name is kept for whoever had it for
+    `[agents] name_hold_days` (30), and one that was private comes back only as private, until
+    the hold ends or an administrator releases the name (Tunnels, "removed names"). Releasing is
+    an administrator's act because the machine's token is exactly what may have been copied.
 - **Tags.** A tunnel of a personal agent gets its owner's personal tag (the owner, not whoever
   created the enrollment token), plus the tags given with `--tag`, each of which the publisher
   must hold. Nothing else is added: `magicpipes add 3000` is for its owner alone.

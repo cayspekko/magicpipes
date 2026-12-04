@@ -765,6 +765,7 @@ impl ControlPlane {
             tracing::error!(error = %format!("{e:#}"), "pruning the audit log failed");
         }
         self.prune_rule_matches();
+        self.prune_held_names();
     }
 }
 

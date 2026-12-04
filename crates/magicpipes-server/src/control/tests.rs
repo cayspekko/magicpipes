@@ -541,6 +541,7 @@ async fn custom_hostnames_are_assigned_by_administrators() {
     // Removing the registration deletes its tunnel.
     assert!(f.cp.delete_hostname(&admin, "api.app.t.example.test").unwrap());
     assert!(f.data.lookup(&api.hostname).is_none() && f.cp.tunnel(&admin, &api.id).is_none());
+    assert!(f.cp.held_names(&admin).unwrap().0.iter().any(|h| h.hostname == api.hostname && h.holder_agent_id.as_deref() == Some(ci.as_str())), "its name is kept for its agent");
     assert!(!f.cp.delete_hostname(&admin, "api.app.t.example.test").unwrap());
     assert!(f.cp.delete_hostname(&as_member(&ann), shop).unwrap_err().is(ErrorCode::Forbidden));
 }
@@ -820,6 +821,104 @@ async fn a_password_reset_deletes_unused_enrollment_tokens_and_lists_what_stays(
     assert!(f.cp.delete_ssh_key_of(&admin, &ann.id, &key.id).unwrap());
     assert!(f.cp.left_after_reset(&admin, &ann.id).unwrap().ssh_keys.is_empty());
     assert!(!f.cp.delete_ssh_key_of(&admin, &ann.id, &key.id).unwrap(), "already gone");
+}
+
+/// SEC-007, SEC-012's remainder (decided after the audit). A removed tunnel's name is kept for
+/// whoever had it, however it was removed: by its machine, by an administrator, or with the
+/// machine when that is revoked. For a person's tunnel that is the person, so another machine of
+/// theirs takes the name again and nobody else's does; for a service agent's it is the agent, so
+/// once that is revoked nobody takes it. A name that was private comes back only as private,
+/// from any of the person's machines. The controls: the holder's own request succeeds.
+#[tokio::test]
+async fn a_removed_tunnels_name_is_kept_for_whoever_had_it() {
+    use crate::authz::Role;
+    use crate::control::EnrollmentOptions;
+    use magicpipes_core::proto::Visibility::{Private, Public};
+    let f = fixture_in(fixture().stop(), "max_registrations_per_minute = 0");
+    let admin = Principal::AdminToken;
+    let (ann, _) = f.cp.create_user(&admin, "ann@example.com", "", Role::Member, Some("correct horse battery")).await.unwrap();
+    let (bob, _) = f.cp.create_user(&admin, "bob@example.com", "", Role::Member, Some("correct horse battery")).await.unwrap();
+    let machine_of = |owner: &str, name: &str| {
+        let opts = EnrollmentOptions { owner_user_id: Some(owner.to_string()), allow_public: Some(true), ..Default::default() };
+        f.cp.enroll(&EnrollRequest { enrollment_token: f.cp.create_enrollment(&admin, opts).unwrap(), agent_name: name.into() }).unwrap().agent_id
+    };
+    let (a1, a2, b1) = (machine_of(&ann.id, "a1"), machine_of(&ann.id, "a2"), machine_of(&bob.id, "b1"));
+    let (ci, ci2) = (f.agent("ci"), f.agent("ci2"));
+    let with = |name: &str, v| RegisterTunnel { visibility: Some(v), ..http(name) };
+    let refused = |agent: &str, name: &str, v| f.cp.register(agent, None, &with(name, v)).unwrap_err();
+
+    // Removed by its machine.
+    let wiki = f.cp.register(&a1, None, &with("wiki", Private)).unwrap();
+    f.cp.unregister(&a1, None, &wiki.id).unwrap();
+    for (other, v) in [(&b1, Private), (&b1, Public), (&ci, Public)] {
+        let e = refused(other, "wiki", v);
+        assert!(e.is(ErrorCode::NameTaken) && !e.message.contains("ann") && !e.message.contains(&a1), "someone else's machine asked for it: {e:?}");
+    }
+    for machine in [&a1, &a2] {
+        assert!(refused(machine, "wiki", Public).is(ErrorCode::PublicNotAllowed), "her private name as a public tunnel");
+    }
+    let wiki = f.cp.register(&a2, None, &with("wiki", Private)).expect("the control: her other machine takes it again as private");
+    assert!(f.cp.held_names(&admin).unwrap().0.is_empty(), "a name in use again isn't held");
+
+    // Removed by an administrator.
+    assert!(f.cp.delete_tunnel(&admin, &wiki.id).unwrap());
+    assert!(refused(&b1, "wiki", Private).is(ErrorCode::NameTaken));
+    assert!(refused(&a1, "wiki", Public).is(ErrorCode::PublicNotAllowed));
+
+    // Removed with its machine: a person's stays theirs, a service agent's is nobody's.
+    f.cp.register(&a1, None, &with("notes", Public)).unwrap();
+    f.cp.register(&ci, None, &with("deploy", Public)).unwrap();
+    assert!(f.cp.revoke_agent(&admin, &a1).unwrap() && f.cp.revoke_agent(&admin, &ci).unwrap());
+    assert!(refused(&b1, "notes", Public).is(ErrorCode::NameTaken));
+    assert!(refused(&ci2, "deploy", Public).is(ErrorCode::NameTaken), "another service agent");
+    assert!(refused(&a2, "deploy", Public).is(ErrorCode::NameTaken));
+    f.cp.register(&a2, None, &with("notes", Public)).expect("the control: the name of her revoked machine's tunnel is still hers");
+
+    // What an administrator sees, and releases.
+    let (held, total) = f.cp.held_names(&admin).unwrap();
+    let row = |name: &str| held.iter().find(|h| h.name == name).unwrap_or_else(|| panic!("{name} isn't listed: {held:?}"));
+    assert_eq!(total, 2, "{held:?}");
+    assert_eq!((row("wiki").holder_email.as_deref(), row("wiki").was_private), (Some("ann@example.com"), true));
+    assert_eq!((row("deploy").holder_agent_id.as_deref(), row("deploy").holder_agent_name.as_deref(), row("deploy").was_private), (Some(ci.as_str()), None, false), "kept for a machine that is gone");
+    let as_bob = Principal::User { id: bob.id.clone(), role: Role::Member, tags: Vec::new() };
+    assert!(f.cp.held_names(&as_bob).is_err() && f.cp.release_name(&as_bob, "deploy").is_err(), "a member reads or releases them");
+    assert_eq!(f.cp.held_names_count(&as_bob), 0);
+    assert!(f.cp.release_name(&admin, "deploy").unwrap() && !f.cp.release_name(&admin, "deploy").unwrap());
+    f.cp.register(&ci2, None, &with("deploy", Public)).expect("the control: released, anyone takes it");
+    assert!(f.cp.release_name(&admin, "wiki").unwrap());
+    f.cp.register(&b1, None, &with("wiki", Public)).expect("the control: released, it may be someone else's and public");
+}
+
+/// A person or a service agent has at most `[agents] max_held_names` names kept. At the limit a
+/// new tunnel of theirs takes only a name they already hold, so no hold is dropped early to make
+/// room (which would free a name before its time for whoever churns names); other people are not
+/// affected, and with `name_hold_days = 0` nothing is kept at all.
+#[tokio::test]
+async fn names_kept_for_one_holder_have_a_limit_and_the_hold_can_be_turned_off() {
+    use magicpipes_core::proto::Visibility::{Private, Public};
+    let with = |name: &str, v| RegisterTunnel { visibility: Some(v), ..http(name) };
+    let f = fixture_in(fixture().stop(), "max_held_names = 2\nmax_registrations_per_minute = 0");
+    let (ci, other) = (f.agent("ci"), f.agent("other"));
+    for name in ["one", "two"] {
+        let t = f.cp.register(&ci, None, &with(name, Public)).unwrap();
+        f.cp.unregister(&ci, None, &t.id).unwrap();
+    }
+    let e = f.cp.register(&ci, None, &with("three", Public)).unwrap_err();
+    assert!(e.is(ErrorCode::LimitReached) && e.message.contains("2 tunnel names"), "a third name while two are kept: {e:?}");
+    f.cp.register(&other, None, &with("three", Public)).expect("the control: someone else's new name");
+    let one = f.cp.register(&ci, None, &with("one", Public)).expect("a name it already holds");
+    f.cp.register(&ci, None, &with("four", Public)).expect("room for a new name once one is in use again");
+    f.cp.unregister(&ci, None, &one.id).unwrap();
+    assert_eq!(f.cp.held_names(&Principal::AdminToken).unwrap().1, 2, "removing a tunnel always works, and its name is kept");
+
+    let f = fixture_in(fixture().stop(), "name_hold_days = 0\nmax_registrations_per_minute = 0");
+    let (ci, other) = (f.agent("ci"), f.agent("other"));
+    let wiki = f.cp.register(&ci, None, &with("wiki", Private)).unwrap();
+    let e = f.cp.register(&ci, None, &RegisterTunnel { id: Some(wiki.id.clone()), ..with("wiki", Public) }).unwrap_err();
+    assert!(e.is(ErrorCode::PublicNotAllowed) && e.message.contains("remove it first") && !e.message.contains("administrator"), "{e:?}");
+    f.cp.unregister(&ci, None, &wiki.id).unwrap();
+    assert_eq!(f.cp.held_names(&Principal::AdminToken).unwrap().1, 0);
+    f.cp.register(&other, None, &with("wiki", Public)).expect("with no hold a removed name is free at once, as before");
 }
 
 #[tokio::test]

@@ -242,6 +242,7 @@ impl ControlPlane {
             let mut st = self.state.lock().unwrap();
             let removed: Vec<(String, String)> = st.tunnels_on(&hostname).into_iter().map(|t| (t.row.id.clone(), t.row.agent_id.clone())).collect();
             let ids: Vec<String> = removed.iter().map(|(id, _)| id.clone()).collect();
+            self.hold_names(&st, st.tunnels_on(&hostname).into_iter().map(|t| &t.row))?;
             if !self.store.delete_hostname(&hostname, &ids).map_err(internal)? {
                 return Ok(false);
             }

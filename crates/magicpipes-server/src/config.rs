@@ -726,6 +726,15 @@ pub struct AgentsConfig {
     /// never refused. Unset: 60, or `max_tunnels_per_agent` if that is more, so an agent can
     /// always bring all its tunnels back at once. 0: no limit.
     pub max_registrations_per_minute: Option<u32>,
+    /// Days a removed tunnel's name is kept for whoever had it (SEC-007, SEC-012's remainder):
+    /// only the same person's machines, or the same service agent, take it again, and a name
+    /// that was private comes back only as private. An administrator releases a name sooner.
+    /// 0: names are free as soon as their tunnel is removed. At most 365.
+    pub name_hold_days: u32,
+    /// Names that may be kept at once for one person (across their machines) or one service
+    /// agent. At the limit their new tunnels take only names they already hold, so a name is
+    /// never dropped early to make room. 0: no limit.
+    pub max_held_names: usize,
 }
 
 impl Default for AgentsConfig {
@@ -738,6 +747,8 @@ impl Default for AgentsConfig {
             enrollment_ttl_secs: 3600,
             max_connections: 4,
             max_registrations_per_minute: None,
+            name_hold_days: 30,
+            max_held_names: 1000,
         }
     }
 }
@@ -1061,6 +1072,9 @@ impl Config {
         if !(2..=256).contains(&self.users.max_sign_in_exchanges) {
             bail!("users.max_sign_in_exchanges must be between 2 and 256");
         }
+        if self.agents.name_hold_days > 365 {
+            bail!("agents.name_hold_days must be at most 365");
+        }
         if self.tls.mode == TlsMode::Files && (self.tls.cert_file.is_none() || self.tls.key_file.is_none()) {
             bail!("tls.mode = \"files\" requires tls.cert_file and tls.key_file");
         }
@@ -1152,6 +1166,12 @@ impl Config {
             None => 60.max(u32::try_from(self.agents.max_tunnels_per_agent).unwrap_or(u32::MAX)),
         };
         (max > 0).then_some(max)
+    }
+
+    /// How long a removed tunnel's name is kept for whoever had it (`agents.name_hold_days`), in
+    /// seconds; 0: not at all.
+    pub fn name_hold_secs(&self) -> i64 {
+        i64::from(self.agents.name_hold_days) * 86_400
     }
 
     /// `tcp://host:port` or `udp://host:port`.
@@ -1491,6 +1511,17 @@ key_file = "/data/provided-certs/abc.key"
         assert_eq!(with("[agents]\nmax_registrations_per_minute = 0").registrations_per_minute(), None);
         let mut few = with("[users]\nmax_sign_in_exchanges = 1");
         assert!(few.validate().unwrap_err().to_string().contains("max_sign_in_exchanges"));
+    }
+
+    /// SEC-007, SEC-012's remainder: a removed tunnel's name is kept 30 days unless the file says
+    /// otherwise; 0 turns the hold off, and more than a year is a mistake.
+    #[test]
+    fn a_removed_tunnels_name_is_held_thirty_days_by_default() {
+        let with = |extra: &str| toml::from_str::<Config>(&format!("base_domain = \"t.example.com\"\n[management]\nhostname = \"example.com\"\n{extra}")).unwrap();
+        let c = with("");
+        assert_eq!((c.agents.name_hold_days, c.name_hold_secs(), c.agents.max_held_names), (30, 30 * 86_400, 1000));
+        assert_eq!(with("[agents]\nname_hold_days = 0").name_hold_secs(), 0);
+        assert!(with("[agents]\nname_hold_days = 366").validate().unwrap_err().to_string().contains("name_hold_days"));
     }
 
     /// LR-44, ASVS 14.2 / 16.2, CWE-532: an administrator writes a secret inline by mistake (an

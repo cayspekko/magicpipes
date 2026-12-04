@@ -29,6 +29,7 @@ mod email;
 pub mod alerts;
 pub mod checks;
 pub mod health;
+mod held;
 pub mod history;
 mod hostnames;
 mod metrics;
@@ -567,6 +568,9 @@ impl ControlPlane {
         if !authz::authorize(who, Action::Manage, st.agent_resource(agent_id)) {
             return Ok(false);
         }
+        // Its tunnels' names are kept for its owner; a service agent's for itself, so for nobody
+        // until they are released or the hold ends.
+        self.hold_names(&st, st.tunnels.values().filter(|t| t.row.agent_id == agent_id).map(|t| &t.row))?;
         if !self.store.delete_agent(agent_id).map_err(internal)? {
             return Ok(false);
         }

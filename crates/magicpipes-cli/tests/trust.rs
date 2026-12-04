@@ -222,6 +222,15 @@ fn info(r: magicpipes_core::proto::Response) -> magicpipes_core::proto::TunnelIn
     }
 }
 
+/// Releases a removed tunnel's name as an administrator. A removed name is kept for whoever had
+/// it (SEC-007's hold, decided after the audit), so it passes to someone else, or a private one
+/// turns public, only once an administrator has released it or the hold has run out. The control:
+/// the name was held.
+async fn release_name(env: &Env, admin: &str, name: &str) {
+    let (s, v) = env.api("DELETE", &format!("/api/v1/held-names/{name}"), Some(admin)).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "the control: '{name}' was held once its tunnel was removed: {v}");
+}
+
 /// The CSRF token of a signed-in person's pages.
 async fn csrf(env: &Env, cookie: &str) -> String {
     env.ui("/account", Some(cookie), None).await.csrf()
@@ -1934,7 +1943,8 @@ async fn a_released_name_hands_its_next_holder_nothing() {
     }
     let seen_by_alice = alice_app.seen().len();
 
-    // Mallory's private app: Carol isn't admitted.
+    // Mallory's private app, once the name is released: Carol isn't admitted.
+    release_name(&env, &cast.admin, "app").await;
     let m = cast.add(&env, &cast.laptop_m, &[&mallory_app.port.to_string(), "--name", "app"]).await;
     assert_eq!(hostname(m["public_url"].as_str().unwrap()), app);
     let r = env.tunnel_get(&app, "/whoami", &carol, false).await;
@@ -1948,6 +1958,7 @@ async fn a_released_name_hands_its_next_holder_nothing() {
     assert_eq!(mallory_app.seen().len(), 0, "Mallory's private app saw Carol");
     // Mallory's public app: Carol arrives as anyone does.
     assert!(cast.cli(&env, &cast.laptop_m, &["remove", "app"]).await.status.success());
+    release_name(&env, &cast.admin, "app").await;
     cast.add(&env, &cast.laptop_m, &[&mallory_app.port.to_string(), "--name", "app", "--public"]).await;
     let r = env.tunnel_get(&app, "/whoami", &carol, false).await;
     if r.body != "mallory path=/whoami user=" {
@@ -2210,20 +2221,20 @@ async fn remove_then_add_public(env: &Env, cast: &Cast, alice_port: u16, thief_p
 }
 
 /// SEC-007, LR-04, ISO-C1, S5. What an agent does to its machine's tunnels is in the audit log: a
-/// thief with a copy of laptop-a's token removes Alice's private `wiki` and registers `wiki` as
-/// public. Alice and administrators can read that both happened, and from where. (Whether the
-/// name may become public at all is `a_private_name_stays_private_through_remove_and_add`.)
+/// thief with a copy of laptop-a's token removes Alice's private `wiki` and registers `wiki`
+/// again. Alice and administrators can read that both happened, and from where. Since the name is
+/// held (SEC-007's other half, `a_private_name_stays_private_through_remove_and_add`), the public
+/// registration is refused, so the tunnel whose creation is looked for is the private one the
+/// thief can still make.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_agents_removals_and_new_tunnels_are_in_the_audit_log() {
     let env = server().await;
     let cast = Cast::new(&env).await;
     let (alice, thief_app) = (CountingApp::start("alice-wiki").await, CountingApp::start("thief").await);
-    let (id, host, _, removed, added, _thief) = remove_then_add_public(&env, &cast, alice.port, thief_app.port).await;
+    let (id, host, _, removed, added, thief) = remove_then_add_public(&env, &cast, alice.port, thief_app.port).await;
     assert_eq!(outcome(&removed), "ok", "the control: an agent removes its own tunnel");
-    let new_id = match &added {
-        Some(magicpipes_core::proto::Response::Tunnel(t)) => t.id.clone(),
-        other => panic!("the thief's registration was refused ({other:?}); this test is about the audit log"),
-    };
+    assert_eq!(added.as_ref().map(outcome).as_deref(), Some("public_not_allowed"), "the name is held as private");
+    let new_id = info(thief.rpc(&Rpc::Register(private("wiki", &[]))).await).id;
     let (_, v) = env.api("GET", "/api/v1/audit?limit=1000", Some(&cast.admin)).await;
     let entries = v["entries"].as_array().unwrap();
     let about = |needle: &str| entries.iter().filter(|e| [&e["resource"], &e["detail"]].iter().any(|f| f.as_str().unwrap_or_default().contains(needle))).cloned().collect::<Vec<Value>>();
@@ -2231,16 +2242,16 @@ async fn an_agents_removals_and_new_tunnels_are_in_the_audit_log() {
     let creation: Vec<Value> = about(&new_id).into_iter().chain(about(&host)).filter(|e| !e["action"].as_str().unwrap_or_default().starts_with("tunnel.sign_in")).collect();
     assert!(
         !removal.is_empty() && !creation.is_empty(),
-        "the audit log says nothing of the removal of {id} ({removal:?}) or of the public tunnel {new_id} at {host} ({creation:?})"
+        "the audit log says nothing of the removal of {id} ({removal:?}) or of the new tunnel {new_id} at {host} ({creation:?})"
     );
 }
 
 /// SEC-007, ISO-C1, S5. A hostname Alice's colleagues trust as private doesn't answer the public
 /// because someone holding a copy of her machine's token removed the tunnel and added it again as
-/// public. Needs the owner's decision (SEC-007 "What it should do"); this is the strict reading.
-/// The control: the thief's removal of the machine's own tunnel works.
+/// public: a removed tunnel's name is held for whoever had it, and one that was private comes
+/// back only as private (the owner's decision 6 of 2026-12-03). The control: the thief's removal
+/// of the machine's own tunnel works.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "SEC-007 (open, owner to decide): remove, then add as public, with a machine's token"]
 async fn a_private_name_stays_private_through_remove_and_add() {
     let env = server().await;
     let cast = Cast::new(&env).await;
@@ -2255,6 +2266,136 @@ async fn a_private_name_stays_private_through_remove_and_add() {
         eve.status,
         eve.body
     );
+}
+
+/// SEC-007 and SEC-012's remainder (the owner's decision 6): a removed tunnel's name is held for
+/// whoever had it. Alice removes her public `blog`; Mallory's machine asks for the name and is
+/// refused as for a name in use, learning nothing of who had it; Alice's other machine takes it
+/// again (the hold is the person's, not the machine's) and removes it; an administrator finds it
+/// in the list with who it is kept for, on the page and in the API; a member reads neither and
+/// can't release it; once the administrator releases it, Mallory's machine takes it. The
+/// controls: the name was Alice's, and the same request from Mallory succeeds after the release.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_removed_name_is_kept_for_whoever_had_it_until_an_administrator_releases_it() {
+    let env = server().await;
+    let cast = Cast::new(&env).await;
+    let alice = HostileAgent::connect(&env, &cast.laptop_a.token, Hello::default()).await.unwrap();
+    let mallory = HostileAgent::connect(&env, &cast.laptop_m.token, Hello::default()).await.unwrap();
+    let public = |name: &str| Rpc::Register(RegisterTunnel { visibility: Some(Visibility::Public), ..hostile::http(name) });
+    let blog = info(alice.rpc(&public("blog")).await);
+    assert_eq!(outcome(&alice.rpc(&Rpc::Unregister { id: blog.id }).await), "ok", "the control: Alice removes her tunnel");
+
+    let refused = mallory.rpc(&public("blog")).await;
+    let mut wrong = Vec::new();
+    if outcome(&refused) != "name_taken" {
+        wrong.push(format!("Mallory's machine asked for the name Alice just removed: {refused:?}"));
+    }
+    let said = format!("{refused:?}");
+    if [cast.alice.email.as_str(), cast.alice.id.as_str(), cast.laptop_a.id.as_str(), cast.laptop_a.name].iter().any(|who| said.contains(who)) {
+        wrong.push(format!("the refusal names who had it: {said}"));
+    }
+    // Alice's second machine: the name is kept for her, whichever machine had it.
+    let token = machine_token(&env, &cast.admin, &cast.alice.id, "desktop-a").await;
+    let desktop = HostileAgent::connect(&env, &token, Hello::default()).await.unwrap();
+    match desktop.rpc(&public("blog")).await {
+        magicpipes_core::proto::Response::Tunnel(t) => assert_eq!(outcome(&desktop.rpc(&Rpc::Unregister { id: t.id }).await), "ok"),
+        other => wrong.push(format!("Alice's other machine couldn't take her name again: {other:?}")),
+    }
+
+    let (s, list) = env.api("GET", "/api/v1/held-names", Some(&cast.admin)).await;
+    let held = list["held_names"].as_array().and_then(|l| l.iter().find(|h| h["name"] == "blog").cloned()).unwrap_or_default();
+    if s != StatusCode::OK || held["holder_email"] != cast.alice.email.as_str() || held["was_private"] != false || held["held_until"].as_str().is_none_or(str::is_empty) {
+        wrong.push(format!("the administrator's list doesn't say blog is kept for Alice: {s} {list}"));
+    }
+    let page = env.ui("/tunnels/released", Some(&cast.root.cookie), None).await;
+    let text = visible_text(&page.html);
+    if page.status != StatusCode::OK || !text.contains("blog") || !text.contains(&cast.alice.email) {
+        wrong.push(format!("the page of removed names doesn't show blog and who it is kept for: {} {text}", page.status));
+    }
+    let front = env.ui("/", Some(&cast.root.cookie), None).await;
+    if !front.html.contains(r#"href="/tunnels/released""#) {
+        wrong.push("the administrator's Tunnels page doesn't lead to the removed names".to_string());
+    }
+    if env.ui("/", Some(&cast.mallory.cookie), None).await.html.contains("/tunnels/released") {
+        wrong.push("a member's Tunnels page leads to the removed names".to_string());
+    }
+    for (who, api) in [("Mallory", &cast.mallory.api), ("Alice", &cast.alice.api)] {
+        let (read, _) = env.api("GET", "/api/v1/held-names", Some(api)).await;
+        let (released, _) = env.api("DELETE", "/api/v1/held-names/blog", Some(api)).await;
+        if read != StatusCode::FORBIDDEN || released != StatusCode::FORBIDDEN {
+            wrong.push(format!("{who}, a member, read the held names ({read}) or released one ({released})"));
+        }
+    }
+    assert_eq!(outcome(&mallory.rpc(&public("blog")).await), "name_taken", "the name is still held after members tried to release it");
+
+    let done = env.ui("/tunnels/released", Some(&cast.root.cookie), Some(&[("csrf", &page.csrf()), ("name", "blog")])).await;
+    assert!(done.location.as_deref().is_some_and(|l| l.contains("done=")), "releasing from the page: {} {:?} {}", done.status, done.location, done.html);
+    let after = mallory.rpc(&public("blog")).await;
+    assert_eq!(outcome(&after), "tunnel", "the control: once released, anyone takes the name");
+    let (_, v) = env.api("GET", "/api/v1/audit?limit=1000", Some(&cast.admin)).await;
+    if !v["entries"].as_array().unwrap().iter().any(|e| e["action"] == "name.release" && e["resource"] == "blog") {
+        wrong.push("the audit log doesn't say the name was released".to_string());
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+
+    // For a look in a browser: `MP_SAVE_PAGE=<dir>` saves the page with nothing kept
+    // (`released-none.html`), then with names of every sort (`released.html`) and the Tunnels
+    // page that leads to it (`tunnels.html`).
+    if let Ok(dir) = std::env::var("MP_SAVE_PAGE") {
+        let save = |file: &str, html: &str| std::fs::write(std::path::Path::new(&dir).join(file), html).unwrap();
+        let mine = info(mallory.rpc(&public("blog")).await);
+        save("released-none.html", &env.ui("/tunnels/released", Some(&cast.root.cookie), None).await.html);
+        mallory.rpc(&Rpc::Unregister { id: mine.id }).await;
+        let service = HostileAgent::connect(&env, &cast.svc_1.token, Hello::default()).await.unwrap();
+        let gone = HostileAgent::connect(&env, &machine_token(&env, &cast.admin, &cast.bob.id, "bobs-old-laptop").await, Hello::default()).await.unwrap();
+        let longest = "the-longest-name-a-tunnel-may-have-forty";
+        let sorts: [(&HostileAgent, &str, bool); 7] = [(&alice, "wiki", true), (&alice, longest, true), (&service, "deploy-preview", false), (&service, "ci-artifacts", true), (&gone, "notes", false), (&desktop, "grafana", true), (&desktop, "uptime", false)];
+        for (agent, name, is_private) in sorts {
+            let request = if is_private { Rpc::Register(private(name, &[])) } else { public(name) };
+            let t = info(agent.rpc(&request).await);
+            agent.rpc(&Rpc::Unregister { id: t.id }).await;
+        }
+        for i in 0..12 {
+            let t = info(alice.rpc(&public(&format!("pr-{}", 4100 + i))).await);
+            alice.rpc(&Rpc::Unregister { id: t.id }).await;
+        }
+        let (_, agents) = env.api("GET", "/api/v1/agents", Some(&cast.admin)).await;
+        let old = agents["agents"].as_array().unwrap().iter().find(|a| a["name"] == "bobs-old-laptop").unwrap()["id"].as_str().unwrap().to_string();
+        env.api("DELETE", &format!("/api/v1/agents/{old}"), Some(&cast.admin)).await;
+        env.api("DELETE", &format!("/api/v1/agents/{}", cast.svc_1.id), Some(&cast.admin)).await;
+        save("released.html", &env.ui("/tunnels/released", Some(&cast.root.cookie), None).await.html);
+        save("tunnels.html", &env.ui("/", Some(&cast.root.cookie), None).await.html);
+    }
+}
+
+/// SEC-007 (the owner's decision 6), the legitimate way round: Alice's private `wiki` is removed,
+/// and its name comes back as private for her at once, but as public only after an administrator
+/// releases the name. Released, a private name is as free as any: the thief's request from
+/// `a_private_name_stays_private_through_remove_and_add` then succeeds, which is why releasing is
+/// an administrator's act and not the machine's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_held_private_name_comes_back_private_or_once_released_as_anything() {
+    let env = server().await;
+    let cast = Cast::new(&env).await;
+    let alice = HostileAgent::connect(&env, &cast.laptop_a.token, Hello::default()).await.unwrap();
+    let public = Rpc::Register(RegisterTunnel { visibility: Some(Visibility::Public), ..hostile::http("wiki") });
+    let wiki = info(alice.rpc(&Rpc::Register(private("wiki", &[TEAM_A]))).await);
+    // In place it was refused before (SEC-003), and the refusal now says what else to do.
+    let in_place = alice.rpc(&Rpc::Register(RegisterTunnel { id: Some(wiki.id.clone()), visibility: Some(Visibility::Public), ..hostile::http("wiki") })).await;
+    assert_eq!(outcome(&in_place), "public_not_allowed", "the control (SEC-003)");
+    assert!(format!("{in_place:?}").contains("administrator"), "the refusal should say an administrator releases the name: {in_place:?}");
+    assert_eq!(outcome(&alice.rpc(&Rpc::Unregister { id: wiki.id }).await), "ok");
+    assert_eq!(outcome(&alice.rpc(&public).await), "public_not_allowed", "removed and added again as public");
+    let again = info(alice.rpc(&Rpc::Register(private("wiki", &[TEAM_A]))).await);
+    assert_eq!(again.visibility, Some(Visibility::Private), "the control: it comes back as private for her");
+    assert_eq!(outcome(&alice.rpc(&Rpc::Unregister { id: again.id }).await), "ok");
+    let (_, list) = env.api("GET", "/api/v1/held-names", Some(&cast.admin)).await;
+    assert!(list["held_names"].as_array().unwrap().iter().any(|h| h["name"] == "wiki" && h["was_private"] == true), "{list}");
+    let (s, _) = env.api("DELETE", "/api/v1/held-names/wiki", Some(&cast.admin)).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let (s, _) = env.api("DELETE", "/api/v1/held-names/wiki", Some(&cast.admin)).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "released twice");
+    assert_eq!(outcome(&alice.rpc(&public).await), "tunnel", "the control: released by an administrator, the name may be public");
 }
 
 /// SEC-008, ISO-C2, S5, EXC-01's edge. A copy of laptop-a's token re-registers Alice's public TCP
@@ -2767,6 +2908,9 @@ async fn isolation_in_a_browser_with(worker: Worker, earlier: bool) -> Isolation
         println!("{worker:?}, phase first: {first:#}");
         assert!(first["first"]["text"].as_str().is_some_and(|t| t.contains("alice-secret-content")), "the control: Carol opens Alice's first app: {first}");
         assert_eq!(outcome(&a.rpc(&Rpc::Unregister { id: alices.id.clone() }).await), "ok");
+        // A removed name is kept for whoever had it; it passes to someone else once an
+        // administrator releases it, or after the hold.
+        release_name(&env, &admin, "app").await;
         opts["phase"] = json!("sw");
     }
     let app = info(m.rpc(&Rpc::Register(RegisterTunnel { visibility: Some(Visibility::Public), ..hostile::http("app") })).await);
@@ -2777,8 +2921,12 @@ async fn isolation_in_a_browser_with(worker: Worker, earlier: bool) -> Isolation
     println!("{worker:?}, phase sw: {sw:#}");
     assert_eq!(sw["registered"], true, "the control: Mallory's public app registers a service worker: {sw}");
 
-    // Mallory lets `app` go; Alice takes the name for a private tunnel Carol may use.
+    // Mallory lets `app` go; Alice takes the name for a private tunnel Carol may use, which she
+    // can once an administrator has released it (or the hold has run out): until then the name
+    // is kept for Mallory, and this can't happen at all.
     assert_eq!(outcome(&m.rpc(&Rpc::Unregister { id: app.id.clone() }).await), "ok");
+    assert_eq!(outcome(&a.rpc(&Rpc::Register(private("app", &[TEAM_A]))).await), "name_taken", "the control: the name is held for Mallory");
+    release_name(&env, &admin, "app").await;
     let alices = info(a.rpc(&Rpc::Register(private("app", &[TEAM_A]))).await);
     a.serve(&alices.id, alice_app_secret.port);
     a.cert_ready(&alices.hostname).await;
@@ -3749,7 +3897,10 @@ async fn a_released_port_or_name_hands_its_next_holder_nothing() {
         }
     }
 
-    // Mallory takes the port and both names.
+    // Mallory takes the port and, once they are released, both names.
+    for name in ["db", "box"] {
+        release_name(env, &cast.admin, name).await;
+    }
     let m = HostileAgent::connect(env, &cast.laptop_m.token, Hello::default()).await.unwrap();
     let mallory = entry::CountingTcp::start().await;
     let mut ids = Vec::new();
@@ -4211,6 +4362,7 @@ async fn a_cookie_or_code_from_a_names_earlier_tunnel_is_no_use_on_the_next() {
     let fragment = fragment.to_string();
 
     assert!(cast.cli(&env, &cast.laptop_a, &["remove", "app"]).await.status.success());
+    release_name(&env, &cast.admin, "app").await;
     let bobs = cast.add(&env, &cast.laptop_b, &[&bob_app.port.to_string(), "--name", "app", "--tag", TEAM_B]).await;
     assert_eq!(hostname(bobs["public_url"].as_str().unwrap()), app);
     let mut wrong = Vec::new();
@@ -5171,6 +5323,7 @@ async fn a_cookie_from_a_names_earlier_tunnel_names_nobody_on_the_next() {
     let cookie = tunnel_cookie(&env, &app, &cast.carol.cookie).await.unwrap();
     assert_eq!(env.tunnel_get(&app, "/", &cookie, true).await.body, format!("alice path=/ user={}", cast.carol.email), "the control");
     assert!(cast.cli(&env, &cast.laptop_a, &["remove", "app"]).await.status.success());
+    release_name(&env, &cast.admin, "app").await;
     let mallorys = cast.add(&env, &cast.laptop_m, &[&mallory_app.port.to_string(), "--name", "app", "--private"]).await;
     assert_eq!(hostname(mallorys["public_url"].as_str().unwrap()), app);
     let mut wrong = Vec::new();

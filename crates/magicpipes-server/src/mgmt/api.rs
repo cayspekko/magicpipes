@@ -461,6 +461,22 @@ pub async fn delete_hostname(Caller(who): Caller, State(app): State<AppState>, P
     }
 }
 
+/// The names of removed tunnels that are kept for whoever had them (administrators): the latest
+/// removed, and how many there are in all.
+pub async fn list_held_names(Caller(who): Caller, State(app): State<AppState>) -> Result<impl IntoResponse, ApiError> {
+    let (held, total) = app.control.held_names(&who).map_err(ApiError)?;
+    Ok(Json(json!({ "held_names": held, "total": total })))
+}
+
+/// Releases a kept name, so that anyone may take it (administrators).
+pub async fn release_name(Caller(who): Caller, State(app): State<AppState>, Path(name): Path<String>) -> Result<StatusCode, ApiError> {
+    match app.control.release_name(&who, &name) {
+        Ok(true) => Ok(StatusCode::NO_CONTENT),
+        Ok(false) => Err(api_err(ErrorCode::NotFound, "no such held name")),
+        Err(e) => Err(ApiError(e)),
+    }
+}
+
 // ---- tags ------------------------------------------------------------------------------------
 
 pub async fn list_tags(Caller(who): Caller, State(app): State<AppState>) -> Result<impl IntoResponse, ApiError> {

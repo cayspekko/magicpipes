@@ -104,6 +104,10 @@ acme_directory = "letsencrypt-staging"   # switch to "letsencrypt" once it works
 # max_connections = 4
 # Tunnels one agent may add, change or remove a minute (0: no limit). Reconnecting isn't counted.
 # max_registrations_per_minute = 60
+# Days a removed tunnel's name is kept for whoever had it (0: not kept), and how many names are kept
+# at once for one person or service agent.
+# name_hold_days = 30
+# max_held_names = 1000
 
 # Days of 5-minute history the Health page and the charts on tunnel and machine pages keep (1 to 30),
 # and the server's own checks of each tunnel's app, once a minute unless an agent turned them off.

@@ -75,3 +75,11 @@ Not verified: reproduced as still open by the reviewer in Chrome.
 T03: `browser_a_names_previous_holder_gains_nothing_from_its_service_worker` (workers `Plain` and `Cached`) passes for the auditor in Chrome on `50b2ffd`. Reviewer: verified with a concern (SEC-027). Not settled: the `Relay` worker (the fixer saw the navigation hang), Firefox, Safari, browsers without Fetch Metadata.
 
 T04: the relaying worker gains nothing (`browser_a_relaying_worker_does_not_keep_the_visitor_out`: the first navigation never completes, the second visit works), and SEC-027 is fixed and verified, so a cookie from the name's earlier tunnel no longer skips these measures (`browser_a_cookie_from_the_names_earlier_tunnel_gives_a_worker_nothing`). The auditor ran all four Chrome tests on `8765a58`. The evidence is Chrome's only: a browser that ignores `Clear-Site-Data` and sends no Fetch Metadata was not tried, and the server-side parts that don't depend on the browser are the tunnel-bound cookie and code (SEC-027) and the server-made state cookie (SEC-019).
+
+After the audit (`COMMIT-SEC-007`; not reviewed by the audit's reviewer): the owner chose the rule
+about names (decision 6). A removed tunnel's name is now held for whoever had it for 30 days
+(SEC-007's file has the design), so the case this finding starts from, a name passing from
+Mallory's public tunnel to Alice's private one, happens only after the hold has run out or an
+administrator has released the name. What a browser still holds from the previous holder then
+shows once, as before: that remainder is what EXC-25 covers. The four Chrome tests release the
+name as an administrator before it changes hands, and check that it was held until then.

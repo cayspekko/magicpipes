@@ -1157,6 +1157,27 @@ a connection to the public port that must arrive back at the agent (a warning, n
   public tunnels' included, and closed once the tunnel no longer admits them, for example when it
   turns private, or is removed. A removed tunnel's WebSockets get 2 s for the agent to end them
   first, so a web terminal can tell its viewers. Requests are short, and aren't interrupted.
+* **A removed tunnel's name is held** (`control/held.rs`, `store/held.rs`, migration 20; SEC-007
+  and SEC-012's remainder). A tunnel's name is its address: colleagues come to know `wiki` as
+  private, and a browser keeps what the name's pages left in it (a service worker, a cache). So
+  every removal (the agent's, an administrator's, a revoked machine's, a removed hostname's) first
+  writes a row in `held_names`, under the registry lock and before the tunnel's row goes, for
+  `agents.name_hold_days` (30). While it runs, a new tunnel takes the name or the hostname only
+  for the same holder: the user who owned the machine, so any of their machines, or the service
+  agent itself, which means nobody once that agent is revoked. Anyone else gets `name_taken`, as
+  for a name in use, with nothing about who had it. A hold remembers that the tunnel was private,
+  and then the name comes back only as private (`public_not_allowed`): a copy of a machine's
+  token can't make a private hostname public by removing the tunnel and adding it again, which
+  is why only an administrator releases a hold (`DELETE /api/v1/held-names/{name}`, the Tunnels
+  page; audit `name.release`), never the machine. A new tunnel that takes its held name ends the
+  hold. Holds are read only where a new tunnel is made, which already writes to SQLite; an
+  agent registering its tunnels again by id reads none. A hold that can't be read refuses the
+  tunnel. One holder has at most `agents.max_held_names` (1000) holds: at the limit their new
+  tunnels take only names they already hold, and no hold is dropped to make room, since that
+  would free a name early for exactly whoever churns names. Removing a tunnel is never refused,
+  so a holder's rows are bounded by the limit plus the tunnels they have. Holds that have ended
+  are deleted hourly. `name_hold_days = 0` turns all of it off. During an upgrade the previous
+  release ignores the table, so a name removed through it is free at once, as it was before.
 * **Agent revocation** (admin): the agent row and its tunnels are deleted in one transaction,
   the routes are unpublished (404) and the live session is closed. The agent's reconnect gets
   401 and it reports `unauthorized`. `attach_session` re-checks the agent under the registry
@@ -1455,7 +1476,8 @@ minutes, doubling after each further failure up to a day (`agent/upgrades.rs`, S
   tunnels added, changed or removed per agent a minute (SEC-066: each is an audit row and a
   publish; an allowance that refills evenly, kept for agents that changed something in the last
   minute; registering a tunnel again as it is costs nothing and isn't counted, and a removal is
-  counted but never refused); at most two
+  counted but never refused); `agents.max_held_names` names of removed tunnels kept for one
+  person or service agent, each for `agents.name_hold_days` (above); at most two
   concurrent ACME orders, per-hostname failure backoff (renewals included); for email, 4 messages
   being sent at once (8 s per step and 12 s per message), a queue of 256 requests for sign-in links
   answered one at a time, 3 links per account per 15 minutes, 10 requests per client per hour, 100

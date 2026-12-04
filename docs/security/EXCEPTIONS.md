@@ -287,8 +287,11 @@ really bounded as the documentation says, is the person told, and does a test ho
 - **Look again**: T08 (with EXC-02)
 
 ### EXC-25 What a name's previous holder left in a browser shows once
-- **Status**: proposed (T04). The alternative is a rule about who may take a released name
-  (ledger, "For the owner" 1); with such a rule this exception isn't needed
+- **Status**: proposed (T04). The owner chose the rule about names (decision 6 of 2026-12-03),
+  built after the audit in `COMMIT-SEC-007` (not reviewed by the audit's reviewer): a removed
+  tunnel's name is held for whoever had it for 30 days unless an administrator releases it. This
+  exception now covers only what is left after the hold: a name that changes hands once it has
+  run out or been released. It is still not signed
 - **What isn't met**: ISO-R5 and ISO-B5 in full: a service worker a public tunnel registered
   stays in a visitor's browser when the name passes to another owner's private tunnel
 - **Why**: a browser keeps a worker for an origin, and the server can remove it only when that

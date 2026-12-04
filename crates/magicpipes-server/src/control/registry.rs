@@ -254,7 +254,7 @@ impl ControlPlane {
             if row.visibility == Visibility::Private && visibility == Visibility::Public {
                 return Err(err(
                     ErrorCode::PublicNotAllowed,
-                    format!("tunnel '{}' is private; to make it public, remove it first (`magicpipes remove {}`) and add it again", row.name, row.name),
+                    made_public_how(&self.cfg, &row.name),
                 ));
             }
             (row.visibility, row.tags) = (visibility, tags);
@@ -403,6 +403,8 @@ impl ControlPlane {
             }
         }
         let (visibility, tags) = self.requested_access(&st, agent_id, conn, req, None)?;
+        // A name removed lately is kept for whoever had it, and a private one stays private.
+        self.check_holds(&st, agent_id, &name, &hostname, visibility)?;
         let public_port = match (req.kind.has_port(), visibility, req.remote_port) {
             (false, ..) => None,
             (true, Visibility::Private, _) => private_port(&allow, req.remote_port)?,
@@ -432,6 +434,7 @@ impl ControlPlane {
             cross_site: req.cross_site.unwrap_or(false),
         };
         self.store.insert_tunnel(&row).map_err(internal)?;
+        self.end_hold(&row.name);
         if new_cert {
             st.cert_orders.entry(agent_id.to_string()).or_default().push(Instant::now());
             if let Some(member) = member {
@@ -602,6 +605,7 @@ impl ControlPlane {
         // A removal is counted, so adding and removing in a loop runs out, but never refused:
         // taking a tunnel down must always work.
         st.spend_registration(agent_id, self.cfg.registrations_per_minute());
+        self.hold_names(&st, [&row])?;
         self.store.delete_tunnel(id).map_err(internal)?;
         st.tunnels.remove(id);
         self.publish(&st);
@@ -623,6 +627,7 @@ impl ControlPlane {
         let mut st = self.state.lock().unwrap();
         let Some(t) = st.tunnels.get(id).filter(|t| st.may(who, Action::Manage, t)) else { return Ok(false) };
         let agent_id = t.row.agent_id.clone();
+        self.hold_names(&st, [&t.row])?;
         self.store.delete_tunnel(id).map_err(internal)?;
         st.tunnels.remove(id);
         self.publish(&st);
@@ -658,6 +663,18 @@ impl ControlPlane {
 
 /// A tunnel as the audit log describes it: its name, where it is reached, who may reach it, and the
 /// address of the agent's connection that asked.
+/// What to do instead of turning a private tunnel public in place (SEC-003): its name stays
+/// private while it is held (SEC-007), so removing it and adding it again takes an administrator
+/// too, unless the server keeps no names.
+fn made_public_how(cfg: &crate::config::Config, name: &str) -> String {
+    match cfg.agents.name_hold_days {
+        0 => format!("tunnel '{name}' is private; to make it public, remove it first (`magicpipes remove {name}`) and add it again"),
+        days => format!(
+            "tunnel '{name}' is private, and its name stays private for {days} days after it is removed; to publish the same application to anyone, add it under another name, or remove it (`magicpipes remove {name}`), ask an administrator to release the name and add it again"
+        ),
+    }
+}
+
 fn described(row: &TunnelRow, from: &str) -> String {
     let at = match row.public_port {
         Some(port) => format!("{} port {port}", row.kind),

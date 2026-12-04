@@ -91,6 +91,10 @@ acme_directory = "letsencrypt"
 # max_connections = 4                 # connections one agent may hold (1 to 8): 224 streams and up to 128 MiB in flight each, plus 256 KiB a stream for slow readers
 # max_registrations_per_minute = 60    # tunnels one agent may add, change or remove a minute (default: 60, or max_tunnels_per_agent
 #                                      # if that is more; 0: no limit). Reconnecting isn't counted; a removal is never refused
+# name_hold_days = 30                 # a removed tunnel's name is kept for whoever had it: only their machines take it again, and a
+#                                      # private name comes back only as private. Administrators release one sooner (Tunnels page). 0: not kept
+# max_held_names = 1000               # names kept at once for one person or service agent; at the limit their new tunnels take only
+#                                      # names they already hold (0: no limit)
 
 [monitoring]
 # history_days = 7                     # days of 5-minute history for the Health page and charts (1 to 30)

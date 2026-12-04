@@ -411,7 +411,8 @@ gives them one again.
   enrollment tokens and their use (`agent.enroll`, with the machine's owner), kept for
   `[users] audit_retention_days` (90). What machines do to their own tunnels is there too, with
   the address of the machine's connection: `tunnel.create`, `tunnel.change` (its access or target
-  changed) and `tunnel.remove`. A reconnect that changes nothing isn't recorded.
+  changed) and `tunnel.remove`. A reconnect that changes nothing isn't recorded. An administrator
+  releasing a kept name is `name.release`.
 
 
 ### Settings for when you know what you're doing
@@ -443,6 +444,7 @@ The defaults are the safe ones. These turn something on, or tighten it further, 
 | `[users] max_agents_per_user` | 25 | Machines a member may enroll themself (0: no limit) |
 | `[users] max_tunnels_per_user`, `max_ports_per_user`, `max_new_certificates_per_user_per_day` | 100, a quarter of the `[ports]` range (or `max_ports_per_agent` if that is more), 20 | What a member may have across all their machines: tunnels, public TCP/UDP ports, and with ACME new hostnames per 24 hours. The limits per agent (`[agents] max_tunnels_per_agent` 50, `max_ports_per_agent` 10, `max_new_certificates_per_day` 20) still apply to each machine. Past one, a new tunnel is refused with `limit_reached`; tunnels that exist stay. 0: no limit. Administrators' machines and service agents have only the limits per agent |
 | `[agents] max_registrations_per_minute` | 60, or `max_tunnels_per_agent` if that is more | Tunnels one machine may add, change or remove a minute; past it `magicpipes add` answers `rate_limited` for a moment. Reconnecting, which registers every tunnel again as it is, isn't counted, and `magicpipes remove` is never refused. 0: no limit |
+| `[agents] name_hold_days`, `max_held_names` | 30, 1000 | Days a removed tunnel's name is kept for whoever had it, and how many names are kept at once for one person or service agent; at the limit their new tunnels take only names they already hold (`limit_reached`). `name_hold_days = 0`: names are free as soon as a tunnel is removed |
 | `[users] max_sign_in_exchanges` | 16 | Single sign-ons being finished with their providers at once. Each provider may hold an equal share (half with one or two providers, 5 with three, 4 with four), so providers that stop answering hold up only their own sign-ins; set it to at least the number of providers |
 
 ### Single sign-on
@@ -866,8 +868,19 @@ magicpipes add 3000 --public                  # anyone; refused if the enrollmen
 
 `--private` or `--tag` over a public tunnel makes it private at once. The other way round is
 refused (`public_not_allowed`): an `add` never opens a private tunnel to anyone, so that a copy of
-the machine's token can't either. Remove it (`magicpipes remove <name>`) and add it again with
-`--public`.
+the machine's token can't either. Removing it and adding it again with `--public` is refused too
+while its name is kept (below): publish the application under another name, or remove the tunnel
+and ask an administrator to release the name first.
+
+**A removed tunnel's name is kept for you for 30 days** (`[agents] name_hold_days`). People know a
+tunnel by its address, and their browsers keep what its pages left there, so the name isn't free
+the moment the tunnel goes: only your own machines take it again (for a service agent's tunnel,
+only that agent), and anyone else's `add` with it answers `name_taken`. A name that was private
+comes back only as private. Administrators see the kept names under **Tunnels**, "removed names",
+and can release one there (or with `DELETE /api/v1/held-names/{name}`); released, anyone may take
+it and it may be public. At most 1,000 names are kept for one person or service agent
+(`max_held_names`): past that, a new tunnel of theirs takes only a name they already hold
+(`limit_reached`), which matters only to machines that make up a new name for every tunnel.
 
 A private tunnel of a service agent carries only the tags given with `--tag` (from the agent's
 own): without one, nobody can open it.
@@ -1418,7 +1431,8 @@ psql -h 127.0.0.1 -p 5432 -U me mydb    # in another terminal
 * **Idempotent:** running `add <port>` again for a port that already has a tunnel returns the
   existing tunnel (`"created": false`) after re-verifying it. `add <port> --name X` reuses
   tunnel `X` if it already points at that port, and fails with `name_conflict` if it points
-  elsewhere. A name owned by another agent fails with `name_taken`.
+  elsewhere. A name owned by another agent fails with `name_taken`, and so does one that
+  someone else's tunnel had until it was removed in the last 30 days.
 * Readiness: the command succeeds only after (1) the local port answers, (2) the agent is
   connected and authenticated, (3) the server has installed the route, (4) the certificate for
   the hostname is ready, and (5) an HTTPS request to the public URL came back from your
@@ -1481,7 +1495,7 @@ On failure:
 | 9 | `release_unreachable`, `release_invalid`, `upgrade_not_possible`, `upgrade_failed` | `--upgrade`: no release to be read, one whose signature or checksum doesn't match (nothing installed), an install that can't replace itself (a package manager or a container owns it, its directory isn't writable, or the build trusts no release key), or a new version that didn't take over (the old one carries on, its binary back) |
 
 `name_conflict`: one of your own tunnels already uses the name for another target. `name_taken`:
-another machine's agent owns it. `busy`: the local agent is in the middle of a conflicting operation.
+another machine's agent owns it, or it is kept for whoever had it until lately. `busy`: the local agent is in the middle of a conflicting operation.
 `rate_limited`: too many failed attempts from this client, or a machine added, changed and removed
 tunnels too often within a minute (try again shortly). `limit_reached`: a limit per machine or per
 member (tunnels, ports, new hostnames a day). Codes are listed in
@@ -1645,6 +1659,8 @@ answer `403 forbidden` to members.
 | GET | `/api/v1/hostnames` | `{"hostnames": [{"hostname", "owner_user_id"?, "owner_email"?, "agent_id"?, "agent_name"?, "tunnel"?, "tunnels"?, "tls", "authority"?, "created_at"}]}` (administrators: all; others: those assigned to them). A wildcard (`*.example.com`) lists the tunnels under it in `tunnels`, and `tls` is the worst of theirs; `authority` is the `[[tls.authorities]]` domain whose CA issues its certificates |
 | POST | `/api/v1/hostnames` | 201; body `{"hostname", "owner_user_id"? \| "agent_id"?}` (exactly one; administrators). `hostname` is an exact name or a wildcard `*.domain` |
 | DELETE | `/api/v1/hostnames/{hostname}` | 204; deletes the tunnels it allowed |
+| GET | `/api/v1/held-names` | `{"held_names": [{"name", "hostname", "holder_user_id"? \| "holder_agent_id"?, "holder_email"?, "holder_agent_name"?, "was_private", "released_at", "held_until"}], "total"}`: names of removed tunnels kept for whoever had them, the 500 removed latest (administrators) |
+| DELETE | `/api/v1/held-names/{name}` | 204; releases a kept name, so anyone may take it and it may be public (administrators) |
 | GET | `/api/v1/authorities` | `{"authorities": [{"domain", "made_here", "not_after", "fingerprint", "pem"}]}`: the server's own certificate authorities (`[[tls.authorities]]`), for devices to trust; any signed-in caller |
 | POST | `/api/v1/device` | Starts a browser-approved `magicpipes login` (used by the CLI) |
 | POST | `/api/v1/device/poll` | Its result: `pending`, `approved` (with `enrollment_token`, or for `connect` a `pass` and `expires_at`), `denied` or `expired` |
