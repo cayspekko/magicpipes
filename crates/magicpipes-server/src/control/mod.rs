@@ -554,7 +554,7 @@ impl ControlPlane {
                 // Beside `enrollment.create`, which says who made the token: that it was used, and for whom.
                 let owner = self.state.lock().unwrap().dir.owner(&agent_id).unwrap_or("-").to_string();
                 self.audit(&Principal::Agent(agent_id.clone()), "agent.enroll", &agent_id, &format!("{name} owner={owner}"));
-                Ok(proto::EnrollResponse { agent_id, agent_token, base_domain: self.cfg.base_domain.clone() })
+                Ok(proto::EnrollResponse { agent_id, agent_token, base_domain: self.cfg.base_domain.clone(), public_port: Some(self.cfg.url_port()) })
             }
             None => Err(err(ErrorCode::InvalidEnrollmentToken, "enrollment token is invalid, expired or already used")),
         }

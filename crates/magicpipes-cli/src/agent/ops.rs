@@ -394,7 +394,8 @@ impl Agent {
         // The readiness probe connects where `public_url` says, so the server names a tunnel there,
         // never an address (SEC-049): only the tunnel's own hostname will do.
         let kept_hostname = existing.as_ref().filter(|t| t.custom_hostname).map(|t| t.hostname.as_str());
-        let foreign = req.kind.is_http().then(|| foreign_address(&info, hostname.as_deref().or(kept_hostname), &self.session.config().base_domain)).flatten();
+        let (custom, base_domain) = (hostname.as_deref().or(kept_hostname), &self.session.config().base_domain);
+        let foreign = req.kind.is_http().then(|| foreign_address(&info, custom, base_domain, self.session.public_port())).flatten();
         if let Some(message) = differs.as_ref().or(foreign.as_ref()) {
             if info.created {
                 let _ = self.session.rpc(&Rpc::Unregister { id: info.id.clone() }, Duration::from_secs(10)).await;
@@ -770,8 +771,11 @@ const HTTPS_HANDSHAKE: Duration = Duration::from_secs(10);
 /// Why an HTTP tunnel's `public_url` isn't the tunnel's own address, if it isn't (SEC-049): it must
 /// be `https://<hostname>[:port]` with nothing more, where the hostname is the custom one this
 /// machine asked for (or kept), or one label under the base domain it enrolled with; and a CA the
-/// server sends for the probe must be for a domain that hostname is under.
-fn foreign_address(info: &TunnelInfo, custom: Option<&str>, base_domain: &str) -> Option<String> {
+/// server sends for the probe must be for a domain that hostname is under. The port must be
+/// `public_port`, the one the server's public addresses use, once this machine has been told it
+/// (at enrollment, or at its first connection to a server that says it): until then the port is
+/// the answer's, as it was.
+fn foreign_address(info: &TunnelInfo, custom: Option<&str>, base_domain: &str, public_port: Option<u16>) -> Option<String> {
     let host = info.hostname.to_ascii_lowercase();
     let own_name = a_domain_name(&host) && match custom {
         Some(c) => host == c.to_ascii_lowercase(),
@@ -792,10 +796,18 @@ fn foreign_address(info: &TunnelInfo, custom: Option<&str>, base_domain: &str) -
         (Some(domain), Some(_)) => host.strip_suffix(&domain.to_ascii_lowercase()).is_some_and(|l| l.ends_with('.')),
         (None, Some(_)) => false,
     };
-    (!(own_name && own_url && own_ca)).then(|| {
-        format!(
+    if !(own_name && own_url && own_ca) {
+        return Some(format!(
             "the server answered with {} at {} for this tunnel, which isn't the tunnel's own address; nothing was probed",
             info.public_url, info.hostname
+        ));
+    }
+    let port = url.as_ref().and_then(http::Uri::port_u16).unwrap_or(443);
+    public_port.filter(|own| *own != port).map(|own| {
+        format!(
+            "the server answered with {} for this tunnel, but its public addresses use port {own} as far as this machine was told; nothing was probed. \
+             If the server's port changed, delete public_port from config.json and restart the agent, or run magicpipes login again",
+            info.public_url
         )
     })
 }
@@ -858,7 +870,7 @@ mod tests {
 
     #[test]
     fn the_probe_goes_only_to_the_tunnels_own_hostname() {
-        let ours = |i: &TunnelInfo, custom: Option<&str>| foreign_address(i, custom, "t.example.com").is_none();
+        let ours = |i: &TunnelInfo, custom: Option<&str>| foreign_address(i, custom, "t.example.com", None).is_none();
         assert!(ours(&info("web.t.example.com", "https://web.t.example.com", None), None));
         assert!(ours(&info("web.t.example.com", "https://web.t.example.com:8443", None), None));
         assert!(ours(&info("shop.example.org", "https://shop.example.org", None), Some("shop.example.org")));
@@ -879,11 +891,30 @@ mod tests {
         }
         // SEC-049: under a base domain like `0.0.1`, an address is one label under it.
         for (host, base) in [("127.0.0.1", "0.0.1"), ("10.0.0.1", "0.1"), ("a.0x7f", "0x7f"), ("1", "")] {
-            assert!(foreign_address(&info(host, &format!("https://{host}"), None), None, base).is_some(), "{host} under {base}");
+            assert!(foreign_address(&info(host, &format!("https://{host}"), None), None, base, None).is_some(), "{host} under {base}");
         }
         for (name, domain) in [("t.example.com", true), ("0.0.1", false), ("127.0.0.1", false), ("2130706433", false), ("x.0x7F", false), ("::1", false), ("a.example.0com", true), ("t.test.", true), ("", false)] {
             assert_eq!(a_domain_name(name), domain, "{name}");
         }
         assert!(!ours(&info("x.0x7f", "https://x.0x7f", None), Some("x.0x7f")), "a custom name that reads as an address");
+    }
+
+    /// SEC-049's port (decided after the audit): once this machine has been told the port of the
+    /// server's public addresses, an answer naming any other port is refused, for the tunnel's
+    /// own hostname and a custom one alike. The controls: that port is accepted, written out or
+    /// as HTTPS's default, and a machine not told yet takes the answer's port as before.
+    #[test]
+    fn the_probe_goes_only_to_the_servers_own_port_once_told() {
+        let at = |url: &str, told: Option<u16>| foreign_address(&info("web.t.example.com", url, None), None, "t.example.com", told);
+        assert!(at("https://web.t.example.com", Some(443)).is_none() && at("https://web.t.example.com:443", Some(443)).is_none());
+        assert!(at("https://web.t.example.com:8443", Some(8443)).is_none());
+        for (url, told) in [("https://web.t.example.com:22", 443), ("https://web.t.example.com:8443", 443), ("https://web.t.example.com", 8443), ("https://web.t.example.com:443", 8443)] {
+            let why = at(url, Some(told)).unwrap_or_else(|| panic!("{url} was taken for port {told}"));
+            assert!(why.contains(&format!("use port {told}")) && why.contains("nothing was probed"), "{why}");
+        }
+        assert!(at("https://web.t.example.com:22", None).is_none(), "not told yet: as before");
+        let custom = info("shop.example.org", "https://shop.example.org:6379", None);
+        assert!(foreign_address(&custom, Some("shop.example.org"), "t.example.com", Some(443)).is_some(), "a custom hostname at another port");
+        assert!(foreign_address(&info("localhost", "https://localhost:443", None), None, "t.example.com", Some(443)).is_some(), "the right port doesn't excuse another host");
     }
 }

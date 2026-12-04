@@ -6951,3 +6951,55 @@ async fn the_server_upgrades_itself_from_the_settings_page() {
     let (_, audit) = env.api("GET", "/api/v1/audit", Some(&token)).await;
     assert!(audit.to_string().contains("server.upgrade"), "{audit}");
 }
+
+/// SEC-049's port (decided after the 2026-11 audit). `login` keeps the port of the server's public
+/// addresses in config.json. A machine enrolled before servers said it (here, the line is taken
+/// out of config.json) learns it at its next connection and writes it down. And once the machine
+/// has been told a port, an answer naming another is refused: with another port in config.json
+/// (the mismatch a server that turned hostile would make, from the other side), `add` for a
+/// public tunnel answers `protocol`, probes nothing and leaves no tunnel behind. The controls:
+/// `add` works while the two agree, before and after.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_agent_keeps_the_servers_public_port_and_its_add_check_goes_to_no_other() {
+    let env = Env::new(Tls::DevCa).await;
+    env.login().await;
+    let admin = env.admin_token();
+    let cfg_path = env.home().join("config.json");
+    let read = || -> Value { serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap() };
+    let write = |port: Option<u16>| {
+        let mut cfg = read();
+        match port {
+            Some(p) => cfg["public_port"] = serde_json::json!(p),
+            None => drop(cfg.as_object_mut().unwrap().remove("public_port")),
+        }
+        std::fs::write(&cfg_path, cfg.to_string()).unwrap();
+    };
+    assert_eq!(read()["public_port"], env.https_port, "login keeps the port the server said: {}", read());
+    let app = common::http_app(Arc::new(tokio::sync::Notify::new())).await;
+    let port = app.port.to_string();
+    assert_eq!(add_json(&env, &[&port, "--name", "web"]).await["status"], "ready", "the control: add, checked at the server's port");
+
+    // Enrolled before servers said their port: told at the next connection, and kept.
+    env.cli_ok(&["agent", "stop"]).await;
+    write(None);
+    env.cli_ok(&["agent", "start"]).await;
+    env.eventually("the agent to write down the server's public port", Duration::from_secs(15), || async { read()["public_port"] == env.https_port }).await;
+    assert_eq!(add_json(&env, &[&port, "--name", "web"]).await["status"], "ready", "the control: still checked at the server's port");
+
+    // Told another port than the server's answer now names: nothing is probed there.
+    let elsewhere = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let told = elsewhere.local_addr().unwrap().port();
+    env.cli_ok(&["agent", "stop"]).await;
+    write(Some(told));
+    env.cli_ok(&["agent", "start"]).await;
+    let out = env.cli(&["add", &port, "--name", "other", "--json", "--timeout", "10"]).await;
+    let v = last_json(&out);
+    let said = v["error"]["message"].as_str().unwrap_or_default();
+    assert_eq!(v["error"]["code"], "protocol", "{v}");
+    assert!(said.contains(&format!("use port {told}")) && said.contains("nothing was probed"), "{said}");
+    let (_, tunnels) = env.api("GET", "/api/v1/tunnels", Some(&admin)).await;
+    let names: Vec<&str> = tunnels["tunnels"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
+    assert_eq!(names, ["web"], "the refused tunnel was left on the server");
+    assert_eq!(read()["public_port"], told, "what the machine was told first stays, whatever a connection says later");
+    assert!(env.agent_log().contains("another port for public addresses"), "the agent's log says the two differ");
+}

@@ -90,6 +90,9 @@ pub struct Session {
     upgrades: Mutex<Option<mpsc::Sender<()>>>,
     /// Streams under way on any connection.
     active: Arc<std::sync::atomic::AtomicUsize>,
+    /// The port of the server's tunnels' public addresses, 0 until the server has said: from
+    /// config.json, or else the first a connection is told (see [`Session::learn_public_port`]).
+    public_port: std::sync::atomic::AtomicU32,
 }
 
 /// How a connection ended.
@@ -124,6 +127,7 @@ impl Session {
         let (state, _) = watch::channel(ConnState::Connecting { attempt: 0, last_error: None });
         let wanted = connections_wanted(cfg.connections, std::env::var("MAGICPIPES_CONNECTIONS").ok().as_deref());
         Ok(Arc::new(Self {
+            public_port: std::sync::atomic::AtomicU32::new(cfg.public_port.map_or(0, u32::from)),
             cfg,
             tls,
             tunnels,
@@ -153,6 +157,38 @@ impl Session {
 
     pub fn config(&self) -> &AgentConfig {
         &self.cfg
+    }
+
+    /// The port of the server's tunnels' public addresses, once the server has said it.
+    pub fn public_port(&self) -> Option<u16> {
+        u16::try_from(self.public_port.load(std::sync::atomic::Ordering::Relaxed)).ok().filter(|p| *p != 0)
+    }
+
+    /// Keeps the port of public addresses the server says on a connection, the first time this
+    /// machine is told one, and writes it to config.json. From then on the check after `add`
+    /// connects at no other port, whatever a later answer or connection says (SEC-049): a server
+    /// that turns hostile can't then send the check to a port of its choosing.
+    fn learn_public_port(&self, said: Option<u16>) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let Some(port) = said else { return };
+        match self.public_port.compare_exchange(0, u32::from(port), Relaxed, Relaxed) {
+            Ok(_) => {
+                tracing::info!(port, "the server's public addresses use this port; kept in config.json");
+                let agent_id = self.cfg.agent_id.clone();
+                // A file write: not on the session's task.
+                tokio::task::spawn_blocking(move || {
+                    if let Err(e) = AgentConfig::keep_public_port(&agent_id, port) {
+                        tracing::warn!(error = %format!("{e:#}"), "could not write the server's public port to config.json");
+                    }
+                });
+            }
+            Err(kept) if kept != u32::from(port) => tracing::warn!(
+                kept,
+                said = port,
+                "the server says another port for public addresses than this machine keeps; if its port changed, delete public_port from config.json and restart the agent"
+            ),
+            Err(_) => {}
+        }
     }
 
     /// Streams under way on any of its connections.
@@ -355,6 +391,7 @@ impl Session {
             s => return Err(ConnectError::Other(anyhow!("unexpected response from server: {s}"))),
         }
         let server_protocol = proto::peer_protocol(resp.headers().get(PROTOCOL_HEADER).and_then(|v| v.to_str().ok()));
+        self.learn_public_port(proto::public_port(resp.headers().get(proto::PUBLIC_PORT_HEADER).and_then(|v| v.to_str().ok())));
         let upgraded = hyper::upgrade::on(resp).await.map_err(|e| ConnectError::Other(e.into()))?;
         let (handle, inbound) = mux::spawn(TokioIo::new(upgraded), Mode::Client);
         Ok((handle, inbound, server_protocol))

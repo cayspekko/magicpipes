@@ -6147,14 +6147,14 @@ async fn a_hostile_server_cannot_make_an_ip_address_the_tunnels_hostname() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// SEC-049's rest, recorded for the owner (ISO-A1): the server still chooses the probe's port. It
-/// answers with the tunnel's own hostname and `public_url = https://<hostname>:<bystander's port>`;
-/// the agent resolves the hostname to 127.0.0.1 (`MAGICPIPES_PROBE_ADDR`, as the harness does for
-/// every tunnel name). The bystander must see no connection. The fix needs the wire change the
-/// owner hasn't decided (the server's own port in the answer, or the agent's). The control: the
+/// SEC-049's rest (ISO-A1): the server must not choose the probe's port. It answers with the
+/// tunnel's own hostname and `public_url = https://<hostname>:<bystander's port>`; the agent
+/// resolves the hostname to 127.0.0.1 (`MAGICPIPES_PROBE_ADDR`, as the harness does for every
+/// tunnel name). The bystander must see no connection. Since the owner approved the wire change
+/// after the audit (protocol 14), the agent keeps the port of the server's public addresses from
+/// its enrollment, as the harness's `config.json` has it, and refuses another. The control: the
 /// same tunnel at the default port is probed where the hostname resolves, not at the bystander.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "SEC-049: the server still chooses the probe's port (needs the owner's wire change)"]
 async fn the_add_probe_connects_only_at_the_servers_own_port() {
     use magicpipes_core::proto::Response as RpcResponse;
     let dir = scratch("probe-port");

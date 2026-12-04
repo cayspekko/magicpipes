@@ -1051,11 +1051,12 @@ tunnel, never an address.
 Defined in `magicpipes-core/src/proto.rs`. It is a yamux session over the upgraded connection.
 
 * **Handshake**: the agent's upgrade request and the server's `101` carry
-  `X-MagicPipes-Protocol: <version>` (`PROTOCOL_VERSION`, now 12: 2 added the handshake and
+  `X-MagicPipes-Protocol: <version>` (`PROTOCOL_VERSION`, now 14: 2 added the handshake and
   answers to unknown messages, 3 visibility and tags, 4 custom hostnames, 5 SSH tunnels, 6 private TCP
   and UDP tunnels, 7 RDP tunnels, 8 VNC tunnels, 9 several connections per agent, 10 why an app
   couldn't be reached, 11 replicas, 12 upgrades: see "Upgrades without downtime", 13 the CA that issues a
-  tunnel's certificate: see "Certificate authorities"). A peer without the header is
+  tunnel's certificate: see "Certificate authorities", 14 the port of public addresses, below). A
+  peer without the header is
   version 1. Each side knows the other's version before sending anything, so a new feature can
   be skipped or refused with `server_outdated` / `agent_outdated` instead of misbehaving. Bump
   the version when a peer must know about a new request, stream type or field before using it,
@@ -1271,6 +1272,19 @@ hand over (take-over, above). On the server a run naming another of the same age
 (`X-MagicPipes-Replaces`) is attached beside it with the old one marked leaving: it gets no new
 streams while another run can take them, even with replicas off, and goes when its connections
 close.
+
+**The check after `add` is the one connection the agent makes to an address from the server's
+answer** (`TunnelInfo::public_url`), so it is held to the same rule (SEC-049): the host must be
+the tunnel's own hostname, one label under the base domain kept at enrollment or the custom
+hostname this machine asked for, never something that reads as an IP address; and the port must
+be the one the server's public addresses use. The agent can't work that port out (it is the
+server's `url_port`, not the management port it connects to), so the server says it: in the
+enrollment answer and, for machines enrolled earlier, in `X-MagicPipes-Public-Port` on the
+handshake (protocol 14). The agent keeps the first value it is told in `config.json`
+(`public_port`) and never replaces it from the wire: a server that turns hostile later can only
+name the port the honest one named. The price is that an operator who changes the public port
+has to clear that line on each machine; `add` says so. Until a machine has been told, by an
+older server, the port is the answer's, as it was before.
 
 **Asking an agent to upgrade** (`ServerOpen::Upgrade`) is the server reaching into someone else's
 machine, which the rule "the server names a tunnel, never an address" exists to prevent. It stays

@@ -843,6 +843,15 @@ token out of shell history and away from other programs on the machine, use `--t
 pass it as `MAGICPIPES_TOKEN` or type it at the prompt. For a
 `dev-ca` server, add `--ca-cert path/to/ca.crt`.
 
+The same file keeps what the server said about itself when the machine enrolled: its base domain
+and the port of its public addresses (`public_port`). After `magicpipes add`, the agent checks a
+public tunnel from outside only at its own hostname under that base domain and at that port, so
+a server that is later taken over can't send that check to another address or port. A machine
+enrolled with an older server is told the port the first time it connects to a newer one, and
+keeps it from then on. If you change the server's public port (`url_port`, or `https_listen`),
+`add` on each machine answers `protocol` and says so: delete `public_port` from its `config.json`
+and restart the agent, or run `magicpipes login` again.
+
 To revoke a machine (lost laptop, leaked credential), click **Revoke** next to the agent in the
 UI or call `DELETE /api/v1/agents/{id}` (administrators, or the machine's owner). Its credential stops working at once, its live session
 is closed and its tunnels are deleted. Enroll it again with a new token to bring it back.

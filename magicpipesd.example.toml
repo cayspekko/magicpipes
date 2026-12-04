@@ -22,6 +22,8 @@ https_listen = "0.0.0.0:443"
 # Serves ACME HTTP-01 challenges and redirects everything else to HTTPS.
 http_listen = "0.0.0.0:80"
 # url_port = 443                     # port shown in public URLs (defaults to https_listen's port)
+#                                    # Agents keep this port and check new tunnels at no other: after
+#                                    # changing it, see "public_port" in the README.
 # max_connections = 10000
 # max_connections_per_client = 64    # per client address (per /48 for IPv6); trusted proxies exempt
 # header_read_timeout_secs = 30
