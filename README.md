@@ -1407,9 +1407,12 @@ psql -h 127.0.0.1 -p 5432 -U me mydb    # in another terminal
   `~/.magicpipes/connect.json`, and then it asks again. A connection still open then ends, as
   one does when you lose access. `--no-browser` only shows them.
 * **For scripts**, an API token from your account page signs in with no browser:
-  `MAGICPIPES_API_TOKEN`, or `--api-token-file`. Revoking the token stops it within 15 minutes:
-  each connection is opened with a pass that lasts at most 15 minutes (renewed when 5 are left),
-  and ends with it.
+  `MAGICPIPES_API_TOKEN`, or `--api-token-file`. Each connection is opened with a pass that lasts
+  8 hours (less if the token itself expires sooner) and ends with it, so a connection a script
+  holds is cut after 8 hours at the latest, and `connect` gets a new pass for the connections it
+  opens after 15 minutes. Deleting the token stops new passes at once, but a pass already given
+  works until it ends, up to 8 hours later: to stop someone now, sign them out everywhere, reset
+  their password or disable the account.
 * **Any computer:** it needn't be enrolled. Without `magicpipes login`, name the server with
   `--server` (and `--ca-cert` for a private CA).
 * `--local` takes a port or `address:port`; without it, a free port on 127.0.0.1 is chosen and
@@ -1664,7 +1667,7 @@ answer `403 forbidden` to members.
 | GET | `/api/v1/authorities` | `{"authorities": [{"domain", "made_here", "not_after", "fingerprint", "pem"}]}`: the server's own certificate authorities (`[[tls.authorities]]`), for devices to trust; any signed-in caller |
 | POST | `/api/v1/device` | Starts a browser-approved `magicpipes login` (used by the CLI) |
 | POST | `/api/v1/device/poll` | Its result: `pending`, `approved` (with `enrollment_token`, or for `connect` a `pass` and `expires_at`), `denied` or `expired` |
-| POST | `/api/v1/passes` | 201 `{"pass", "expires_at"}`: a connect pass for 15 minutes, for your API token's user (used by `connect`) |
+| POST | `/api/v1/passes` | 201 `{"pass", "expires_at"}`: a connect pass for 8 hours, or until your API token expires if that is sooner, for the token's user (used by `connect`) |
 | POST | `/api/v1/passes/device` | Starts a browser-approved sign-in for `magicpipes connect`; body `{"machine"}` |
 | POST | `/api/v1/probes` | `{"kept": n}`; body `{"results": [{"tunnel", "ok", "said"?}]}`, at most 200: what `magicpipes probe` found from outside. Results for tunnels you don't manage are left out |
 | GET | `/api/v1/connect/{name}` | With a connect pass: `{"name", "kind", "online"}` for a private TCP or UDP tunnel or a remote desktop you can reach, else 404; with `Upgrade: magicpipes-connect/1`, a connection to it (used by `connect`) |

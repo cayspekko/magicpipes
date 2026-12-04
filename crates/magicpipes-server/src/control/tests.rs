@@ -776,6 +776,43 @@ async fn api_tokens_end_when_an_account_is_taken_back() {
     assert!(!works(&four) && works(&bobs));
 }
 
+/// SEC-032's 6a (decided after the audit). A connect pass traded for an API token lasts 8 hours,
+/// and never past the token's own expiry; it names the token's person and nobody else. A token
+/// that has expired, a wrong secret under a real token's id and the admin token get none. The
+/// control: the token that never expires gets the whole 8 hours.
+#[tokio::test]
+async fn an_api_tokens_connect_pass_lasts_eight_hours_and_never_past_its_token() {
+    use crate::authz::Role;
+    let f = fixture();
+    let admin = Principal::AdminToken;
+    let (ann, _) = f.cp.create_user(&admin, "ann@example.com", "", Role::Member, Some("correct horse battery")).await.unwrap();
+    let as_ann = Principal::User { id: ann.id.clone(), role: Role::Member, tags: Vec::new() };
+    let (_, token) = f.cp.create_token(&as_ann, "script", None).unwrap();
+    let id = token.split_once('.').unwrap().0.to_string();
+    let eight_hours = 8 * 3600;
+
+    let now = magicpipes_core::unix_now();
+    let (pass, expires_at) = f.cp.connect_pass_for_token(&as_ann, &token).unwrap();
+    assert!((now + eight_hours..=now + eight_hours + 5).contains(&expires_at), "8 hours: {}", expires_at - now);
+    let person = f.cp.data_plane().connect_person(&pass).expect("the pass is Ann's");
+    assert_eq!((person.user_id.as_str(), person.expires_at), (ann.id.as_str(), expires_at));
+
+    // The token ends in ten minutes: so does its pass.
+    let db = rusqlite::Connection::open(f.dir.join("db.sqlite")).unwrap();
+    let ends = |at: i64| assert_eq!(db.execute("UPDATE api_tokens SET expires_at = ?1 WHERE id = ?2", rusqlite::params![at, id]).unwrap(), 1);
+    let now = magicpipes_core::unix_now();
+    ends(now + 600);
+    let (pass, expires_at) = f.cp.connect_pass_for_token(&as_ann, &token).unwrap();
+    assert!((now + 595..=now + 600).contains(&expires_at), "no later than the token: {}", expires_at - now);
+    assert_eq!(f.cp.data_plane().connect_person(&pass).map(|p| p.expires_at), Some(expires_at));
+
+    // Nothing for a wrong secret, an expired token, or the admin token.
+    assert_eq!(f.cp.connect_pass_for_token(&as_ann, &format!("{id}.not-the-secret")).unwrap_err().code, "unauthenticated");
+    ends(magicpipes_core::unix_now() - 1);
+    assert_eq!(f.cp.connect_pass_for_token(&as_ann, &token).unwrap_err().code, "unauthenticated");
+    assert_eq!(f.cp.connect_pass_for_token(&admin, "anything").unwrap_err().code, "forbidden");
+}
+
 /// SEC-009 (decided after the audit). A password reset deletes the enrollment tokens of the account
 /// that nobody used yet: the ones that would make a machine of theirs (an administrator's for them
 /// included) and the ones they made. Tokens already used, other people's and an administrator's

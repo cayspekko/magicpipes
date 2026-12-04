@@ -81,10 +81,15 @@ async fn disabled_member(env: &Env, cast: &Cast, email: &str) -> (String, String
 
 /// Alice's token `token`, made to have expired a minute ago.
 fn expire(env: &Env, token: &str) {
+    expires_in(env, token, -60);
+}
+
+/// The API token `token`, made to expire `secs` from now.
+fn expires_in(env: &Env, token: &str, secs: i64) {
     let id = token.split_once('.').unwrap().0;
     let db = rusqlite::Connection::open(env.root.join("server/magicpipes.db")).unwrap();
-    let past = magicpipes_core::unix_now() - 60;
-    assert_eq!(db.execute("UPDATE api_tokens SET expires_at = ?1 WHERE id = ?2", rusqlite::params![past, id]).unwrap(), 1);
+    let at = magicpipes_core::unix_now() + secs;
+    assert_eq!(db.execute("UPDATE api_tokens SET expires_at = ?1 WHERE id = ?2", rusqlite::params![at, id]).unwrap(), 1);
 }
 
 /// ISO-C4, ISO-I7. Every route the management router declares (`common/routes.rs`, which a unit
@@ -4333,6 +4338,47 @@ async fn an_open_terminal_desktop_or_connection_ends_with_the_credential_that_op
         wrong.push("the desktop outlived the session that opened it");
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// SEC-032's 6a (the owner's choice after the audit), ISO-I6. A connect pass traded for an API
+/// token lasts 8 hours, so a script's connection is no longer cut after 5 to 15 minutes; and it
+/// never outlasts its token: a token with 8 seconds left gives a pass that ends with it, the
+/// connection that pass opened ends then, and the pass opens nothing afterwards. The controls:
+/// both connections echo first, and the long pass's connection still echoes once the short one's
+/// has ended.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_connection_opened_with_an_api_token_has_eight_hours_and_never_longer_than_the_token() {
+    let env = server().await;
+    let cast = Cast::new(&env).await;
+    let echo = common::tcp_echo_app().await;
+    cast.add(&env, &cast.laptop_a, &[&echo.port.to_string(), "--tcp", "--name", "db", "--tag", TEAM_A]).await;
+    let bearer = |pass: &str| format!("Bearer {pass}");
+
+    let now = magicpipes_core::unix_now();
+    let (s, v) = env.api_json("POST", "/api/v1/passes", Some(&cast.alice.api), json!({})).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let lasts = v["expires_at"].as_i64().unwrap() - now;
+    assert!((8 * 3600 - 5..=8 * 3600 + 5).contains(&lasts), "a pass for an API token lasts 8 hours, not {lasts} s");
+    let mut long = entry::connect(&env, "db", &[("authorization", &bearer(v["pass"].as_str().unwrap()))]).await.expect("connect db");
+    assert!(entry::echoes(&mut long).await, "the control: connect db with the 8-hour pass");
+
+    let brief = api_token(&env, &cast.alice.cookie, "ends soon").await;
+    expires_in(&env, &brief, 8);
+    let now = magicpipes_core::unix_now();
+    let (s, v) = env.api_json("POST", "/api/v1/passes", Some(&brief), json!({})).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let lasts = v["expires_at"].as_i64().unwrap() - now;
+    assert!((1..=8).contains(&lasts), "a pass ends no later than its token: {lasts} s");
+    let pass = bearer(v["pass"].as_str().unwrap());
+    let mut short = entry::connect(&env, "db", &[("authorization", &pass)]).await.expect("connect db");
+    assert!(entry::echoes(&mut short).await, "the control: connect db with the pass of a token about to expire");
+
+    assert!(entry::ends(&mut short).await, "a connection outlived the API token whose pass opened it");
+    // The connection ends in the pass's last second, so the pass may open one more for the rest of it.
+    let refused = || async { entry::connect(&env, "db", &[("authorization", &pass)]).await.err().map(|e| e.0) == Some(401) };
+    env.eventually("the pass to be refused once its token expired", Duration::from_secs(5), refused).await;
+    assert_eq!(env.api_json("POST", "/api/v1/passes", Some(&brief), json!({})).await.0, StatusCode::UNAUTHORIZED, "the expired token");
+    assert!(entry::echoes(&mut long).await, "the 8-hour pass's connection ended with the other");
 }
 
 // ---- T04: the open findings from T03 --------------------------------------------------------------

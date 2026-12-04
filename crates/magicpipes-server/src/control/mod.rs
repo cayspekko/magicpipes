@@ -69,7 +69,7 @@ use crate::certs::CertManager;
 use crate::config::Config;
 use crate::data::{AccessPolicy, AgentLink, DataPlane, GatewayKey, Route, RouteStats, RouteTable, TunnelUser};
 use crate::store::{Store, TunnelRow};
-pub use device::{API_PASS_SECS, DEVICE_LOGIN_TTL, DevicePoll, Purpose};
+pub use device::{DEVICE_LOGIN_TTL, DevicePoll, Purpose};
 pub use email::{AcceptError, INVITATION_DAYS, InvitationView, LinkError, OpenInvitation, SIGN_IN_LINK_MINUTES};
 pub use hostnames::HostnameView;
 pub use oidc::SignInError;

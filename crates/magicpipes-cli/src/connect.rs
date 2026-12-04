@@ -44,6 +44,10 @@ const FLOW_QUEUE: usize = 64;
 /// A pass this close to expiring is renewed (with an API token), or replaced by signing in again
 /// before listening.
 const RENEW_BEFORE_SECS: i64 = 300;
+/// With an API token, a pass held this long is traded for a new one before the next connection: a
+/// connection ends with the pass that opened it, so each starts with nearly a whole pass (8 hours
+/// from servers after 0.2.0, 15 minutes before).
+const REFRESH_AFTER_SECS: i64 = 900;
 /// Time for a connection's handshake, which includes the agent reaching its service.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -136,14 +140,22 @@ fn tunnel_name(asked: &str) -> Result<String, ErrorInfo> {
     Ok(name.to_ascii_lowercase())
 }
 
+/// Whether a pass traded for an API token is presented once more, with `left` seconds to go and
+/// held for `held`: not when it is about to end, and not once it has been held a while, so that a
+/// connection, which ends with its pass, has most of the pass's life ahead of it.
+fn token_pass_serves(left: i64, held: i64) -> bool {
+    left > RENEW_BEFORE_SECS && held < REFRESH_AFTER_SECS
+}
+
 /// The server, and the pass this computer connects with.
 struct Link {
     server: String,
     tls: Arc<ClientConfig>,
     ca_pem: Option<String>,
     api_token: Option<String>,
-    /// The pass in use and when it expires. Held while one is renewed, so one at a time is.
-    pass: tokio::sync::Mutex<Option<(String, i64)>>,
+    /// The pass in use, when it expires and when this run got it. Held while one is renewed, so
+    /// one at a time is.
+    pass: tokio::sync::Mutex<Option<(String, i64, i64)>>,
 }
 
 impl Link {
@@ -169,18 +181,19 @@ impl Link {
         let tls = https::tls_config(ca_pem.as_deref()).map_err(|e| config(format!("{e:#}")))?;
         let api_token = o.api_token.as_deref().map(str::trim).filter(|t| !t.is_empty()).map(str::to_string);
         // An API token stands for its own person, whoever signed in on this computer.
-        let pass = if api_token.is_none() { saved.map(|s| (s.pass, s.expires_at)) } else { None };
+        let pass = if api_token.is_none() { saved.map(|s| (s.pass, s.expires_at, unix_now())) } else { None };
         Ok(Self { server, tls, ca_pem, api_token, pass: tokio::sync::Mutex::new(pass) })
     }
 
-    /// The pass to present: the current one while it lasts; with an API token, a new one shortly
-    /// before then.
+    /// The pass to present: the current one while it lasts; with an API token, a new one once
+    /// this one has been held a while or is about to end (`token_pass_serves`).
     async fn pass(&self) -> Result<String, ErrorInfo> {
         let mut current = self.pass.lock().await;
-        let left = current.as_ref().map_or(0, |(_, expires)| expires - unix_now());
+        let now = unix_now();
+        let (left, held) = current.as_ref().map_or((0, 0), |(_, expires, since)| (expires - now, now - since));
         match (current.as_ref(), &self.api_token) {
-            (Some((p, _)), None) if left > 0 => Ok(p.clone()),
-            (Some((p, _)), Some(_)) if left > RENEW_BEFORE_SECS => Ok(p.clone()),
+            (Some((p, ..)), None) if left > 0 => Ok(p.clone()),
+            (Some((p, ..)), Some(_)) if token_pass_serves(left, held) => Ok(p.clone()),
             (_, Some(token)) => {
                 let (status, v) =
                     https::call(&self.server, Method::POST, "/api/v1/passes", &self.tls, Some(token), None).await.map_err(|e| crate::unreachable_server(&e))?;
@@ -188,7 +201,7 @@ impl Link {
                     return Err(error_from(status, &v, "the server refused the API token"));
                 }
                 let pass = v["pass"].as_str().ok_or_else(|| ErrorInfo::new(ErrorCode::Protocol, "unexpected answer to the API token"))?.to_string();
-                *current = Some((pass.clone(), v["expires_at"].as_i64().unwrap_or(0)));
+                *current = Some((pass.clone(), v["expires_at"].as_i64().unwrap_or(0), now));
                 Ok(pass)
             }
             (_, None) => Err(signed_out()),
@@ -215,7 +228,7 @@ impl Link {
         if let Err(e) = saved.save() {
             eprintln!("Warning: couldn't keep the sign-in for next time: {e:#}");
         }
-        *self.pass.lock().await = Some((pass, expires_at));
+        *self.pass.lock().await = Some((pass, expires_at, unix_now()));
         Ok(())
     }
 
@@ -233,7 +246,7 @@ impl Link {
     async fn find(&self, name: &str, o: &Options) -> Result<(Kind, bool), ErrorInfo> {
         let mut signed_in = false;
         loop {
-            let lasting = self.pass.lock().await.as_ref().is_some_and(|(_, expires)| expires - unix_now() > RENEW_BEFORE_SECS);
+            let lasting = self.pass.lock().await.as_ref().is_some_and(|(_, expires, _)| expires - unix_now() > RENEW_BEFORE_SECS);
             if self.api_token.is_none() && !lasting {
                 self.sign_in(o).await?;
                 signed_in = true;
@@ -451,6 +464,19 @@ mod tests {
         for bad in ["", "a/b", "a b", "../x", "a?b", "a#b", "%2e"] {
             assert!(tunnel_name(bad).is_err(), "{bad:?}");
         }
+    }
+
+    /// SEC-032's 6a: with an 8-hour pass, every connection is opened with one got in the last 15
+    /// minutes, so it has at least 7 hours 45 minutes; an older server's 15-minute pass is renewed
+    /// with 5 minutes left, as before; and a pass about to end is never presented.
+    #[test]
+    fn a_tokens_pass_is_traded_again_once_held_a_while_or_about_to_end() {
+        let eight_hours = 8 * 3600;
+        assert!(token_pass_serves(eight_hours, 0) && token_pass_serves(eight_hours - 899, 899));
+        assert!(!token_pass_serves(eight_hours - 900, 900), "held 15 minutes: the next connection gets a new one");
+        assert!(token_pass_serves(301, 599) && !token_pass_serves(300, 600), "an older server's 15 minutes");
+        assert!(!token_pass_serves(120, 0), "a pass cut short by its token's expiry, with 2 minutes left");
+        assert!(!token_pass_serves(0, 0) && !token_pass_serves(-5, 10), "none, or one that has ended");
     }
 
     #[test]

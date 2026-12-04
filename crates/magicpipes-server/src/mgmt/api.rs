@@ -12,7 +12,7 @@ use serde_json::json;
 
 use super::{AppState, ClientIp, Rejected, SESSION_COOKIE, bearer_token};
 use crate::authz::{Principal, Role};
-use crate::control::{API_PASS_SECS, DEVICE_LOGIN_TTL, DevicePoll, EnrollmentOptions, Purpose};
+use crate::control::{DEVICE_LOGIN_TTL, DevicePoll, EnrollmentOptions, Purpose};
 use crate::data::connect::{MAX_PER_PERSON, Refused};
 
 /// An API error; its HTTP status follows from the code.
@@ -653,9 +653,10 @@ pub async fn start_pass_sign_in(
     start_sign_in(&app, client, &req.machine, Purpose::Connect)
 }
 
-/// A short connect pass for the person whose API token this is, for scripts.
-pub async fn create_pass(Caller(who): Caller, State(app): State<AppState>) -> Result<impl IntoResponse, ApiError> {
-    let (pass, expires_at) = app.control.connect_pass(&who, API_PASS_SECS).map_err(ApiError)?;
+/// A connect pass for the person whose API token this is, for scripts: 8 hours, or until the
+/// token expires if that is sooner.
+pub async fn create_pass(Caller(who): Caller, State(app): State<AppState>, headers: http::HeaderMap) -> Result<impl IntoResponse, ApiError> {
+    let (pass, expires_at) = app.control.connect_pass_for_token(&who, bearer_token(&headers).unwrap_or_default()).map_err(ApiError)?;
     Ok((StatusCode::CREATED, Json(json!({ "pass": pass, "expires_at": expires_at }))))
 }
 

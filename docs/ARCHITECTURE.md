@@ -1008,8 +1008,13 @@ tunnel, never an address.
 * **Two ways to get one.** Approved in a browser, through the same device flow as `magicpipes login`
   (`POST /api/v1/passes/device`, then the `/cli` page, which says what approving gives), lasting
   `session_max_age_secs`; the browser can be on any device, which is how a machine without one signs
-  in. Or from an API token (`POST /api/v1/passes`), lasting 15 minutes, which the CLI renews while it
-  runs, so revoking the token takes effect within that. A new path, not a field on `/api/v1/device`:
+  in. Or from an API token (`POST /api/v1/passes`), lasting 8 hours and never past the token's own
+  expiry. A connection ends with the pass that opened it (SEC-032), which at the earlier 15 minutes
+  cut every long connection a script held; the owner chose 8 hours after the 2026-11 audit. The CLI
+  trades the token for a new pass once it has held one 15 minutes, so each connection starts with
+  nearly the whole 8 hours. The cost: a deleted token's pass works until it ends, where 15 minutes
+  bounded that; what ends a person's passes at once (above) still does. Connections that follow
+  the token itself are on the roadmap. A new path, not a field on `/api/v1/device`:
   an older server would ignore the field and offer to enroll a machine.
 * **Refusals are "not found"**, whether the tunnel is missing, someone else's or not shared with you.
   An offline machine is `agent_offline`, a service its agent can't reach `local_unreachable`, both as

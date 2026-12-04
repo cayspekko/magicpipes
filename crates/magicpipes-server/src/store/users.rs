@@ -640,6 +640,16 @@ impl Store {
         Ok(Some(user_id))
     }
 
+    /// When the API token `token` expires: `None` unless it is one that works now, `Some(None)`
+    /// for one that never expires. Checks the secret as `verify_api_token` does, without counting
+    /// a use.
+    pub fn api_token_expiry(&self, token: &str) -> anyhow::Result<Option<Option<i64>>> {
+        let Some((id, _)) = token.split_once('.') else { return Ok(None) };
+        let found: Option<(String, Option<i64>)> =
+            self.with(|c| c.query_row("SELECT token_hash, expires_at FROM api_tokens WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?))).optional())?;
+        Ok(found.filter(|(hash, expires_at)| secret::verify(token, hash) && !expires_at.is_some_and(|e| e < unix_now())).map(|(_, expires_at)| expires_at))
+    }
+
     // ---- audit log ------------------------------------------------------------------------
 
     pub fn audit(&self, actor: &str, action: &str, resource: &str, detail: &str) -> anyhow::Result<()> {
