@@ -765,6 +765,13 @@ a certificate or an HTTP route.
   check their tunnel again and close if it is gone or its allow-list no longer admits them. A
   port outside the current `[ports] range` is not opened (after the range is narrowed or
   removed), and the server logs it at startup.
+* **The agent ends a removed tunnel's connections itself** (`agent/tunnels.rs` `removed`): raw TCP
+  connections and UDP flows as well as HTTP ones, when its user removes the tunnel, the server
+  says it was deleted, or the agent withdraws it. The server closes them too, but `magicpipes
+  remove` is the user's own cut and must hold against a server that keeps the streams open
+  (SEC-090, decided after the 2026-11 audit). A tunnel added again over itself is another matter:
+  its raw connections keep going, as they always have, since ending a database connection for an
+  allow-list change would surprise; HTTP connections end then, because the server reuses them.
 * **Allow-lists** (`--allow-cidr`) are validated by the CLI, the agent and the server, stored in
   canonical form and enforced by the server on every connection and flow.
 * **Readiness**: the `Check` RPC makes the server open a data (or datagram) stream for the tunnel

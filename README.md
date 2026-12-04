@@ -989,7 +989,7 @@ magicpipes connect db --local 5432  # on another computer: reach it at 127.0.0.1
 
 magicpipes list                     # tunnels on this machine and their status
 magicpipes status                   # login, agent and connection status
-magicpipes remove myapp             # by name, id or local port
+magicpipes remove myapp             # by name, id or local port; ends its open connections too
 
 magicpipes agent status
 magicpipes agent stop               # tunnels stay registered and resume on next start

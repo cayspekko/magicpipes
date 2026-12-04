@@ -1,7 +1,7 @@
 # SEC-090 A TCP stream a hostile server keeps open still reaches a target after its user removed the tunnel
 
 - **Severity**: Info (the target was the user's choice when the stream opened; what is lost is that `magicpipes remove` cuts a hostile server off at once)
-- **Status**: open. **The owner decided on 2026-12-03**: the agent ends a removed tunnel's raw TCP connections itself (ledger "Decided after the final report"); not built yet
+- **Status**: fixed after the audit (not reviewed by the audit's reviewer), `COMMIT-SEC-090`. The owner decided on 2026-12-03 that the agent ends a removed tunnel's raw TCP connections itself (ledger "Decided after the final report")
 - **Found**: T09, by test (candidate T09-4; lead LR-48)
 - **Breaks**: ISO-A1 at its edge · CWE-672
 - **Attacker**: T6, a hostile or compromised server, through streams it opened before the removal
@@ -25,4 +25,28 @@ The owner decides: the agent ends a removed tunnel's raw streams itself (a `remo
 
 ## Fix
 
+After the audit (`COMMIT-SEC-090`; not reviewed by the audit's reviewer):
+
+- The agent's table gives each tunnel a second signal, `removed` (`agent/tunnels.rs`), beside
+  `ended`. It fires when the tunnel is removed (`magicpipes remove`, the server's "tunnel
+  removed", a declared tunnel taken away) or withdrawn (the agent refuses what the server made
+  of it), and not when the tunnel is added again over itself.
+- `agent/forward.rs` `pipe` ends a raw connection on `removed`, where it used to wait for the
+  server alone; an HTTP connection still ends on `ended`, as before.
+- A UDP flow (`agent/udp.rs`) ends on `removed` too. The finding names TCP; a flow a hostile
+  server keeps is the same gap, so the same decision was applied (for the owner to confirm).
+- A tunnel added again over itself (the same `add` with other settings) keeps its raw
+  connections, as the owner asked.
+
+Tests: `trust` `a_kept_tcp_stream_reaches_nothing_once_its_tunnel_is_removed_and_added_again`
+(un-ignored), `a_tcp_stream_outlasts_its_tunnel_being_added_again_and_ends_with_its_removal`,
+`a_kept_udp_flow_reaches_nothing_once_its_tunnel_is_removed` (fails without the change: the
+target answered a datagram sent after the removal); the agent's
+`a_removed_tunnels_raw_connections_end_and_one_added_again_over_itself_keeps_them`, which needs
+no clock.
+
+Measured with `scripts/bench`: BENCH-SEC-090
+
 ## Verification
+
+After the audit: not verified. Nobody but the author has reviewed this change.

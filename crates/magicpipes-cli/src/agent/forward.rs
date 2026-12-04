@@ -96,9 +96,9 @@ async fn handle(mut stream: MuxStream, tunnels: Arc<Tunnels>, reasons: bool, ask
             }
         }
         ServerOpen::Datagram { tunnel_id, peer } => match tunnels.route(&tunnel_id) {
-            Some(Route { kind: Kind::Udp, target: Target::Port { host, port, .. }, streams_ok, .. }) => {
+            Some(Route { kind: Kind::Udp, target: Target::Port { host, port, .. }, streams_ok, removed, .. }) => {
                 tracing::debug!(%host, port, peer = peer.as_deref().unwrap_or("-"), "UDP client");
-                udp::relay(stream, &host, port, &streams_ok, reasons).await;
+                udp::relay(stream, &host, port, &streams_ok, reasons, removed).await;
             }
             _ => {
                 let _ = StreamStatus::UnknownTunnel.write(&mut stream).await;
@@ -107,11 +107,14 @@ async fn handle(mut stream: MuxStream, tunnels: Arc<Tunnels>, reasons: bool, ask
         },
         ServerOpen::Data { tunnel_id, peer } => {
             let route = tunnels.route(&tunnel_id).filter(|r| r.kind != Kind::Udp);
-            let Some(Route { kind, target, streams_ok: counter, ended, sessions, spawns }) = route else {
+            let Some(Route { kind, target, streams_ok: counter, ended, removed, sessions, spawns }) = route else {
                 let _ = StreamStatus::UnknownTunnel.write(&mut stream).await;
                 let _ = stream.shutdown().await;
                 return;
             };
+            // What ends a connection to an app: for HTTP, the tunnel's removal or a change to
+            // it; for a raw one, its removal only.
+            let over = |ended: CancellationToken| if kind.is_http() { ended } else { removed };
             match target {
                 Target::Port { host, port, https: Some(pin) } => {
                     let connecting = local_tls::connect(&host, port, &pin);
@@ -127,7 +130,7 @@ async fn handle(mut stream: MuxStream, tunnels: Arc<Tunnels>, reasons: bool, ask
                     if let Some(peer) = peer {
                         tracing::debug!(%host, port, %peer, "HTTPS client");
                     }
-                    pipe(stream, local, kind, counter, ended).await;
+                    pipe(stream, local, counter, over(ended)).await;
                 }
                 Target::Port { host, port, https: None } => {
                     let connecting = TcpStream::connect((host.as_str(), port));
@@ -137,7 +140,7 @@ async fn handle(mut stream: MuxStream, tunnels: Arc<Tunnels>, reasons: bool, ask
                     if let Some(peer) = peer {
                         tracing::debug!(%host, port, %peer, "TCP client");
                     }
-                    pipe(stream, local, kind, counter, ended).await;
+                    pipe(stream, local, counter, over(ended)).await;
                 }
                 Target::Unix { unix } => {
                     let connecting = platform::unix_connect(&unix);
@@ -146,7 +149,7 @@ async fn handle(mut stream: MuxStream, tunnels: Arc<Tunnels>, reasons: bool, ask
                     if let Some(peer) = peer {
                         tracing::debug!(socket = %unix.display(), %peer, "client");
                     }
-                    pipe(stream, local, kind, counter, ended).await;
+                    pipe(stream, local, counter, over(ended)).await;
                 }
                 Target::Static { serve: root, list, site } => {
                     if StreamStatus::Ok.write(&mut stream).await.is_err() {
@@ -224,8 +227,12 @@ pub(super) fn unreachable(e: &std::io::Error, at: &str) -> Unreachable {
     Unreachable { reason, detail }
 }
 
-/// Carries a data stream to and from a connection to its local target.
-async fn pipe<L>(mut stream: MuxStream, mut local: L, kind: Kind, counter: Arc<AtomicU64>, ended: CancellationToken)
+/// Carries a data stream to and from a connection to its local target, until `over`. As for
+/// static files, a pooled HTTP connection must not outlive a target change, so for an HTTP tunnel
+/// that is its removal or any change to it. A raw connection keeps going through a change, as it
+/// always has, and ends when its tunnel is removed: the server ends it then too, but the user's
+/// `remove` must not wait on a server that doesn't (SEC-090).
+async fn pipe<L>(mut stream: MuxStream, mut local: L, counter: Arc<AtomicU64>, over: CancellationToken)
 where
     L: AsyncRead + AsyncWrite + Unpin,
 {
@@ -233,18 +240,13 @@ where
         return;
     }
     counter.fetch_add(1, Ordering::Relaxed);
-    // As for static files: a pooled HTTP connection must not outlive a target change.
-    // Raw TCP connections keep going, as they always have.
-    let changed = async {
-        if kind.is_http() { ended.cancelled().await } else { std::future::pending().await }
-    };
     tokio::select! {
         r = tokio::io::copy_bidirectional_with_sizes(&mut stream, &mut local, COPY_BUFFER, COPY_BUFFER) => {
             if let Err(e) = r {
                 tracing::debug!(error = %e, "data stream ended");
             }
         }
-        _ = changed => {}
+        _ = over.cancelled() => {}
     }
 }
 

@@ -4870,14 +4870,72 @@ async fn a_kept_http_stream_reaches_nothing_once_its_tunnel_is_removed_and_added
     assert!(got.is_empty() && ended, "the removed tunnel's target answered {:?}; ended within 10 s: {ended}\nagent log:\n{log}", String::from_utf8_lossy(&got));
 }
 
-/// LR-48, ISO-A1: the same for a TCP tunnel. The agent keeps raw TCP connections going on purpose
-/// (`agent/forward.rs` `pipe`: "Raw TCP connections keep going, as they always have") and leaves
-/// ending them to the server, which a hostile server does not do.
+/// LR-48, ISO-A1, SEC-090: the same for a TCP tunnel. The agent used to keep raw TCP connections
+/// going through a removal and leave ending them to the server, which a hostile server does not
+/// do; since the owner's decision after the audit it ends them itself.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "SEC candidate T09-4: a TCP stream a hostile server keeps still reaches a target its user removed"]
 async fn a_kept_tcp_stream_reaches_nothing_once_its_tunnel_is_removed_and_added_again() {
     let (got, ended, log) = kept_stream_after_remove_and_add(Some("--tcp")).await;
     assert!(got.is_empty() && ended, "the removed tunnel's target answered {:?}; ended within 10 s: {ended}\nagent log:\n{log}", String::from_utf8_lossy(&got));
+}
+
+/// Whether the agent ends `stream` within 10 s.
+async fn stream_ends(stream: &mut magicpipes_core::mux::MuxStream) -> bool {
+    use tokio::io::AsyncReadExt;
+    let mut buf = [0u8; 256];
+    tokio::time::timeout(Duration::from_secs(10), async { while !matches!(stream.read(&mut buf).await, Ok(0) | Err(_)) {} }).await.is_ok()
+}
+
+/// SEC-090 (decided after the audit), the other half: a TCP tunnel added again over itself keeps
+/// its open connections, as it always has; only its removal ends them. The user adds `db` again
+/// with other settings (an allow-list), without removing it: the stream the server holds still
+/// echoes, a new stream is served too, and when the user removes `db` both end. The controls: the
+/// stream echoes first, and the second `add` keeps the tunnel's id.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tcp_stream_outlasts_its_tunnel_being_added_again_and_ends_with_its_removal() {
+    use magicpipes_core::proto::StreamStatus::Ok as Good;
+    let h = hostile_server(false, None, &[]).await;
+    let db = h.ids["db"].clone();
+    let (mut kept, status) = h.server.open_json(&json!({ "kind": "data", "tunnel_id": db })).await;
+    assert_eq!(status, status_byte(Good), "the control: the server reaches db\n{}", h.server.agent_log());
+    assert!(entry::echoes(&mut kept).await, "the control: db echoes");
+    let target = h.target.accepted();
+
+    let out = h.server.cli(&["add", &h.target.port.to_string(), "--tcp", "--allow-cidr", "10.0.0.0/8", "--name", "db", "--json"]).await;
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);
+    assert_eq!(v["id"].as_str(), Some(db.as_str()), "the control: added again over itself: {v} {}", String::from_utf8_lossy(&out.stderr));
+    let (mut fresh, status) = h.server.open_json(&json!({ "kind": "data", "tunnel_id": db })).await;
+    assert_eq!(status, status_byte(Good));
+    assert!(entry::echoes(&mut fresh).await);
+    // The second `add` checked the local service too, which is a connection of its own.
+    assert!(h.target.accepted() > target && h.bystander.accepted() == 0, "a new connection goes to db's target");
+    assert!(entry::echoes(&mut kept).await, "the connection from before the change was cut\n{}", h.server.agent_log());
+
+    assert!(h.server.cli(&["remove", "db"]).await.status.success());
+    let ended = (stream_ends(&mut kept).await, stream_ends(&mut fresh).await);
+    assert_eq!(ended, (true, true), "a removed tunnel's connections went on (the old one, the new one)\n{}", h.server.agent_log());
+}
+
+/// SEC-090 (decided after the audit), for datagrams: a UDP flow a hostile server keeps open ends
+/// when its tunnel is removed, and a datagram written on it afterwards is answered by nothing.
+/// The control: the flow echoes before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_kept_udp_flow_reaches_nothing_once_its_tunnel_is_removed() {
+    use magicpipes_core::proto::{self, StreamStatus::Ok as Good};
+    use tokio::io::AsyncReadExt;
+    let h = hostile_server(false, None, &[]).await;
+    let (mut flow, status) = h.server.open_json(&json!({ "kind": "datagram", "tunnel_id": h.ids["dns"] })).await;
+    assert_eq!(status, status_byte(Good), "the control: the server reaches dns\n{}", h.server.agent_log());
+    proto::write_datagram(&mut flow, b"ping").await.unwrap();
+    let mut back = Vec::new();
+    let echoed = tokio::time::timeout(Duration::from_secs(10), proto::read_datagram(&mut flow, &mut back)).await;
+    assert!(matches!(echoed, Ok(Ok(true))) && back == b"echo:ping", "the control: dns echoes before: {echoed:?} {:?}", String::from_utf8_lossy(&back));
+
+    assert!(h.server.cli(&["remove", "dns"]).await.status.success());
+    let _ = proto::write_datagram(&mut flow, b"after").await;
+    let mut got = Vec::new();
+    let ended = tokio::time::timeout(Duration::from_secs(10), flow.read_to_end(&mut got)).await.is_ok();
+    assert!(got.is_empty() && ended, "the removed tunnel's target answered {:?}; ended within 10 s: {ended}\nagent log:\n{}", String::from_utf8_lossy(&got), h.server.agent_log());
 }
 
 impl Drop for Hostile {
