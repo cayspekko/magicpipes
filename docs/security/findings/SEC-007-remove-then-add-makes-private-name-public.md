@@ -1,7 +1,7 @@
 # SEC-007 A machine's token still makes a private hostname public: remove, then add
 
 - **Severity**: Medium (SEC-003's outcome by another path; needs a stolen agent token)
-- **Status**: fixed after the audit (not reviewed by the audit's reviewer), `COMMIT-SEC-007`: a removed tunnel's name is held for whoever had it for 30 days, and one that was private comes back only as private (the owner's decision 6 of 2026-12-03). The audit half was fixed and verified in T02
+- **Status**: fixed after the audit (not reviewed by the audit's reviewer), `72b50e4`: a removed tunnel's name is held for whoever had it for 30 days, and one that was private comes back only as private (the owner's decision 6 of 2026-12-03). The audit half was fixed and verified in T02
 - **Found**: T01, by review (candidate T01-R-1); no test yet
 - **Breaks**: ISO-C1, scenario S5 · ASVS V8 (8.4.1) · CWE-285
 - **Attacker**: T4: a copy of a machine's agent token whose enrollment allows public tunnels
@@ -38,7 +38,7 @@ is fixed only as far as the audit entries, with the rest excepted or deferred by
 
 `bb58d20`: `tunnel.create`, `tunnel.change` and `tunnel.remove` audit entries with the agent, the tunnel and the address of the agent's connection. The name half is not fixed: `a_private_name_stays_private_through_remove_and_add` stays ignored.
 
-### After the audit (`COMMIT-SEC-007`; not reviewed by the audit's reviewer)
+### After the audit (`72b50e4`; not reviewed by the audit's reviewer)
 
 The owner decided (ledger "Decided after the final report", 6): a released name is held for its
 last owner for 30 days; an administrator can release it sooner; after that it is free.

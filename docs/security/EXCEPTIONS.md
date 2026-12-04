@@ -288,7 +288,7 @@ really bounded as the documentation says, is the person told, and does a test ho
 
 ### EXC-25 What a name's previous holder left in a browser shows once
 - **Status**: proposed (T04). The owner chose the rule about names (decision 6 of 2026-12-03),
-  built after the audit in `COMMIT-SEC-007` (not reviewed by the audit's reviewer): a removed
+  built after the audit in `72b50e4` (not reviewed by the audit's reviewer): a removed
   tunnel's name is held for whoever had it for 30 days unless an administrator releases it. This
   exception now covers only what is left after the hold: a name that changes hands once it has
   run out or been released. It is still not signed

@@ -31,7 +31,7 @@ T08: reproduced failing by the auditor on `a8255a0`; `a_provider_that_never_answ
 
 ## After the audit
 
-Fixed after the audit (not reviewed by the audit's reviewer), commit `COMMIT-LIMITS`: each provider may hold an equal share of the exchanges, at most half (`control/oidc.rs` `share_of`): 8 with one or two providers, 5 with three, 4 with four, one each from sixteen. However many providers stop answering, the last keeps its share. The total is a setting, `[users] max_sign_in_exchanges` (16, between 2 and 256); with more providers than places each holds one and the guarantee no longer follows, which the README says.
+Fixed after the audit (not reviewed by the audit's reviewer), commit `d6cafc8`: each provider may hold an equal share of the exchanges, at most half (`control/oidc.rs` `share_of`): 8 with one or two providers, 5 with three, 4 with four, one each from sixteen. However many providers stop answering, the last keeps its share. The total is a setting, `[users] max_sign_in_exchanges` (16, between 2 and 256); with more providers than places each holds one and the guarantee no longer follows, which the README says.
 
 **The test's control changed.** `two_providers_that_never_answer_hold_up_no_third_providers_sign_in` waited for 8 sign-ins at each of the two stalled providers, the share of that time, which both can't hold once the third keeps its own. It now waits for 5 at each (and asserts it); what it asserts about Bob's sign-in is unchanged. It passes without its `#[ignore]` (the fixer, 2026-12-03, macOS), with `control/oidc.rs` `a_providers_share_of_the_exchanges_follows_how_many_there_are`.
 

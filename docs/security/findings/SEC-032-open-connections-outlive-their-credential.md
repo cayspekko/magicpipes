@@ -32,7 +32,7 @@ threads.
 
 `54ed7b6`: one timer per open terminal, desktop and `connect` connection, at the session's or pass's expiry; and a WebSocket to a private tunnel ends at its tunnel cookie's expiry. **Consequence**: a `magicpipes connect` connection opened with an API token ends with its short pass, 5 to 15 minutes after it opened; 0.2.0 let it run. The alternatives (a longer pass, or following the token instead of the pass) are the owner's.
 
-### After the audit (`COMMIT-SEC-032`; not reviewed by the audit's reviewer)
+### After the audit (`1695463`; not reviewed by the audit's reviewer)
 
 The owner chose option (b) of ledger 6a: a longer pass for API tokens, 8 hours.
 

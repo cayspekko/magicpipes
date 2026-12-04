@@ -25,12 +25,14 @@ One client address, and one machine's tunnels, hold at most a share of the serve
 
 ## Fix
 
-Fixed after the audit (not reviewed by the audit's reviewer), commit `COMMIT-SEC-091`: two shares of `[ports] max_connections`, both settings (`data/ports.rs` `Shares`).
+Fixed after the audit (not reviewed by the audit's reviewer), commit `990e8ce`: two shares of `[ports] max_connections`, both settings (`data/ports.rs` `Shares`).
 
 - `max_connections_per_member`: what one member's port tunnels may hold, counted across all their machines; a service agent, which nobody owns, has a share of its own. Unset: a quarter of `max_connections` (2,500 at the default).
 - `max_connections_per_client`: what one client address may hold (an IPv6 /48 counts as one, as on the other listeners). Default 256.
 
 A connection past either share is closed at once, counted as refused on the tunnel, and logged at most once every 10 s with a count. README (the limits table), ARCHITECTURE.md ("Security", raw ports) and both example configurations say so.
+
+Measured with `scripts/bench` (release builds, alternating rounds), together with the other changes built after the audit: on macOS and on static Linux nothing got slower by more than two runs of the same build differ. Raw ports on static Linux over six rounds, before and after: one connection 12.4 → 12.5 Gbit/s, four at once 30.9 → 30.8, the other direction 15.5 → 15.1 (±16% on both). The agent's memory is unchanged (6.9 MB idle, 7.4 MB ten seconds after load). Every figure, the lines that differed in one run and not the next, and what was not measured are in the ledger ("Built after the final report").
 
 What it leaves: four members who each fill their quarter, or 40 addresses at 256 each, still fill the pool at the defaults. `magicpipes connect` connections take places from the same pool under their own limit of 64 per person, not under a member's share.
 

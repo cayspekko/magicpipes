@@ -1,7 +1,7 @@
 # SEC-090 A TCP stream a hostile server keeps open still reaches a target after its user removed the tunnel
 
 - **Severity**: Info (the target was the user's choice when the stream opened; what is lost is that `magicpipes remove` cuts a hostile server off at once)
-- **Status**: fixed after the audit (not reviewed by the audit's reviewer), `COMMIT-SEC-090`. The owner decided on 2026-12-03 that the agent ends a removed tunnel's raw TCP connections itself (ledger "Decided after the final report")
+- **Status**: fixed after the audit (not reviewed by the audit's reviewer), `7021010`. The owner decided on 2026-12-03 that the agent ends a removed tunnel's raw TCP connections itself (ledger "Decided after the final report")
 - **Found**: T09, by test (candidate T09-4; lead LR-48)
 - **Breaks**: ISO-A1 at its edge · CWE-672
 - **Attacker**: T6, a hostile or compromised server, through streams it opened before the removal
@@ -25,7 +25,7 @@ The owner decides: the agent ends a removed tunnel's raw streams itself (a `remo
 
 ## Fix
 
-After the audit (`COMMIT-SEC-090`; not reviewed by the audit's reviewer):
+After the audit (`7021010`; not reviewed by the audit's reviewer):
 
 - The agent's table gives each tunnel a second signal, `removed` (`agent/tunnels.rs`), beside
   `ended`. It fires when the tunnel is removed (`magicpipes remove`, the server's "tunnel
@@ -45,7 +45,7 @@ target answered a datagram sent after the removal); the agent's
 `a_removed_tunnels_raw_connections_end_and_one_added_again_over_itself_keeps_them`, which needs
 no clock.
 
-Measured with `scripts/bench`: BENCH-SEC-090
+Measured with `scripts/bench` (release builds, alternating rounds), together with the other changes built after the audit: on macOS and on static Linux nothing got slower by more than two runs of the same build differ. Raw ports on static Linux over six rounds, before and after: one connection 12.4 → 12.5 Gbit/s, four at once 30.9 → 30.8, the other direction 15.5 → 15.1 (±16% on both). The agent's memory is unchanged (6.9 MB idle, 7.4 MB ten seconds after load). Every figure, the lines that differed in one run and not the next, and what was not measured are in the ledger ("Built after the final report").
 
 ## Verification
 

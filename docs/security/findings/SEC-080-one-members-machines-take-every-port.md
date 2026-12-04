@@ -23,7 +23,7 @@ A limit per member beside the limit per machine, for ports, tunnels and new cert
 
 ## Fix
 
-Fixed after the audit (not reviewed by the audit's reviewer), commit `COMMIT-LIMITS`: a member's machines are counted together (`control/registry.rs` `limited_member`, `tunnels_of_member`, `room_for_a_port`), with three settings in `[users]`:
+Fixed after the audit (not reviewed by the audit's reviewer), commit `d6cafc8`: a member's machines are counted together (`control/registry.rs` `limited_member`, `tunnels_of_member`, `room_for_a_port`), with three settings in `[users]`:
 
 - `max_tunnels_per_user`: 100.
 - `max_ports_per_user`: unset, a quarter of the `[ports]` range, or `max_ports_per_agent` if that is more (so a member can always fill one machine's share).
