@@ -297,6 +297,7 @@ All twelve were gone through on 2026-12-02 and 2026-12-03. **Not yet decided**: 
 | 2026-12-03 | Exceptions, group 2 (what whoever runs the server can see): EXC-02, EXC-06, EXC-07, EXC-12 | **accepted** (`EXCEPTIONS.md`) | "Accept" |
 | 2026-12-07 | Exceptions, group 3 (limits that come from how networks and standard tools work): EXC-08, EXC-10, EXC-14, EXC-17, EXC-21 | **accepted** (`EXCEPTIONS.md`) | "Accept" |
 | 2026-12-07 | Exceptions, group 4 (capacity limits): EXC-18, EXC-22, EXC-26 | **accepted** (`EXCEPTIONS.md`) | "Accept" |
+| 2026-12-07 | Exceptions, group 5 (features the product doesn't have yet): EXC-05, EXC-15, EXC-19, EXC-20, EXC-23, EXC-24 | **accepted** (`EXCEPTIONS.md`) | "Accept" |
 
 **The two that matter most (SEC-013 is High and open until decided; SEC-012 was High):**
 

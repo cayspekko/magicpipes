@@ -44,7 +44,7 @@ really bounded as the documentation says, is the person told, and does a test ho
 | EXC-02 | The server ends TLS for HTTP tunnels, browser terminals and desktops, so its operator can read that traffic, a writable terminal's key included. End to end only: `ssh -J` through the gateway, native clients through `magicpipes connect`, port tunnels whose own protocol is encrypted | T08 | **accepted by the owner, 2026-12-03**; was: proposed (T08), below |
 | EXC-03 | A writable web terminal (`--shell --write`) is a shell as the agent's user for whoever holds the link | T05 | **accepted by the owner, 2026-12-03**; was: proposed (T05), below |
 | EXC-04 | Read-only web terminals are anonymous: anyone with the link holds a session and can start up to 60 programs a minute | T05 | **accepted by the owner, 2026-12-03**; was: proposed (T05), below |
-| EXC-05 | The admin token always works, takes no second factor and has no control in the UI | T03 | proposed (T03), below |
+| EXC-05 | The admin token always works, takes no second factor and has no control in the UI | T03 | **accepted by the owner, 2026-12-07**; was: proposed (T03), below |
 | EXC-06 | That a private tunnel exists is visible: a sign-in redirect where an unknown name gets 404, and "no access" against "not found" once signed in | T01 | **accepted by the owner, 2026-12-03**; was: proposed (T01), below |
 | EXC-07 | With per-name ACME certificates, every tunnel hostname is in public certificate logs | T07 | **accepted by the owner, 2026-12-03**; was: proposed (T07), below |
 | EXC-08 | A UDP allow-list is not authentication: a source address can be forged | T04 | **accepted by the owner, 2026-12-07**; was: proposed (T04), below |
@@ -54,16 +54,16 @@ really bounded as the documentation says, is the person told, and does a test ho
 | EXC-12 | Browser RDP and VNC sessions are readable by the server; VNC also through `magicpipes connect`, since most VNC servers don't encrypt | T04 | **accepted by the owner, 2026-12-03**; was: proposed (T04), below |
 | EXC-13 | Tunnels and the management host share a registrable domain, so browsers treat them as one site, unless the base domain is on the Public Suffix List. `public.allow_cookie_domain` removes one of the mitigations | T02 | proposed (T02), below |
 | EXC-14 | Removal at the identity provider lags: up to `sso_recheck_secs` with a refresh token, up to `session_max_age_secs` without. No SCIM, no back-channel logout. API tokens and machines outlive it until the account is disabled | T03 | **accepted by the owner, 2026-12-07**; was: proposed (T03), below |
-| EXC-15 | No device posture: access is who you are and your tags, plus the network for ports | T08 | proposed (T08), below |
+| EXC-15 | No device posture: access is who you are and your tags, plus the network for ports | T08 | **accepted by the owner, 2026-12-07**; was: proposed (T08), below |
 | EXC-16 | Where a machine's user opted in (`--upgrade --allow-remote`), the server can have it install a genuine newer release | T05 | **accepted by the owner, 2026-12-03**; was: proposed (T05), below; SEC-054 is its open edge |
 | EXC-17 | Visitors of one tunnel share pooled connections to its application, so an application must not tie identity to a connection | T02 | **accepted by the owner, 2026-12-07**; was: proposed (T02), below |
 | EXC-18 | Four client addresses can hold one agent connection's 224 data streams, and 14 all four connections' | T06 | **accepted by the owner, 2026-12-07**; was: proposed (T06), below; covers SEC-055 |
-| EXC-19 | Plain HTTP to this machine is allowed for providers and webhooks, and debug builds trust `MAGICPIPES_TEST_RELEASE_KEY`, both for tests | T07 | proposed (T07), below, with its text corrected: plain HTTP to this machine is allowed in release builds too. Covers SEC-078 |
-| EXC-20 | A second factor is each person's choice; an administrator can't require it | T03 | proposed (T03), below |
+| EXC-19 | Plain HTTP to this machine is allowed for providers and webhooks, and debug builds trust `MAGICPIPES_TEST_RELEASE_KEY`, both for tests | T07 | **accepted by the owner, 2026-12-07**; was: proposed (T07), below, with its text corrected: plain HTTP to this machine is allowed in release builds too. Covers SEC-078 |
+| EXC-20 | A second factor is each person's choice; an administrator can't require it | T03 | **accepted by the owner, 2026-12-07**; was: proposed (T03), below |
 | EXC-21 | The agent-to-application leg is plain TCP unless the application speaks TLS (`--local-https`), including to another host on the LAN with `--host` | T05 | **accepted by the owner, 2026-12-07**; was: proposed (T05), below |
 | EXC-22 | Each agent connection may make the server hold about 184 MiB (documented; 123 to 155 MiB measured, 200 to 215 MiB by reading), 736 MiB a machine at the default four connections | T06 | **accepted by the owner, 2026-12-07**; was: proposed (T06), figures corrected in T08 (SEC-082), below |
-| EXC-24 | ASVS Level 2 requirements the product doesn't meet and no attack was traced for: no breached or common password check (6.2.4, 6.2.12), no inactivity timeout for sessions and tunnel cookies (7.3.1), unlimited concurrent sessions (7.1.2), no written key-management policy and no versioned algorithms (11.1, 11.2.2), no OCSP stapling or ECH (12.1.4, 12.1.5), no CSP reporting or COOP on the callback page (3.4.7, 3.4.8) (T02 and T03 reviews; lead LR-14) | T08 | proposed (T08), below |
-| EXC-23 | Credentials are as wide as their user: an API token carries the whole role, a connect pass every tunnel its user may reach, an SSH key every SSH tunnel; none narrows to one tunnel or to read-only, and an API token can add an SSH key, a machine or another token (lead L02, T01) | T08 | proposed (T08), below |
+| EXC-24 | ASVS Level 2 requirements the product doesn't meet and no attack was traced for: no breached or common password check (6.2.4, 6.2.12), no inactivity timeout for sessions and tunnel cookies (7.3.1), unlimited concurrent sessions (7.1.2), no written key-management policy and no versioned algorithms (11.1, 11.2.2), no OCSP stapling or ECH (12.1.4, 12.1.5), no CSP reporting or COOP on the callback page (3.4.7, 3.4.8) (T02 and T03 reviews; lead LR-14) | T08 | **accepted by the owner, 2026-12-07**; was: proposed (T08), below |
+| EXC-23 | Credentials are as wide as their user: an API token carries the whole role, a connect pass every tunnel its user may reach, an SSH key every SSH tunnel; none narrows to one tunnel or to read-only, and an API token can add an SSH key, a machine or another token (lead L02, T01) | T08 | **accepted by the owner, 2026-12-07**; was: proposed (T08), below |
 | EXC-25 | What a name's previous holder left in a browser shows once: its cached page at the tunnel's address, one tab that never loads, the visitor's address in a refusal (SEC-012's remainder, SEC-038) | T04 | proposed (T04), below; the alternative is a rule about names |
 | EXC-26 | Shared limits that enough client addresses can fill: the device-login table (SEC-023's edge), the sign-in limiter's blocked buckets (SEC-067), sign-in links (SEC-068's edge), archive downloads (SEC-052's edge), the DNS responder (SEC-065's edge) | T07 | **accepted by the owner, 2026-12-07**; was: proposed (T07), below |
 
@@ -173,7 +173,7 @@ really bounded as the documentation says, is the person told, and does a test ho
 - **Look again**: T08
 
 ### EXC-05 The admin token always works and takes no second factor
-- **Status**: proposed (T03)
+- **Status**: **accepted by the owner, 2026-12-07** ("Accept"). Before that: proposed (T03)
 - **What isn't met**: ASVS 6.3.3 (a second factor for administrators), 8.4.2; parity row "Second
   factor enforceable by administrators"
 - **Why**: break-glass: a way in when every account, provider and mail server is unavailable
@@ -206,7 +206,7 @@ really bounded as the documentation says, is the person told, and does a test ho
 - **Look again**: T08 (SCIM or back-channel logout on the roadmap)
 
 ### EXC-20 A second factor is each person's choice
-- **Status**: proposed (T03)
+- **Status**: **accepted by the owner, 2026-12-07** ("Accept"). Before that: proposed (T03)
 - **What isn't met**: ASVS 6.3.3; parity row "Second factor enforceable by administrators"
 - **Why**: nothing was built to require it; with single sign-on the provider's own second factor applies
 - **Who is exposed, to whom**: accounts with a password only, to whoever learns the password
@@ -490,7 +490,7 @@ really bounded as the documentation says, is the person told, and does a test ho
 - **Look again**: T08
 
 ### EXC-19 Plain HTTP to this machine for providers and webhooks; a test release key in debug builds
-- **Status**: proposed (T07), corrected: the candidate said "for tests", but release builds
+- **Status**: **accepted by the owner, 2026-12-07** ("Accept"). Before that: proposed (T07), corrected: the candidate said "for tests", but release builds
   allow plain HTTP to this machine too. Covers SEC-078
 - **What isn't met**: ASVS 12.2.1 and an allow-list of outbound destinations (13.2.x) for an
   administrator's webhooks and providers: `http://` to `127.0.0.1`, `localhost` and `[::1]` at
@@ -587,7 +587,7 @@ really bounded as the documentation says, is the person told, and does a test ho
 - **Look again**: when a passthrough kind is considered
 
 ### EXC-15 No device posture
-- **Status**: proposed (T08)
+- **Status**: **accepted by the owner, 2026-12-07** ("Accept"). Before that: proposed (T08)
 - **What isn't met**: parity row "Device posture"; NIST SP 800-207 tenets 4 (in part) and 5;
   ASVS 8.2.4, 8.4.2 (Level 3)
 - **Why**: a posture check needs a client program on every visitor's device; MagicPipes
@@ -604,7 +604,7 @@ really bounded as the documentation says, is the person told, and does a test ho
 - **Look again**: with the roadmap
 
 ### EXC-23 Credentials are as wide as their user
-- **Status**: proposed (T08)
+- **Status**: **accepted by the owner, 2026-12-07** ("Accept"). Before that: proposed (T08)
 - **What isn't met**: parity row "Credentials scoped to one application"; least privilege for
   credentials
 - **Why**: one identity, one set of tags: every credential stands for its user
@@ -624,7 +624,7 @@ really bounded as the documentation says, is the person told, and does a test ho
 - **Look again**: with that proposal
 
 ### EXC-24 ASVS Level 2 requirements not met, with no attack traced
-- **Status**: proposed (T08), compiled from every turn's review against the 5.0.0 text
+- **Status**: **accepted by the owner, 2026-12-07** ("Accept"). Before that: proposed (T08), compiled from every turn's review against the 5.0.0 text
 - **What isn't met**: ASVS 5.0.0 at Level 2: 3.4.1 (HSTS without `includeSubDomains`), 3.4.7
   (no CSP reporting), 3.4.8 (no COOP on the callback page), 6.1.2 and 6.2.11, 6.2.4 and
   6.2.12 (no check against common or breached passwords), 6.3.3 (with EXC-05 and EXC-20),
