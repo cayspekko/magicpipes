@@ -67,20 +67,16 @@ const ask = (() => {
   said.className = 'sr';
   said.setAttribute('role', 'status');
   document.body.appendChild(said);
-  document.querySelectorAll('pre.term:not([data-nocopy])').forEach((pre) => {
-    const box = document.createElement('div');
-    box.className = 'codebox';
-    pre.replaceWith(box);
-    box.appendChild(pre);
+  const button = (className, label, get) => {
     const btn = document.createElement('button');
     btn.type = 'button';
-    btn.className = 'copy';
+    btn.className = className;
     btn.title = 'Copy to clipboard';
-    btn.setAttribute('aria-label', 'Copy to clipboard');
+    btn.setAttribute('aria-label', label);
     btn.innerHTML = COPY;
     let timer;
     btn.addEventListener('click', async () => {
-      const s = text(pre);
+      const s = get();
       let ok;
       try { await navigator.clipboard.writeText(s); ok = true; } catch { ok = fallback(s); }
       if (!ok) return;
@@ -91,7 +87,18 @@ const ask = (() => {
       clearTimeout(timer);
       timer = setTimeout(() => { btn.classList.remove('done'); btn.innerHTML = COPY; btn.title = 'Copy to clipboard'; said.textContent = ''; }, 1600);
     });
-    box.appendChild(btn);
+    return btn;
+  };
+  document.querySelectorAll('pre.term:not([data-nocopy])').forEach((pre) => {
+    const box = document.createElement('div');
+    box.className = 'codebox';
+    pre.replaceWith(box);
+    box.appendChild(pre);
+    box.appendChild(button('copy', 'Copy to clipboard', () => text(pre)));
+  });
+  // A command on a tile in Apps.
+  document.querySelectorAll('code[data-copy]').forEach((code) => {
+    code.after(button('copy-sm', 'Copy ' + code.textContent.trim(), () => code.textContent.trim()));
   });
 })();
 

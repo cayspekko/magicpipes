@@ -21,8 +21,10 @@
 //! * `tags` — the tag registry, tag assignments and enrollment tokens;
 //! * `upgrades` — the daily check for a new release;
 //! * `users` — accounts, logins, UI sessions, API tokens and the audit log;
-//! * `views` — what the API and the UI show.
+//! * `views` — what the API and the UI show;
+//! * `apps` — what each person may open, for Apps, and how each tunnel looks there.
 
+pub mod apps;
 mod device;
 mod directory;
 mod email;

@@ -43,7 +43,7 @@ fn guess(email: &str) -> String {
 
 pub async fn page(user: UiUser, State(app): State<AppState>, Path(name): Path<String>) -> Response {
     let Some(t) = app.control.terminal(&user.who, &name) else {
-        return not_there(&user, "/", "Tunnels", "There's no SSH tunnel by that name that you can reach.");
+        return not_there(&user, "/", "Apps", "There's no SSH tunnel by that name that you can reach.");
     };
     let address = app.control.config().ssh_address().unwrap_or_default();
     let html = format!(
@@ -51,7 +51,7 @@ pub async fn page(user: UiUser, State(app): State<AppState>, Path(name): Path<St
 <meta name="color-scheme" content="light dark"><meta name="referrer" content="no-referrer"><title>{name} · MagicPipes</title>
 <link rel="stylesheet" href="{ASSETS}/xterm.css"><style>{STYLE}{term_style}</style></head>
 <body data-access="login" data-ws="/terminal/{name}/ws">
-<header class="top"><div class="top-in"><h1 class="brand"><a href="/" aria-label="Back to your tunnels">{GLYPH}</a><span class="nm">{name}</span></h1>
+<header class="top"><div class="top-in"><h1 class="brand"><a href="/" aria-label="Back to Apps">{GLYPH}</a><span class="nm">{name}</span></h1>
 <div class="side"><span class="status" id="st" role="status">Not connected</span><span class="badge rw" id="mode">SSH</span></div></div></header>
 <main class="tm">
 <div class="cmd"><form class="login" id="login"><label for="ln">Log in as</label><input id="ln" type="text" name="login" autocomplete="username" autocapitalize="none" spellcheck="false" maxlength="32" pattern="[A-Za-z0-9._][A-Za-z0-9._\-]*" placeholder="{guess}" required><button class="btn primary" id="ln-go">Connect</button></form><span class="hint">Your own session, as {email}</span></div>

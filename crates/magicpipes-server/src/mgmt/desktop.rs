@@ -68,7 +68,7 @@ pub(super) fn href(name: &str) -> String {
 
 pub async fn page(user: UiUser, State(app): State<AppState>, Path(name): Path<String>) -> Response {
     let Some((t, kind)) = app.control.desktop(&user.who, &name) else {
-        return not_there(&user, "/", "Tunnels", "There's no remote desktop by that name that you can reach.");
+        return not_there(&user, "/", "Apps", "There's no remote desktop by that name that you can reach.");
     };
     let (html, csp) = match kind {
         Kind::Vnc => (vnc_page(&t.name), VNC_CSP),
@@ -88,7 +88,7 @@ fn desktop_page(name: &str, badge: &str, cmd: &str, screen: &str, script: &str) 
 <meta name="color-scheme" content="light dark"><meta name="referrer" content="no-referrer"><title>{name} · MagicPipes</title>
 <style>{STYLE}{term_style}{DESKTOP_STYLE}</style></head>
 <body data-ws="/desktop/{name}/ws" data-name="{name}">
-<header class="top"><div class="top-in"><h1 class="brand"><a href="/" aria-label="Back to your tunnels">{GLYPH}</a><span class="nm">{name}</span></h1>
+<header class="top"><div class="top-in"><h1 class="brand"><a href="/" aria-label="Back to Apps">{GLYPH}</a><span class="nm">{name}</span></h1>
 <div class="side"><span class="status" id="st" role="status">Not connected</span><span class="badge rw">{badge}</span></div></div></header>
 <main class="tm">
 <div class="cmd">{cmd}</div>

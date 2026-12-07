@@ -69,6 +69,10 @@ pub struct TunnelRow {
     /// Private HTTP tunnels: pages of other origins may send unsafe requests and WebSocket
     /// handshakes as the visitor (`add --allow-cross-site`); off, the edge rule refuses them.
     pub cross_site: bool,
+    /// What Apps calls it, if not its name; set by whoever manages it.
+    pub title: Option<String>,
+    /// A line under its title in Apps.
+    pub description: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -501,21 +505,27 @@ const MIGRATIONS: &[&str] = &[
     r#"
     ALTER TABLE agents ADD COLUMN replicas INTEGER NOT NULL DEFAULT 0;
     "#,
-    // 18: a GitHub organization or team rule holds to the numeric ids it first matched
+    // 18: how a tunnel looks in Apps: a title in place of its name, and a line under it. Set by
+    // whoever manages it, never by its agent, so registering it again keeps them.
+    r#"
+    ALTER TABLE tunnels ADD COLUMN title TEXT;
+    ALTER TABLE tunnels ADD COLUMN description TEXT;
+    "#,
+    // 19: a GitHub organization or team rule holds to the numeric ids it first matched
     // (`organization id`, or `organization id/team id`), since GitHub frees a renamed
     // organization's name for anyone (SEC-031). NULL: not matched yet. A release before this one
     // ignores the column and matches by name, as it always did.
     r#"
     ALTER TABLE tag_rules ADD COLUMN bound_ids TEXT;
     "#,
-    // 19: the edge rule (SEC-013): a private tunnel refuses unsafe requests and WebSocket
+    // 20: the edge rule (SEC-013): a private tunnel refuses unsafe requests and WebSocket
     // handshakes from pages of other origins unless its machine allowed them
     // (`add --allow-cross-site`). Off for every tunnel already there, and for a tunnel a release
     // before this one adds, which ignores the column.
     r#"
     ALTER TABLE tunnels ADD COLUMN cross_site INTEGER NOT NULL DEFAULT 0;
     "#,
-    // 20: a removed tunnel's name is kept for whoever had it (SEC-007, SEC-012's remainder): for
+    // 21: a removed tunnel's name is kept for whoever had it (SEC-007, SEC-012's remainder): for
     // one user's machines or for one service agent, until `expires_at`. The ids aren't
     // references, since a hold outlives the account or machine it names. A release before this
     // one ignores the table: while it runs, removed names are free at once, as they were.
@@ -559,7 +569,7 @@ fn migrate(conn: &mut Connection) -> anyhow::Result<()> {
 }
 
 const TUNNEL_COLUMNS: &str =
-    "id, name, hostname, agent_id, target, created_at, kind, public_port, allow, visibility, checks, check_path, cross_site";
+    "id, name, hostname, agent_id, target, created_at, kind, public_port, allow, visibility, checks, check_path, cross_site, title, description";
 
 fn tunnel_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<TunnelRow> {
     let kind: String = r.get(6)?;
@@ -581,6 +591,8 @@ fn tunnel_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<TunnelRow> {
         checks: r.get(10)?,
         check_path: r.get(11)?,
         cross_site: r.get(12)?,
+        title: r.get(13)?,
+        description: r.get(14)?,
     })
 }
 
@@ -823,7 +835,7 @@ impl Store {
         let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let tx = conn.transaction()?;
         tx.execute(
-            &format!("INSERT INTO tunnels ({TUNNEL_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)"),
+            &format!("INSERT INTO tunnels ({TUNNEL_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)"),
             params![
                 t.id,
                 t.name,
@@ -837,7 +849,9 @@ impl Store {
                 t.visibility.as_str(),
                 t.checks,
                 t.check_path,
-                t.cross_site
+                t.cross_site,
+                t.title,
+                t.description
             ],
         )?;
         Self::write_tags(&tx, t)?;
@@ -856,6 +870,12 @@ impl Store {
         Self::write_tags(&tx, t)?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// Saves how a tunnel looks in Apps. `false` if there's no such tunnel.
+    pub fn set_tunnel_appearance(&self, id: &str, title: Option<&str>, description: Option<&str>) -> anyhow::Result<bool> {
+        let n = self.with(|c| c.execute("UPDATE tunnels SET title = ?1, description = ?2 WHERE id = ?3", params![title, description, id]))?;
+        Ok(n > 0)
     }
 
     pub fn delete_tunnel(&self, id: &str) -> anyhow::Result<()> {
@@ -914,6 +934,8 @@ mod tests {
                     checks: true,
                     check_path: "/".into(),
                     cross_site: false,
+                    title: None,
+                    description: None,
                 })
                 .unwrap();
         }
@@ -948,6 +970,8 @@ mod tests {
             checks: false,
             check_path: "/".into(),
             cross_site: false,
+            title: None,
+            description: None,
         };
         store.insert_tunnel(&row("tn_tcp", Kind::Tcp, 65500)).unwrap();
         store.insert_tunnel(&row("tn_udp", Kind::Udp, 65500)).unwrap();
@@ -1041,7 +1065,7 @@ mod tests {
         std::fs::remove_dir_all(dir).ok();
     }
 
-    /// Migration 19 (SEC-013): tunnels from before the edge rule get it, and a release before it,
+    /// Migration 20 (SEC-013): tunnels from before the edge rule get it, and a release before it,
     /// which writes tunnels without the column, still can.
     #[test]
     fn tunnels_from_before_the_edge_rule_refuse_other_origins() {
@@ -1050,7 +1074,7 @@ mod tests {
         let path = dir.join("db.sqlite");
         let mut c = Connection::open(&path).unwrap();
         c.execute_batch("PRAGMA foreign_keys = ON").unwrap();
-        for (i, sql) in MIGRATIONS.iter().enumerate().take(18) {
+        for (i, sql) in MIGRATIONS.iter().enumerate().take(19) {
             let tx = c.transaction().unwrap();
             tx.execute_batch(sql).unwrap();
             tx.pragma_update(None, "user_version", i as i64 + 1).unwrap();
@@ -1072,7 +1096,7 @@ mod tests {
         std::fs::remove_dir_all(dir).ok();
     }
 
-    /// Migration 20 (SEC-007, SEC-012's remainder): a database from before names were held gets
+    /// Migration 21 (SEC-007, SEC-012's remainder): a database from before names were held gets
     /// the table, empty, with its tunnels as they were; holds can be kept in it; and a release
     /// before this one, which knows nothing of the table, still adds and removes tunnels on it.
     #[test]
@@ -1082,7 +1106,7 @@ mod tests {
         let path = dir.join("db.sqlite");
         let mut c = Connection::open(&path).unwrap();
         c.execute_batch("PRAGMA foreign_keys = ON").unwrap();
-        for (i, sql) in MIGRATIONS.iter().enumerate().take(19) {
+        for (i, sql) in MIGRATIONS.iter().enumerate().take(20) {
             let tx = c.transaction().unwrap();
             tx.execute_batch(sql).unwrap();
             tx.pragma_update(None, "user_version", i as i64 + 1).unwrap();
@@ -1184,7 +1208,7 @@ mod tests {
         std::fs::remove_dir_all(dir).ok();
     }
 
-    /// Migration 18 (SEC-031): rules from before hold to no ids, and bind once, to the first.
+    /// Migration 19 (SEC-031): rules from before hold to no ids, and bind once, to the first.
     #[test]
     fn rules_from_before_github_ids_bind_to_the_first_they_match() {
         let dir = std::env::temp_dir().join(format!("mp-store-{}", secret::random_string(8)));
@@ -1192,7 +1216,7 @@ mod tests {
         let path = dir.join("db.sqlite");
         let mut c = Connection::open(&path).unwrap();
         c.execute_batch("PRAGMA foreign_keys = ON").unwrap();
-        for (i, sql) in MIGRATIONS.iter().enumerate().take(17) {
+        for (i, sql) in MIGRATIONS.iter().enumerate().take(18) {
             let tx = c.transaction().unwrap();
             tx.execute_batch(sql).unwrap();
             tx.pragma_update(None, "user_version", i as i64 + 1).unwrap();
@@ -1360,6 +1384,36 @@ mod tests {
     }
 
     #[test]
+    fn tunnels_from_before_have_no_title_until_one_is_set() {
+        let dir = std::env::temp_dir().join(format!("mp-store-{}", secret::random_string(8)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("db.sqlite");
+        let mut c = Connection::open(&path).unwrap();
+        for (i, sql) in MIGRATIONS.iter().enumerate().take(17) {
+            let tx = c.transaction().unwrap();
+            tx.execute_batch(sql).unwrap();
+            tx.pragma_update(None, "user_version", i as i64 + 1).unwrap();
+            tx.commit().unwrap();
+        }
+        c.execute("INSERT INTO agents (id, name, token_hash, created_at) VALUES ('ag_1', 'laptop', 'x', 100)", []).unwrap();
+        c.execute("INSERT INTO tunnels (id, name, hostname, agent_id, target, created_at) VALUES ('tn_1', 'grafana', 'grafana.t.test', 'ag_1', 'http://127.0.0.1:3000', 100)", [])
+            .unwrap();
+        drop(c);
+        let store = Store::open(&path).unwrap();
+        let first = || store.tunnels().unwrap().into_iter().next().unwrap();
+        assert_eq!((first().title, first().description), (None, None), "as it was: shown by its name");
+        assert!(store.set_tunnel_appearance("tn_1", Some("Grafana"), Some("Team dashboards")).unwrap());
+        assert_eq!((first().title.as_deref(), first().description.as_deref()), (Some("Grafana"), Some("Team dashboards")));
+        // What an agent changes leaves it alone.
+        store.update_tunnel(&TunnelRow { target: "http://127.0.0.1:3001".into(), ..first() }).unwrap();
+        assert_eq!(first().title.as_deref(), Some("Grafana"));
+        assert!(store.set_tunnel_appearance("tn_1", None, None).unwrap());
+        assert_eq!((first().title, first().description), (None, None));
+        assert!(!store.set_tunnel_appearance("tn_none", Some("x"), None).unwrap());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
     fn ssh_keys_stand_for_one_person_and_are_limited() {
         let dir = std::env::temp_dir().join(format!("mp-store-{}", secret::random_string(8)));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1416,6 +1470,8 @@ mod tests {
                 checks: true,
                 check_path: "/".into(),
                 cross_site: false,
+                title: None,
+                description: None,
             })
             .unwrap();
         assert!(store.delete_tag("secret").unwrap());

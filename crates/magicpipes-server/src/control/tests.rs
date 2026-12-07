@@ -1301,6 +1301,8 @@ async fn sign_in_names_are_refused_to_new_tunnels_only() {
         checks: true,
         check_path: "/".into(),
         cross_site: false,
+        title: None,
+        description: None,
     };
     f.cp.store.insert_tunnel(&row).unwrap();
     let f = fixture_in(f.stop(), "");

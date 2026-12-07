@@ -1,4 +1,4 @@
-//! Names kept for their last owner after their tunnel is removed (migration 20; SEC-007 and
+//! Names kept for their last owner after their tunnel is removed (migration 21; SEC-007 and
 //! SEC-012's remainder). While a name is held, only whoever had it takes it again, and one that
 //! was private comes back only as private.
 

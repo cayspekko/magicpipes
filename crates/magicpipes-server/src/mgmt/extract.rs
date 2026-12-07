@@ -145,7 +145,7 @@ impl<T: DeserializeOwned> FromRequest<AppState> for Posted<T> {
         }
         match serde_urlencoded::from_bytes(&raw) {
             Ok(form) => Ok(Posted(user, form)),
-            Err(_) => Err(failed(&user, StatusCode::BAD_REQUEST, "/", "Tunnels", "Nothing was changed: that form was incomplete. Go back, reload the page and try again.")),
+            Err(_) => Err(failed(&user, StatusCode::BAD_REQUEST, "/", "Apps", "Nothing was changed: that form was incomplete. Go back, reload the page and try again.")),
         }
     }
 }

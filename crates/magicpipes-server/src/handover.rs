@@ -7,7 +7,9 @@
 //! 2. backs up the database into `<data_dir>/backups`;
 //! 3. has the new binary migrate a copy of it (`magicpipesd rehearse`), and read the configuration;
 //! 4. starts the new binary with its listening sockets ([`magicpipes_core::fds`]), so none is ever
-//!    closed, and waits until it says it's ready over a socket of their own ([`SOCKET_ENV`]);
+//!    closed, and waits until it says it's ready over a socket of their own ([`SOCKET_ENV`]): it
+//!    accepts by then, on a TLS listener only once it has the certificates, so it never takes a
+//!    connection it can't complete a handshake for;
 //! 5. stops accepting connections, finishes the requests under way on those it has, and asks each
 //!    agent to connect again ([`ServerOpen::Reconnect`](magicpipes_core::proto::ServerOpen)),
 //!    which reaches the new process; an agent before protocol 12 is closed once its connection is

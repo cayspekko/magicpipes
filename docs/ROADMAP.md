@@ -628,6 +628,127 @@ nothing more.
   it. *Built so that it stays within the rule: the message (`ServerOpen::Upgrade`) carries nothing
   for the agent to act on, and the agent chooses the release and its source.*
 
+## Apps: a portal for the people who use the tunnels
+
+The management UI is built for whoever publishes and runs tunnels: tables of hostnames, targets,
+tags and counters. Most people who sign in only want to open something: a dashboard, a desktop, a
+terminal. **Apps** is a page for them: everything they may open, as tiles with an icon and a
+name, one click from signing in. It pairs with the browser features (terminals, RDP and VNC
+desktops), which are already pages on the management host. *Asked for 2026-11-21; the plan was
+read back with a mockup, and phase 13 built the same day.*
+
+**What's on it.** Every tunnel the person may open (`authorize`'s Connect), whoever's machine
+serves it: their own, private ones shared with them through a tag, and public ones. Today's
+`control.shared` covers part of it; one new `control.apps(who)` lists them all, with offline
+machines included and labelled rather than hidden. Each kind opens the way it does today:
+
+| Tunnel | The tile | Opens |
+|---|---|---|
+| Web app (`add 8080`, `--unix`, `--local-https`) | the app's icon, or the generic web-app one | its hostname, in a new tab |
+| Static files (`--serve`) | files | its hostname (the listing) |
+| Web terminal (`--shell`) | terminal | its hostname; a writable one needs the secret in its link, which only its machine has, so the tile says to get the full link from whoever shared it (`magicpipes list` for its owner) |
+| SSH | SSH terminal | `/terminal/<name>` where the SSH gateway's authority is on; otherwise the `ssh -J` command to copy |
+| RDP, VNC | remote desktop, VNC desktop | `/desktop/<name>`; `magicpipes connect <name>` for a native client, under **More** |
+| TCP, UDP port | port (database for well-known database ports) | nothing to open: the address, or `magicpipes connect <name>` for a private one, to copy |
+
+**The page.**
+
+- **Apps becomes the landing page** (`/`) for everyone, and today's tables move to **Tunnels**
+  (`/tunnels`). Nav: Apps, Tunnels, Machines, Health, Account, then the administrators' pages.
+- A grid of tiles that wraps (two across at 320 px), sorted by title. A tile is one link, the whole
+  tile, with the icon in a rounded square, the title (two lines at most), and under it the
+  description or the kind ("Remote desktop · RDP"). Trouble is words, not only colour:
+  **Offline** when the machine isn't connected, **Can't reach app** when the server's checks fail.
+- Filters as links, so they work without scripts: a search box (`?q=`, title, name and description)
+  and kind chips (Web, Desktops, Terminals, Files, Ports, Mine), each only when the list has some.
+  Past 200 tiles, the first 200 and a way to the rest.
+- Empty: for someone who publishes, the `magicpipes add` to copy; for someone who doesn't, that
+  apps appear here once an administrator gives them a tag that opens some.
+- `GET /api/v1/apps` returns the same list (title, description, kind, what opens it, icon address,
+  status), so other dashboards can show it.
+
+**Titles and descriptions.** A tile shows the tunnel's name unless it has a **title** (up to 40
+characters) and an optional **description** (up to 100). Whoever manages the tunnel sets them: a
+"How it looks in Apps" card on the tunnel's page, `PATCH /api/v1/tunnels/{id}`, and
+`magicpipes add --title "Grafana" --description "Team dashboards"`, so declared tunnels in Kubernetes
+get them too. Like tags, the server keeps them and the agent re-registers with "no change".
+
+**Icons.** In this order, unless the tunnel's manager chose one:
+
+1. **The app's own icon** (phase 13b), found through its tunnel: the server reads the start of the
+   app's `/` (at most 64 KiB, following at most three redirects within the same tunnel) for
+   `<link rel="apple-touch-icon">` or `<link rel="icon">`, preferring the largest PNG, and falls
+   back to `/favicon.ico`. This is what Homarr does, and the only source that's always the right
+   logo with no licence question, as the app itself serves it. It runs where the monitoring checks
+   do (control threads, `handle.open`, outside the data budget): when a tunnel is first registered,
+   weekly after that, and when its manager asks. Only paths on the tunnel itself are followed, never
+   another host, so the server still names a tunnel and never an address. `[apps] fetch_icons`
+   (on by default) turns it off.
+2. **The generic icon for its kind**, drawn for this: Lucide's grid and stroke (24 × 24, round caps
+   and joins, the 1.5 stroke of the rest of the UI), shown at 28 px on a tinted tile. Nine, derived
+   from Lucide's ISC shapes: web app, files, terminal, SSH terminal (terminal with a key), remote
+   desktop (a monitor with windows), VNC desktop (a monitor with a pointer), TCP port, UDP port, and
+   database for TCP ports such as 5432, 3306, 6379 and 27017. The kind's name is under the title,
+   so RDP and VNC are told apart by more than a drawing.
+
+A manager can choose instead (phase 13c):
+
+- **A logo** from a bundled library: a curated set of about 200 self-hosted apps from
+  [Simple Icons](https://simpleicons.org) (CC0-1.0, single-path monochrome SVG, about 0.3 MB in the
+  server, nothing in the agent). They're drawn in the theme's ink, or in the brand's colour where it
+  has 3:1 contrast with the tile in that colour scheme, so they look like one family with the
+  generic icons. Only icons whose own entry is CC0 are taken (some carry Apache-2.0, CC-BY-SA or
+  custom terms); the vendored folder gets a README with version and the CC0 licence, and its
+  disclaimer, as other vendored assets do. The picker suggests the logo whose name or alias matches
+  the tunnel's name, but nothing is applied automatically: a tunnel named `plex` needn't be Plex.
+- **An image they upload**: PNG, JPEG, GIF, WebP or ICO, checked by its first bytes, at most
+  64 KiB. Never SVG from outside: an SVG opened directly runs scripts on the management origin.
+- **The generic icon**, to opt out of the app's own.
+
+Why not a larger library: Dashboard Icons (Apache-2.0) and selfh.st (CC-BY-4.0) cover nearly every
+self-hosted app, but they're colour artwork that won't match the theme, a few megabytes, licensed
+over logos their projects don't own (Simple Icons lists some of the same logos under AGPL or
+CC-BY-SA), and selfh.st needs visible attribution. Loading either from a CDN, as Homepage and Dashy
+do, would add a third-party origin to the CSP. Simple Icons covers about 80% of a 110-app test
+list, and has removed big vendors' logos (Microsoft, Adobe, AWS) at their request; the app's own
+icon covers those and the rest.
+
+**Storing and serving icons.** Images are content-addressed rows in SQLite (`icons`: SHA-256,
+type, bytes), referenced from the tunnel; one uploaded and one fetched per tunnel at most, so the
+total is bounded like tunnels are (`max_tunnels_per_agent`), and unreferenced rows are removed. A new migration adds the
+table and nullable `title`, `description` and `icon` columns to `tunnels`, which the previous
+release ignores. `GET /icons/<sha256>` on the management host, for signed-in people, sends the
+stored type with `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none';
+sandbox` and a year's private caching, so the page's `img-src 'self'` stays as it is. Bundled logos
+and generic icons are inline SVG, as the UI's icons are today.
+
+**Uploading.** The UI has no file uploads yet: forms are URL-encoded, with a 64 KiB body limit. An
+upload form needs `multipart/form-data`, which is axum's `multipart` feature (it brings in the
+`multer` crate, MIT) on one route with its own limit. Without it, images come only from the API
+(`PUT /api/v1/tunnels/{id}/icon`, the raw image as the body) and `magicpipes add --icon ./logo.png`.
+`--icon` also takes a library name (`--icon grafana`), `app` or `generic`. An image from the CLI
+goes to the server in its own RPC after registering, not inside `RegisterTunnel`.
+
+**Wire and compatibility.** `title`, `description` and `icon` are optional fields of
+`RegisterTunnel` (protocol 15; 14 went to the server's public port). An agent given them refuses with `server_outdated` against an older
+server rather than drop them; older agents never send them. Changes are in the audit log
+(`tunnel.appearance`). None of it touches the data plane: the page, the icons and the fetching are
+all control-plane work.
+
+**Tests.** e2e: Apps lists what each person may open and nothing else (yours, shared by tag,
+public; another's private one absent); an app's icon is fetched through its tunnel, and one on
+another host, an SVG, an oversized one and one past three redirects are ignored; icons are served
+with those headers and only to signed-in people; uploads over the limit or of the wrong type fail
+with a reason; `--title` and `--icon` against an older server give `server_outdated`. Unit tests for
+reading `<link>` tags and checking image types; a migration test from an old database; the smoke
+test sets a title and reads it back from `/api/v1/apps`. In a browser: light and dark at 1180, 1024
+and 320 px with no apps, one, several and 300, the longest titles, every kind and status; the tile
+tint's contrast measured; tiles reached and opened with the keyboard.
+
+**Later (13d):** favourites per person, pinned to the top; a server-wide logo library that
+administrators add to; Apps on a hostname of its own (or the base domain) instead of the
+management host; `magicpipes apps` in the CLI.
+
 ## Security: what the 2026-11 audit proposed
 
 A security audit ran in November 2026 ([final report](security/FINAL-REPORT.md)). Besides its
@@ -705,6 +826,10 @@ Each phase ships on its own with end-to-end tests and a case in the cross-platfo
 | 12c | Upgrades, machines: `magicpipes --upgrade`, a new run taking over from the old without cutting its streams | yes | done (background agents on Linux and macOS) |
 | 12d | Upgrades from the UI: the server itself, by administrators; and asking a machine to upgrade itself, where its own user turned that on (`--allow-remote`) | yes | done |
 | 12e | One port: the management host as a second site on the tunnels' 443, chosen by SNI (`management.listen` = `public.https_listen`), so nothing has to split the port in front | yes | done |
-| 13 | Security, decided with the 2026-11 audit ([list](#security-what-the-2026-11-audit-proposed)): limits per member and per visitor for ports, sign-in exchanges and registrations; a 30-day hold on released names; a review list after a password reset; an 8-hour pass for API tokens' `connect`; `remove` ends raw connections; the port of public addresses (protocol 14); the Windows findings | yes | built except the Windows findings; not yet reviewed independently |
-| 13b | Security, proposed by the audit: a required second factor; API tokens that can't create lasting access; a signed identity for applications; an audit log export; an IP allow-list for HTTP tunnels; Public Suffix List guidance | yes | planned, in that order |
-| 13c | The release pipeline: actions and base images pinned, no restored cache in release builds; then an SBOM, provenance and signed images | none | planned |
+| 13 | Apps: a page of everything a person may open, as tiles with an icon, a title and its status; the landing page; `GET /api/v1/apps` ([plan](#apps-a-portal-for-the-people-who-use-the-tunnels)) | yes | done (titles and descriptions from the tunnel's page and `PATCH /api/v1/tunnels/{id}`; `add --title` comes with 13c) |
+| 13b | Apps' own icons, found through their tunnels (`[apps] fetch_icons`) | yes | planned |
+| 13c | Choosing an icon: a bundled Simple Icons subset, uploads, `add --title`, `--description` and `--icon` (protocol 15) | yes | planned |
+| 13d | Apps: favourites, a server-wide logo library, a hostname of its own, `magicpipes apps` | yes | later |
+| 14 | Security, decided with the 2026-11 audit ([list](#security-what-the-2026-11-audit-proposed)): limits per member and per visitor for ports, sign-in exchanges and registrations; a 30-day hold on released names; a review list after a password reset; an 8-hour pass for API tokens' `connect`; `remove` ends raw connections; the port of public addresses (protocol 14); the Windows findings | yes | built except the Windows findings; not yet reviewed independently |
+| 14b | Security, proposed by the audit: a required second factor; API tokens that can't create lasting access; a signed identity for applications; an audit log export; an IP allow-list for HTTP tunnels; Public Suffix List guidance | yes | planned, in that order |
+| 14c | The release pipeline: actions and base images pinned, no restored cache in release builds; then an SBOM, provenance and signed images | none | planned |

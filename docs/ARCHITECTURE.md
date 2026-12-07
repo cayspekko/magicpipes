@@ -188,7 +188,7 @@ connections:
   authority (`null` included). `same-origin` and `none` pass, as does a request with neither header
   (not a browser). It reads only headers and the route's `cross_site` flag: no lock, no database.
   The flag is the tunnel's opt-in (`add --allow-cross-site`, wire field `RegisterTunnel::cross_site`,
-  optional, absent from older agents; column `tunnels.cross_site`, migration 19, default off), so a
+  optional, absent from older agents; column `tunnels.cross_site`, migration 20, default off), so a
   tunnel from an older agent or from before the migration has the rule on. An older server ignores
   the field and has no rule. Public tunnels have no sign-in to borrow, and the rule doesn't apply.
 * `certs/` belongs to the control plane. The `CertResolver` it fills is read by the TLS
@@ -513,9 +513,17 @@ Server-rendered pages (`mgmt/`) with one small script, which only enhances them.
 someone can always tell where they are, whether things are working, and what their last action did.
 
 * **Where you are:** the navigation marks the current section (`aria-current`).
-* **Whether things are working:** the home page leads with one line, such as "All 5 tunnels are
-  healthy" or "1 machine offline · 1 certificate failed". A machine with no tunnels isn't a problem
-  for being off. From nothing, it shows the three steps to a first tunnel instead.
+* **Where people land:** **Apps** (`/`, `mgmt/apps.rs`), everything they may open as tiles:
+  `control.apps` lists every tunnel `authorize` lets them Connect to, offline machines included and
+  marked, and leaves out revoked or disabled ones. Each kind opens as it does elsewhere (a web app's
+  address, `/terminal/<name>`, `/desktop/<name>`), and ports show what to copy. Titles and
+  descriptions are the server's (`tunnels.title`, `tunnels.description`), set by whoever manages
+  the tunnel; an agent registering again leaves them alone, and nothing routes by them, so saving
+  one publishes nothing. The generic icons are drawn on Lucide's grid at the UI's stroke, on a tile
+  tinted with `--tile`.
+* **Whether things are working:** the Tunnels page (`/tunnels`) leads with one line, such as "All
+  5 tunnels are healthy" or "1 machine offline · 1 certificate failed". A machine with no tunnels
+  isn't a problem for being off. From nothing, it and Apps show the three steps to a first tunnel.
 * **What just happened:** a change redirects to `?done=<key>`, and that page shows the key's fixed
   message. Keys rather than text, so a link can't put words on the page; `ui.js` then drops it from
   the address, so reloading doesn't repeat it. This keeps the redirect after a POST that makes
@@ -1170,7 +1178,7 @@ a connection to the public port that must arrive back at the agent (a warning, n
   public tunnels' included, and closed once the tunnel no longer admits them, for example when it
   turns private, or is removed. A removed tunnel's WebSockets get 2 s for the agent to end them
   first, so a web terminal can tell its viewers. Requests are short, and aren't interrupted.
-* **A removed tunnel's name is held** (`control/held.rs`, `store/held.rs`, migration 20; SEC-007
+* **A removed tunnel's name is held** (`control/held.rs`, `store/held.rs`, migration 21; SEC-007
   and SEC-012's remainder). A tunnel's name is its address: colleagues come to know `wiki` as
   private, and a browser keeps what the name's pages left in it (a service worker, a cache). So
   every removal (the agent's, an administrator's, a revoked machine's, a removed hostname's) first
@@ -1230,10 +1238,14 @@ request file and sends `SIGUSR2`, the pid from `magicpipesd.pid`), the Settings 
 reload`. The old process backs up the database (`VACUUM INTO`, newest 5 kept), has the new binary
 read the configuration and migrate a copy (`magicpipesd rehearse`), then starts it with every
 listening socket inherited, ports included, and a Unix socket of their own. The new process adopts
-the sockets instead of binding (a listener the configuration moved is bound anew), migrates the
-database, loads every HTTP tunnel's certificate, and says ready; only then does the old one stop
-accepting, so the kernel queues every new connection on sockets the new process accepts from, and
-none is refused. The old process then asks each agent at protocol 12 to reconnect (`Reconnect`):
+the sockets instead of binding (a listener the configuration moved is bound anew) and migrates the
+database. It accepts on its TLS listeners only once it has every HTTP tunnel's certificate and the
+management hostname's: until then the old one, which has them, takes every new connection from the
+sockets they share, since one the new process took would be refused its handshake. It waits at most
+10 s, since a certificate slower than that is being ordered from an ACME CA, for a name the old
+process has none for either. Listeners without TLS (port 80, SSH, the DNS-01 responder) start at
+once. Then it says ready; only then does the old one stop accepting, so the kernel queues every new
+connection on sockets the new process accepts from, and none is refused. The old process then asks each agent at protocol 12 to reconnect (`Reconnect`):
 the agent dials new connections, which reach the new process, and leaves the old ones to the old
 process, which closes each once it carries no stream (`MuxHandle::data_streams`, its pool of idle
 connections emptied and closed first). Older agents' connections are closed once idle, and they
@@ -1250,7 +1262,12 @@ server for its whole 15 s, which was then the outage of every restart behind Doc
 `Type=notify`: the old process says so, and the new one too where `NotifyAccess=all` lets it). Background work (certificate renewals, sweeps, checks,
 alerts) runs in one process at a time: the new one starts its own when the old one stops accepting.
 Tested end to end with requests, TCP round trips and a slow response going on through it
-(`the_server_hands_over_to_a_new_process_without_dropping_a_request`).
+(`the_server_hands_over_to_a_new_process_without_dropping_a_request`), and with the new process's
+certificates held back (`a_new_server_process_takes_no_connection_before_its_certificates_are_in`,
+through `MAGICPIPESD_TEST_HOLD_CERTIFICATES`, which only debug builds read): every handshake in
+that window is the old process's, and with the old one stopped too, a handshake waits in the queue
+until the new one has its certificates. Accepting first, the new process used to refuse one now and
+then on a busy machine.
 
 Costs left in place: one relaxed load per request on every connection (`FirstRequest`), and two
 atomic additions per agent stream (counting what a take-over waits for). A route with no agent

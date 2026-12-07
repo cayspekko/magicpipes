@@ -3,16 +3,17 @@
 
 /// The colors and type, as one literal so that [`STYLE`] and pages built at compile time can both
 /// start with it. Text colors reach 4.5:1 against the backgrounds they sit on, and `--field` 3:1
-/// (WCAG 2.2, 1.4.3 and 1.4.11).
+/// (WCAG 2.2, 1.4.3 and 1.4.11). `--tile` is the accent mixed into the surface, under the icons in
+/// Apps; the accent reaches 4.6:1 on it in light and 5.1:1 in dark.
 #[macro_export]
 macro_rules! theme_palette {
     () => {
         r#"
 :root{--bg:#f6f4ef;--surface:#fffdf8;--hover:#f8f5ee;--ink:#1d1c1a;--ink-2:#4b4842;--muted:#6e6a62;--line:#e6e1d6;--line-2:#d6d0c3;--field:#8f897d;
---accent:#b24a22;--ok:#35704a;--warn:#b0741c;--bad:#b23a2c;--term:#1d1c1a;--term-ink:#ece9e2;
+--accent:#b24a22;--tile:#f7ebe3;--ok:#35704a;--warn:#b0741c;--bad:#b23a2c;--term:#1d1c1a;--term-ink:#ece9e2;
 --serif:ui-serif,"New York","Iowan Old Style",Georgia,serif;--sans:ui-sans-serif,-apple-system,"Helvetica Neue","Segoe UI",sans-serif;--mono:ui-monospace,"SF Mono",Menlo,Consolas,monospace}
 @media (prefers-color-scheme:dark){:root{--bg:#131312;--surface:#1a1a18;--hover:#1f1f1d;--ink:#ece9e2;--ink-2:#c3bfb6;--muted:#8e8a82;--line:#2a2927;--line-2:#3a3834;--field:#6f6b63;
---accent:#ec7a4b;--ok:#7cc48e;--warn:#e2a954;--bad:#ef7a6b;--term:#0c0c0b;--term-ink:#ece9e2}}
+--accent:#ec7a4b;--tile:#37271f;--ok:#7cc48e;--warn:#e2a954;--bad:#ef7a6b;--term:#0c0c0b;--term-ink:#ece9e2}}
 "#
     };
 }

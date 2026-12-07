@@ -26,7 +26,7 @@ pub struct TagRuleRow {
     pub tag: String,
     pub created_by: Option<String>,
     pub created_at: i64,
-    /// For a GitHub organization or team rule, the ids it first matched (migration 18), which it
+    /// For a GitHub organization or team rule, the ids it first matched (migration 19), which it
     /// holds to from then on. `None` until then, and for every other rule.
     pub bound_ids: Option<String>,
 }

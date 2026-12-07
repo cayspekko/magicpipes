@@ -168,7 +168,7 @@ async fn http_websocket_and_lifecycle() {
     assert!(cookie.starts_with("__Host-mp_session="), "{cookie}");
     assert!(resp.headers()[header::SET_COOKIE].to_str().unwrap().contains("HttpOnly"));
     let page = |cookie: String| {
-        Request::get("/").header(header::HOST, format!("localhost:{}", env.mgmt_port)).header(header::COOKIE, cookie).body(Full::new(Bytes::new())).unwrap()
+        Request::get("/tunnels").header(header::HOST, format!("localhost:{}", env.mgmt_port)).header(header::COOKIE, cookie).body(Full::new(Bytes::new())).unwrap()
     };
     let resp = env.send("localhost", env.mgmt_port, page(cookie.clone())).await;
     assert_eq!(resp.status(), 200);
@@ -1138,7 +1138,7 @@ async fn connect_reaches_private_port_tunnels() {
     // Given the tag, he gets in, and the tunnel is shared with him, with the way in.
     let bob_id = ids["bob@example.com"].clone();
     env.api_json("PATCH", &format!("/api/v1/users/{bob_id}"), Some(&admin), serde_json::json!({ "tags": ["team:dev"] })).await;
-    assert!(env.ui("/", Some(&bob), None).await.html.contains("<code>magicpipes connect db</code>"));
+    assert!(env.ui("/tunnels", Some(&bob), None).await.html.contains("<code>magicpipes connect db</code>"));
     let mut bobs = env.cli_spawn(&["connect", "db", "--api-token", &bob_token, "--json"]);
     let bport = connect_port(&mut bobs).await;
     let mut open = tokio::net::TcpStream::connect(("127.0.0.1", bport)).await.unwrap();
@@ -1333,7 +1333,7 @@ async fn rdp_desktops() {
     assert!(script.status == 200 && script.html.contains(r#"from "./iron-remote-desktop-rdp.js""#));
     assert_eq!(env.ui(&format!("{at}/iron-remote-desktop-rdp.js"), None, None).await.status, 200);
     assert_eq!(env.ui("/assets/desktop/0123456789abcdef/page.mjs", None, None).await.status, StatusCode::NOT_FOUND);
-    assert!(env.ui("/", Some(&ann), None).await.html.contains(r#"href="/desktop/pc""#));
+    assert!(env.ui("/tunnels", Some(&ann), None).await.html.contains(r#"href="/desktop/pc""#));
 
     // Only from this host's pages, and only for people who may reach the machine.
     assert_eq!(open_desktop(&env, &ann, "pc", Some("https://evil.example")).await.err(), Some(StatusCode::FORBIDDEN));
@@ -1474,7 +1474,7 @@ async fn vnc_desktops() {
     for missing in [format!("{at}/novnc/LICENSE.txt"), format!("{at}/rfb.js"), "/assets/vnc/0123456789abcdef/page.mjs".to_string()] {
         assert_eq!(env.ui(&missing, None, None).await.status, StatusCode::NOT_FOUND, "{missing}");
     }
-    assert!(env.ui("/", Some(&ann), None).await.html.contains(r#"href="/desktop/pi""#));
+    assert!(env.ui("/tunnels", Some(&ann), None).await.html.contains(r#"href="/desktop/pi""#));
 
     // Only from this host's pages, and only for people who may reach the machine.
     assert_eq!(open_desktop(&env, &ann, "pi", Some("https://evil.example")).await.err(), Some(StatusCode::FORBIDDEN));
@@ -1937,7 +1937,7 @@ async fn certificate_failure_is_reported() {
     env.cli_ok(&["add", &app.port.to_string(), "--no-verify", "--name", "kept"]).await;
     let admin = admin_session(&env).await;
     env.eventually("the list shows the failed certificate", Duration::from_secs(30), || async {
-        let home = env.ui("/", Some(&admin), None).await.html;
+        let home = env.ui("/tunnels", Some(&admin), None).await.html;
         home.contains(">certificate failed</span>") && home.contains(r##"<a href="#tunnels">1 certificate failed</a>"##)
     })
     .await;
@@ -2545,7 +2545,7 @@ async fn private_tunnels() {
     let pair = add_json(&env, &[&port, "--name", "pair", "--tag", &bob_tag]).await;
     let pair_host = hostname(pair["public_url"].as_str().unwrap());
     assert!(open_private(&env, &pair_host, "/", &bob).await.is_ok() && open_private(&env, &pair_host, "/", &cy).await.is_err());
-    let index = env.ui("/", Some(&ann), None).await;
+    let index = env.ui("/tunnels", Some(&ann), None).await;
     assert!(index.html.contains(&format!(r#"<code class="tag" title="{ann_tag}">you</code>"#)), "{}", index.html);
     // Icons go with the words, which are still there for anyone who can't see them.
     assert!(index.html.contains(r#"<span class="kind" title="Web app"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true">"#), "{}", index.html);
@@ -2558,7 +2558,7 @@ async fn private_tunnels() {
     env.api_json("PATCH", &format!("/api/v1/users/{}", ids["cy@example.com"]), Some(&admin), serde_json::json!({ "tags": ["team:dev"] })).await;
     let cy_cookie = open_private(&env, &host, "/", &cy).await.unwrap();
     assert_eq!(env.tunnel_get(&host, "/", &cy_cookie, false).await.status, 200);
-    let shared = env.ui("/", Some(&cy), None).await;
+    let shared = env.ui("/tunnels", Some(&cy), None).await;
     assert!(shared.html.contains("Shared with you") && shared.html.contains(&host), "{}", shared.html);
     assert!(open_private(&env, &other_host, "/", &cy).await.is_err(), "a tunnel with only Ann's personal tag stays hers");
 
@@ -2700,6 +2700,114 @@ async fn a_sign_in_clears_a_browser_once_per_tunnel() {
     add_json(&env, &[&port, "--name", "wiki"]).await;
     assert_eq!(open(cleared, navigate).await, (StatusCode::SEE_OTHER, true, true), "a new tunnel on the name clears again");
     assert_ne!(sign_in_to().await, String::new());
+}
+
+/// Apps, the landing page: everything each person may open and nothing else, under the title and
+/// description whoever manages it gave it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn apps_shows_what_each_person_may_open() {
+    let env = Env::new(Tls::DevCa).await;
+    let admin = env.admin_token();
+    env.api_json("POST", "/api/v1/tags", Some(&admin), serde_json::json!({ "name": "team:dev" })).await;
+    let mut ids = std::collections::HashMap::new();
+    for (email, tags) in [("ann@example.com", vec!["team:dev"]), ("bob@example.com", vec![]), ("cy@example.com", vec!["team:dev"])] {
+        let body = serde_json::json!({ "email": email, "password": "correct horse battery" });
+        let (_, v) = env.api_json("POST", "/api/v1/users", Some(&admin), body).await;
+        let id = v["user"]["id"].as_str().unwrap().to_string();
+        env.api_json("PATCH", &format!("/api/v1/users/{id}"), Some(&admin), serde_json::json!({ "tags": tags })).await;
+        ids.insert(email, id);
+    }
+    let (ann, bob, cy) = (
+        sign_in(&env, "ann@example.com", "correct horse battery").await,
+        sign_in(&env, "bob@example.com", "correct horse battery").await,
+        sign_in(&env, "cy@example.com", "correct horse battery").await,
+    );
+    // Nothing yet: the page says how something gets there.
+    let empty = env.ui("/", Some(&bob), None).await;
+    assert!(empty.html.contains("<h1>Apps</h1>") && empty.html.contains("Nothing to open yet") && empty.html.contains("magicpipes add 8080"), "{}", empty.html);
+
+    // Ann's machine publishes a private wiki shared with team:dev, notes for her alone, a public
+    // site, files, and a terminal anyone it's shared with could type into.
+    let body = serde_json::json!({ "owner_user_id": ids["ann@example.com"] });
+    let (_, v) = env.api_json("POST", "/api/v1/enrollments", Some(&admin), body).await;
+    let (url, ca) = (env.server_url(), env.ca_path.to_string_lossy().to_string());
+    env.cli_ok(&["login", "--server", &url, "--token", v["enrollment_token"].as_str().unwrap(), "--ca-cert", &ca, "--name", "anns-laptop"]).await;
+    let app = common::http_app(Arc::new(tokio::sync::Notify::new())).await;
+    let port = app.port.to_string();
+    let wiki = add_json(&env, &[&port, "--name", "wiki", "--tag", "team:dev"]).await;
+    add_json(&env, &[&port, "--name", "notes"]).await;
+    add_json(&env, &[&port, "--name", "site", "--public"]).await;
+    let dir = env.root.join("drop");
+    std::fs::create_dir_all(&dir).unwrap();
+    add_json(&env, &["--serve", dir.to_str().unwrap(), "--name", "drop", "--tag", "team:dev"]).await;
+    add_json(&env, &["--shell", "--write", "--name", "term", "--tag", "team:dev", "--", "/bin/sh", "-c", "cat"]).await;
+    let wiki_id = wiki["id"].as_str().unwrap().to_string();
+
+    // Each tile's title: `<span class="t" title="…">…</span>`.
+    let names = |html: &str| -> Vec<String> {
+        html.split(r#"<span class="t" "#).skip(1).map(|s| s.split_once('>').unwrap().1.split("</span>").next().unwrap().to_string()).collect()
+    };
+    let page = env.ui("/", Some(&ann), None).await.html;
+    assert_eq!(names(&page), ["drop", "notes", "site", "term", "wiki"], "hers, by title: {page}");
+    assert!(page.contains("Needs its full link: run <code>magicpipes list</code> on its machine"), "{page}");
+    assert!(page.contains(&format!(r#"href="https://wiki.{BASE}:"#)) && page.contains(r#"target="_blank""#), "{page}");
+    assert!(page.contains(r#">Terminals <span class="n">1</span></a>"#) && page.contains(r#">Files <span class="n">1</span></a>"#), "filters for what's there: {page}");
+    assert!(!page.contains(">Desktops"), "and none for what isn't");
+
+    // Cy shares team:dev; Bob has no tags, so only the public site.
+    let cys = env.ui("/", Some(&cy), None).await.html;
+    assert_eq!(names(&cys), ["drop", "site", "term", "wiki"], "{cys}");
+    assert!(cys.contains("Needs its full link: ask ann@example.com"), "{cys}");
+    assert_eq!(names(&env.ui("/", Some(&bob), None).await.html), ["site"]);
+    let token = api_token(&env, &cy).await;
+    let (_, v) = env.api("GET", "/api/v1/apps", Some(&token)).await;
+    let wiki_app = v["apps"].as_array().unwrap().iter().find(|a| a["name"] == "wiki").cloned().unwrap();
+    assert_eq!((wiki_app["category"].as_str(), wiki_app["status"].as_str(), wiki_app["mine"].as_bool()), (Some("web"), Some("ok"), Some(false)), "{v}");
+    let term = v["apps"].as_array().unwrap().iter().find(|a| a["name"] == "term").cloned().unwrap();
+    assert_eq!((term["needs_link"].as_bool(), term.get("url")), (Some(true), None), "{term}");
+    assert_eq!(env.api("GET", "/api/v1/apps", Some(&admin)).await.1["apps"].as_array().unwrap().len(), 1, "the admin token opens only what's public");
+
+    // Ann gives the wiki a title and description on its page; everyone who may open it sees them.
+    let tunnel = env.ui(&format!("/tunnels/{wiki_id}"), Some(&ann), None).await;
+    assert!(tunnel.html.contains("How it looks in Apps"), "{}", tunnel.html);
+    let path = format!("/tunnels/{wiki_id}/appearance");
+    let saved = env.ui(&path, Some(&ann), Some(&[("csrf", &tunnel.csrf()), ("title", "Team <wiki>"), ("description", "Notes for everyone")])).await;
+    assert_eq!(saved.location.as_deref(), Some(format!("/tunnels/{wiki_id}?done=appearance-saved").as_str()), "{}", saved.html);
+    let cys = env.ui("/", Some(&cy), None).await.html;
+    assert!(cys.contains("Team &lt;wiki&gt;") && cys.contains("Notes for everyone"), "escaped: {cys}");
+    // Too long: refused, with the form as it was typed.
+    let long = "x".repeat(41);
+    let refused = env.ui(&path, Some(&ann), Some(&[("csrf", &tunnel.csrf()), ("title", &long), ("description", "kept")])).await;
+    assert_eq!(refused.status, StatusCode::BAD_REQUEST);
+    assert!(refused.html.contains("A title is at most 40 characters.") && refused.html.contains(&long) && refused.html.contains(r#"aria-invalid="true""#), "{}", refused.html);
+    // Someone who doesn't manage it can't change it.
+    let bob_page = env.ui("/account", Some(&bob), None).await;
+    let bobs = env.ui(&path, Some(&bob), Some(&[("csrf", &bob_page.csrf()), ("title", "Bob's")])).await;
+    assert_eq!(bobs.status, StatusCode::NOT_FOUND, "{}", bobs.html);
+
+    // Through the API: a field left out stays; null clears; too long fails.
+    let (s, v) = env.api_json("PATCH", &format!("/api/v1/tunnels/{wiki_id}"), Some(&admin), serde_json::json!({ "description": null })).await;
+    assert_eq!((s, v["tunnel"]["title"].as_str(), v["tunnel"].get("description")), (StatusCode::OK, Some("Team <wiki>"), None), "{v}");
+    let (s, v) = env.api_json("PATCH", &format!("/api/v1/tunnels/{wiki_id}"), Some(&admin), serde_json::json!({ "title": long })).await;
+    assert_eq!((s, v["error"]["code"].as_str()), (StatusCode::BAD_REQUEST, Some("invalid_request")), "{v}");
+    let (s, _) = env.api_json("PATCH", &format!("/api/v1/tunnels/{wiki_id}"), Some(&token), serde_json::json!({ "title": "Cy's" })).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "Cy may open it, not change it");
+    // Registering it again keeps them: they're the server's, not the agent's.
+    add_json(&env, &[&port, "--name", "wiki", "--tag", "team:dev"]).await;
+    assert!(env.ui("/", Some(&cy), None).await.html.contains("Team &lt;wiki&gt;"));
+
+    // Searching and filtering, without scripts.
+    assert_eq!(names(&env.ui("/?q=WIKI", Some(&cy), None).await.html), ["Team &lt;wiki&gt;"], "by title or name, any case");
+    assert_eq!(names(&env.ui("/?show=terminal", Some(&cy), None).await.html), ["term"]);
+    let nothing = env.ui("/?q=nothing-like-it", Some(&cy), None).await.html;
+    assert!(nothing.contains("No apps match “nothing-like-it”.") && nothing.contains(r#"<a href="/">Show all apps</a>"#), "{nothing}");
+
+    // A machine that stops is still listed, and says so.
+    env.cli_ok(&["agent", "stop"]).await;
+    env.eventually("Apps to say the machine is offline", Duration::from_secs(15), || async {
+        env.ui("/", Some(&cy), None).await.html.matches(r#"<span class="status">Offline</span>"#).count() == 4
+    })
+    .await;
 }
 
 /// Signing in to private tunnels in a real browser (headless Chrome via `scripts/browser-sign-in.mjs`):
@@ -3340,7 +3448,7 @@ async fn the_tunnels_list_keeps_to_a_few_tags() {
     let many = add("many", &names).await;
 
     let cookie = admin_session(&env).await;
-    let home = env.ui("/", Some(&cookie), None).await.html;
+    let home = env.ui("/tunnels", Some(&cookie), None).await.html;
     let row = |name: &str| {
         let at = home.find(&format!(">{name}</a>")).unwrap_or_else(|| panic!("{name} is listed: {home}"));
         home[at..].split("</tr>").next().unwrap().to_string()
@@ -3364,7 +3472,7 @@ async fn the_tunnels_list_keeps_to_a_few_tags() {
 async fn the_home_page_says_how_things_are() {
     let env = Env::new(Tls::DevCa).await;
     let admin = admin_session(&env).await;
-    let home = async || env.ui("/", Some(&admin), None).await.html;
+    let home = async || env.ui("/tunnels", Some(&admin), None).await.html;
     let first = home().await;
     assert!(first.contains("Get started") && first.contains("/machines") && !first.contains(r#"class="stats""#), "{first}");
 
@@ -4405,10 +4513,10 @@ async fn a_certificate_added_on_the_settings_page_serves_its_names() {
     assert!(config.contains("[[tls.certificates]]") && !config.contains(&key_body(&key)), "{config}");
 
     // One about to run out shows on the home page, for administrators.
-    assert!(!env.ui("/", Some(&admin), None).await.html.contains("expiring soon"));
+    assert!(!env.ui("/tunnels", Some(&admin), None).await.html.contains("expiring soon"));
     let (_, soon_chain, soon_key) = common::own_certificate(&[&format!("late.app.{BASE}"), &shop], Some(10));
     env.ui(new, Some(&admin), Some(&[("csrf", &csrf), ("chain", &soon_chain), ("key", &soon_key)])).await;
-    let home = env.ui("/", Some(&admin), None).await.html;
+    let home = env.ui("/tunnels", Some(&admin), None).await.html;
     assert!(home.contains(r##"<a href="/settings#certificates">1 of your certificates expiring soon</a>"##), "{home}");
     assert!(env.ui("/settings", Some(&admin), None).await.html.contains(">expires soon<"));
     assert!(get_home(&ca).await.contains("hello from app"), "the longer-lived one still serves it");
@@ -6271,7 +6379,7 @@ async fn browser_ssh_terminal() {
     assert_eq!(env.ui("/terminal/dev-box", Some(&bob), None).await.status, StatusCode::NOT_FOUND, "Bob can't reach it");
     let script = env.ui("/assets/terminal/page.mjs", None, None).await;
     assert!(script.status == 200 && script.html.contains(r#"from "/assets/terminal/xterm.mjs""#));
-    assert!(env.ui("/", Some(&ann), None).await.html.contains(r#"href="/terminal/dev-box""#));
+    assert!(env.ui("/tunnels", Some(&ann), None).await.html.contains(r#"href="/terminal/dev-box""#));
     let detail = env.ui(&format!("/tunnels/{id}"), Some(&ann), None).await;
     assert!(detail.html.contains("TrustedUserCAKeys") && detail.html.contains(ca.split(' ').nth(1).unwrap()), "{}", detail.html);
 
@@ -6755,6 +6863,60 @@ async fn the_server_hands_over_to_a_new_process_without_dropping_a_request() {
     assert!(env.server_log().contains("took over from the older version"), "{}", env.server_log());
     assert_eq!(env.public_status(&host).await, Some(StatusCode::OK));
     assert_eq!(tcp_roundtrip(port, b"after").await, b"after");
+}
+
+/// At a handover the new process takes no connection before it has its certificates. While they're
+/// held back, the old process answers every client; with the old one stopped too, a client's
+/// handshake waits in the kernel's queue and gets the new process's certificate once it's in. (The
+/// new process used to start accepting first, and refused the odd handshake with "no server
+/// certificate chain resolved" when the machine was busy.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_server_process_takes_no_connection_before_its_certificates_are_in() {
+    let mut env = Env::new(Tls::DevCa).await;
+    let release = env.root.join("release-certificates");
+    env.stop_server().await;
+    env.server_env.push(("MAGICPIPESD_TEST_HOLD_CERTIFICATES".into(), release.display().to_string()));
+    env.start_server().await;
+    env.login().await;
+    let app = common::http_app(Arc::new(tokio::sync::Notify::new())).await;
+    let web = add_json(&env, &[&app.port.to_string(), "--public", "--name", "web"]).await;
+    let host = hostname(web["public_url"].as_str().unwrap());
+    let old = env.server_pid().expect("the server writes its pid");
+    // What the server logs from the handover on.
+    let from = env.server_log().len();
+    let log = || env.server_log().get(from..).unwrap_or_default().to_string();
+
+    let meanwhile = async {
+        env.eventually("the new process to hold back its certificates", Duration::from_secs(60), || async { log().contains("holding back certificates for a test") }).await;
+        // Each request has a new connection, which either process could take from the queue.
+        for i in 0..40 {
+            if let Err(why) = env.public_status_or_why(&host).await {
+                panic!("request {i}, with the certificates held back: {why}\nserver log:\n{}", log());
+            }
+        }
+        // Nobody to take it: connected, its handshake waits until the certificates are in.
+        unsafe { libc::kill(old, libc::SIGSTOP) };
+        let waiting = tokio::net::TcpStream::connect(("127.0.0.1", env.https_port)).await;
+        let name = rustls_pki_types::ServerName::try_from(host.clone()).unwrap();
+        let handshake = waiting.map(|tcp| tokio::spawn(tokio_rustls::TlsConnector::from(env.tls()).connect(name, tcp)));
+        std::fs::write(&release, b"").unwrap();
+        let done = match handshake {
+            Ok(h) => tokio::time::timeout(common::STEP_TIMEOUT, h).await.map_err(|_| "timed out".to_string()).and_then(|r| r.unwrap().map_err(|e| e.to_string())),
+            Err(e) => Err(format!("connect: {e}")),
+        };
+        unsafe { libc::kill(old, libc::SIGCONT) };
+        if let Err(why) = done {
+            panic!("the handshake that waited: {why}\nserver log:\n{}", log());
+        }
+    };
+    let (out, ()) = tokio::join!(env.server_cli(&["--upgrade", "--restart", "--json"], &[]), meanwhile);
+
+    let log = log();
+    assert!(out.status.success(), "{}\n{}\nserver log:\n{log}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    let said: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(said["upgraded"] == true && said["pid"].as_i64() != Some(i64::from(old)), "{said}");
+    assert!(!log.contains("no server certificate chain resolved"), "{log}");
+    assert_eq!(env.public_status(&host).await, Some(StatusCode::OK));
 }
 
 /// `magicpipes --upgrade --restart` has a new agent take over from the running one while

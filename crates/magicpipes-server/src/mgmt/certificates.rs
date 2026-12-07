@@ -194,7 +194,7 @@ pub async fn download_authority(user: UiUser, State(app): State<AppState>, Path(
             ];
             (headers, a.pem).into_response()
         }
-        None => not_there(&user, "/", "Tunnels", "This server has no certificate authority for that domain."),
+        None => not_there(&user, "/", "Apps", "This server has no certificate authority for that domain."),
     }
 }
 

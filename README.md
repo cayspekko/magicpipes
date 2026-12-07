@@ -986,6 +986,29 @@ exact name, or those under a wildcard that have no registration of their own.
   people reach it with `magicpipes connect` (see [TCP and UDP ports](#tcp-and-udp-ports)).
 * The UI lists tunnels shared with you under **Shared with you**; `GET /api/v1/shared` too.
 
+### Apps
+
+**Apps** is the page people land on after signing in: everything they may open, as tiles, whoever's
+machine serves it. That's their own tunnels, private ones shared with them through a tag, and public
+ones. Each tile opens its app in a new tab:
+
+| Tunnel | Opens |
+|---|---|
+| Web app, `--serve`, a read-only `--shell` | its address |
+| SSH | the browser terminal, where the server's SSH authority is on; otherwise the `ssh -J` command to copy |
+| RDP, VNC | the desktop in the browser |
+| TCP, UDP | nothing to open: the address, or `magicpipes connect <name>` for a private one, to copy |
+
+A writable terminal (`--shell --write`) opens only from the full link its machine prints, which the
+server never has, so its tile says where to get it. A tile says **Offline** when its machine isn't
+connected, and **Can't reach app** when the app didn't answer or failed the server's check. Past
+ten apps there's a search, and filters by kind (and **Mine**) appear when there's more than one to
+choose from; both work without JavaScript.
+
+Whoever manages a tunnel gives it a **title** (up to 40 characters, shown in place of its name) and
+a **description** (up to 100) under **How it looks in Apps** on its page, or through the API.
+Registering the tunnel again keeps them. Today's tables are under **Tunnels**.
+
 ```bash
 magicpipes add 8080                 # random name, e.g. https://bright-otter.t.example.com
 magicpipes add 3000 --name myapp    # https://myapp.t.example.com
@@ -1650,6 +1673,7 @@ answer `403 forbidden` to members.
 | GET | `/api/v1/status` | Server version, base domain, counts |
 | GET | `/api/v1/tunnels` | `{"tunnels": [...]}` |
 | GET | `/api/v1/tunnels/{id or name}` | One tunnel |
+| PATCH | `/api/v1/tunnels/{id or name}` | `{"title", "description"}`: how it looks in Apps; a field left out stays, `null` or `""` clears it; returns `{"tunnel"}` |
 | DELETE | `/api/v1/tunnels/{id or name}` | 204; the owning agent is notified and stops serving it; 404 if absent |
 | GET | `/api/v1/agents` | Enrolled agents and connection state (`connections`: how many are open; `version`: the connected agent's release; `remote_upgrade`: its user lets the server ask it to upgrade) |
 | POST | `/api/v1/agents/{id}/upgrade` | 202; asks the machine to upgrade itself, which it does only if its user allowed it (`magicpipes --upgrade --allow-remote`, else 409 `upgrade_not_possible`); whoever manages it may ask |
@@ -1660,6 +1684,7 @@ answer `403 forbidden` to members.
 | POST | `/api/v1/enroll` | Exchange an enrollment token for agent credentials (used by `login`) |
 | GET | `/api/v1/me` | `{"kind": "admin_token"}` or `{"kind": "user", "user": {...}}` |
 | GET | `/api/v1/shared` | Tunnels you can reach but don't manage (`name`, `public_url`, `kind`, `visibility`, `owner_email`) |
+| GET | `/api/v1/apps` | `{"apps": [...]}`: everything you may open, as Apps shows it: `name`, `title`, `description`, `kind`, `category` (`web`, `files`, `terminal`, `desktop`, `port`), `url` (what opens it in a browser) or `command` (what to run), `needs_link`, `status` (`ok`, `offline`, `app_unreachable`, `port_closed`), `mine`, `visibility`, `owner_email` |
 | PATCH | `/api/v1/agents/{id}` | `{"tags"?, "replicas"?}`; a service agent's tags (administrators); `replicas`: several runs of the machine may serve at once, each the tunnels it registered (whoever manages it). Turning it off keeps the newest run |
 | GET | `/api/v1/tags` | `{"tags": [{"name", "description", "access", "created_at"}]}` (administrators; personal tags not listed) |
 | POST | `/api/v1/tags` | 201; body `{"name", "description"?, "access"?}` (`access` defaults to true; `user:` names are reserved) |

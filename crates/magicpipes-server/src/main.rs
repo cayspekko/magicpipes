@@ -408,6 +408,36 @@ async fn serve(cfg: Config, config_path: PathBuf, joining: &mut Option<handover:
     );
 
     let mut tasks = tokio::task::JoinSet::new();
+    // Listeners without TLS start at once: the answers to ACME challenges among them.
+    if let Some(l) = public_http {
+        tasks.spawn(data::ingress::serve_http(l, certs.challenges(), cfg.url_port(), stop.clone(), tracker.clone()));
+    }
+    if let Some((listener, key, settings)) = ssh {
+        tasks.spawn(data::ssh::serve(listener, key, data.clone(), settings, shutdown.clone()));
+    }
+    if let Some((udp, tcp, challenges)) = dns {
+        tracing::info!(listen = %udp.local_addr()?, "DNS-01 responder started");
+        tasks.spawn(certs::dns::serve_udp(udp, challenges.clone(), shutdown.clone()));
+        tasks.spawn(certs::dns::serve_tcp(tcp, challenges, shutdown.clone()));
+    }
+
+    // Taking over, this process takes no TLS connection until it has a certificate for every name
+    // it serves. Meanwhile the older version, which has them, takes every new connection from the
+    // sockets they share; one this process took would be refused a handshake ("no server
+    // certificate chain resolved"). At most 10 s: a certificate slower than that is being ordered
+    // from an ACME CA, for a name the older version has none for either.
+    if joining.is_some() {
+        hold_certificates_for_tests().await;
+        let (control, management) = (control.clone(), cfg.management.cert_file.is_none().then(|| cfg.management.hostname.clone()));
+        control_rt
+            .spawn(async move {
+                let mut hosts = control.ensure_certificates();
+                // Unless it has a certificate of its own (`management.cert_file`).
+                hosts.extend(management);
+                control.certificates_settled(hosts, Duration::from_secs(10)).await
+            })
+            .await?;
+    }
     let public_opts = listen::ListenOpts {
         name: "public-https",
         max_connections: cfg.public.max_connections,
@@ -430,24 +460,8 @@ async fn serve(cfg: Config, config_path: PathBuf, joining: &mut Option<handover:
             tasks.spawn(data::ingress::serve_https_with(public_https, public_acceptor, data.clone(), public_opts, site, stop.clone(), tracker.clone()));
         }
     }
-    if let Some(l) = public_http {
-        tasks.spawn(data::ingress::serve_http(l, certs.challenges(), cfg.url_port(), stop.clone(), tracker.clone()));
-    }
-    if let Some((listener, key, settings)) = ssh {
-        tasks.spawn(data::ssh::serve(listener, key, data.clone(), settings, shutdown.clone()));
-    }
-    if let Some((udp, tcp, challenges)) = dns {
-        tracing::info!(listen = %udp.local_addr()?, "DNS-01 responder started");
-        tasks.spawn(certs::dns::serve_udp(udp, challenges.clone(), shutdown.clone()));
-        tasks.spawn(certs::dns::serve_tcp(tcp, challenges, shutdown.clone()));
-    }
 
     if let Some(mut j) = joining.take() {
-        let hosts = {
-            let _control_rt = control_rt.enter();
-            control.ensure_certificates()
-        };
-        control.certificates_settled(hosts, Duration::from_secs(10)).await;
         j.ready().await;
         {
             let _control_rt = control_rt.enter();
@@ -538,6 +552,18 @@ async fn serve(cfg: Config, config_path: PathBuf, joining: &mut Option<handover:
     old.drain(asked, &tracker, Duration::from_secs(cfg.upgrades.drain_secs)).await;
     handing.finish(&old).await;
     Ok(())
+}
+
+/// In a debug build only (the tests): a process taking over from an older one waits until the
+/// file this names exists before it gets its certificates, as if they were slow to come.
+const HOLD_CERTIFICATES_ENV: &str = "MAGICPIPESD_TEST_HOLD_CERTIFICATES";
+
+async fn hold_certificates_for_tests() {
+    let Some(path) = std::env::var_os(HOLD_CERTIFICATES_ENV).filter(|_| cfg!(debug_assertions)).map(PathBuf::from) else { return };
+    tracing::info!(until = %path.display(), "holding back certificates for a test");
+    while !path.exists() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 async fn wait_for_signal() {

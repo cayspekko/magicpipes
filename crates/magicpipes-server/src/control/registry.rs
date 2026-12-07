@@ -432,6 +432,8 @@ impl ControlPlane {
             check_path: check_path.unwrap_or_else(|| "/".into()),
             // The edge rule is on unless the machine says otherwise (SEC-013).
             cross_site: req.cross_site.unwrap_or(false),
+            title: None,
+            description: None,
         };
         self.store.insert_tunnel(&row).map_err(internal)?;
         self.end_hold(&row.name);

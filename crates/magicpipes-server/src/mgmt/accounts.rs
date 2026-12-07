@@ -1220,7 +1220,7 @@ pub async fn delete_hostname(State(app): State<AppState>, Posted(user, f): Poste
 
 pub async fn audit(AdminUser(user): AdminUser, State(app): State<AppState>) -> Response {
     let Ok(entries) = app.control.audit_entries(&user.who, 200) else {
-        return failed(&user, StatusCode::INTERNAL_SERVER_ERROR, "/", "Tunnels", "The audit log can't be read right now. The server's log says why.");
+        return failed(&user, StatusCode::INTERNAL_SERVER_ERROR, "/", "Apps", "The audit log can't be read right now. The server's log says why.");
     };
     let users = app.control.users(&user.who);
     let name = |id: &str| users.iter().find(|u| u.id == id).map(|u| u.email.clone()).unwrap_or_else(|| id.to_string());
