@@ -771,6 +771,8 @@ outstanding**, and what the audit proposed.
   (protocol 14).
 - `serde_json` and `pin-project-lite` updated for two advisories and a yanked release.
 - The release pipeline's actions and base images pinned (see "Not yet proven" below).
+- Found by the first CI run on Linux and fixed: an archive of a served folder more than about
+  1,000 levels deep left files out and used up the agent's file handles (SEC-094).
 - [`SECURITY.md`](../SECURITY.md), and all 26 [exceptions](security/EXCEPTIONS.md) accepted by
   the owner.
 
@@ -828,12 +830,15 @@ outstanding**, and what the audit proposed.
   (SEC-078; EXC-19).
 - SEC-053's test needs Linux and has never run; SEC-092's original test needs rewriting.
 - Leads left for the owner in the ledger: LR-60, LR-62, LR-63, LR-64, LR-66 (full test runs leave
-  agents running).
+  agents running), LR-68 (on Linux the `trust` tests need more than the usual 1,024 open files:
+  run them after `ulimit -n 65536`), LR-69 (an archive's walk has no cap on depth of names or on
+  one folder's size, and few tests).
 
 **Not yet proven or measured.**
 
-- The release pipeline's pins have never run on GitHub (SEC-075). The first CI run and a release
-  dry run are their test. Then: an SBOM, provenance and signed images.
+- The release pipeline's pins ran once in CI and resolved (SEC-075); the release workflow itself
+  has not run with them: a release dry run is its test. Then: an SBOM, provenance and signed
+  images.
 - On Linux: the 184 MiB per agent connection behind EXC-22 (SEC-082); two unexplained benchmark
   results (`upload_1gib` 12 to 20% slower in T08, `small_c400` 3 to 7% lower in T09); the `wan`
   benchmark suite, never run; server idle memory 1 to 3 MB higher after the follow-up work.
