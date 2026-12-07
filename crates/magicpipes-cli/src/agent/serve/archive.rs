@@ -128,17 +128,44 @@ fn exactly(file: impl Read, size: u64) -> impl Read {
     file.take(size).chain(io::repeat(0)).take(size)
 }
 
+/// Adds `path` as `name`, and everything below it: each folder's entry, then its children sorted,
+/// depth first. The folders being walked are kept on the heap, not the stack: their depth isn't
+/// ours to choose, and a blocking thread's stack is 2 MiB.
 pub(super) fn add<W: Write>(tar: &mut tar::Builder<W>, root: &Path, path: &Path, name: &Path) -> io::Result<()> {
-    let Ok(link) = std::fs::symlink_metadata(path) else { return Ok(()) };
+    let Some(folder) = entry(tar, root, path, name)? else { return Ok(()) };
+    let mut folders = vec![folder];
+    while let Some(folder) = folders.last_mut() {
+        let Some(child) = folder.children.next() else {
+            folders.pop();
+            continue;
+        };
+        let (path, name) = (folder.real.join(&child), folder.name.join(&child));
+        if let Some(below) = entry(tar, root, &path, &name)? {
+            folders.push(below);
+        }
+    }
+    Ok(())
+}
+
+/// A folder being walked: where it really is, its name in the archive, and the children still to add.
+struct Folder {
+    real: PathBuf,
+    name: PathBuf,
+    children: std::vec::IntoIter<String>,
+}
+
+/// Adds one entry; for a folder, returns what to walk below it.
+fn entry<W: Write>(tar: &mut tar::Builder<W>, root: &Path, path: &Path, name: &Path) -> io::Result<Option<Folder>> {
+    let Ok(link) = std::fs::symlink_metadata(path) else { return Ok(None) };
     // Opened before the header is written: an unreadable file is skipped, not half-written.
-    let Some(opened) = open_servable(root, path) else { return Ok(()) };
+    let Some(opened) = open_servable(root, path) else { return Ok(None) };
     if opened.meta.is_file() {
         let mut header = tar::Header::new_gnu();
         header.set_metadata(&opened.meta);
-        return tar.append_data(&mut header, name, exactly(opened.file(), opened.meta.len()));
+        return tar.append_data(&mut header, name, exactly(opened.file(), opened.meta.len())).map(|()| None);
     }
     if link.file_type().is_symlink() {
-        return Ok(());
+        return Ok(None);
     }
     tar.append_dir(name, &opened.path)?;
     // The download is already under way, so this can only be skipped, and said here.
@@ -146,18 +173,14 @@ pub(super) fn add<W: Write>(tar: &mut tar::Builder<W>, root: &Path, path: &Path,
         Ok(rd) => rd,
         Err(e) => {
             tracing::warn!(path = %opened.path.display(), error = %e, "left a folder out of a download: could not read it");
-            return Ok(());
+            return Ok(None);
         }
     };
     let mut children: Vec<String> =
         rd.filter_map(|e| e.ok()?.file_name().into_string().ok()).filter(|n| servable_name(n)).collect();
     children.sort();
     // Not kept open while walking the folders below: their depth isn't ours to choose.
-    let real = opened.path;
-    for child in children {
-        add(tar, root, &real.join(&child), &name.join(&child))?;
-    }
-    Ok(())
+    Ok(Some(Folder { real: opened.path, name: name.to_path_buf(), children: children.into_iter() }))
 }
 
 /// Collects writes into chunks and hands them to the response body.
