@@ -157,7 +157,7 @@ spec:
         seccompProfile: {type: RuntimeDefault}
       containers:
         - name: agent
-          image: registry.example.com/magicpipes-agent:0.2.0
+          image: registry.example.com/magicpipes-agent:0.3.0
           env:
             - {name: MAGICPIPES_CONFIG, value: /etc/magicpipes/identity/config.json}
             - {name: MAGICPIPES_TUNNELS_FILE, value: /etc/magicpipes/tunnels/tunnels}
@@ -231,7 +231,7 @@ The same container, next to the app, with the app at `127.0.0.1`:
           image: registry.example.com/shop:1.4
           ports: [{containerPort: 8080}]
         - name: magicpipes
-          image: registry.example.com/magicpipes-agent:0.2.0
+          image: registry.example.com/magicpipes-agent:0.3.0
           env:
             - {name: MAGICPIPES_CONFIG, value: /etc/magicpipes/identity/config.json}
             - {name: MAGICPIPES_TUNNELS, value: "8080 --name shop --public"}
