@@ -749,10 +749,114 @@ tint's contrast measured; tiles reached and opened with the keyboard.
 administrators add to; Apps on a hostname of its own (or the base domain) instead of the
 management host; `magicpipes apps` in the CLI.
 
-## Security: what the 2026-11 audit proposed
+## Security: after the 2026-11 audit
 
-A security audit ran in November 2026 ([final report](security/FINAL-REPORT.md)). Besides its
-fixes, it compared MagicPipes with Zscaler Private Access, Cloudflare Access and ngrok
+A security audit ran in November 2026 ([final report](security/FINAL-REPORT.md); the record is in
+[`docs/security/`](security/), and [`security/LEDGER.md`](security/LEDGER.md) has every finding,
+decision and exception). This section is the list to come back to: what was built, **what is
+outstanding**, and what the audit proposed.
+
+### Built
+
+- The audit's own fixes: 93 findings, all four High ones fixed and verified, among them the edge
+  rule for private tunnels (`add --allow-cross-site` gives it up for one tunnel) and connection
+  limits that count an IPv4 address or an IPv6 /48 as one client.
+- Decided by the owner after the audit, built, and reviewed
+  ([review](security/turns/after-audit/REVIEW.md)): a share per member and a limit per visitor
+  address for port connections; limits per member for tunnels, ports and new certificates, a
+  provider's share of sign-in exchanges and a rate on a machine's registrations; a removed
+  tunnel's name held 30 days for whoever had it; SSH keys and machines listed for review after a
+  password reset; an 8-hour pass for `magicpipes connect` with an API token; the agent ending a
+  removed tunnel's raw connections; the server telling agents the port of its public addresses
+  (protocol 14).
+- `serde_json` and `pin-project-lite` updated for two advisories and a yanked release.
+- The release pipeline's actions and base images pinned (see "Not yet proven" below).
+- [`SECURITY.md`](../SECURITY.md), and all 26 [exceptions](security/EXCEPTIONS.md) accepted by
+  the owner.
+
+### Outstanding
+
+**Waiting for the owner's decision.** Each stays as built until decided.
+
+- Whether an IPv6 /48 should count as one client for `max_connections_per_client` (SEC-077;
+  ledger, decision 2).
+- Whether the management site should give way when full: the longest-idle connection, then the
+  one busy longest (SEC-083; decision 3).
+- Two behaviours the follow-up work chose, to confirm or change: a private tunnel's name comes
+  back only as private, even for its owner, until an administrator releases it
+  (`name_hold_days = 0` turns the hold off); and deleting an API token does not end a `connect`
+  pass already given, for up to 8 hours ("Sign out everywhere", a password reset or disabling
+  the account still do).
+- The new limits' defaults: 100 tunnels, a quarter of the port range and 20 new certificates a
+  day per member; 60 registrations a minute per machine; 256 port connections per visitor
+  address; 1,000 held names per person.
+
+**Found by the review of the follow-up work, not fixed** (all Low;
+[review](security/turns/after-audit/REVIEW.md), R-1 to R-6):
+
+- R-4: two dialogs still say that deleting an API token stops everything using it. With the
+  8-hour pass that is no longer true. Fix the text, or make revoking a token end its passes.
+- R-1: behind a proxy that names no client, the limit per visitor address on port tunnels
+  applies to every visitor together. Exempt trusted proxies as the other listeners do, or say so
+  in the README.
+- R-2: `magicpipes add --hostname` without `--name` is refused when the name it would pick is
+  held for someone else; it should pick another name.
+- R-3: a copied machine token can fill its owner's 1,000 held names; an administrator can only
+  release them one at a time. Add a way to release all of one holder's names.
+- R-5: `POST /api/v1/users/{id}/password` can lose the password it just set if listing what
+  stays fails.
+- R-6: `config.json` is read, changed and written without a lock when the agent first learns the
+  server's port.
+- Two things the review could not confirm: a token made while a password reset runs; and
+  `DELETE /api/v1/hostnames/<a tunnel's own hostname>` deleting that tunnel's row while the
+  registry keeps the tunnel.
+
+**Findings still open.**
+
+- Windows (Medium): a served file swapped for a link (SEC-050), and the agent's pipe answered by
+  another local user (SEC-051). Nothing on Windows was tested in the audit. The README says to
+  run the agent on Windows only where every local user is trusted. To fix and test on a Windows
+  machine.
+- Cookies between tunnels under one base domain (SEC-014, SEC-084; accepted as EXC-13). What
+  ends it: the base domain on the Public Suffix List, or the management host on a domain of its
+  own.
+- A flood of one tunnel can shut out the other tunnels of the same machine (SEC-055; EXC-18). A
+  share per tunnel would end it.
+- The sign-in limiter can keep out a client that never failed, about one try in sixty under
+  attack (SEC-067; EXC-26). No fix found yet.
+- No setting turns off plain HTTP to the server's own machine for webhooks and providers
+  (SEC-078; EXC-19).
+- SEC-053's test needs Linux and has never run; SEC-092's original test needs rewriting.
+- Leads left for the owner in the ledger: LR-60, LR-62, LR-63, LR-64, LR-66 (full test runs leave
+  agents running).
+
+**Not yet proven or measured.**
+
+- The release pipeline's pins have never run on GitHub (SEC-075). The first CI run and a release
+  dry run are their test. Then: an SBOM, provenance and signed images.
+- On Linux: the 184 MiB per agent connection behind EXC-22 (SEC-082); two unexplained benchmark
+  results (`upload_1gib` 12 to 20% slower in T08, `small_c400` 3 to 7% lower in T09); the `wan`
+  benchmark suite, never run; server idle memory 1 to 3 MB higher after the follow-up work.
+- Browsers other than Chrome.
+- Whether the `serde_json` stack overflow could be reached on a running 0.2.0 server (lead
+  LR-65).
+- The Apps page (phase 13) and the handover fix came in from `main` after the audit and were not
+  audited.
+
+**Not said to the people it concerns** (ledger, "For the owner" 9aa). The README does not yet
+say: that the admin token takes no second factor and can't be turned off (EXC-05); that
+administrators can't require sign-in codes (EXC-20); that there is no device check (EXC-15);
+that a sibling tunnel on the same machine can be shut out (EXC-18); that a webhook reaches any
+port on the server's machine (EXC-19); that `--host` on a LAN is plain HTTP unless
+`--local-https` (EXC-21); the memory one member can make the server hold (EXC-22); and how wide
+an API token is (EXC-23).
+
+**To set up outside the code.** GitHub's private vulnerability reporting, which `SECURITY.md`
+sends reporters to.
+
+### Proposed features
+
+The audit compared MagicPipes with Zscaler Private Access, Cloudflare Access and ngrok
 ([the comparison](security/turns/T08/PARITY.md)) and proposed six features, in this order:
 
 1. **A second factor administrators can require.** Sign-in codes are each person's choice today;
@@ -768,17 +872,6 @@ fixes, it compared MagicPipes with Zscaler Private Access, Cloudflare Access and
 5. **An IP allow-list for HTTP tunnels.** `--allow-cidr` exists for ports only.
 6. **Separate browser sites for public deployments.** How to put a base domain on the Public
    Suffix List, so that browsers treat each tunnel as its own site.
-
-Decided with the audit (the audit's ledger has each decision,
-[`security/LEDGER.md`](security/LEDGER.md) "Decided after the final report"). Built since, and not
-yet reviewed by anyone but their author: an 8-hour pass for `magicpipes connect` with an API token;
-a share per member and a limit per visitor address for port connections; a removed tunnel's name
-held for whoever had it for 30 days; SSH keys and machines listed for review after a password
-reset; limits per member for tunnels, ports and new certificates, a provider's share of sign-in
-exchanges and a rate on registrations; the agent ending a removed tunnel's raw connections; the
-server telling agents the port of its public addresses (protocol 14). Still to build: the release
-pipeline pinned, then an SBOM, provenance and signed images; the two Windows findings fixed and
-tested on Windows; an independent review of what was built.
 
 ## Compatibility
 
@@ -830,6 +923,7 @@ Each phase ships on its own with end-to-end tests and a case in the cross-platfo
 | 13b | Apps' own icons, found through their tunnels (`[apps] fetch_icons`) | yes | planned |
 | 13c | Choosing an icon: a bundled Simple Icons subset, uploads, `add --title`, `--description` and `--icon` (protocol 15) | yes | planned |
 | 13d | Apps: favourites, a server-wide logo library, a hostname of its own, `magicpipes apps` | yes | later |
-| 14 | Security, decided with the 2026-11 audit ([list](#security-what-the-2026-11-audit-proposed)): limits per member and per visitor for ports, sign-in exchanges and registrations; a 30-day hold on released names; a review list after a password reset; an 8-hour pass for API tokens' `connect`; `remove` ends raw connections; the port of public addresses (protocol 14); the Windows findings | yes | built except the Windows findings; not yet reviewed independently |
-| 14b | Security, proposed by the audit: a required second factor; API tokens that can't create lasting access; a signed identity for applications; an audit log export; an IP allow-list for HTTP tunnels; Public Suffix List guidance | yes | planned, in that order |
-| 14c | The release pipeline: actions and base images pinned, no restored cache in release builds; then an SBOM, provenance and signed images | none | planned |
+| 14 | Security, decided with the 2026-11 audit ([built](#built)): limits per member and per visitor for ports, sign-in exchanges and registrations; a 30-day hold on released names; a review list after a password reset; an 8-hour pass for API tokens' `connect`; `remove` ends raw connections; the port of public addresses (protocol 14) | yes | done |
+| 14b | Security, outstanding from the audit ([list](#outstanding)): two decisions and the follow-up work's choices for the owner; the review's R-1 to R-6; the Windows findings; the open Low findings; measurements on Linux; what the README doesn't yet say | yes | outstanding |
+| 14c | Security, proposed by the audit ([list](#proposed-features)): a required second factor; API tokens that can't create lasting access; a signed identity for applications; an audit log export; an IP allow-list for HTTP tunnels; Public Suffix List guidance | yes | planned, in that order |
+| 14d | The release pipeline: actions and base images pinned, no restored cache in release builds; then an SBOM, provenance and signed images | none | pinned, not yet proven by a run; the rest planned |
