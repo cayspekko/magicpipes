@@ -34,9 +34,12 @@ pub(super) struct DeviceLogins {
     map: std::sync::Mutex<HashMap<String, Pending>>,
 }
 
-/// How long a connect pass made from an API token lasts. `magicpipes connect` gets a new one
-/// before then, so revoking the token ends its use this soon.
-pub const API_PASS_SECS: i64 = 900;
+/// How long a connect pass made from an API token lasts: 8 hours, or until the token itself
+/// expires if that is sooner (the owner's choice after the audit, SEC-032's 6a: a connection ends
+/// with the pass that opened it, and at 15 minutes that cut every long connection a script held).
+/// A pass already traded for outlasts the token's revocation by up to this long; signing out
+/// everywhere, a new password or disabling the user ends it at once.
+pub const API_PASS_SECS: i64 = 8 * 3600;
 
 /// What a sign-in from the CLI is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -155,6 +158,20 @@ impl ControlPlane {
         let user = self.store.user(id).map_err(super::internal)?.ok_or_else(|| err(ErrorCode::NotFound, "no such user"))?;
         let pass = self.data.signer().pass_after(id, &self.cfg.management.hostname, ttl_secs, user.sessions_valid_after);
         Ok((pass, unix_now() + ttl_secs))
+    }
+
+    /// A connect pass for the person whose API token `token` is: `API_PASS_SECS`, and never past
+    /// the token's own expiry. A token that is gone by now gets none.
+    pub fn connect_pass_for_token(&self, who: &Principal, token: &str) -> Result<(String, i64), ErrorBody> {
+        let ttl = match who {
+            Principal::User { .. } => match self.store.api_token_expiry(token).map_err(super::internal)? {
+                Some(expires_at) => expires_at.map_or(API_PASS_SECS, |at| API_PASS_SECS.min(at.saturating_sub(unix_now())).max(0)),
+                None => return Err(err(ErrorCode::Unauthenticated, "the API token is no longer valid")),
+            },
+            // Not a person: `connect_pass` says so.
+            _ => API_PASS_SECS,
+        };
+        self.connect_pass(who, ttl)
     }
 
     /// Starts a sign-in from the CLI on the machine `agent_name`. Returns `(device code, user code)`.

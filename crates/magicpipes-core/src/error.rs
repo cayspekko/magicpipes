@@ -67,7 +67,8 @@ codes! {
     /// Missing or invalid credentials (admin token, agent token).
     Unauthorized = "unauthorized", http 401, exit 3;
     InvalidEnrollmentToken = "invalid_enrollment_token", http 401, exit 3;
-    /// Too many failed attempts from this client.
+    /// Too many failed attempts from this client, or a machine changed its tunnels too often
+    /// within a minute.
     RateLimited = "rate_limited", http 429, exit 1;
     /// Authenticated, but not allowed to do this.
     Forbidden = "forbidden", http 403, exit 3;
@@ -112,7 +113,7 @@ codes! {
     PublicNotAllowed = "public_not_allowed", http 403, exit 6;
     InvalidName = "invalid_name", http 400, exit 6;
     InvalidCidr = "invalid_cidr", http 400, exit 6;
-    /// A per-agent quota (tunnels, ports, new certificates).
+    /// A quota per agent or per member (tunnels, ports, new certificates).
     LimitReached = "limit_reached", http 409, exit 6;
     NotFound = "not_found", http 404, exit 6;
     PortUnavailable = "port_unavailable", http 409, exit 6;

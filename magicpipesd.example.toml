@@ -22,6 +22,8 @@ https_listen = "0.0.0.0:443"
 # Serves ACME HTTP-01 challenges and redirects everything else to HTTPS.
 http_listen = "0.0.0.0:80"
 # url_port = 443                     # port shown in public URLs (defaults to https_listen's port)
+#                                    # Agents keep this port and check new tunnels at no other: after
+#                                    # changing it, see "public_port" in the README.
 # max_connections = 10000
 # max_connections_per_client = 64    # per client address (per /48 for IPv6); trusted proxies exempt
 # header_read_timeout_secs = 30
@@ -89,6 +91,12 @@ acme_directory = "letsencrypt"
 # max_new_certificates_per_day = 20    # ACME: new hostnames one agent may add per 24 hours
 # enrollment_ttl_secs = 3600
 # max_connections = 4                 # connections one agent may hold (1 to 8): 224 streams and up to 128 MiB in flight each, plus 256 KiB a stream for slow readers
+# max_registrations_per_minute = 60    # tunnels one agent may add, change or remove a minute (default: 60, or max_tunnels_per_agent
+#                                      # if that is more; 0: no limit). Reconnecting isn't counted; a removal is never refused
+# name_hold_days = 30                 # a removed tunnel's name is kept for whoever had it: only their machines take it again, and a
+#                                      # private name comes back only as private. Administrators release one sooner (Tunnels page). 0: not kept
+# max_held_names = 1000               # names kept at once for one person or service agent; at the limit their new tunnels take only
+#                                      # names they already hold (0: no limit)
 
 [monitoring]
 # history_days = 7                     # days of 5-minute history for the Health page and charts (1 to 30)
@@ -109,6 +117,12 @@ acme_directory = "letsencrypt"
 # allowed_email_domains = ["example.com"] # verified emails here get a member's account at their first single sign-on (exact domain)
 # members_can_publish = true           # may members' machines create public tunnels? (checked on every new or changed one)
 # max_agents_per_user = 25              # machines a member may enroll themself, counting unused tokens (0: no limit)
+# Across all of a member's machines (0: no limit; administrators and service agents aren't limited):
+# max_tunnels_per_user = 100            # tunnels
+# max_ports_per_user = 9                # public TCP/UDP ports (default: a quarter of the [ports] range, or max_ports_per_agent if that is more)
+# max_new_certificates_per_user_per_day = 20  # ACME: new hostnames per 24 hours
+# max_sign_in_exchanges = 16            # single sign-ons being finished with their providers at once (2 to 256); each provider
+#                                       # holds an equal share, at most half, so set it to at least the number of providers
 # sso_recheck_secs = 3600              # how often a single sign-on's session is checked with its provider (0: never)
 # disable_idle_after_days = 0          # disable accounts that sign in only through single sign-on after this many days without one or a re-check (0: never); their next sign-in enables them
 
@@ -121,6 +135,9 @@ acme_directory = "letsencrypt"
 # public_host = "example.com"          # host in tcp:// and udp:// URLs (default: management.hostname)
 # proxy_protocol = false               # as in [public]; the proxy must be in trusted_proxies
 # max_connections = 10000              # open TCP connections across all port tunnels
+# max_connections_per_member = 2500     # of those, one member's tunnels across all their machines (default: a quarter
+#                                       # of max_connections); a service agent has a share of its own
+# max_connections_per_client = 256      # of those, one client address (per /48 for IPv6)
 # tcp_idle_timeout_secs = 3600          # close a TCP connection after this long with no byte moving. Off by default
 # udp_idle_timeout_secs = 60
 # udp_max_flows = 128                  # UDP clients tracked at once per tunnel; one address may hold an eighth

@@ -541,6 +541,7 @@ async fn custom_hostnames_are_assigned_by_administrators() {
     // Removing the registration deletes its tunnel.
     assert!(f.cp.delete_hostname(&admin, "api.app.t.example.test").unwrap());
     assert!(f.data.lookup(&api.hostname).is_none() && f.cp.tunnel(&admin, &api.id).is_none());
+    assert!(f.cp.held_names(&admin).unwrap().0.iter().any(|h| h.hostname == api.hostname && h.holder_agent_id.as_deref() == Some(ci.as_str())), "its name is kept for its agent");
     assert!(!f.cp.delete_hostname(&admin, "api.app.t.example.test").unwrap());
     assert!(f.cp.delete_hostname(&as_member(&ann), shop).unwrap_err().is(ErrorCode::Forbidden));
 }
@@ -773,6 +774,188 @@ async fn api_tokens_end_when_an_account_is_taken_back() {
     let (_, bobs) = f.cp.create_token(&as_bob, "bobs", None).unwrap();
     f.cp.reset_password(&admin, &ann.id).await.unwrap();
     assert!(!works(&four) && works(&bobs));
+}
+
+/// SEC-032's 6a (decided after the audit). A connect pass traded for an API token lasts 8 hours,
+/// and never past the token's own expiry; it names the token's person and nobody else. A token
+/// that has expired, a wrong secret under a real token's id and the admin token get none. The
+/// control: the token that never expires gets the whole 8 hours.
+#[tokio::test]
+async fn an_api_tokens_connect_pass_lasts_eight_hours_and_never_past_its_token() {
+    use crate::authz::Role;
+    let f = fixture();
+    let admin = Principal::AdminToken;
+    let (ann, _) = f.cp.create_user(&admin, "ann@example.com", "", Role::Member, Some("correct horse battery")).await.unwrap();
+    let as_ann = Principal::User { id: ann.id.clone(), role: Role::Member, tags: Vec::new() };
+    let (_, token) = f.cp.create_token(&as_ann, "script", None).unwrap();
+    let id = token.split_once('.').unwrap().0.to_string();
+    let eight_hours = 8 * 3600;
+
+    let now = magicpipes_core::unix_now();
+    let (pass, expires_at) = f.cp.connect_pass_for_token(&as_ann, &token).unwrap();
+    assert!((now + eight_hours..=now + eight_hours + 5).contains(&expires_at), "8 hours: {}", expires_at - now);
+    let person = f.cp.data_plane().connect_person(&pass).expect("the pass is Ann's");
+    assert_eq!((person.user_id.as_str(), person.expires_at), (ann.id.as_str(), expires_at));
+
+    // The token ends in ten minutes: so does its pass.
+    let db = rusqlite::Connection::open(f.dir.join("db.sqlite")).unwrap();
+    let ends = |at: i64| assert_eq!(db.execute("UPDATE api_tokens SET expires_at = ?1 WHERE id = ?2", rusqlite::params![at, id]).unwrap(), 1);
+    let now = magicpipes_core::unix_now();
+    ends(now + 600);
+    let (pass, expires_at) = f.cp.connect_pass_for_token(&as_ann, &token).unwrap();
+    assert!((now + 595..=now + 600).contains(&expires_at), "no later than the token: {}", expires_at - now);
+    assert_eq!(f.cp.data_plane().connect_person(&pass).map(|p| p.expires_at), Some(expires_at));
+
+    // Nothing for a wrong secret, an expired token, or the admin token.
+    assert_eq!(f.cp.connect_pass_for_token(&as_ann, &format!("{id}.not-the-secret")).unwrap_err().code, "unauthenticated");
+    ends(magicpipes_core::unix_now() - 1);
+    assert_eq!(f.cp.connect_pass_for_token(&as_ann, &token).unwrap_err().code, "unauthenticated");
+    assert_eq!(f.cp.connect_pass_for_token(&admin, "anything").unwrap_err().code, "forbidden");
+}
+
+/// SEC-009 (decided after the audit). A password reset deletes the enrollment tokens of the account
+/// that nobody used yet: the ones that would make a machine of theirs (an administrator's for them
+/// included) and the ones they made. Tokens already used, other people's and an administrator's
+/// own stay, and so do the account's machines and SSH keys, which `left_after_reset` lists for an
+/// administrator and for nobody else. An administrator deletes one of the keys; a member can't.
+#[tokio::test]
+async fn a_password_reset_deletes_unused_enrollment_tokens_and_lists_what_stays() {
+    use crate::authz::Role;
+    use crate::control::EnrollmentOptions;
+    let f = fixture();
+    let admin = Principal::AdminToken;
+    let (ann, _) = f.cp.create_user(&admin, "ann@example.com", "", Role::Member, Some("correct horse battery")).await.unwrap();
+    let (bob, _) = f.cp.create_user(&admin, "bob@example.com", "", Role::Member, Some("correct horse battery")).await.unwrap();
+    let as_ann = Principal::User { id: ann.id.clone(), role: Role::Member, tags: Vec::new() };
+    let as_bob = Principal::User { id: bob.id.clone(), role: Role::Member, tags: Vec::new() };
+    let enroll = |token: &str, name: &str| f.cp.enroll(&EnrollRequest { enrollment_token: token.into(), agent_name: name.into() });
+
+    let used = f.cp.create_enrollment(&as_ann, EnrollmentOptions::default()).unwrap();
+    let laptop = enroll(&used, "laptop").unwrap().agent_id;
+    let kept = f.cp.create_enrollment(&as_ann, EnrollmentOptions::default()).unwrap();
+    let for_ann = f.cp.create_enrollment(&admin, EnrollmentOptions { owner_user_id: Some(ann.id.clone()), ..Default::default() }).unwrap();
+    let bobs = f.cp.create_enrollment(&as_bob, EnrollmentOptions::default()).unwrap();
+    let service = f.cp.create_enrollment(&admin, EnrollmentOptions::default()).unwrap();
+    let key = f.cp.add_ssh_key(&as_ann, "laptop key", "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl laptop").unwrap();
+
+    let reset = f.cp.reset_password(&admin, &ann.id).await.unwrap();
+    assert_eq!(reset.enrollment_tokens_deleted, 2, "hers and the one made for her");
+    assert!(enroll(&kept, "later").is_err(), "a token she made and nobody used still enrolls");
+    assert!(enroll(&for_ann, "later").is_err(), "a token made for a machine of hers still enrolls");
+    assert!(enroll(&bobs, "bobs").is_ok(), "the control: Bob's token is his");
+    assert!(enroll(&service, "ci").is_ok(), "the control: a service agent's token is nobody's");
+
+    let left = f.cp.left_after_reset(&admin, &ann.id).unwrap();
+    assert_eq!(left.machines.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(), [laptop.as_str()], "her machine stays, and only hers is listed");
+    assert_eq!(left.ssh_keys.iter().map(|k| k.id.as_str()).collect::<Vec<_>>(), [key.id.as_str()]);
+    assert!(!left.machines[0].created_at.is_empty() && !left.ssh_keys[0].created_at.is_empty(), "each says when it was added");
+    assert!(f.cp.left_after_reset(&admin, "us_nobody").unwrap_err().is(ErrorCode::NotFound));
+    assert!(f.cp.left_after_reset(&as_bob, &ann.id).is_err(), "a member reads another's list");
+    assert!(f.cp.left_after_reset(&as_ann, &ann.id).is_err(), "the list is an administrator's");
+
+    assert!(f.cp.delete_ssh_key_of(&as_bob, &ann.id, &key.id).is_err(), "a member deletes another's key");
+    assert!(!f.cp.delete_ssh_key_of(&admin, &bob.id, &key.id).unwrap(), "a key is deleted only as its owner's");
+    assert!(f.cp.delete_ssh_key_of(&admin, &ann.id, &key.id).unwrap());
+    assert!(f.cp.left_after_reset(&admin, &ann.id).unwrap().ssh_keys.is_empty());
+    assert!(!f.cp.delete_ssh_key_of(&admin, &ann.id, &key.id).unwrap(), "already gone");
+}
+
+/// SEC-007, SEC-012's remainder (decided after the audit). A removed tunnel's name is kept for
+/// whoever had it, however it was removed: by its machine, by an administrator, or with the
+/// machine when that is revoked. For a person's tunnel that is the person, so another machine of
+/// theirs takes the name again and nobody else's does; for a service agent's it is the agent, so
+/// once that is revoked nobody takes it. A name that was private comes back only as private,
+/// from any of the person's machines. The controls: the holder's own request succeeds.
+#[tokio::test]
+async fn a_removed_tunnels_name_is_kept_for_whoever_had_it() {
+    use crate::authz::Role;
+    use crate::control::EnrollmentOptions;
+    use magicpipes_core::proto::Visibility::{Private, Public};
+    let f = fixture_in(fixture().stop(), "max_registrations_per_minute = 0");
+    let admin = Principal::AdminToken;
+    let (ann, _) = f.cp.create_user(&admin, "ann@example.com", "", Role::Member, Some("correct horse battery")).await.unwrap();
+    let (bob, _) = f.cp.create_user(&admin, "bob@example.com", "", Role::Member, Some("correct horse battery")).await.unwrap();
+    let machine_of = |owner: &str, name: &str| {
+        let opts = EnrollmentOptions { owner_user_id: Some(owner.to_string()), allow_public: Some(true), ..Default::default() };
+        f.cp.enroll(&EnrollRequest { enrollment_token: f.cp.create_enrollment(&admin, opts).unwrap(), agent_name: name.into() }).unwrap().agent_id
+    };
+    let (a1, a2, b1) = (machine_of(&ann.id, "a1"), machine_of(&ann.id, "a2"), machine_of(&bob.id, "b1"));
+    let (ci, ci2) = (f.agent("ci"), f.agent("ci2"));
+    let with = |name: &str, v| RegisterTunnel { visibility: Some(v), ..http(name) };
+    let refused = |agent: &str, name: &str, v| f.cp.register(agent, None, &with(name, v)).unwrap_err();
+
+    // Removed by its machine.
+    let wiki = f.cp.register(&a1, None, &with("wiki", Private)).unwrap();
+    f.cp.unregister(&a1, None, &wiki.id).unwrap();
+    for (other, v) in [(&b1, Private), (&b1, Public), (&ci, Public)] {
+        let e = refused(other, "wiki", v);
+        assert!(e.is(ErrorCode::NameTaken) && !e.message.contains("ann") && !e.message.contains(&a1), "someone else's machine asked for it: {e:?}");
+    }
+    for machine in [&a1, &a2] {
+        assert!(refused(machine, "wiki", Public).is(ErrorCode::PublicNotAllowed), "her private name as a public tunnel");
+    }
+    let wiki = f.cp.register(&a2, None, &with("wiki", Private)).expect("the control: her other machine takes it again as private");
+    assert!(f.cp.held_names(&admin).unwrap().0.is_empty(), "a name in use again isn't held");
+
+    // Removed by an administrator.
+    assert!(f.cp.delete_tunnel(&admin, &wiki.id).unwrap());
+    assert!(refused(&b1, "wiki", Private).is(ErrorCode::NameTaken));
+    assert!(refused(&a1, "wiki", Public).is(ErrorCode::PublicNotAllowed));
+
+    // Removed with its machine: a person's stays theirs, a service agent's is nobody's.
+    f.cp.register(&a1, None, &with("notes", Public)).unwrap();
+    f.cp.register(&ci, None, &with("deploy", Public)).unwrap();
+    assert!(f.cp.revoke_agent(&admin, &a1).unwrap() && f.cp.revoke_agent(&admin, &ci).unwrap());
+    assert!(refused(&b1, "notes", Public).is(ErrorCode::NameTaken));
+    assert!(refused(&ci2, "deploy", Public).is(ErrorCode::NameTaken), "another service agent");
+    assert!(refused(&a2, "deploy", Public).is(ErrorCode::NameTaken));
+    f.cp.register(&a2, None, &with("notes", Public)).expect("the control: the name of her revoked machine's tunnel is still hers");
+
+    // What an administrator sees, and releases.
+    let (held, total) = f.cp.held_names(&admin).unwrap();
+    let row = |name: &str| held.iter().find(|h| h.name == name).unwrap_or_else(|| panic!("{name} isn't listed: {held:?}"));
+    assert_eq!(total, 2, "{held:?}");
+    assert_eq!((row("wiki").holder_email.as_deref(), row("wiki").was_private), (Some("ann@example.com"), true));
+    assert_eq!((row("deploy").holder_agent_id.as_deref(), row("deploy").holder_agent_name.as_deref(), row("deploy").was_private), (Some(ci.as_str()), None, false), "kept for a machine that is gone");
+    let as_bob = Principal::User { id: bob.id.clone(), role: Role::Member, tags: Vec::new() };
+    assert!(f.cp.held_names(&as_bob).is_err() && f.cp.release_name(&as_bob, "deploy").is_err(), "a member reads or releases them");
+    assert_eq!(f.cp.held_names_count(&as_bob), 0);
+    assert!(f.cp.release_name(&admin, "deploy").unwrap() && !f.cp.release_name(&admin, "deploy").unwrap());
+    f.cp.register(&ci2, None, &with("deploy", Public)).expect("the control: released, anyone takes it");
+    assert!(f.cp.release_name(&admin, "wiki").unwrap());
+    f.cp.register(&b1, None, &with("wiki", Public)).expect("the control: released, it may be someone else's and public");
+}
+
+/// A person or a service agent has at most `[agents] max_held_names` names kept. At the limit a
+/// new tunnel of theirs takes only a name they already hold, so no hold is dropped early to make
+/// room (which would free a name before its time for whoever churns names); other people are not
+/// affected, and with `name_hold_days = 0` nothing is kept at all.
+#[tokio::test]
+async fn names_kept_for_one_holder_have_a_limit_and_the_hold_can_be_turned_off() {
+    use magicpipes_core::proto::Visibility::{Private, Public};
+    let with = |name: &str, v| RegisterTunnel { visibility: Some(v), ..http(name) };
+    let f = fixture_in(fixture().stop(), "max_held_names = 2\nmax_registrations_per_minute = 0");
+    let (ci, other) = (f.agent("ci"), f.agent("other"));
+    for name in ["one", "two"] {
+        let t = f.cp.register(&ci, None, &with(name, Public)).unwrap();
+        f.cp.unregister(&ci, None, &t.id).unwrap();
+    }
+    let e = f.cp.register(&ci, None, &with("three", Public)).unwrap_err();
+    assert!(e.is(ErrorCode::LimitReached) && e.message.contains("2 tunnel names"), "a third name while two are kept: {e:?}");
+    f.cp.register(&other, None, &with("three", Public)).expect("the control: someone else's new name");
+    let one = f.cp.register(&ci, None, &with("one", Public)).expect("a name it already holds");
+    f.cp.register(&ci, None, &with("four", Public)).expect("room for a new name once one is in use again");
+    f.cp.unregister(&ci, None, &one.id).unwrap();
+    assert_eq!(f.cp.held_names(&Principal::AdminToken).unwrap().1, 2, "removing a tunnel always works, and its name is kept");
+
+    let f = fixture_in(fixture().stop(), "name_hold_days = 0\nmax_registrations_per_minute = 0");
+    let (ci, other) = (f.agent("ci"), f.agent("other"));
+    let wiki = f.cp.register(&ci, None, &with("wiki", Private)).unwrap();
+    let e = f.cp.register(&ci, None, &RegisterTunnel { id: Some(wiki.id.clone()), ..with("wiki", Public) }).unwrap_err();
+    assert!(e.is(ErrorCode::PublicNotAllowed) && e.message.contains("remove it first") && !e.message.contains("administrator"), "{e:?}");
+    f.cp.unregister(&ci, None, &wiki.id).unwrap();
+    assert_eq!(f.cp.held_names(&Principal::AdminToken).unwrap().1, 0);
+    f.cp.register(&other, None, &with("wiki", Public)).expect("with no hold a removed name is free at once, as before");
 }
 
 #[tokio::test]
@@ -1540,12 +1723,15 @@ async fn a_removed_provider_is_not_left_on_offer_when_the_settings_reload_fails(
 
 /// L29, ISO-Q3. Each change one agent makes to its tunnels rebuilds the whole route table once
 /// (`publish`, under the registry lock), and an unchanged registration none
-/// (`registering_again_with_one_run_publishes_nothing`). Nothing else limits how often: this pins
-/// that a churn of register and unregister from one agent publishes once per change, with 200
-/// other tunnels in the table, and prints what it costs (not asserted).
+/// (`registering_again_with_one_run_publishes_nothing`). How often is limited since the audit
+/// (`[agents] max_registrations_per_minute`, `a_machines_registrations_have_a_rate`); this turns the
+/// rate off and pins that a churn of register and unregister from one agent publishes once per
+/// change, with 200 other tunnels in the table, and prints what it costs (not asserted).
 #[tokio::test]
 async fn one_agents_registration_churn_publishes_once_per_change() {
-    let f = fixture();
+    let dir = std::env::temp_dir().join(format!("mp-control-{}", secret::random_string(8)));
+    std::fs::create_dir_all(&dir).unwrap();
+    let f = fixture_in(dir, "max_registrations_per_minute = 0");
     for i in 0..100 {
         let other = f.agent(&format!("other-{i}"));
         for j in 0..2 {
@@ -1604,7 +1790,7 @@ async fn a_panic_under_the_registry_lock_does_not_stop_every_registration() {
 
 /// SEC-066, ISO-Q3: what one machine writes to the audit log can't push out what others wrote.
 /// An administrator's entry, then one agent's register and unregister churn through the real
-/// registry (500 cycles, with no rate limit in the way), then, to reach `MAX_AUDIT_ROWS` (100,000;
+/// registry (500 cycles, with the rate limit of SEC-066's rest turned off), then, to reach `MAX_AUDIT_ROWS` (100,000;
 /// a constant, so no test-sized limit without product code) in seconds, the same agent's rows
 /// copied in one transaction; then the hourly `prune`. Control: the entry is there before.
 #[tokio::test]
@@ -1612,7 +1798,7 @@ async fn one_machines_registrations_cannot_push_an_administrators_entry_out_of_t
     use crate::authz::Role;
     let dir = std::env::temp_dir().join(format!("mp-control-{}", secret::random_string(8)));
     std::fs::create_dir_all(&dir).unwrap();
-    let f = fixture_in(dir.clone(), "");
+    let f = fixture_in(dir.clone(), "max_registrations_per_minute = 0");
     let admin = Principal::AdminToken;
     let (ann, _) = f.cp.create_user(&admin, "ann@example.com", "", Role::Member, Some("correct horse battery")).await.unwrap();
     let kept = || f.cp.store.audit_entries(1_000_000).unwrap().iter().any(|a| a.action == "user.create" && a.resource == ann.id);
@@ -1679,4 +1865,78 @@ async fn the_record_of_lost_reports_outlasts_a_flood_of_failed_sign_ins() {
     f.cp.prune();
     assert!(failed() < 100_001, "control: the prune trimmed the failed sign-ins");
     assert!(kept(), "a flood of failed sign-ins pushed the record of lost connection reports out of the audit log");
+}
+
+/// SEC-080, ISO-Q3: a member's tunnels are counted across their machines. With
+/// `max_tunnels_per_user = 3` (and 2 per machine, the fixture's), Ann's two machines hold three
+/// tunnels and her fourth is refused, on either machine and on a third; registering one she has
+/// again still works, and removing one makes room. Bob's machine, an administrator's two machines
+/// and a service agent aren't held to Ann's count or, the last two, to any count per member.
+#[tokio::test]
+async fn a_members_tunnels_are_counted_across_their_machines() {
+    use crate::authz::Role;
+    use crate::control::EnrollmentOptions;
+    let f = fixture_in(fixture().stop(), "[users]\nmax_tunnels_per_user = 3");
+    let admin = Principal::AdminToken;
+    let (ann, _) = f.cp.create_user(&admin, "ann@example.com", "", Role::Member, Some("correct horse battery")).await.unwrap();
+    let (bob, _) = f.cp.create_user(&admin, "bob@example.com", "", Role::Member, Some("correct horse battery")).await.unwrap();
+    let (root, _) = f.cp.create_user(&admin, "root@example.com", "", Role::Admin, Some("correct horse battery")).await.unwrap();
+    let machine_of = |owner: &str, name: &str| {
+        let opts = EnrollmentOptions { owner_user_id: Some(owner.to_string()), ..Default::default() };
+        f.cp.enroll(&EnrollRequest { enrollment_token: f.cp.create_enrollment(&admin, opts).unwrap(), agent_name: name.into() }).unwrap().agent_id
+    };
+    let (a1, a2, a3) = (machine_of(&ann.id, "a1"), machine_of(&ann.id, "a2"), machine_of(&ann.id, "a3"));
+    let first = f.cp.register(&a1, None, &http("ann-1")).unwrap();
+    f.cp.register(&a1, None, &http("ann-2")).unwrap();
+    f.cp.register(&a2, None, &http("ann-3")).unwrap();
+    for (machine, what) in [(&a2, "her second machine"), (&a3, "a third machine")] {
+        let e = f.cp.register(machine, None, &http("ann-4")).unwrap_err();
+        assert!(e.is(ErrorCode::LimitReached) && e.message.contains("at most 3 tunnels"), "a fourth tunnel on {what}: {e:?}");
+    }
+    f.cp.register(&a1, None, &RegisterTunnel { id: Some(first.id.clone()), ..http("ann-1") }).expect("one she has, registered again");
+    f.cp.register(&machine_of(&bob.id, "b1"), None, &http("bob-1")).expect("another member's machine");
+    let (r1, r2) = (machine_of(&root.id, "r1"), machine_of(&root.id, "r2"));
+    for (machine, name) in [(&r1, "root-1"), (&r1, "root-2"), (&r2, "root-3"), (&r2, "root-4")] {
+        f.cp.register(machine, None, &http(name)).expect("an administrator's machines aren't limited per member");
+    }
+    let (ci1, ci2) = (f.agent("ci1"), f.agent("ci2"));
+    for (machine, name) in [(&ci1, "ci-1"), (&ci1, "ci-2"), (&ci2, "ci-3"), (&ci2, "ci-4")] {
+        f.cp.register(machine, None, &http(name)).expect("service agents have the limits per agent only");
+    }
+    f.cp.unregister(&a1, None, &first.id).unwrap();
+    f.cp.register(&a3, None, &http("ann-4")).expect("room again once she removed one");
+}
+
+/// SEC-066's rest, ISO-Q3: a machine adds, changes or removes at most
+/// `max_registrations_per_minute` tunnels a minute (4 here), each of which is an audit row and a
+/// new route table for everyone. The fifth is refused with `rate_limited` and writes nothing;
+/// registering a tunnel again as it is, which a reconnecting agent does, is never counted or
+/// refused; a removal is never refused; another machine isn't affected; the allowance comes back
+/// with time. The control: the first four are accepted and audited.
+#[tokio::test]
+async fn a_machines_registrations_have_a_rate() {
+    let f = fixture_in(fixture().stop(), "max_registrations_per_minute = 4");
+    let (m, other) = (f.agent("mallory"), f.agent("other"));
+    let rows = || f.cp.store.audit_entries(1_000_000).unwrap().into_iter().filter(|a| a.action.starts_with("tunnel.")).count();
+    let kept = f.cp.register(&m, None, &http("kept")).unwrap();
+    let churn = f.cp.register(&m, None, &http("churn")).unwrap();
+    f.cp.unregister(&m, None, &churn.id).unwrap();
+    f.cp.register(&m, None, &RegisterTunnel { target: "http://127.0.0.1:4000".into(), ..http("kept") }).expect("the fourth: a change");
+    assert_eq!(rows(), 4, "the control: two added, one removed, one changed");
+    let again = RegisterTunnel { id: Some(kept.id.clone()), target: "http://127.0.0.1:4000".into(), ..http("kept") };
+    for _ in 0..50 {
+        f.cp.register(&m, None, &again).expect("a tunnel registered again as it is");
+    }
+    let fifth = f.cp.register(&m, None, &http("churn")).unwrap_err();
+    assert!(fifth.is(ErrorCode::RateLimited), "{fifth:?}");
+    let changed = f.cp.register(&m, None, &RegisterTunnel { target: "http://127.0.0.1:5000".into(), ..again.clone() }).unwrap_err();
+    assert!(changed.is(ErrorCode::RateLimited), "{changed:?}");
+    assert_eq!(rows(), 4, "what was refused wrote nothing");
+    f.cp.register(&other, None, &http("theirs")).expect("another machine has its own allowance");
+    f.cp.unregister(&m, None, &kept.id).expect("a removal is never refused");
+    assert!(f.data.lookup(&kept.hostname).is_none(), "the tunnel is gone");
+    // A quarter of a minute later one more fits (4 a minute); set back rather than waited for.
+    f.cp.state.lock().unwrap().registrations.get_mut(&m).unwrap().at -= Duration::from_secs(16);
+    f.cp.register(&m, None, &http("later")).expect("the allowance comes back");
+    assert!(f.cp.register(&m, None, &http("later-2")).unwrap_err().is(ErrorCode::RateLimited));
 }

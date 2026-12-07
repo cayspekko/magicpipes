@@ -234,7 +234,8 @@ range = "65500-65535"        # each port is usable for TCP and for UDP
 Every port in the range must reach `magicpipesd` from the internet, for both TCP and UDP (cloud
 firewall, router forwarding). Ports are bound when a tunnel claims them, so the range may
 overlap ports other programs use; those are skipped. Each agent may hold up to
-`agents.max_ports_per_agent` ports (default 10).
+`agents.max_ports_per_agent` ports (default 10), and a member's machines together up to
+`users.max_ports_per_user` (a quarter of the range, or a machine's share if that is more).
 
 **One port for everything.** Give `management.listen` the same address as `public.https_listen`,
 and the management UI, API and agent endpoint share port 443 with the tunnels: a connection that
@@ -400,11 +401,18 @@ gives them one again.
 * **API tokens** (Account page) act as their user with the user's current role:
   `Authorization: Bearer tok_…`. Disabling the user stops them. "Reset password" revokes them, and
   so does "Revoke API tokens" on the Users page; signing out everywhere doesn't.
+* **Taking an account back**: an administrator's **Reset password** (Users page) gives the person
+  a new password, shown once, ends their sessions, revokes their API tokens, turns their sign-in
+  codes off and deletes the enrollment tokens of theirs that nobody has used yet. Their SSH keys
+  and machines stay, because most are their own: the page with the new password lists each with
+  when it was added, and **SSH keys and machines** in the person's row menu removes any that
+  isn't theirs. If someone else may have held the account, look through both.
 * **Audit log**: sign-ins (including failed ones), account changes, deletions, revocations and
   enrollment tokens and their use (`agent.enroll`, with the machine's owner), kept for
   `[users] audit_retention_days` (90). What machines do to their own tunnels is there too, with
   the address of the machine's connection: `tunnel.create`, `tunnel.change` (its access or target
-  changed) and `tunnel.remove`. A reconnect that changes nothing isn't recorded.
+  changed) and `tunnel.remove`. A reconnect that changes nothing isn't recorded. An administrator
+  releasing a kept name is `name.release`.
 
 
 ### Settings for when you know what you're doing
@@ -429,10 +437,15 @@ The defaults are the safe ones. These turn something on, or tighten it further, 
 | `[smtp] ca_file` | none | Trusts a private CA for the mail server, as well as the public ones |
 | `[public] body_idle_timeout_secs` | off | Closes a connection after this long with no byte moving; breaks long polling and server-sent events if set below their quiet periods |
 | `[ports] tcp_idle_timeout_secs` | off | The same for raw TCP ports |
+| `[ports] max_connections`, `max_connections_per_member`, `max_connections_per_client` | 10000, a quarter of it, 256 | Open TCP connections across all port tunnels; of those, what one member's port tunnels may hold, counted across all their machines (a service agent has a share of its own); and what one client address may hold (or one IPv6 /48). A raw connection lasts as long as both ends keep it, so these keep one member's application, or one visitor, from leaving other people's port tunnels without connections. Past a share, new connections are closed at once and counted as refused on the tunnel's page |
 | `[public] max_connections_per_client` | 64 | Open HTTPS connections per client address, or per IPv6 /48 (one site's allocation: its /64s share it, as people behind one IPv4 address do). When all of `max_connections` are taken, the connection idle longest (no request under way) is closed for the newcomer |
 | `[management] max_connections`, `max_connections_per_client` | 1024, 64 | The same for the management listener. An agent's session stops counting once it has signed in. When every place is taken, a connection with no request under way, or one busy for over 2 s (its requests counted together unless 2 s apart), is closed for the newcomer. A request has 15 s and 64 KiB for its body, and an answer nobody reads is closed after 30 s without a byte moving |
 | `[ssh] max_connections`, `max_connections_per_client` | 1024, 32 | Open connections to the SSH gateway (per client address, or IPv6 /48) |
 | `[users] max_agents_per_user` | 25 | Machines a member may enroll themself (0: no limit) |
+| `[users] max_tunnels_per_user`, `max_ports_per_user`, `max_new_certificates_per_user_per_day` | 100, a quarter of the `[ports]` range (or `max_ports_per_agent` if that is more), 20 | What a member may have across all their machines: tunnels, public TCP/UDP ports, and with ACME new hostnames per 24 hours. The limits per agent (`[agents] max_tunnels_per_agent` 50, `max_ports_per_agent` 10, `max_new_certificates_per_day` 20) still apply to each machine. Past one, a new tunnel is refused with `limit_reached`; tunnels that exist stay. 0: no limit. Administrators' machines and service agents have only the limits per agent |
+| `[agents] max_registrations_per_minute` | 60, or `max_tunnels_per_agent` if that is more | Tunnels one machine may add, change or remove a minute; past it `magicpipes add` answers `rate_limited` for a moment. Reconnecting, which registers every tunnel again as it is, isn't counted, and `magicpipes remove` is never refused. 0: no limit |
+| `[agents] name_hold_days`, `max_held_names` | 30, 1000 | Days a removed tunnel's name is kept for whoever had it, and how many names are kept at once for one person or service agent; at the limit their new tunnels take only names they already hold (`limit_reached`). `name_hold_days = 0`: names are free as soon as a tunnel is removed |
+| `[users] max_sign_in_exchanges` | 16 | Single sign-ons being finished with their providers at once. Each provider may hold an equal share (half with one or two providers, 5 with three, 4 with four), so providers that stop answering hold up only their own sign-ins; set it to at least the number of providers |
 
 ### Single sign-on
 
@@ -830,6 +843,15 @@ token out of shell history and away from other programs on the machine, use `--t
 pass it as `MAGICPIPES_TOKEN` or type it at the prompt. For a
 `dev-ca` server, add `--ca-cert path/to/ca.crt`.
 
+The same file keeps what the server said about itself when the machine enrolled: its base domain
+and the port of its public addresses (`public_port`). After `magicpipes add`, the agent checks a
+public tunnel from outside only at its own hostname under that base domain and at that port, so
+a server that is later taken over can't send that check to another address or port. A machine
+enrolled with an older server is told the port the first time it connects to a newer one, and
+keeps it from then on. If you change the server's public port (`url_port`, or `https_listen`),
+`add` on each machine answers `protocol` and says so: delete `public_port` from its `config.json`
+and restart the agent, or run `magicpipes login` again.
+
 To revoke a machine (lost laptop, leaked credential), click **Revoke** next to the agent in the
 UI or call `DELETE /api/v1/agents/{id}` (administrators, or the machine's owner). Its credential stops working at once, its live session
 is closed and its tunnels are deleted. Enroll it again with a new token to bring it back.
@@ -855,8 +877,19 @@ magicpipes add 3000 --public                  # anyone; refused if the enrollmen
 
 `--private` or `--tag` over a public tunnel makes it private at once. The other way round is
 refused (`public_not_allowed`): an `add` never opens a private tunnel to anyone, so that a copy of
-the machine's token can't either. Remove it (`magicpipes remove <name>`) and add it again with
-`--public`.
+the machine's token can't either. Removing it and adding it again with `--public` is refused too
+while its name is kept (below): publish the application under another name, or remove the tunnel
+and ask an administrator to release the name first.
+
+**A removed tunnel's name is kept for you for 30 days** (`[agents] name_hold_days`). People know a
+tunnel by its address, and their browsers keep what its pages left there, so the name isn't free
+the moment the tunnel goes: only your own machines take it again (for a service agent's tunnel,
+only that agent), and anyone else's `add` with it answers `name_taken`. A name that was private
+comes back only as private. Administrators see the kept names under **Tunnels**, "removed names",
+and can release one there (or with `DELETE /api/v1/held-names/{name}`); released, anyone may take
+it and it may be public. At most 1,000 names are kept for one person or service agent
+(`max_held_names`): past that, a new tunnel of theirs takes only a name they already hold
+(`limit_reached`), which matters only to machines that make up a new name for every tunnel.
 
 A private tunnel of a service agent carries only the tags given with `--tag` (from the agent's
 own): without one, nobody can open it.
@@ -965,7 +998,7 @@ magicpipes connect db --local 5432  # on another computer: reach it at 127.0.0.1
 
 magicpipes list                     # tunnels on this machine and their status
 magicpipes status                   # login, agent and connection status
-magicpipes remove myapp             # by name, id or local port
+magicpipes remove myapp             # by name, id or local port; ends its open connections too
 
 magicpipes agent status
 magicpipes agent stop               # tunnels stay registered and resume on next start
@@ -1383,9 +1416,12 @@ psql -h 127.0.0.1 -p 5432 -U me mydb    # in another terminal
   `~/.magicpipes/connect.json`, and then it asks again. A connection still open then ends, as
   one does when you lose access. `--no-browser` only shows them.
 * **For scripts**, an API token from your account page signs in with no browser:
-  `MAGICPIPES_API_TOKEN`, or `--api-token-file`. Revoking the token stops it within 15 minutes:
-  each connection is opened with a pass that lasts at most 15 minutes (renewed when 5 are left),
-  and ends with it.
+  `MAGICPIPES_API_TOKEN`, or `--api-token-file`. Each connection is opened with a pass that lasts
+  8 hours (less if the token itself expires sooner) and ends with it, so a connection a script
+  holds is cut after 8 hours at the latest, and `connect` gets a new pass for the connections it
+  opens after 15 minutes. Deleting the token stops new passes at once, but a pass already given
+  works until it ends, up to 8 hours later: to stop someone now, sign them out everywhere, reset
+  their password or disable the account.
 * **Any computer:** it needn't be enrolled. Without `magicpipes login`, name the server with
   `--server` (and `--ca-cert` for a private CA).
 * `--local` takes a port or `address:port`; without it, a free port on 127.0.0.1 is chosen and
@@ -1407,7 +1443,8 @@ psql -h 127.0.0.1 -p 5432 -U me mydb    # in another terminal
 * **Idempotent:** running `add <port>` again for a port that already has a tunnel returns the
   existing tunnel (`"created": false`) after re-verifying it. `add <port> --name X` reuses
   tunnel `X` if it already points at that port, and fails with `name_conflict` if it points
-  elsewhere. A name owned by another agent fails with `name_taken`.
+  elsewhere. A name owned by another agent fails with `name_taken`, and so does one that
+  someone else's tunnel had until it was removed in the last 30 days.
 * Readiness: the command succeeds only after (1) the local port answers, (2) the agent is
   connected and authenticated, (3) the server has installed the route, (4) the certificate for
   the hostname is ready, and (5) an HTTPS request to the public URL came back from your
@@ -1470,8 +1507,10 @@ On failure:
 | 9 | `release_unreachable`, `release_invalid`, `upgrade_not_possible`, `upgrade_failed` | `--upgrade`: no release to be read, one whose signature or checksum doesn't match (nothing installed), an install that can't replace itself (a package manager or a container owns it, its directory isn't writable, or the build trusts no release key), or a new version that didn't take over (the old one carries on, its binary back) |
 
 `name_conflict`: one of your own tunnels already uses the name for another target. `name_taken`:
-another machine's agent owns it. `busy`: the local agent is in the middle of a conflicting operation.
-`rate_limited`: too many failed attempts from this client. Codes are listed in
+another machine's agent owns it, or it is kept for whoever had it until lately. `busy`: the local agent is in the middle of a conflicting operation.
+`rate_limited`: too many failed attempts from this client, or a machine added, changed and removed
+tunnels too often within a minute (try again shortly). `limit_reached`: a limit per machine or per
+member (tunnels, ports, new hostnames a day). Codes are listed in
 `crates/magicpipes-core/src/error.rs`; new ones may appear in later versions, so treat an unknown
 code like `internal`.
 
@@ -1632,10 +1671,12 @@ answer `403 forbidden` to members.
 | GET | `/api/v1/hostnames` | `{"hostnames": [{"hostname", "owner_user_id"?, "owner_email"?, "agent_id"?, "agent_name"?, "tunnel"?, "tunnels"?, "tls", "authority"?, "created_at"}]}` (administrators: all; others: those assigned to them). A wildcard (`*.example.com`) lists the tunnels under it in `tunnels`, and `tls` is the worst of theirs; `authority` is the `[[tls.authorities]]` domain whose CA issues its certificates |
 | POST | `/api/v1/hostnames` | 201; body `{"hostname", "owner_user_id"? \| "agent_id"?}` (exactly one; administrators). `hostname` is an exact name or a wildcard `*.domain` |
 | DELETE | `/api/v1/hostnames/{hostname}` | 204; deletes the tunnels it allowed |
+| GET | `/api/v1/held-names` | `{"held_names": [{"name", "hostname", "holder_user_id"? \| "holder_agent_id"?, "holder_email"?, "holder_agent_name"?, "was_private", "released_at", "held_until"}], "total"}`: names of removed tunnels kept for whoever had them, the 500 removed latest (administrators) |
+| DELETE | `/api/v1/held-names/{name}` | 204; releases a kept name, so anyone may take it and it may be public (administrators) |
 | GET | `/api/v1/authorities` | `{"authorities": [{"domain", "made_here", "not_after", "fingerprint", "pem"}]}`: the server's own certificate authorities (`[[tls.authorities]]`), for devices to trust; any signed-in caller |
 | POST | `/api/v1/device` | Starts a browser-approved `magicpipes login` (used by the CLI) |
 | POST | `/api/v1/device/poll` | Its result: `pending`, `approved` (with `enrollment_token`, or for `connect` a `pass` and `expires_at`), `denied` or `expired` |
-| POST | `/api/v1/passes` | 201 `{"pass", "expires_at"}`: a connect pass for 15 minutes, for your API token's user (used by `connect`) |
+| POST | `/api/v1/passes` | 201 `{"pass", "expires_at"}`: a connect pass for 8 hours, or until your API token expires if that is sooner, for the token's user (used by `connect`) |
 | POST | `/api/v1/passes/device` | Starts a browser-approved sign-in for `magicpipes connect`; body `{"machine"}` |
 | POST | `/api/v1/probes` | `{"kept": n}`; body `{"results": [{"tunnel", "ok", "said"?}]}`, at most 200: what `magicpipes probe` found from outside. Results for tunnels you don't manage are left out |
 | GET | `/api/v1/connect/{name}` | With a connect pass: `{"name", "kind", "online"}` for a private TCP or UDP tunnel or a remote desktop you can reach, else 404; with `Upgrade: magicpipes-connect/1`, a connection to it (used by `connect`) |
@@ -1643,9 +1684,11 @@ answer `403 forbidden` to members.
 | POST | `/api/v1/users` | 201 `{"user", "password"?}`; body `{"email", "display_name"?, "role"?, "password"?, "sign_in"?}`. Without `password` one is generated and returned once. `"sign_in": "sso"` makes an account with no password, which the first single sign-on through a provider with `link_by_email` (or the proxy) opens; `400 invalid_request` with a `password`, or where no provider would open it. `409 email_taken` if the email has an account |
 | GET | `/api/v1/users/{id}` | One user |
 | PATCH | `/api/v1/users/{id}` | `{"role"?: "admin" \| "member", "disabled"?: bool, "tags"?: [...]}`; role and status not for your own account |
-| POST | `/api/v1/users/{id}/password` | `{"password"}`: a new generated password the user must change; ends their sessions and revokes their API tokens |
+| POST | `/api/v1/users/{id}/password` | `{"password", "enrollment_tokens_deleted", "ssh_keys", "machines"}`: a new generated password the user must change; ends their sessions, revokes their API tokens and deletes their unused enrollment tokens. `ssh_keys` and `machines` are what stays and still acts as them, each with `created_at`, to review |
 | DELETE | `/api/v1/users/{id}/password` | `{"user"}`: removes the password, so they sign in only through single sign-on; ends their sessions, keeps their API tokens. `404 not_found` if they have none; `400 invalid_request` where no single sign-on would reach them |
 | DELETE | `/api/v1/users/{id}/tokens` | `{"revoked": n}`: revokes all of a user's API tokens (your own, or anyone's for an administrator) |
+| GET | `/api/v1/users/{id}/access` | `{"ssh_keys", "machines"}`: a user's SSH keys and machines, each with when it was added (administrators) |
+| DELETE | `/api/v1/users/{id}/ssh-keys/{key}` | 204; deletes one of a user's SSH keys, and connections using it end (administrators). A machine goes with `DELETE /api/v1/agents/{id}` |
 | GET | `/api/v1/invitations` | `{"invitations": [...]}`, newest first (administrators) |
 | POST | `/api/v1/invitations` | 201 `{"invitation"}`, once the mail server has taken the message; body `{"email", "display_name"?, "role"?, "tags"?}`. Replaces any invitation for that address. `409 email_taken`, `409 mail_not_configured`, `502 mail_failed` |
 | POST | `/api/v1/invitations/{id}/resend` | `{"invitation"}`: sends it again with a new link, for another 7 days. The old link stops working once this one has gone out |

@@ -82,7 +82,21 @@ pub const PROTOCOL_HEADER: &str = "x-magicpipes-protocol";
 ///   (`authority_ca`), which the agent trusts for its readiness probe of that tunnel and for
 ///   nothing else. An older agent ignores both, and its probe then fails unless it trusts that CA
 ///   already; an older server never sends them.
-pub const PROTOCOL_VERSION: u32 = 13;
+/// * 14: the port of tunnels' public addresses. The server says it when an agent enrolls
+///   ([`EnrollResponse::public_port`]) and on each connection ([`PUBLIC_PORT_HEADER`]). The agent
+///   keeps the first it is told, and the check after `add` then connects at no other port
+///   (SEC-049). An older server says neither, and the agent checks the port as little as it did;
+///   an older agent ignores both.
+pub const PROTOCOL_VERSION: u32 = 14;
+
+/// Header on the server's answer to an agent's connection request (protocol 14): the port of
+/// tunnels' public addresses, as in `https://<name>.<base domain>:<port>`.
+pub const PUBLIC_PORT_HEADER: &str = "x-magicpipes-public-port";
+
+/// The port a [`PUBLIC_PORT_HEADER`] value says; none for a missing or unreadable one, or 0.
+pub fn public_port(value: Option<&str>) -> Option<u16> {
+    value.and_then(|v| v.trim().parse().ok()).filter(|p| *p != 0)
+}
 
 /// The first protocol version that knows about upgrades (see [`PROTOCOL_VERSION`]).
 pub const UPGRADES_PROTOCOL: u32 = 12;
@@ -449,6 +463,10 @@ pub struct EnrollResponse {
     pub agent_id: String,
     pub agent_token: String,
     pub base_domain: String,
+    /// Protocol 14: the port of tunnels' public addresses, which the agent keeps: the check
+    /// after `add` connects at no other. Absent from an older server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_port: Option<u16>,
 }
 
 /// Why an agent couldn't reach a tunnel's app (protocol 10), sent as a frame after
@@ -615,6 +633,15 @@ mod tests {
         )
         .unwrap();
         assert_eq!((from_ca.authority.as_deref(), from_ca.authority_ca.as_deref()), (Some("exhub.internal"), Some("PEM")));
+        // Before protocol 14: an enrollment answer without the port of public addresses, and a
+        // connection without its header. An older agent's `EnrollResponse` has no such field and
+        // ignores it, as serde does any field it doesn't know.
+        let e: EnrollResponse = serde_json::from_str(r#"{"agent_id":"ag","agent_token":"t","base_domain":"t.example.com"}"#).unwrap();
+        assert!(e.public_port.is_none() && !serde_json::to_string(&e).unwrap().contains("public_port"), "said only when known");
+        let e: EnrollResponse = serde_json::from_str(r#"{"agent_id":"ag","agent_token":"t","base_domain":"t.example.com","public_port":8443,"later":1}"#).unwrap();
+        assert_eq!(e.public_port, Some(8443));
+        assert_eq!((public_port(None), public_port(Some("8443")), public_port(Some(" 443 "))), (None, Some(8443), Some(443)));
+        assert!(["0", "65536", "-1", "443x", ""].iter().all(|v| public_port(Some(v)).is_none()), "an unreadable port is none");
         let r: Request = serde_json::from_str(r#"{"op":"register","id":null,"name":"a","target":"x"}"#).unwrap();
         assert!(matches!(r, Request::Register(RegisterTunnel { visibility: None, .. })));
         let r = Request::Register(RegisterTunnel {

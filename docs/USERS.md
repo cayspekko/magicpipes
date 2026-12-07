@@ -239,8 +239,12 @@ An email typed in by an admin is not verified.
     member's machine registers a tunnel, so turning it off applies to machines enrolled before;
     their existing public tunnels stay until removed.
   - A registration may make a public tunnel private, never a private one public
-    (`public_not_allowed`): the machine removes it and registers it again. Otherwise a copy of
-    the machine's token could open a tunnel its owner's colleagues trust as private to anyone.
+    (`public_not_allowed`). Otherwise a copy of the machine's token could open a tunnel its
+    owner's colleagues trust as private to anyone. Removing it and registering it again doesn't
+    get round that (SEC-007): a removed tunnel's name is kept for whoever had it for
+    `[agents] name_hold_days` (30), and one that was private comes back only as private, until
+    the hold ends or an administrator releases the name (Tunnels, "removed names"). Releasing is
+    an administrator's act because the machine's token is exactly what may have been copied.
 - **Tags.** A tunnel of a personal agent gets its owner's personal tag (the owner, not whoever
   created the enrollment token), plus the tags given with `--tag`, each of which the publisher
   must hold. Nothing else is added: `magicpipes add 3000` is for its owner alone.
@@ -344,7 +348,13 @@ The methods ship in this order, each usable on its own.
   - **Limits.** Wrong codes count against the client like any credential, and per account: after
     5 in 15 minutes the account takes none until they're over. That is a few hundred guesses a
     day at most, each needing the password first.
-  - **Taking an account back.** An administrator's "Reset password" also turns codes off.
+  - **Taking an account back.** An administrator's "Reset password" also turns codes off, and
+    deletes the enrollment tokens of theirs that nobody used yet. It keeps their SSH keys and
+    machines, which are usually their own, and lists them on the page that shows the new password,
+    each with when it was added; "SSH keys and machines" in the person's row menu
+    (`/users/{id}/access`) removes one. Removing them is the administrator's call, not the
+    reset's: a reset that revoked every machine would take a person's tunnels down each time they
+    forgot a password.
 
 ### 2. Authenticating proxy (forward auth)
 
@@ -435,6 +445,12 @@ gets in; `docs/ARCHITECTURE.md` lists its limits.
 - **Machines per member.** `[users] max_agents_per_user` (25) bounds the machines a member enrolls
   themself, counting tokens not used yet, since limits per agent would otherwise multiply with
   every machine. Administrators aren't limited, for themselves or on someone's behalf.
+- **Tunnels, ports and new hostnames per member.** For the same reason a member's machines are
+  counted together: `[users] max_tunnels_per_user` (100), `max_ports_per_user` (a quarter of the
+  `[ports]` range, or a machine's share if that is more) and `max_new_certificates_per_user_per_day`
+  (20, with ACME). A new tunnel past one is refused with `limit_reached`; existing ones stay. New
+  hostnames are counted per member apart from their machines, so removing a machine gives none
+  back. Administrators' machines and service agents have only the limits per agent.
 - **The first admin.** `[users] bootstrap_admins` lists verified emails that become admin when
   their account is created at their first SSO login. It doesn't change an existing account's
   role. Without it, the first user is created with the admin token.

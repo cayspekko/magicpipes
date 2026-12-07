@@ -130,6 +130,13 @@ pub struct AgentConfig {
     /// (`magicpipes --upgrade --allow-remote`). Off unless its user turned it on.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub allow_remote_upgrade: bool,
+    /// The port of the server's tunnels' public addresses, as it said when this machine enrolled
+    /// or, for one enrolled before servers said it, at the first connection that did (protocol
+    /// 14). The check after `add` connects at no other port, whatever the server says later
+    /// (SEC-049). Absent: not told yet. If the server's port really changed, delete this line and
+    /// restart the agent, or `magicpipes login` again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_port: Option<u16>,
 }
 
 impl AgentConfig {
@@ -145,6 +152,19 @@ impl AgentConfig {
         ensure_home()?;
         write_private(&config_path(), serde_json::to_string_pretty(self)?.as_bytes())?;
         Ok(())
+    }
+
+    /// Writes down the port of public addresses the server said at a connection, if the file is
+    /// still this agent's and has none. Read again first: the file may have changed since the
+    /// agent started (`--upgrade --allow-remote`, another `login`).
+    pub fn keep_public_port(agent_id: &str, port: u16) -> anyhow::Result<()> {
+        match Self::load()? {
+            Some(mut cfg) if cfg.agent_id == agent_id && cfg.public_port.is_none() => {
+                cfg.public_port = Some(port);
+                cfg.save()
+            }
+            _ => Ok(()),
+        }
     }
 }
 

@@ -765,6 +765,13 @@ a certificate or an HTTP route.
   check their tunnel again and close if it is gone or its allow-list no longer admits them. A
   port outside the current `[ports] range` is not opened (after the range is narrowed or
   removed), and the server logs it at startup.
+* **The agent ends a removed tunnel's connections itself** (`agent/tunnels.rs` `removed`): raw TCP
+  connections and UDP flows as well as HTTP ones, when its user removes the tunnel, the server
+  says it was deleted, or the agent withdraws it. The server closes them too, but `magicpipes
+  remove` is the user's own cut and must hold against a server that keeps the streams open
+  (SEC-090, decided after the 2026-11 audit). A tunnel added again over itself is another matter:
+  its raw connections keep going, as they always have, since ending a database connection for an
+  allow-list change would surprise; HTTP connections end then, because the server reuses them.
 * **Allow-lists** (`--allow-cidr`) are validated by the CLI, the agent and the server, stored in
   canonical form and enforced by the server on every connection and flow.
 * **Readiness**: the `Check` RPC makes the server open a data (or datagram) stream for the tunnel
@@ -1008,8 +1015,13 @@ tunnel, never an address.
 * **Two ways to get one.** Approved in a browser, through the same device flow as `magicpipes login`
   (`POST /api/v1/passes/device`, then the `/cli` page, which says what approving gives), lasting
   `session_max_age_secs`; the browser can be on any device, which is how a machine without one signs
-  in. Or from an API token (`POST /api/v1/passes`), lasting 15 minutes, which the CLI renews while it
-  runs, so revoking the token takes effect within that. A new path, not a field on `/api/v1/device`:
+  in. Or from an API token (`POST /api/v1/passes`), lasting 8 hours and never past the token's own
+  expiry. A connection ends with the pass that opened it (SEC-032), which at the earlier 15 minutes
+  cut every long connection a script held; the owner chose 8 hours after the 2026-11 audit. The CLI
+  trades the token for a new pass once it has held one 15 minutes, so each connection starts with
+  nearly the whole 8 hours. The cost: a deleted token's pass works until it ends, where 15 minutes
+  bounded that; what ends a person's passes at once (above) still does. Connections that follow
+  the token itself are on the roadmap. A new path, not a field on `/api/v1/device`:
   an older server would ignore the field and offer to enroll a machine.
 * **Refusals are "not found"**, whether the tunnel is missing, someone else's or not shared with you.
   An offline machine is `agent_offline`, a service its agent can't reach `local_unreachable`, both as
@@ -1039,11 +1051,12 @@ tunnel, never an address.
 Defined in `magicpipes-core/src/proto.rs`. It is a yamux session over the upgraded connection.
 
 * **Handshake**: the agent's upgrade request and the server's `101` carry
-  `X-MagicPipes-Protocol: <version>` (`PROTOCOL_VERSION`, now 12: 2 added the handshake and
+  `X-MagicPipes-Protocol: <version>` (`PROTOCOL_VERSION`, now 14: 2 added the handshake and
   answers to unknown messages, 3 visibility and tags, 4 custom hostnames, 5 SSH tunnels, 6 private TCP
   and UDP tunnels, 7 RDP tunnels, 8 VNC tunnels, 9 several connections per agent, 10 why an app
   couldn't be reached, 11 replicas, 12 upgrades: see "Upgrades without downtime", 13 the CA that issues a
-  tunnel's certificate: see "Certificate authorities"). A peer without the header is
+  tunnel's certificate: see "Certificate authorities", 14 the port of public addresses, below). A
+  peer without the header is
   version 1. Each side knows the other's version before sending anything, so a new feature can
   be skipped or refused with `server_outdated` / `agent_outdated` instead of misbehaving. Bump
   the version when a peer must know about a new request, stream type or field before using it,
@@ -1157,6 +1170,27 @@ a connection to the public port that must arrive back at the agent (a warning, n
   public tunnels' included, and closed once the tunnel no longer admits them, for example when it
   turns private, or is removed. A removed tunnel's WebSockets get 2 s for the agent to end them
   first, so a web terminal can tell its viewers. Requests are short, and aren't interrupted.
+* **A removed tunnel's name is held** (`control/held.rs`, `store/held.rs`, migration 20; SEC-007
+  and SEC-012's remainder). A tunnel's name is its address: colleagues come to know `wiki` as
+  private, and a browser keeps what the name's pages left in it (a service worker, a cache). So
+  every removal (the agent's, an administrator's, a revoked machine's, a removed hostname's) first
+  writes a row in `held_names`, under the registry lock and before the tunnel's row goes, for
+  `agents.name_hold_days` (30). While it runs, a new tunnel takes the name or the hostname only
+  for the same holder: the user who owned the machine, so any of their machines, or the service
+  agent itself, which means nobody once that agent is revoked. Anyone else gets `name_taken`, as
+  for a name in use, with nothing about who had it. A hold remembers that the tunnel was private,
+  and then the name comes back only as private (`public_not_allowed`): a copy of a machine's
+  token can't make a private hostname public by removing the tunnel and adding it again, which
+  is why only an administrator releases a hold (`DELETE /api/v1/held-names/{name}`, the Tunnels
+  page; audit `name.release`), never the machine. A new tunnel that takes its held name ends the
+  hold. Holds are read only where a new tunnel is made, which already writes to SQLite; an
+  agent registering its tunnels again by id reads none. A hold that can't be read refuses the
+  tunnel. One holder has at most `agents.max_held_names` (1000) holds: at the limit their new
+  tunnels take only names they already hold, and no hold is dropped to make room, since that
+  would free a name early for exactly whoever churns names. Removing a tunnel is never refused,
+  so a holder's rows are bounded by the limit plus the tunnels they have. Holds that have ended
+  are deleted hourly. `name_hold_days = 0` turns all of it off. During an upgrade the previous
+  release ignores the table, so a name removed through it is free at once, as it was before.
 * **Agent revocation** (admin): the agent row and its tunnels are deleted in one transaction,
   the routes are unpublished (404) and the live session is closed. The agent's reconnect gets
   401 and it reports `unauthorized`. `attach_session` re-checks the agent under the registry
@@ -1239,6 +1273,19 @@ hand over (take-over, above). On the server a run naming another of the same age
 streams while another run can take them, even with replicas off, and goes when its connections
 close.
 
+**The check after `add` is the one connection the agent makes to an address from the server's
+answer** (`TunnelInfo::public_url`), so it is held to the same rule (SEC-049): the host must be
+the tunnel's own hostname, one label under the base domain kept at enrollment or the custom
+hostname this machine asked for, never something that reads as an IP address; and the port must
+be the one the server's public addresses use. The agent can't work that port out (it is the
+server's `url_port`, not the management port it connects to), so the server says it: in the
+enrollment answer and, for machines enrolled earlier, in `X-MagicPipes-Public-Port` on the
+handshake (protocol 14). The agent keeps the first value it is told in `config.json`
+(`public_port`) and never replaces it from the wire: a server that turns hostile later can only
+name the port the honest one named. The price is that an operator who changes the public port
+has to clear that line on each machine; `add` says so. Until a machine has been told, by an
+older server, the port is the answer's, as it was before.
+
 **Asking an agent to upgrade** (`ServerOpen::Upgrade`) is the server reaching into someone else's
 machine, which the rule "the server names a tunnel, never an address" exists to prevent. It stays
 inside that rule: the message carries nothing, and the agent answers it only if its own user turned
@@ -1264,8 +1311,11 @@ minutes, doubling after each further failure up to a day (`agent/upgrades.rs`, S
     (`azp` too when there are several), expiry and nonce. Metadata is fetched on first use and
     kept for an hour, at most once a minute while it's in hand (every 5 s while it isn't). Each
     request to a provider has 4 s and 256 KiB, redirects aren't followed, at most 16 code
-    exchanges run at once and 8 with any one provider (so one that stops answering holds only its
-    own sign-ins), and a failed exchange counts against the client's failure limit, which
+    exchanges run at once (`users.max_sign_in_exchanges`) and each provider may hold an equal share
+    of them, at most half: 8 with one or two providers, 5 with three, 4 with four
+    (`control/oidc.rs` `share_of`), so however many providers stop answering, they hold only their
+    own sign-ins and the last one keeps its share (SEC-081; with more providers than places each
+    holds one and that no longer follows), and a failed exchange counts against the client's failure limit, which
     is checked before the next one. Providers must be HTTPS (plain HTTP to this machine only, for
     tests). GitHub (`github.rs`) is the same flow without the OpenID Connect parts: there's no ID
     token, so who someone is comes from its API over TLS with the token the code buys, which isn't
@@ -1405,7 +1455,18 @@ minutes, doubling after each further failure up to a day (`agent/upgrades.rs`, S
   enforces allow-lists on every connection, and an allow-list it cannot read keeps the tunnel
   unpublished (fail closed); behind a TCP proxy, only `proxy_protocol` with `trusted_proxies`
   makes the checked address the client's. Raw ports are bounded by `[ports] max_connections`
-  (TCP), `udp_max_flows` per tunnel and `max_ports_per_agent`.
+  (TCP), `udp_max_flows` per tunnel and `max_ports_per_agent`. That pool is one for every port
+  tunnel of every machine, and a raw connection has no request that ends and, by default, no idle
+  time-out, so two shares apply to public ports' connections (`ports::Shares`, SEC-091): one
+  member's tunnels, across all their machines, hold at most `max_connections_per_member` (a
+  quarter of the pool unless set; a service agent, which nobody owns, has a share of its own),
+  and one client address (`forwarded::network_key`, as on the listeners) at most
+  `max_connections_per_client` (256). Both are counted when a connection opens (the address
+  once the PROXY header has named it, the member once the route is known) and given back when
+  it ends: two brief locks per connection, none per byte. What they leave: four members who
+  each fill their quarter, or 40 addresses at 256 each, still fill the pool at the defaults;
+  `magicpipes connect` connections take places from the same pool under their own limit of 64
+  per person, not under a member's share.
 * No open proxy: `CONNECT` is refused, absolute-form URIs must match `Host`, and the TLS SNI must
   equal the `Host` header (421 otherwise). Unknown hostnames get no certificate at all, since
   certificates are never issued on demand from SNI.
@@ -1433,7 +1494,16 @@ minutes, doubling after each further failure up to a day (`agent/upgrades.rs`, S
   connection of which public traffic may use 224 (64 streams or in-flight requests per client
   across the agent's connections; idle pooled HTTP connections count toward the 224, see
   "Upstream connection reuse"), so pings and RPCs always get through; `agents.max_connections`
-  connections per agent (4 by default, 8 at most); one 64 KiB write batch per session and 64 KiB copy buffers per direction per connection; `max_tunnels_per_agent`, `max_new_certificates_per_day` per agent, at most two
+  connections per agent (4 by default, 8 at most); one 64 KiB write batch per session and 64 KiB copy buffers per direction per connection; `max_tunnels_per_agent`, `max_new_certificates_per_day` per agent, and for a member's machines
+  together `users.max_tunnels_per_user`, `max_ports_per_user` and
+  `max_new_certificates_per_user_per_day` (SEC-080: the limits per agent multiplied with every
+  machine; administrators and service agents have only those; new hostnames are counted per member
+  in a list of their own, so removing a machine gives nothing back); `agents.max_registrations_per_minute`
+  tunnels added, changed or removed per agent a minute (SEC-066: each is an audit row and a
+  publish; an allowance that refills evenly, kept for agents that changed something in the last
+  minute; registering a tunnel again as it is costs nothing and isn't counted, and a removal is
+  counted but never refused); `agents.max_held_names` names of removed tunnels kept for one
+  person or service agent, each for `agents.name_hold_days` (above); at most two
   concurrent ACME orders, per-hostname failure backoff (renewals included); for email, 4 messages
   being sent at once (8 s per step and 12 s per message), a queue of 256 requests for sign-in links
   answered one at a time, 3 links per account per 15 minutes, 10 requests per client per hour, 100

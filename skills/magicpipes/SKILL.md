@@ -69,9 +69,9 @@ present a URL. Act on the code:
 | 4 | `invalid_socket` | With `--unix`: the path isn't a socket, or it hands over the machine or the user's keys. Ask the user; see above. |
 | 5 | `server_unreachable`, `agent_start_failed` | Check `magicpipes status`; see `magicpipes agent logs`. |
 | 5 | `agent_outdated` | The background agent is older than the CLI: run `magicpipes agent stop`, then the command again (the agent restarts). If the message says to upgrade magicpipes, the machine's install is too old for its server. |
-| 6 | `name_conflict`, `name_taken`, `invalid_name` | Choose another `--name`, or `magicpipes remove <name>` first. |
+| 6 | `name_conflict`, `name_taken`, `invalid_name` | Choose another `--name`, or `magicpipes remove <name>` first. `name_taken` is also the answer for a name someone else's tunnel had until it was removed in the last 30 days: choose another name. |
 | 6 | `server_outdated`, `unsupported` | The server is too old for this request (for a private `--tcp`/`--udp` tunnel, or `connect`). Tell the user it needs a newer `magicpipesd`. With `--unix`, `unsupported` means this machine is on Windows: use a port. |
-| 6 | `public_not_allowed` | This machine may only publish private tunnels, or the tunnel exists already as a private one, which an `add` never makes public. Retry without `--public`, or ask the user before `magicpipes remove <name>` and adding it again: removing it drops its tags. |
+| 6 | `public_not_allowed` | This machine may only publish private tunnels, or the tunnel exists already as a private one, which an `add` never makes public, or its name was a private tunnel's until lately. Retry without `--public`, or use another `--name`. Removing the tunnel and adding it again with `--public` does not work: the name stays private for 30 days unless an administrator releases it, so tell the user that. |
 | 6 | `tag_unknown` | The tag doesn't exist. Ask the user which tag to use. |
 | 3 | `forbidden` | The user doesn't hold that tag (or it is someone's personal tag). Retry without `--tag`, or ask the user. |
 | 7 | `tls_failed`, `tls_timeout` | Certificate not ready. For `tls_timeout`, retry after ~30 s. For `tls_failed`, report the message to the user (server DNS/port 80 problem). |

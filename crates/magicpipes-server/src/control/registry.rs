@@ -26,6 +26,49 @@ const SIGN_IN_NAMES: &[&str] = &[
     "id", "idp", "identity", "oauth", "oidc", "saml",
 ];
 
+/// What an agent may still add, change or remove this minute (`agents.max_registrations_per_minute`,
+/// SEC-066): it refills evenly, up to a minute's worth, so an agent can bring all its tunnels
+/// back at once and then goes at the rate.
+pub(super) struct Allowance {
+    left: f64,
+    pub(super) at: Instant,
+}
+
+/// Past this many allowances, the ones that are full again are forgotten (a full one says the
+/// same as none), so the map holds the agents that changed something in the last minute.
+const ALLOWANCES_KEPT: usize = 1024;
+
+impl State {
+    /// Takes one from the agent's allowance; `false` when it has none left this minute.
+    fn spend_registration(&mut self, agent_id: &str, per_minute: Option<u32>) -> bool {
+        let Some(max) = per_minute.map(f64::from) else { return true };
+        let now = Instant::now();
+        if self.registrations.len() >= ALLOWANCES_KEPT && !self.registrations.contains_key(agent_id) {
+            self.registrations.retain(|_, a| now.duration_since(a.at) < Duration::from_secs(60));
+        }
+        let a = self.registrations.entry(agent_id.to_string()).or_insert(Allowance { left: max, at: now });
+        a.left = (a.left + now.duration_since(a.at).as_secs_f64() * max / 60.0).min(max);
+        a.at = now;
+        if a.left < 1.0 {
+            return false;
+        }
+        a.left -= 1.0;
+        true
+    }
+
+    /// The member whose limits across machines apply to the agent (SEC-080): its owner, unless
+    /// that is an administrator (not limited, as with `max_agents_per_user`) or it has none (a
+    /// service agent, which has the limits per agent only).
+    fn limited_member(&self, agent_id: &str) -> Option<&str> {
+        self.dir.owner(agent_id).filter(|_| self.dir.member_owned(agent_id))
+    }
+
+    /// The tunnels of every machine the member owns.
+    fn tunnels_of_member<'a>(&'a self, member: &'a str) -> impl Iterator<Item = &'a TunnelRecord> {
+        self.tunnels.values().filter(move |t| self.dir.owner(&t.row.agent_id) == Some(member))
+    }
+}
+
 /// A private TCP or UDP tunnel's public port: none, so nothing that applies to one.
 fn private_port(allow: &[String], remote_port: Option<u16>) -> Result<Option<u16>, ErrorBody> {
     if remote_port.is_some() || !allow.is_empty() {
@@ -211,7 +254,7 @@ impl ControlPlane {
             if row.visibility == Visibility::Private && visibility == Visibility::Public {
                 return Err(err(
                     ErrorCode::PublicNotAllowed,
-                    format!("tunnel '{}' is private; to make it public, remove it first (`magicpipes remove {}`) and add it again", row.name, row.name),
+                    made_public_how(&self.cfg, &row.name),
                 ));
             }
             (row.visibility, row.tags) = (visibility, tags);
@@ -249,6 +292,8 @@ impl ControlPlane {
                 ));
             }
             if widens {
+                // Refused, and written down: that costs a row each time, so it counts.
+                self.spend_registration(&mut st, agent_id)?;
                 let detail = format!("asked for {}; kept {}", if allow.is_empty() { "anyone".to_string() } else { allow.join(", ") }, row.allow.join(", "));
                 self.audit(&who, "tunnel.allow_kept", &row.id, &detail);
             } else {
@@ -269,9 +314,14 @@ impl ControlPlane {
                     (Visibility::Public, _, current) => current,
                 };
             }
-            let t = st.tunnels.get_mut(&id).expect("checked above");
             let settings = |r: &TunnelRow| (r.target.clone(), r.allow.clone(), r.public_port, r.visibility, r.tags.clone(), r.checks, r.check_path.clone(), r.cross_site);
-            let changed = settings(&t.row) != settings(&row);
+            let changed = settings(&st.tunnels[&id].row) != settings(&row);
+            // Registering a tunnel again as it is costs nothing and isn't counted: an agent does
+            // that for every tunnel each time it connects.
+            if changed {
+                self.spend_registration(&mut st, agent_id)?;
+            }
+            let t = st.tunnels.get_mut(&id).expect("checked above");
             if changed {
                 self.store.update_tunnel(&row).map_err(internal)?;
                 t.row = row.clone();
@@ -293,9 +343,18 @@ impl ControlPlane {
             return Ok(self.info(&row, false, owner_tag, access, replicas));
         }
 
+        self.spend_registration(&mut st, agent_id)?;
         let owned = st.tunnels.values().filter(|t| t.row.agent_id == agent_id).count();
         if owned >= self.cfg.agents.max_tunnels_per_agent {
             return Err(err(ErrorCode::LimitReached, format!("an agent may own at most {} tunnels", self.cfg.agents.max_tunnels_per_agent)));
+        }
+        let member = st.limited_member(agent_id).map(str::to_string);
+        let max = self.cfg.users.max_tunnels_per_user;
+        if let Some(member) = &member
+            && max > 0
+            && st.tunnels_of_member(member).count() >= max
+        {
+            return Err(err(ErrorCode::LimitReached, format!("you may have at most {max} tunnels on this server across your machines; remove one you no longer use")));
         }
         let taken = |n: &str| st.tunnels.values().any(|t| t.row.name == n);
         let name = match &req.name {
@@ -332,8 +391,20 @@ impl ControlPlane {
             if orders.len() >= max {
                 return Err(err(ErrorCode::LimitReached, format!("an agent may add at most {max} new hostnames per day; reuse a name or try later")));
             }
+            let max = self.cfg.users.max_new_certificates_per_user_per_day;
+            if let Some(member) = &member
+                && max > 0
+            {
+                let orders = st.member_cert_orders.entry(member.clone()).or_default();
+                orders.retain(|t| t.elapsed() < CERT_ORDER_WINDOW);
+                if orders.len() >= max {
+                    return Err(err(ErrorCode::LimitReached, format!("your machines may add at most {max} new hostnames per day together; reuse a name or try later")));
+                }
+            }
         }
         let (visibility, tags) = self.requested_access(&st, agent_id, conn, req, None)?;
+        // A name removed lately is kept for whoever had it, and a private one stays private.
+        self.check_holds(&st, agent_id, &name, &hostname, visibility)?;
         let public_port = match (req.kind.has_port(), visibility, req.remote_port) {
             (false, ..) => None,
             (true, Visibility::Private, _) => private_port(&allow, req.remote_port)?,
@@ -363,8 +434,13 @@ impl ControlPlane {
             cross_site: req.cross_site.unwrap_or(false),
         };
         self.store.insert_tunnel(&row).map_err(internal)?;
+        self.end_hold(&row.name);
         if new_cert {
             st.cert_orders.entry(agent_id.to_string()).or_default().push(Instant::now());
+            if let Some(member) = member {
+                st.member_cert_orders.retain(|_, orders| orders.iter().any(|t| t.elapsed() < CERT_ORDER_WINDOW));
+                st.member_cert_orders.entry(member).or_default().push(Instant::now());
+            }
         }
         st.tunnels.insert(row.id.clone(), TunnelRecord { row: row.clone(), stats: Arc::default(), version: 0 });
         st.serving(agent_id, conn, &row.id);
@@ -382,13 +458,32 @@ impl ControlPlane {
         Ok(info)
     }
 
-    /// Whether the agent may hold one more public port.
+    /// Whether the agent may hold one more public port: within its own share, and its member's
+    /// across their machines.
     fn room_for_a_port(&self, st: &State, agent_id: &str) -> Result<(), ErrorBody> {
         let max = self.cfg.agents.max_ports_per_agent;
         if st.tunnels.values().filter(|t| t.row.agent_id == agent_id && t.row.public_port.is_some()).count() >= max {
             return Err(err(ErrorCode::LimitReached, format!("an agent may hold at most {max} public ports")));
         }
+        if let (Some(member), Some(max)) = (st.limited_member(agent_id), self.cfg.max_ports_per_user())
+            && st.tunnels_of_member(member).filter(|t| t.row.public_port.is_some()).count() >= max
+        {
+            return Err(err(ErrorCode::LimitReached, format!("you may hold at most {max} public ports on this server across your machines; remove a port tunnel you no longer use")));
+        }
         Ok(())
+    }
+
+    /// Counts one tunnel added, changed or refused with an audit entry against the agent's
+    /// allowance for the minute.
+    fn spend_registration(&self, st: &mut State, agent_id: &str) -> Result<(), ErrorBody> {
+        let per_minute = self.cfg.registrations_per_minute();
+        if st.spend_registration(agent_id, per_minute) {
+            return Ok(());
+        }
+        Err(err(
+            ErrorCode::RateLimited,
+            format!("this machine changed its tunnels {} times within a minute; try again in a moment", per_minute.unwrap_or_default()),
+        ))
     }
 
     /// Takes a specific public port: free among this kind's tunnels and bindable on this host. The
@@ -507,6 +602,10 @@ impl ControlPlane {
             Some(t) if st.may(&who, Action::Manage, t) => t.row.clone(),
             _ => return Ok(()), // idempotent; never reveal other agents' tunnels
         };
+        // A removal is counted, so adding and removing in a loop runs out, but never refused:
+        // taking a tunnel down must always work.
+        st.spend_registration(agent_id, self.cfg.registrations_per_minute());
+        self.hold_names(&st, [&row])?;
         self.store.delete_tunnel(id).map_err(internal)?;
         st.tunnels.remove(id);
         self.publish(&st);
@@ -528,6 +627,7 @@ impl ControlPlane {
         let mut st = self.state.lock().unwrap();
         let Some(t) = st.tunnels.get(id).filter(|t| st.may(who, Action::Manage, t)) else { return Ok(false) };
         let agent_id = t.row.agent_id.clone();
+        self.hold_names(&st, [&t.row])?;
         self.store.delete_tunnel(id).map_err(internal)?;
         st.tunnels.remove(id);
         self.publish(&st);
@@ -563,6 +663,18 @@ impl ControlPlane {
 
 /// A tunnel as the audit log describes it: its name, where it is reached, who may reach it, and the
 /// address of the agent's connection that asked.
+/// What to do instead of turning a private tunnel public in place (SEC-003): its name stays
+/// private while it is held (SEC-007), so removing it and adding it again takes an administrator
+/// too, unless the server keeps no names.
+fn made_public_how(cfg: &crate::config::Config, name: &str) -> String {
+    match cfg.agents.name_hold_days {
+        0 => format!("tunnel '{name}' is private; to make it public, remove it first (`magicpipes remove {name}`) and add it again"),
+        days => format!(
+            "tunnel '{name}' is private, and its name stays private for {days} days after it is removed; to publish the same application to anyone, add it under another name, or remove it (`magicpipes remove {name}`), ask an administrator to release the name and add it again"
+        ),
+    }
+}
+
 fn described(row: &TunnelRow, from: &str) -> String {
     let at = match row.public_port {
         Some(port) => format!("{} port {port}", row.kind),

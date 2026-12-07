@@ -14,8 +14,8 @@
 use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -38,6 +38,9 @@ pub struct PortSettings {
     pub bind: IpAddr,
     pub proxy_protocol: bool,
     pub max_connections: usize,
+    /// What one member's tunnels, and one client address, may hold of `max_connections`.
+    pub max_per_member: usize,
+    pub max_per_client: usize,
     pub tcp_idle_timeout: Option<Duration>,
     pub udp_idle_timeout: Duration,
     pub udp_max_flows: usize,
@@ -45,10 +48,13 @@ pub struct PortSettings {
 
 impl PortSettings {
     pub fn from_config(cfg: &PortsConfig) -> Self {
+        let max_connections = cfg.max_connections.max(1);
         Self {
             bind: cfg.bind,
             proxy_protocol: cfg.proxy_protocol,
-            max_connections: cfg.max_connections.max(1),
+            max_connections,
+            max_per_member: cfg.max_connections_per_member.unwrap_or_else(|| member_share(max_connections)).clamp(1, max_connections),
+            max_per_client: cfg.max_connections_per_client.clamp(1, max_connections),
             tcp_idle_timeout: crate::config::optional_secs(cfg.tcp_idle_timeout_secs),
             udp_idle_timeout: Duration::from_secs(cfg.udp_idle_timeout_secs.max(1)),
             udp_max_flows: cfg.udp_max_flows.max(1),
@@ -64,6 +70,76 @@ const FLOW_QUEUE: usize = 64;
 /// The part of `udp_max_flows` one client address may hold.
 fn flows_per_client(max_flows: usize) -> usize {
     (max_flows / 8).max(1)
+}
+
+/// The part of `[ports] max_connections` one member's tunnels may hold when
+/// `max_connections_per_member` isn't set: a quarter, so no member's applications, however long
+/// they keep connections open, leave other members' port tunnels without places (SEC-091).
+fn member_share(max_connections: usize) -> usize {
+    (max_connections / 4).max(1)
+}
+
+/// Open TCP connections on public ports per member and per client address (SEC-091). The pool
+/// (`[ports] max_connections`) is one for every port tunnel of every machine, and a raw
+/// connection has no request to end and by default no idle time-out, so without shares one
+/// member whose application never closes, or one address that never hangs up, held it all.
+/// Locked once when a connection opens and once when it closes, never across an `.await`.
+pub(super) struct Shares {
+    /// By the tunnel's owner, or by the machine when nobody owns it ([`member_key`]).
+    members: Arc<Mutex<HashMap<String, usize>>>,
+    clients: Arc<crate::listen::PerClient>,
+    member_refusals: crate::listen::Refusals,
+    client_refusals: crate::listen::Refusals,
+}
+
+impl Default for Shares {
+    fn default() -> Self {
+        Self {
+            members: Arc::default(),
+            clients: Arc::default(),
+            member_refusals: crate::listen::Refusals::new(REFUSALS_EVERY),
+            client_refusals: crate::listen::Refusals::new(REFUSALS_EVERY),
+        }
+    }
+}
+
+/// One connection counted against a member; released on drop.
+struct MemberSlot(Arc<Mutex<HashMap<String, usize>>>, String);
+
+impl Drop for MemberSlot {
+    fn drop(&mut self) {
+        let mut map = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(n) = map.get_mut(&self.1) {
+            *n -= 1;
+            if *n == 0 {
+                map.remove(&self.1);
+            }
+        }
+    }
+}
+
+/// Whose share a tunnel's connections count against: its owner's, whichever of their machines
+/// serves it; a service agent, which nobody owns, has its own. The prefixes keep a user's and
+/// an agent's id apart.
+fn member_key(authz: &crate::authz::TunnelAuthz) -> String {
+    match &authz.owner_user_id {
+        Some(user) => format!("user:{user}"),
+        None => format!("agent:{}", authz.agent_id),
+    }
+}
+
+impl Shares {
+    fn member(&self, authz: &crate::authz::TunnelAuthz, max: usize) -> Option<MemberSlot> {
+        let key = member_key(authz);
+        let mut map = self.members.lock().unwrap_or_else(PoisonError::into_inner);
+        let n = map.entry(key.clone()).or_insert(0);
+        if *n >= max {
+            return None;
+        }
+        *n += 1;
+        drop(map);
+        Some(MemberSlot(self.members.clone(), key))
+    }
 }
 
 /// An open port: cancelling `stop` closes it.
@@ -236,7 +312,22 @@ async fn tcp_connection(dp: &DataPlane, port: u16, mut tcp: TcpStream, mut peer:
             Err(e) => return tracing::debug!(port, %peer, error = %e, "bad PROXY header"),
         }
     }
+    // The client's share first (its address is known only now, behind a proxy), then the
+    // member's, which needs the route. Both are held until the connection ends.
+    let Some(_client) = dp.port_shares.clients.acquire(peer.ip(), dp.settings.ports.max_per_client) else {
+        if let Some(refused) = dp.port_shares.client_refusals.note() {
+            tracing::warn!(port, refused, last = %peer, "too many open port connections from one client address; refusing");
+        }
+        return;
+    };
     let Some((route, session)) = admit(dp, Kind::Tcp, port, peer, true).await else { return };
+    let Some(_member) = dp.port_shares.member(&route.access.authz, dp.settings.ports.max_per_member) else {
+        route.stats.refuse();
+        if let Some(refused) = dp.port_shares.member_refusals.note() {
+            tracing::warn!(port, refused, tunnel = %route.tunnel_id, "too many open port connections to one member's tunnels; refusing");
+        }
+        return;
+    };
     let header = ServerOpen::Data { tunnel_id: route.tunnel_id.clone(), peer: Some(peer.to_string()) };
     let Some(stream) = open(dp, &route, &session, peer.ip(), header).await else { return };
     tokio::select! {
@@ -350,9 +441,48 @@ async fn udp_flow(
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    fn tunnel_of(owner: Option<&str>, agent: &str) -> crate::authz::TunnelAuthz {
+        crate::authz::TunnelAuthz { agent_id: agent.into(), owner_user_id: owner.map(str::to_string), public: true, access: Vec::new() }
+    }
+
+    /// SEC-091. The defaults: a member's tunnels hold a quarter of the pool and an address 256;
+    /// neither is ever nothing or more than the pool, whatever the file says.
+    #[test]
+    fn a_member_and_an_address_hold_a_share_of_the_port_connections() {
+        let settings = |text: &str| PortSettings::from_config(&toml::from_str::<PortsConfig>(text).unwrap());
+        let defaults = settings("");
+        assert_eq!((defaults.max_connections, defaults.max_per_member, defaults.max_per_client), (10_000, 2_500, 256));
+        let small = settings("max_connections = 8");
+        assert_eq!((small.max_per_member, small.max_per_client), (2, 8));
+        assert_eq!(settings("max_connections = 2").max_per_member, 1);
+        let set = settings("max_connections = 100\nmax_connections_per_member = 500\nmax_connections_per_client = 0");
+        assert_eq!((set.max_per_member, set.max_per_client), (100, 1));
+        assert_eq!(settings("max_connections_per_member = 0").max_per_member, 1);
+    }
+
+    /// SEC-091. A member's share is one count across their machines; another member's, and a
+    /// service agent's, are their own; a connection that ends gives its place back, and nothing
+    /// is kept for a member with none open.
+    #[test]
+    fn a_members_share_spans_their_machines_and_comes_back() {
+        let shares = Shares::default();
+        let (laptop, desktop) = (tunnel_of(Some("eve"), "a1"), tunnel_of(Some("eve"), "a2"));
+        let first = shares.member(&laptop, 2).expect("the first");
+        let _second = shares.member(&desktop, 2).expect("the second, on her other machine");
+        assert!(shares.member(&laptop, 2).is_none() && shares.member(&desktop, 2).is_none(), "a third, on either machine");
+        let _ann = shares.member(&tunnel_of(Some("ann"), "a3"), 2).expect("another member's");
+        let _service = shares.member(&tunnel_of(None, "eve"), 2).expect("a service agent whose id reads like her user id");
+        drop(first);
+        let _again = shares.member(&desktop, 2).expect("the place given back");
+        drop((_second, _again, _ann, _service));
+        assert!(shares.members.lock().unwrap().is_empty());
+    }
+
     #[test]
     fn a_client_holds_a_share_of_the_flows() {
-        assert_eq!(super::flows_per_client(128), 16);
-        assert_eq!(super::flows_per_client(4), 1);
+        assert_eq!(flows_per_client(128), 16);
+        assert_eq!(flows_per_client(4), 1);
     }
 }

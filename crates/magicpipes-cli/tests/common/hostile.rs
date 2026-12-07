@@ -559,6 +559,9 @@ impl HostileServer {
             "ca_cert_pem": ca_pem,
             "connections": 1,
             "allow_remote_upgrade": remote_upgrade,
+            // As enrolling with a server that says the port of its public addresses leaves it
+            // (protocol 14): `honest` answers at HTTPS's default port.
+            "public_port": 443,
         });
         std::fs::write(home.join("config.json"), serde_json::to_vec_pretty(&config).unwrap()).unwrap();
         let mut s = HostileServer {

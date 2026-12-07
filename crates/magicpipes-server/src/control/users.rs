@@ -180,6 +180,20 @@ pub struct UiSession {
     pub user: Option<UserView>,
 }
 
+/// What a password reset gives back: the generated password, shown once, and how many unused
+/// enrollment tokens went with it.
+pub struct PasswordReset {
+    pub password: String,
+    pub enrollment_tokens_deleted: usize,
+}
+
+/// What still acts as a user after a password reset ([`ControlPlane::left_after_reset`]).
+#[derive(Debug, Serialize)]
+pub struct StillTheirs {
+    pub ssh_keys: Vec<super::ssh::SshKeyView>,
+    pub machines: Vec<super::AgentView>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct UserView {
     pub id: String,
@@ -677,9 +691,11 @@ impl ControlPlane {
     }
 
     /// Sets a new generated password (shown once) that the user must change, ends the user's
-    /// sessions, revokes their API tokens and turns their sign-in codes off: this is how an account
-    /// is taken back.
-    pub async fn reset_password(&self, who: &Principal, id: &str) -> Result<String, ErrorBody> {
+    /// sessions, revokes their API tokens, turns their sign-in codes off and deletes the
+    /// enrollment tokens of theirs that nobody used yet: this is how an account is taken back.
+    /// Their SSH keys and machines stay, since most are theirs: the caller shows them
+    /// ([`ControlPlane::left_after_reset`]) so an administrator removes what isn't (SEC-009).
+    pub async fn reset_password(&self, who: &Principal, id: &str) -> Result<PasswordReset, ErrorBody> {
         if !authz::authorize(who, Action::Manage, Resource::Org) {
             return Err(denied(who));
         }
@@ -693,10 +709,42 @@ impl ControlPlane {
         let revoked = self.store.delete_api_tokens(id).map_err(internal)?;
         // Taking an account back includes a lost phone.
         let codes = if self.store.clear_totp(id).map_err(internal)? { ", sign-in codes turned off" } else { "" };
+        // And a token made for a machine that hasn't enrolled yet, a device login approved and
+        // not collected among them: nothing tells whose hand it is in.
+        let enrollment_tokens_deleted = self.store.delete_unused_enrollments(id).map_err(internal)?;
         // Tunnel cookies issued before now stop working too.
         self.refresh();
-        self.audit(who, "user.password_reset", id, &format!("{revoked} API tokens revoked{codes}"));
-        Ok(password)
+        let detail = format!("{revoked} API tokens revoked{codes}, {enrollment_tokens_deleted} unused enrollment tokens deleted");
+        self.audit(who, "user.password_reset", id, &detail);
+        Ok(PasswordReset { password, enrollment_tokens_deleted })
+    }
+
+    /// What a password reset leaves that still acts as the user: their SSH keys and their
+    /// machines, each with when it was added, for an administrator to look through.
+    pub fn left_after_reset(&self, who: &Principal, id: &str) -> Result<StillTheirs, ErrorBody> {
+        if !authz::authorize(who, Action::Manage, Resource::Org) {
+            return Err(denied(who));
+        }
+        if self.store.user(id).map_err(internal)?.is_none() {
+            return Err(err(ErrorCode::NotFound, "no such user"));
+        }
+        let ssh_keys = self.store.user_ssh_keys(id).map_err(internal)?.into_iter().map(Into::into).collect();
+        let machines = self.agents(who).into_iter().filter(|a| a.owner_user_id.as_deref() == Some(id)).collect();
+        Ok(StillTheirs { ssh_keys, machines })
+    }
+
+    /// Deletes one of a user's SSH keys on an administrator's word, which also closes connections
+    /// that used it. `false`: they have no such key.
+    pub fn delete_ssh_key_of(&self, who: &Principal, user_id: &str, key_id: &str) -> Result<bool, ErrorBody> {
+        if !authz::authorize(who, Action::Manage, Resource::Org) {
+            return Err(denied(who));
+        }
+        if !self.store.delete_ssh_key(user_id, key_id).map_err(internal)? {
+            return Ok(false);
+        }
+        self.audit(who, "ssh_key.delete", key_id, &format!("of {user_id}"));
+        self.refresh();
+        Ok(true)
     }
 
     pub fn audit_entries(&self, who: &Principal, limit: u32) -> Result<Vec<AuditView>, ErrorBody> {
@@ -717,6 +765,7 @@ impl ControlPlane {
             tracing::error!(error = %format!("{e:#}"), "pruning the audit log failed");
         }
         self.prune_rule_matches();
+        self.prune_held_names();
     }
 }
 

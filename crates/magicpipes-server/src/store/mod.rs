@@ -5,6 +5,7 @@
 //! statement or transaction. Users, sessions, API tokens and the audit log are in [`users`].
 
 mod email;
+mod held;
 mod history;
 mod hostnames;
 mod notify;
@@ -16,6 +17,7 @@ mod totp;
 mod users;
 
 pub use email::{AcceptWith, Accepted, InvitationRow, Invited, LinkPurpose, NewInvitation, SmtpRow};
+pub use held::HeldName;
 pub use history::AlertRow;
 pub use hostnames::{HostnameRow, MAX_HOSTNAMES};
 pub use notify::{AlertEmail, MAX_WEBHOOKS, WebhookRow};
@@ -513,6 +515,25 @@ const MIGRATIONS: &[&str] = &[
     r#"
     ALTER TABLE tunnels ADD COLUMN cross_site INTEGER NOT NULL DEFAULT 0;
     "#,
+    // 20: a removed tunnel's name is kept for whoever had it (SEC-007, SEC-012's remainder): for
+    // one user's machines or for one service agent, until `expires_at`. The ids aren't
+    // references, since a hold outlives the account or machine it names. A release before this
+    // one ignores the table: while it runs, removed names are free at once, as they were.
+    r#"
+    CREATE TABLE held_names (
+        name            TEXT PRIMARY KEY,
+        org_id          TEXT NOT NULL DEFAULT 'org_default',
+        hostname        TEXT NOT NULL,
+        holder_user_id  TEXT,
+        holder_agent_id TEXT,
+        was_private     INTEGER NOT NULL,
+        released_at     INTEGER NOT NULL,
+        expires_at      INTEGER NOT NULL
+    );
+    CREATE INDEX held_names_hostname ON held_names(hostname);
+    CREATE INDEX held_names_user ON held_names(holder_user_id);
+    CREATE INDEX held_names_agent ON held_names(holder_agent_id);
+    "#,
 ];
 
 fn migrate(conn: &mut Connection) -> anyhow::Result<()> {
@@ -642,6 +663,13 @@ impl Store {
             )
         })?;
         Ok(n as usize)
+    }
+
+    /// Deletes the enrollment tokens that would make a machine of `user_id`'s, or that they
+    /// created, and that nobody has used yet: how many. A password reset does this (SEC-009):
+    /// whoever held the account may have kept one for later.
+    pub fn delete_unused_enrollments(&self, user_id: &str) -> anyhow::Result<usize> {
+        self.with(|c| c.execute("DELETE FROM enrollments WHERE used_at IS NULL AND (owner_user_id = ?1 OR created_by = ?1)", [user_id]))
     }
 
     /// Creates a single-use enrollment token; the agent enrolled with it gets `spec`'s owner,
@@ -1041,6 +1069,40 @@ mod tests {
         let mut seen: Vec<_> = store.tunnels().unwrap().into_iter().map(|t| (t.id, t.cross_site)).collect();
         seen.sort();
         assert_eq!(seen, [("tn_a".to_string(), true), ("tn_b".to_string(), false)]);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// Migration 20 (SEC-007, SEC-012's remainder): a database from before names were held gets
+    /// the table, empty, with its tunnels as they were; holds can be kept in it; and a release
+    /// before this one, which knows nothing of the table, still adds and removes tunnels on it.
+    #[test]
+    fn a_database_from_before_held_names_gets_the_table_and_keeps_working() {
+        let dir = std::env::temp_dir().join(format!("mp-store-{}", secret::random_string(8)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("db.sqlite");
+        let mut c = Connection::open(&path).unwrap();
+        c.execute_batch("PRAGMA foreign_keys = ON").unwrap();
+        for (i, sql) in MIGRATIONS.iter().enumerate().take(19) {
+            let tx = c.transaction().unwrap();
+            tx.execute_batch(sql).unwrap();
+            tx.pragma_update(None, "user_version", i as i64 + 1).unwrap();
+            tx.commit().unwrap();
+        }
+        c.execute("INSERT INTO agents (id, name, token_hash, created_at) VALUES ('ag_a', 'old', 'x', 0)", []).unwrap();
+        c.execute("INSERT INTO tunnels (id, name, hostname, agent_id, target, created_at) VALUES ('tn_a', 'a', 'a.t.test', 'ag_a', 'x', 0)", []).unwrap();
+        drop(c);
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.schema_version().unwrap(), MIGRATIONS.len() as i64);
+        assert_eq!(store.tunnels().unwrap().iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), ["tn_a"]);
+        assert_eq!(store.held_names(0, 10).unwrap().1, 0, "nothing was held before");
+        let hold = HeldName { name: "a".into(), hostname: "a.t.test".into(), holder_user_id: None, holder_agent_id: Some("ag_a".into()), was_private: true, released_at: 10, expires_at: 20 };
+        store.hold_names(std::slice::from_ref(&hold)).unwrap();
+        assert_eq!(store.holds_on("a", "a.t.test", 15).unwrap(), [hold]);
+        // The previous release on the migrated database: it removes a tunnel and adds one of the
+        // same name without looking at the table, as it always did.
+        store.with(|c| c.execute("DELETE FROM tunnels WHERE id = 'tn_a'", [])).unwrap();
+        store.with(|c| c.execute("INSERT INTO tunnels (id, name, hostname, agent_id, target, created_at, checks, check_path, cross_site) VALUES ('tn_b', 'a', 'a.t.test', 'ag_a', 'x', 0, 1, '/', 0)", [])).unwrap();
+        assert_eq!(store.tunnels().unwrap().len(), 1);
         std::fs::remove_dir_all(dir).ok();
     }
 

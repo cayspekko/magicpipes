@@ -81,10 +81,15 @@ async fn disabled_member(env: &Env, cast: &Cast, email: &str) -> (String, String
 
 /// Alice's token `token`, made to have expired a minute ago.
 fn expire(env: &Env, token: &str) {
+    expires_in(env, token, -60);
+}
+
+/// The API token `token`, made to expire `secs` from now.
+fn expires_in(env: &Env, token: &str, secs: i64) {
     let id = token.split_once('.').unwrap().0;
     let db = rusqlite::Connection::open(env.root.join("server/magicpipes.db")).unwrap();
-    let past = magicpipes_core::unix_now() - 60;
-    assert_eq!(db.execute("UPDATE api_tokens SET expires_at = ?1 WHERE id = ?2", rusqlite::params![past, id]).unwrap(), 1);
+    let at = magicpipes_core::unix_now() + secs;
+    assert_eq!(db.execute("UPDATE api_tokens SET expires_at = ?1 WHERE id = ?2", rusqlite::params![at, id]).unwrap(), 1);
 }
 
 /// ISO-C4, ISO-I7. Every route the management router declares (`common/routes.rs`, which a unit
@@ -220,6 +225,15 @@ fn info(r: magicpipes_core::proto::Response) -> magicpipes_core::proto::TunnelIn
         magicpipes_core::proto::Response::Tunnel(t) => t,
         other => panic!("not a tunnel: {other:?}"),
     }
+}
+
+/// Releases a removed tunnel's name as an administrator. A removed name is kept for whoever had
+/// it (SEC-007's hold, decided after the audit), so it passes to someone else, or a private one
+/// turns public, only once an administrator has released it or the hold has run out. The control:
+/// the name was held.
+async fn release_name(env: &Env, admin: &str, name: &str) {
+    let (s, v) = env.api("DELETE", &format!("/api/v1/held-names/{name}"), Some(admin)).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "the control: '{name}' was held once its tunnel was removed: {v}");
 }
 
 /// The CSRF token of a signed-in person's pages.
@@ -1934,7 +1948,8 @@ async fn a_released_name_hands_its_next_holder_nothing() {
     }
     let seen_by_alice = alice_app.seen().len();
 
-    // Mallory's private app: Carol isn't admitted.
+    // Mallory's private app, once the name is released: Carol isn't admitted.
+    release_name(&env, &cast.admin, "app").await;
     let m = cast.add(&env, &cast.laptop_m, &[&mallory_app.port.to_string(), "--name", "app"]).await;
     assert_eq!(hostname(m["public_url"].as_str().unwrap()), app);
     let r = env.tunnel_get(&app, "/whoami", &carol, false).await;
@@ -1948,6 +1963,7 @@ async fn a_released_name_hands_its_next_holder_nothing() {
     assert_eq!(mallory_app.seen().len(), 0, "Mallory's private app saw Carol");
     // Mallory's public app: Carol arrives as anyone does.
     assert!(cast.cli(&env, &cast.laptop_m, &["remove", "app"]).await.status.success());
+    release_name(&env, &cast.admin, "app").await;
     cast.add(&env, &cast.laptop_m, &[&mallory_app.port.to_string(), "--name", "app", "--public"]).await;
     let r = env.tunnel_get(&app, "/whoami", &carol, false).await;
     if r.body != "mallory path=/whoami user=" {
@@ -2210,20 +2226,20 @@ async fn remove_then_add_public(env: &Env, cast: &Cast, alice_port: u16, thief_p
 }
 
 /// SEC-007, LR-04, ISO-C1, S5. What an agent does to its machine's tunnels is in the audit log: a
-/// thief with a copy of laptop-a's token removes Alice's private `wiki` and registers `wiki` as
-/// public. Alice and administrators can read that both happened, and from where. (Whether the
-/// name may become public at all is `a_private_name_stays_private_through_remove_and_add`.)
+/// thief with a copy of laptop-a's token removes Alice's private `wiki` and registers `wiki`
+/// again. Alice and administrators can read that both happened, and from where. Since the name is
+/// held (SEC-007's other half, `a_private_name_stays_private_through_remove_and_add`), the public
+/// registration is refused, so the tunnel whose creation is looked for is the private one the
+/// thief can still make.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_agents_removals_and_new_tunnels_are_in_the_audit_log() {
     let env = server().await;
     let cast = Cast::new(&env).await;
     let (alice, thief_app) = (CountingApp::start("alice-wiki").await, CountingApp::start("thief").await);
-    let (id, host, _, removed, added, _thief) = remove_then_add_public(&env, &cast, alice.port, thief_app.port).await;
+    let (id, host, _, removed, added, thief) = remove_then_add_public(&env, &cast, alice.port, thief_app.port).await;
     assert_eq!(outcome(&removed), "ok", "the control: an agent removes its own tunnel");
-    let new_id = match &added {
-        Some(magicpipes_core::proto::Response::Tunnel(t)) => t.id.clone(),
-        other => panic!("the thief's registration was refused ({other:?}); this test is about the audit log"),
-    };
+    assert_eq!(added.as_ref().map(outcome).as_deref(), Some("public_not_allowed"), "the name is held as private");
+    let new_id = info(thief.rpc(&Rpc::Register(private("wiki", &[]))).await).id;
     let (_, v) = env.api("GET", "/api/v1/audit?limit=1000", Some(&cast.admin)).await;
     let entries = v["entries"].as_array().unwrap();
     let about = |needle: &str| entries.iter().filter(|e| [&e["resource"], &e["detail"]].iter().any(|f| f.as_str().unwrap_or_default().contains(needle))).cloned().collect::<Vec<Value>>();
@@ -2231,16 +2247,16 @@ async fn an_agents_removals_and_new_tunnels_are_in_the_audit_log() {
     let creation: Vec<Value> = about(&new_id).into_iter().chain(about(&host)).filter(|e| !e["action"].as_str().unwrap_or_default().starts_with("tunnel.sign_in")).collect();
     assert!(
         !removal.is_empty() && !creation.is_empty(),
-        "the audit log says nothing of the removal of {id} ({removal:?}) or of the public tunnel {new_id} at {host} ({creation:?})"
+        "the audit log says nothing of the removal of {id} ({removal:?}) or of the new tunnel {new_id} at {host} ({creation:?})"
     );
 }
 
 /// SEC-007, ISO-C1, S5. A hostname Alice's colleagues trust as private doesn't answer the public
 /// because someone holding a copy of her machine's token removed the tunnel and added it again as
-/// public. Needs the owner's decision (SEC-007 "What it should do"); this is the strict reading.
-/// The control: the thief's removal of the machine's own tunnel works.
+/// public: a removed tunnel's name is held for whoever had it, and one that was private comes
+/// back only as private (the owner's decision 6 of 2026-12-03). The control: the thief's removal
+/// of the machine's own tunnel works.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "SEC-007 (open, owner to decide): remove, then add as public, with a machine's token"]
 async fn a_private_name_stays_private_through_remove_and_add() {
     let env = server().await;
     let cast = Cast::new(&env).await;
@@ -2255,6 +2271,136 @@ async fn a_private_name_stays_private_through_remove_and_add() {
         eve.status,
         eve.body
     );
+}
+
+/// SEC-007 and SEC-012's remainder (the owner's decision 6): a removed tunnel's name is held for
+/// whoever had it. Alice removes her public `blog`; Mallory's machine asks for the name and is
+/// refused as for a name in use, learning nothing of who had it; Alice's other machine takes it
+/// again (the hold is the person's, not the machine's) and removes it; an administrator finds it
+/// in the list with who it is kept for, on the page and in the API; a member reads neither and
+/// can't release it; once the administrator releases it, Mallory's machine takes it. The
+/// controls: the name was Alice's, and the same request from Mallory succeeds after the release.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_removed_name_is_kept_for_whoever_had_it_until_an_administrator_releases_it() {
+    let env = server().await;
+    let cast = Cast::new(&env).await;
+    let alice = HostileAgent::connect(&env, &cast.laptop_a.token, Hello::default()).await.unwrap();
+    let mallory = HostileAgent::connect(&env, &cast.laptop_m.token, Hello::default()).await.unwrap();
+    let public = |name: &str| Rpc::Register(RegisterTunnel { visibility: Some(Visibility::Public), ..hostile::http(name) });
+    let blog = info(alice.rpc(&public("blog")).await);
+    assert_eq!(outcome(&alice.rpc(&Rpc::Unregister { id: blog.id }).await), "ok", "the control: Alice removes her tunnel");
+
+    let refused = mallory.rpc(&public("blog")).await;
+    let mut wrong = Vec::new();
+    if outcome(&refused) != "name_taken" {
+        wrong.push(format!("Mallory's machine asked for the name Alice just removed: {refused:?}"));
+    }
+    let said = format!("{refused:?}");
+    if [cast.alice.email.as_str(), cast.alice.id.as_str(), cast.laptop_a.id.as_str(), cast.laptop_a.name].iter().any(|who| said.contains(who)) {
+        wrong.push(format!("the refusal names who had it: {said}"));
+    }
+    // Alice's second machine: the name is kept for her, whichever machine had it.
+    let token = machine_token(&env, &cast.admin, &cast.alice.id, "desktop-a").await;
+    let desktop = HostileAgent::connect(&env, &token, Hello::default()).await.unwrap();
+    match desktop.rpc(&public("blog")).await {
+        magicpipes_core::proto::Response::Tunnel(t) => assert_eq!(outcome(&desktop.rpc(&Rpc::Unregister { id: t.id }).await), "ok"),
+        other => wrong.push(format!("Alice's other machine couldn't take her name again: {other:?}")),
+    }
+
+    let (s, list) = env.api("GET", "/api/v1/held-names", Some(&cast.admin)).await;
+    let held = list["held_names"].as_array().and_then(|l| l.iter().find(|h| h["name"] == "blog").cloned()).unwrap_or_default();
+    if s != StatusCode::OK || held["holder_email"] != cast.alice.email.as_str() || held["was_private"] != false || held["held_until"].as_str().is_none_or(str::is_empty) {
+        wrong.push(format!("the administrator's list doesn't say blog is kept for Alice: {s} {list}"));
+    }
+    let page = env.ui("/tunnels/released", Some(&cast.root.cookie), None).await;
+    let text = visible_text(&page.html);
+    if page.status != StatusCode::OK || !text.contains("blog") || !text.contains(&cast.alice.email) {
+        wrong.push(format!("the page of removed names doesn't show blog and who it is kept for: {} {text}", page.status));
+    }
+    let front = env.ui("/", Some(&cast.root.cookie), None).await;
+    if !front.html.contains(r#"href="/tunnels/released""#) {
+        wrong.push("the administrator's Tunnels page doesn't lead to the removed names".to_string());
+    }
+    if env.ui("/", Some(&cast.mallory.cookie), None).await.html.contains("/tunnels/released") {
+        wrong.push("a member's Tunnels page leads to the removed names".to_string());
+    }
+    for (who, api) in [("Mallory", &cast.mallory.api), ("Alice", &cast.alice.api)] {
+        let (read, _) = env.api("GET", "/api/v1/held-names", Some(api)).await;
+        let (released, _) = env.api("DELETE", "/api/v1/held-names/blog", Some(api)).await;
+        if read != StatusCode::FORBIDDEN || released != StatusCode::FORBIDDEN {
+            wrong.push(format!("{who}, a member, read the held names ({read}) or released one ({released})"));
+        }
+    }
+    assert_eq!(outcome(&mallory.rpc(&public("blog")).await), "name_taken", "the name is still held after members tried to release it");
+
+    let done = env.ui("/tunnels/released", Some(&cast.root.cookie), Some(&[("csrf", &page.csrf()), ("name", "blog")])).await;
+    assert!(done.location.as_deref().is_some_and(|l| l.contains("done=")), "releasing from the page: {} {:?} {}", done.status, done.location, done.html);
+    let after = mallory.rpc(&public("blog")).await;
+    assert_eq!(outcome(&after), "tunnel", "the control: once released, anyone takes the name");
+    let (_, v) = env.api("GET", "/api/v1/audit?limit=1000", Some(&cast.admin)).await;
+    if !v["entries"].as_array().unwrap().iter().any(|e| e["action"] == "name.release" && e["resource"] == "blog") {
+        wrong.push("the audit log doesn't say the name was released".to_string());
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+
+    // For a look in a browser: `MP_SAVE_PAGE=<dir>` saves the page with nothing kept
+    // (`released-none.html`), then with names of every sort (`released.html`) and the Tunnels
+    // page that leads to it (`tunnels.html`).
+    if let Ok(dir) = std::env::var("MP_SAVE_PAGE") {
+        let save = |file: &str, html: &str| std::fs::write(std::path::Path::new(&dir).join(file), html).unwrap();
+        let mine = info(mallory.rpc(&public("blog")).await);
+        save("released-none.html", &env.ui("/tunnels/released", Some(&cast.root.cookie), None).await.html);
+        mallory.rpc(&Rpc::Unregister { id: mine.id }).await;
+        let service = HostileAgent::connect(&env, &cast.svc_1.token, Hello::default()).await.unwrap();
+        let gone = HostileAgent::connect(&env, &machine_token(&env, &cast.admin, &cast.bob.id, "bobs-old-laptop").await, Hello::default()).await.unwrap();
+        let longest = "the-longest-name-a-tunnel-may-have-forty";
+        let sorts: [(&HostileAgent, &str, bool); 7] = [(&alice, "wiki", true), (&alice, longest, true), (&service, "deploy-preview", false), (&service, "ci-artifacts", true), (&gone, "notes", false), (&desktop, "grafana", true), (&desktop, "uptime", false)];
+        for (agent, name, is_private) in sorts {
+            let request = if is_private { Rpc::Register(private(name, &[])) } else { public(name) };
+            let t = info(agent.rpc(&request).await);
+            agent.rpc(&Rpc::Unregister { id: t.id }).await;
+        }
+        for i in 0..12 {
+            let t = info(alice.rpc(&public(&format!("pr-{}", 4100 + i))).await);
+            alice.rpc(&Rpc::Unregister { id: t.id }).await;
+        }
+        let (_, agents) = env.api("GET", "/api/v1/agents", Some(&cast.admin)).await;
+        let old = agents["agents"].as_array().unwrap().iter().find(|a| a["name"] == "bobs-old-laptop").unwrap()["id"].as_str().unwrap().to_string();
+        env.api("DELETE", &format!("/api/v1/agents/{old}"), Some(&cast.admin)).await;
+        env.api("DELETE", &format!("/api/v1/agents/{}", cast.svc_1.id), Some(&cast.admin)).await;
+        save("released.html", &env.ui("/tunnels/released", Some(&cast.root.cookie), None).await.html);
+        save("tunnels.html", &env.ui("/", Some(&cast.root.cookie), None).await.html);
+    }
+}
+
+/// SEC-007 (the owner's decision 6), the legitimate way round: Alice's private `wiki` is removed,
+/// and its name comes back as private for her at once, but as public only after an administrator
+/// releases the name. Released, a private name is as free as any: the thief's request from
+/// `a_private_name_stays_private_through_remove_and_add` then succeeds, which is why releasing is
+/// an administrator's act and not the machine's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_held_private_name_comes_back_private_or_once_released_as_anything() {
+    let env = server().await;
+    let cast = Cast::new(&env).await;
+    let alice = HostileAgent::connect(&env, &cast.laptop_a.token, Hello::default()).await.unwrap();
+    let public = Rpc::Register(RegisterTunnel { visibility: Some(Visibility::Public), ..hostile::http("wiki") });
+    let wiki = info(alice.rpc(&Rpc::Register(private("wiki", &[TEAM_A]))).await);
+    // In place it was refused before (SEC-003), and the refusal now says what else to do.
+    let in_place = alice.rpc(&Rpc::Register(RegisterTunnel { id: Some(wiki.id.clone()), visibility: Some(Visibility::Public), ..hostile::http("wiki") })).await;
+    assert_eq!(outcome(&in_place), "public_not_allowed", "the control (SEC-003)");
+    assert!(format!("{in_place:?}").contains("administrator"), "the refusal should say an administrator releases the name: {in_place:?}");
+    assert_eq!(outcome(&alice.rpc(&Rpc::Unregister { id: wiki.id }).await), "ok");
+    assert_eq!(outcome(&alice.rpc(&public).await), "public_not_allowed", "removed and added again as public");
+    let again = info(alice.rpc(&Rpc::Register(private("wiki", &[TEAM_A]))).await);
+    assert_eq!(again.visibility, Some(Visibility::Private), "the control: it comes back as private for her");
+    assert_eq!(outcome(&alice.rpc(&Rpc::Unregister { id: again.id }).await), "ok");
+    let (_, list) = env.api("GET", "/api/v1/held-names", Some(&cast.admin)).await;
+    assert!(list["held_names"].as_array().unwrap().iter().any(|h| h["name"] == "wiki" && h["was_private"] == true), "{list}");
+    let (s, _) = env.api("DELETE", "/api/v1/held-names/wiki", Some(&cast.admin)).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let (s, _) = env.api("DELETE", "/api/v1/held-names/wiki", Some(&cast.admin)).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "released twice");
+    assert_eq!(outcome(&alice.rpc(&public).await), "tunnel", "the control: released by an administrator, the name may be public");
 }
 
 /// SEC-008, ISO-C2, S5, EXC-01's edge. A copy of laptop-a's token re-registers Alice's public TCP
@@ -2330,7 +2476,7 @@ async fn a_registration_never_widens_a_ports_allow_list() {
 /// resets her password, the key is gone and the machine no longer connects. (The SSH gateway's
 /// half is T04's; here the key's presence is read from the API.) The controls: both worked before.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "SEC-009 (open): a password reset leaves the SSH keys and machines an intruder added"]
+#[ignore = "SEC-009: the strict reading, which the owner did not choose (decision 7): a reset keeps SSH keys and machines and lists them; see a_password_reset_lists_what_an_intruder_added_and_an_administrator_removes_it"]
 async fn a_password_reset_ends_what_an_intruder_added() {
     let env = server().await;
     let cast = Cast::new(&env).await;
@@ -2357,6 +2503,159 @@ async fn a_password_reset_ends_what_an_intruder_added() {
     }
     if machine.is_ok() {
         wrong.push("laptop-x still connects with its token".to_string());
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// SEC-009 as the owner decided it (ledger, decision 7): "Reset password" keeps an account's SSH
+/// keys and machines, since most are the person's own, and shows them to the administrator with
+/// when each was added and a way to remove each; enrollment tokens nobody used yet always go. An
+/// intruder who held Alice's API token added an SSH key, enrolled `laptop-x` and kept an enrollment
+/// token for later. The reset's answer lists the key and the machine with their dates, beside her
+/// own laptop; the kept token enrolls nothing; the page lists both too; and once the administrator
+/// removes the two (the key through the API, the machine with the page's form), the key is gone and
+/// `laptop-x` no longer connects, while her own laptop still does. The page's form removes only a
+/// machine of hers. The controls: both worked before, and the kept token was a real one.
+/// (`a_password_reset_ends_what_an_intruder_added` asserts the stricter reading, which was not
+/// chosen.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_password_reset_lists_what_an_intruder_added_and_an_administrator_removes_it() {
+    let env = server().await;
+    let cast = Cast::new(&env).await;
+    let (s, v) = env.api_json("POST", "/api/v1/ssh-keys", Some(&cast.alice.api), json!({ "name": "intruder", "public_key": ssh_public_key() })).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let (s, v) = env.api_json("POST", "/api/v1/enrollments", Some(&cast.alice.api), json!({})).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let (s, v) = env.api_json("POST", "/api/v1/enroll", None, json!({ "enrollment_token": v["enrollment_token"], "agent_name": "laptop-x" })).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let token = v["agent_token"].as_str().unwrap().to_string();
+    {
+        let x = HostileAgent::connect(&env, &token, Hello::default()).await.expect("the control: laptop-x connects");
+        assert_eq!(outcome(&x.rpc(&Rpc::Register(private("xwiki", &[]))).await), "tunnel", "the control: it publishes as Alice");
+    }
+    let (s, kept) = env.api_json("POST", "/api/v1/enrollments", Some(&cast.alice.api), json!({})).await;
+    assert_eq!(s, StatusCode::CREATED, "the control: a token kept for later: {kept}");
+
+    let (s, reset) = env.api("POST", &format!("/api/v1/users/{}/password", cast.alice.id), Some(&cast.root.api)).await;
+    assert_eq!(s, StatusCode::OK, "{reset}");
+    let named = |list: &serde_json::Value, name: &str| list.as_array().and_then(|l| l.iter().find(|x| x["name"] == name).cloned());
+    let mut wrong = Vec::new();
+    let key = named(&reset["ssh_keys"], "intruder");
+    let machine = named(&reset["machines"], "laptop-x");
+    for (what, row) in [("the SSH key", &key), ("laptop-x", &machine)] {
+        match row {
+            None => wrong.push(format!("the reset's answer doesn't list {what}: {reset}")),
+            Some(row) if row["created_at"].as_str().is_none_or(str::is_empty) => wrong.push(format!("{what} is listed without when it was added: {row}")),
+            Some(_) => {}
+        }
+    }
+    if named(&reset["machines"], cast.laptop_a.name).is_none() {
+        wrong.push(format!("her own laptop isn't listed beside it: {}", reset["machines"]));
+    }
+    if reset["enrollment_tokens_deleted"].as_u64() != Some(1) {
+        wrong.push(format!("the kept enrollment token wasn't counted as deleted: {}", reset["enrollment_tokens_deleted"]));
+    }
+    let (s, v) = env.api_json("POST", "/api/v1/enroll", None, json!({ "enrollment_token": kept["enrollment_token"], "agent_name": "laptop-y" })).await;
+    if s.is_success() {
+        wrong.push(format!("the enrollment token kept from before the reset still enrolls a machine: {v}"));
+    }
+    let (s, access) = env.api("GET", &format!("/api/v1/users/{}/access", cast.alice.id), Some(&cast.root.api)).await;
+    if s != StatusCode::OK || named(&access["ssh_keys"], "intruder").is_none() || named(&access["machines"], "laptop-x").is_none() {
+        wrong.push(format!("GET /api/v1/users/<id>/access doesn't list them: {s} {access}"));
+    }
+    let path = format!("/users/{}/access", cast.alice.id);
+    let page = env.ui(&path, Some(&cast.root.cookie), None).await;
+    if page.status != StatusCode::OK || !page.html.contains("intruder") || !page.html.contains("laptop-x") {
+        wrong.push(format!("the page doesn't list them: {}", page.status));
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    let (key, machine) = (key.unwrap(), machine.unwrap());
+
+    // The form removes only a machine of this user's: Bob's laptop named on Alice's page stays.
+    let csrf = page.csrf();
+    env.ui(&path, Some(&cast.root.cookie), Some(&[("csrf", &csrf), ("machine", &cast.laptop_b.id)])).await;
+    let (_, agents) = env.api("GET", "/api/v1/agents", Some(&cast.admin)).await;
+    assert!(agents["agents"].as_array().is_some_and(|l| l.iter().any(|a| a["id"] == cast.laptop_b.id.as_str())), "Bob's laptop was revoked from Alice's page: {agents}");
+
+    let (s, v) = env.api("DELETE", &format!("/api/v1/users/{}/ssh-keys/{}", cast.alice.id, key["id"].as_str().unwrap()), Some(&cast.root.api)).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{v}");
+    let done = env.ui(&path, Some(&cast.root.cookie), Some(&[("csrf", &csrf), ("machine", machine["id"].as_str().unwrap())])).await;
+    assert!(done.location.as_deref().is_some_and(|l| l.contains("done=")), "revoking laptop-x from the page: {} {:?} {}", done.status, done.location, done.html);
+
+    let session = sign_in(&env, &cast.alice.email, reset["password"].as_str().unwrap()).await;
+    let api = api_token(&env, &session, "after").await;
+    let (_, keys) = env.api("GET", "/api/v1/ssh-keys", Some(&api)).await;
+    if keys["ssh_keys"].as_array().is_none_or(|k| !k.is_empty()) {
+        wrong.push(format!("the intruder's SSH key is still hers after the administrator deleted it: {keys}"));
+    }
+    if HostileAgent::connect(&env, &token, Hello::default()).await.is_ok() {
+        wrong.push("laptop-x still connects after the administrator revoked it".to_string());
+    }
+    if HostileAgent::connect(&env, &cast.laptop_a.token, Hello::default()).await.is_err() {
+        wrong.push("the control: her own laptop, which nobody removed, no longer connects".to_string());
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// SEC-009 as the owner decided it: the pages. After "Reset password" on the Users page, the page
+/// that shows the new password once also lists the account's SSH keys and machines, and leads to
+/// the page that removes them in a new tab (a form there would leave the password behind). That
+/// page has a button for each key and each machine, and for someone with neither it says so. With
+/// `MP_SAVE_PAGE=<dir>`, more keys and machines with the longest names allowed are added first and
+/// the pages are saved there (`reset.html`, `access.html`, `reset-none.html`, `access-none.html`)
+/// for a look in a browser.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_page_after_a_password_reset_lists_ssh_keys_and_machines_and_leads_to_removing_them() {
+    let ssh = format!("[ssh]\nlisten = \"127.0.0.1:{}\"\n", common::free_port());
+    let env = Env::with_settings(Tls::DevCa, "trusted_proxies = [\"127.0.0.1/32\"]", &ssh).await;
+    let cast = Cast::new(&env).await;
+    let save = std::env::var("MP_SAVE_PAGE").ok();
+    let (s, v) = env.api_json("POST", "/api/v1/ssh-keys", Some(&cast.bob.api), json!({ "name": "work laptop", "public_key": ssh_public_key() })).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    if save.is_some() {
+        let long = "a key with the longest name that a key may have, 64 characters..";
+        for name in [long, "phone", "ci", "old desktop", "tablet", "backup", "yubikey 5c", "yubikey nano"] {
+            let (s, v) = env.api_json("POST", "/api/v1/ssh-keys", Some(&cast.bob.api), json!({ "name": name, "public_key": ssh_public_key() })).await;
+            assert_eq!(s, StatusCode::CREATED, "{v}");
+        }
+        for name in ["the-machine-with-the-longest-name-a-machine-may-have-64-chars-ok", "desktop", "nas", "build-box-1", "build-box-2", "pi-garage", "pi-attic"] {
+            machine_token(&env, &cast.admin, &cast.bob.id, name).await;
+        }
+    }
+    let users = env.ui("/users", Some(&cast.root.cookie), None).await;
+    let mut wrong = Vec::new();
+    for (who, file) in [(&cast.bob, "reset"), (&cast.carol, "reset-none")] {
+        let shown = env.ui(&format!("/users/{}", who.id), Some(&cast.root.cookie), Some(&[("csrf", &users.csrf()), ("action", "reset")])).await;
+        assert_eq!(shown.status, StatusCode::OK, "{}", shown.html);
+        let access = env.ui(&format!("/users/{}/access", who.id), Some(&cast.root.cookie), None).await;
+        assert_eq!(access.status, StatusCode::OK, "{}", access.html);
+        if let Some(dir) = &save {
+            std::fs::write(std::path::Path::new(dir).join(format!("{file}.html")), &shown.html).unwrap();
+            std::fs::write(std::path::Path::new(dir).join(file.replace("reset", "access") + ".html"), &access.html).unwrap();
+        }
+        let (text, review) = (visible_text(&shown.html), format!(r#"href="/users/{}/access" target="_blank""#, who.id));
+        let removes = access.html.matches(&format!(r#"action="/users/{}/access""#, who.id)).count();
+        if who.id == cast.bob.id {
+            for name in ["work laptop", cast.laptop_b.name] {
+                if !text.contains(name) {
+                    wrong.push(format!("the page with Bob's new password doesn't list {name}: {text}"));
+                }
+            }
+            if !shown.html.contains(&review) || shown.html.contains(r#"name="ssh_key""#) || shown.html.contains(r#"name="machine""#) {
+                wrong.push("the page with Bob's new password should lead to the review page in a new tab, with no form that would leave the password".to_string());
+            }
+            if removes < 2 || !access.html.contains(r#"name="ssh_key""#) || !access.html.contains(r#"name="machine""#) {
+                wrong.push(format!("Bob's review page has {removes} forms: one for each key and machine was expected"));
+            }
+        } else {
+            if !text.contains("no SSH keys and no machines") || shown.html.contains(&review) {
+                wrong.push(format!("the page with Carol's new password should say that nothing else acts as her: {text}"));
+            }
+            let text = visible_text(&access.html);
+            if removes != 0 || !text.contains("No SSH keys") || !text.contains("No machines") {
+                wrong.push(format!("Carol's review page should say she has neither: {text}"));
+            }
+        }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
@@ -2614,6 +2913,9 @@ async fn isolation_in_a_browser_with(worker: Worker, earlier: bool) -> Isolation
         println!("{worker:?}, phase first: {first:#}");
         assert!(first["first"]["text"].as_str().is_some_and(|t| t.contains("alice-secret-content")), "the control: Carol opens Alice's first app: {first}");
         assert_eq!(outcome(&a.rpc(&Rpc::Unregister { id: alices.id.clone() }).await), "ok");
+        // A removed name is kept for whoever had it; it passes to someone else once an
+        // administrator releases it, or after the hold.
+        release_name(&env, &admin, "app").await;
         opts["phase"] = json!("sw");
     }
     let app = info(m.rpc(&Rpc::Register(RegisterTunnel { visibility: Some(Visibility::Public), ..hostile::http("app") })).await);
@@ -2624,8 +2926,12 @@ async fn isolation_in_a_browser_with(worker: Worker, earlier: bool) -> Isolation
     println!("{worker:?}, phase sw: {sw:#}");
     assert_eq!(sw["registered"], true, "the control: Mallory's public app registers a service worker: {sw}");
 
-    // Mallory lets `app` go; Alice takes the name for a private tunnel Carol may use.
+    // Mallory lets `app` go; Alice takes the name for a private tunnel Carol may use, which she
+    // can once an administrator has released it (or the hold has run out): until then the name
+    // is kept for Mallory, and this can't happen at all.
     assert_eq!(outcome(&m.rpc(&Rpc::Unregister { id: app.id.clone() }).await), "ok");
+    assert_eq!(outcome(&a.rpc(&Rpc::Register(private("app", &[TEAM_A]))).await), "name_taken", "the control: the name is held for Mallory");
+    release_name(&env, &admin, "app").await;
     let alices = info(a.rpc(&Rpc::Register(private("app", &[TEAM_A]))).await);
     a.serve(&alices.id, alice_app_secret.port);
     a.cert_ready(&alices.hostname).await;
@@ -3596,7 +3902,10 @@ async fn a_released_port_or_name_hands_its_next_holder_nothing() {
         }
     }
 
-    // Mallory takes the port and both names.
+    // Mallory takes the port and, once they are released, both names.
+    for name in ["db", "box"] {
+        release_name(env, &cast.admin, name).await;
+    }
     let m = HostileAgent::connect(env, &cast.laptop_m.token, Hello::default()).await.unwrap();
     let mallory = entry::CountingTcp::start().await;
     let mut ids = Vec::new();
@@ -4031,6 +4340,47 @@ async fn an_open_terminal_desktop_or_connection_ends_with_the_credential_that_op
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// SEC-032's 6a (the owner's choice after the audit), ISO-I6. A connect pass traded for an API
+/// token lasts 8 hours, so a script's connection is no longer cut after 5 to 15 minutes; and it
+/// never outlasts its token: a token with 8 seconds left gives a pass that ends with it, the
+/// connection that pass opened ends then, and the pass opens nothing afterwards. The controls:
+/// both connections echo first, and the long pass's connection still echoes once the short one's
+/// has ended.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_connection_opened_with_an_api_token_has_eight_hours_and_never_longer_than_the_token() {
+    let env = server().await;
+    let cast = Cast::new(&env).await;
+    let echo = common::tcp_echo_app().await;
+    cast.add(&env, &cast.laptop_a, &[&echo.port.to_string(), "--tcp", "--name", "db", "--tag", TEAM_A]).await;
+    let bearer = |pass: &str| format!("Bearer {pass}");
+
+    let now = magicpipes_core::unix_now();
+    let (s, v) = env.api_json("POST", "/api/v1/passes", Some(&cast.alice.api), json!({})).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let lasts = v["expires_at"].as_i64().unwrap() - now;
+    assert!((8 * 3600 - 5..=8 * 3600 + 5).contains(&lasts), "a pass for an API token lasts 8 hours, not {lasts} s");
+    let mut long = entry::connect(&env, "db", &[("authorization", &bearer(v["pass"].as_str().unwrap()))]).await.expect("connect db");
+    assert!(entry::echoes(&mut long).await, "the control: connect db with the 8-hour pass");
+
+    let brief = api_token(&env, &cast.alice.cookie, "ends soon").await;
+    expires_in(&env, &brief, 8);
+    let now = magicpipes_core::unix_now();
+    let (s, v) = env.api_json("POST", "/api/v1/passes", Some(&brief), json!({})).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let lasts = v["expires_at"].as_i64().unwrap() - now;
+    assert!((1..=8).contains(&lasts), "a pass ends no later than its token: {lasts} s");
+    let pass = bearer(v["pass"].as_str().unwrap());
+    let mut short = entry::connect(&env, "db", &[("authorization", &pass)]).await.expect("connect db");
+    assert!(entry::echoes(&mut short).await, "the control: connect db with the pass of a token about to expire");
+
+    assert!(entry::ends(&mut short).await, "a connection outlived the API token whose pass opened it");
+    // The connection ends in the pass's last second, so the pass may open one more for the rest of it.
+    let refused = || async { entry::connect(&env, "db", &[("authorization", &pass)]).await.err().map(|e| e.0) == Some(401) };
+    env.eventually("the pass to be refused once its token expired", Duration::from_secs(5), refused).await;
+    assert_eq!(env.api_json("POST", "/api/v1/passes", Some(&brief), json!({})).await.0, StatusCode::UNAUTHORIZED, "the expired token");
+    assert!(entry::echoes(&mut long).await, "the 8-hour pass's connection ended with the other");
+}
+
 // ---- T04: the open findings from T03 --------------------------------------------------------------
 
 /// SEC-027, ISO-R5, ISO-B5, S8, P10, L11. What Carol was given for a name's earlier tunnel is no use
@@ -4058,6 +4408,7 @@ async fn a_cookie_or_code_from_a_names_earlier_tunnel_is_no_use_on_the_next() {
     let fragment = fragment.to_string();
 
     assert!(cast.cli(&env, &cast.laptop_a, &["remove", "app"]).await.status.success());
+    release_name(&env, &cast.admin, "app").await;
     let bobs = cast.add(&env, &cast.laptop_b, &[&bob_app.port.to_string(), "--name", "app", "--tag", TEAM_B]).await;
     assert_eq!(hostname(bobs["public_url"].as_str().unwrap()), app);
     let mut wrong = Vec::new();
@@ -4207,7 +4558,7 @@ async fn an_address_confirmed_by_its_emailed_link_gets_its_domain_tag_at_once() 
 /// The controls: the key opened `box` as Carol before. Needs the owner's decision (SEC-009, "What
 /// it should do"); this is the strict reading.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "SEC-009 (open, owner to decide): a password reset leaves the SSH keys an intruder added"]
+#[ignore = "SEC-009: the strict reading, which the owner did not choose (decision 7): a reset keeps SSH keys and lists them; see an_ssh_key_listed_after_a_password_reset_ends_when_an_administrator_deletes_it"]
 async fn a_password_reset_ends_an_ssh_key_an_intruder_added() {
     let Some(w) = w4(None, "", "", "").await else { return };
     let (env, cast) = (&w.env, &w.cast);
@@ -4224,6 +4575,38 @@ async fn a_password_reset_ends_an_ssh_key_an_intruder_added() {
     let (_, err, ok) = intruder.ssh(&["box", "true"]).await;
     if ok {
         wrong.push(format!("the intruder's key still opens box as Carol after the reset {err}"));
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// SEC-009 as the owner decided it (the SSH gateway's half; ledger, decision 7). A reset keeps
+/// Carol's SSH keys and names each to the administrator with when it was added. The key an
+/// intruder added through her API token is in that list; once the administrator deletes it there,
+/// the session it had open ends and the key no longer opens the gateway as Carol. The control: it
+/// opened `box` as Carol before. (`a_password_reset_ends_an_ssh_key_an_intruder_added` asserts the
+/// stricter reading, which was not chosen.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_ssh_key_listed_after_a_password_reset_ends_when_an_administrator_deletes_it() {
+    let Some(w) = w4(None, "", "", "").await else { return };
+    let (env, cast) = (&w.env, &w.cast);
+    let intruder = w.sshd.person("intruder", w.gateway, true).await;
+    let (s, v) = env.api_json("POST", "/api/v1/ssh-keys", Some(&cast.carol.api), json!({ "name": "laptop", "public_key": intruder.public })).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let mut held = ssh_held(&intruder, "box").await.expect("the control: the intruder's key opens box as Carol");
+    let (s, reset) = env.api("POST", &format!("/api/v1/users/{}/password", cast.carol.id), Some(&cast.admin)).await;
+    assert_eq!(s, StatusCode::OK);
+    let listed = reset["ssh_keys"].as_array().and_then(|k| k.iter().find(|k| k["name"] == "laptop").cloned());
+    let listed = listed.unwrap_or_else(|| panic!("the reset's answer doesn't list the SSH key the intruder added: {reset}"));
+    assert!(listed["created_at"].as_str().is_some_and(|at| !at.is_empty()), "the key is listed without when it was added: {listed}");
+    let (s, v) = env.api("DELETE", &format!("/api/v1/users/{}/ssh-keys/{}", cast.carol.id, listed["id"].as_str().unwrap()), Some(&cast.admin)).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{v}");
+    let mut wrong = Vec::new();
+    if !ssh_ends(&mut held).await {
+        wrong.push("the intruder's open session outlived the key the administrator deleted".to_string());
+    }
+    let (_, err, ok) = intruder.ssh(&["box", "true"]).await;
+    if ok {
+        wrong.push(format!("the deleted key still opens box as Carol {err}"));
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
@@ -4487,14 +4870,72 @@ async fn a_kept_http_stream_reaches_nothing_once_its_tunnel_is_removed_and_added
     assert!(got.is_empty() && ended, "the removed tunnel's target answered {:?}; ended within 10 s: {ended}\nagent log:\n{log}", String::from_utf8_lossy(&got));
 }
 
-/// LR-48, ISO-A1: the same for a TCP tunnel. The agent keeps raw TCP connections going on purpose
-/// (`agent/forward.rs` `pipe`: "Raw TCP connections keep going, as they always have") and leaves
-/// ending them to the server, which a hostile server does not do.
+/// LR-48, ISO-A1, SEC-090: the same for a TCP tunnel. The agent used to keep raw TCP connections
+/// going through a removal and leave ending them to the server, which a hostile server does not
+/// do; since the owner's decision after the audit it ends them itself.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "SEC candidate T09-4: a TCP stream a hostile server keeps still reaches a target its user removed"]
 async fn a_kept_tcp_stream_reaches_nothing_once_its_tunnel_is_removed_and_added_again() {
     let (got, ended, log) = kept_stream_after_remove_and_add(Some("--tcp")).await;
     assert!(got.is_empty() && ended, "the removed tunnel's target answered {:?}; ended within 10 s: {ended}\nagent log:\n{log}", String::from_utf8_lossy(&got));
+}
+
+/// Whether the agent ends `stream` within 10 s.
+async fn stream_ends(stream: &mut magicpipes_core::mux::MuxStream) -> bool {
+    use tokio::io::AsyncReadExt;
+    let mut buf = [0u8; 256];
+    tokio::time::timeout(Duration::from_secs(10), async { while !matches!(stream.read(&mut buf).await, Ok(0) | Err(_)) {} }).await.is_ok()
+}
+
+/// SEC-090 (decided after the audit), the other half: a TCP tunnel added again over itself keeps
+/// its open connections, as it always has; only its removal ends them. The user adds `db` again
+/// with other settings (an allow-list), without removing it: the stream the server holds still
+/// echoes, a new stream is served too, and when the user removes `db` both end. The controls: the
+/// stream echoes first, and the second `add` keeps the tunnel's id.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tcp_stream_outlasts_its_tunnel_being_added_again_and_ends_with_its_removal() {
+    use magicpipes_core::proto::StreamStatus::Ok as Good;
+    let h = hostile_server(false, None, &[]).await;
+    let db = h.ids["db"].clone();
+    let (mut kept, status) = h.server.open_json(&json!({ "kind": "data", "tunnel_id": db })).await;
+    assert_eq!(status, status_byte(Good), "the control: the server reaches db\n{}", h.server.agent_log());
+    assert!(entry::echoes(&mut kept).await, "the control: db echoes");
+    let target = h.target.accepted();
+
+    let out = h.server.cli(&["add", &h.target.port.to_string(), "--tcp", "--allow-cidr", "10.0.0.0/8", "--name", "db", "--json"]).await;
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);
+    assert_eq!(v["id"].as_str(), Some(db.as_str()), "the control: added again over itself: {v} {}", String::from_utf8_lossy(&out.stderr));
+    let (mut fresh, status) = h.server.open_json(&json!({ "kind": "data", "tunnel_id": db })).await;
+    assert_eq!(status, status_byte(Good));
+    assert!(entry::echoes(&mut fresh).await);
+    // The second `add` checked the local service too, which is a connection of its own.
+    assert!(h.target.accepted() > target && h.bystander.accepted() == 0, "a new connection goes to db's target");
+    assert!(entry::echoes(&mut kept).await, "the connection from before the change was cut\n{}", h.server.agent_log());
+
+    assert!(h.server.cli(&["remove", "db"]).await.status.success());
+    let ended = (stream_ends(&mut kept).await, stream_ends(&mut fresh).await);
+    assert_eq!(ended, (true, true), "a removed tunnel's connections went on (the old one, the new one)\n{}", h.server.agent_log());
+}
+
+/// SEC-090 (decided after the audit), for datagrams: a UDP flow a hostile server keeps open ends
+/// when its tunnel is removed, and a datagram written on it afterwards is answered by nothing.
+/// The control: the flow echoes before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_kept_udp_flow_reaches_nothing_once_its_tunnel_is_removed() {
+    use magicpipes_core::proto::{self, StreamStatus::Ok as Good};
+    use tokio::io::AsyncReadExt;
+    let h = hostile_server(false, None, &[]).await;
+    let (mut flow, status) = h.server.open_json(&json!({ "kind": "datagram", "tunnel_id": h.ids["dns"] })).await;
+    assert_eq!(status, status_byte(Good), "the control: the server reaches dns\n{}", h.server.agent_log());
+    proto::write_datagram(&mut flow, b"ping").await.unwrap();
+    let mut back = Vec::new();
+    let echoed = tokio::time::timeout(Duration::from_secs(10), proto::read_datagram(&mut flow, &mut back)).await;
+    assert!(matches!(echoed, Ok(Ok(true))) && back == b"echo:ping", "the control: dns echoes before: {echoed:?} {:?}", String::from_utf8_lossy(&back));
+
+    assert!(h.server.cli(&["remove", "dns"]).await.status.success());
+    let _ = proto::write_datagram(&mut flow, b"after").await;
+    let mut got = Vec::new();
+    let ended = tokio::time::timeout(Duration::from_secs(10), flow.read_to_end(&mut got)).await.is_ok();
+    assert!(got.is_empty() && ended, "the removed tunnel's target answered {:?}; ended within 10 s: {ended}\nagent log:\n{}", String::from_utf8_lossy(&got), h.server.agent_log());
 }
 
 impl Drop for Hostile {
@@ -4986,6 +5427,7 @@ async fn a_cookie_from_a_names_earlier_tunnel_names_nobody_on_the_next() {
     let cookie = tunnel_cookie(&env, &app, &cast.carol.cookie).await.unwrap();
     assert_eq!(env.tunnel_get(&app, "/", &cookie, true).await.body, format!("alice path=/ user={}", cast.carol.email), "the control");
     assert!(cast.cli(&env, &cast.laptop_a, &["remove", "app"]).await.status.success());
+    release_name(&env, &cast.admin, "app").await;
     let mallorys = cast.add(&env, &cast.laptop_m, &[&mallory_app.port.to_string(), "--name", "app", "--private"]).await;
     assert_eq!(hostname(mallorys["public_url"].as_str().unwrap()), app);
     let mut wrong = Vec::new();
@@ -5705,14 +6147,14 @@ async fn a_hostile_server_cannot_make_an_ip_address_the_tunnels_hostname() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// SEC-049's rest, recorded for the owner (ISO-A1): the server still chooses the probe's port. It
-/// answers with the tunnel's own hostname and `public_url = https://<hostname>:<bystander's port>`;
-/// the agent resolves the hostname to 127.0.0.1 (`MAGICPIPES_PROBE_ADDR`, as the harness does for
-/// every tunnel name). The bystander must see no connection. The fix needs the wire change the
-/// owner hasn't decided (the server's own port in the answer, or the agent's). The control: the
+/// SEC-049's rest (ISO-A1): the server must not choose the probe's port. It answers with the
+/// tunnel's own hostname and `public_url = https://<hostname>:<bystander's port>`; the agent
+/// resolves the hostname to 127.0.0.1 (`MAGICPIPES_PROBE_ADDR`, as the harness does for every
+/// tunnel name). The bystander must see no connection. Since the owner approved the wire change
+/// after the audit (protocol 14), the agent keeps the port of the server's public addresses from
+/// its enrollment, as the harness's `config.json` has it, and refuses another. The control: the
 /// same tunnel at the default port is probed where the hostname resolves, not at the bystander.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "SEC-049: the server still chooses the probe's port (needs the owner's wire change)"]
 async fn the_add_probe_connects_only_at_the_servers_own_port() {
     use magicpipes_core::proto::Response as RpcResponse;
     let dir = scratch("probe-port");
@@ -6361,10 +6803,13 @@ async fn one_agent_connection_makes_the_server_hold_no_more_than_its_receive_win
 /// own), connecting again whenever a connection closes, while Alice's machine pings and Alice
 /// reads her tunnels through the API. Each of Alice's requests is answered within 10 s (a bound
 /// that names a hang, not a speed); the times before and during are printed. The controls: they
-/// are answered before, and the flood made at least 1,000 registrations.
+/// are answered before, and the flood made at least 1,000 registrations. The rate on a machine's
+/// registrations (`[agents] max_registrations_per_minute`, on since the audit: SEC-066) is turned
+/// off here, so that the flood is what it was when this was written: with the rate on, nearly all
+/// of it is refused, and how many calls find a tunnel there depends on timing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn one_agents_flood_of_registrations_leaves_others_their_pings_and_pages() {
-    let env = server().await;
+    let env = Env::with_agent_settings(Tls::DevCa, "trusted_proxies = [\"127.0.0.1/32\"]", "max_registrations_per_minute = 0", "").await;
     let cast = Cast::new(&env).await;
     let alice = HostileAgent::connect(&env, &cast.laptop_a.token, Hello::instance("aaaaaaaaaaaaaaaaaaaaaaaa")).await.unwrap();
     let sample = |what: &'static str| {
@@ -6520,12 +6965,12 @@ async fn one_machine_holds_at_most_its_share_of_ports_and_tunnels() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// ISO-Q3, the same per member: one member with several machines (25 by default,
-/// `max_agents_per_user`) holds `max_ports_per_agent` ports on each, and nothing counts them
-/// together. Mallory's three machines, 3 ports each, against a range of 8: Alice's machine must
-/// still get a port. The control: Alice's first port, taken before, works.
+/// SEC-080, ISO-Q3, the same per member: one member with several machines (25 by default,
+/// `max_agents_per_user`) holds `max_ports_per_agent` ports on each, and they are counted
+/// together (`users.max_ports_per_user`: unset, a quarter of the range or a machine's share if
+/// that is more, 3 here). Mallory's three machines, 3 ports each, against a range of 8: Alice's
+/// machine must still get a port. The control: Alice's first port, taken before, works.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "SEC candidate T08-2: one member's machines take every public port; ports are limited per machine only"]
 async fn one_member_cannot_take_every_public_port_with_several_machines() {
     let env = Env::with_agent_settings(Tls::DevCa, "trusted_proxies = [\"127.0.0.1/32\"]", "max_ports_per_agent = 3", "").await;
     let cast = Cast::new(&env).await;
@@ -6546,6 +6991,40 @@ async fn one_member_cannot_take_every_public_port_with_several_machines() {
     }
     let alices = a.rpc(&Rpc::Register(public_port("aport-1"))).await;
     assert_eq!(outcome(&alices), "tunnel", "Mallory's {} machines took {taken} of the 8 ports and Alice's machine got: {alices:?}", machines.len());
+    assert_eq!(taken, 3, "Mallory's machines hold a member's share of the ports together");
+}
+
+/// SEC-080, ISO-Q3, new certificates per member. In ACME mode every new hostname costs an order
+/// from a certificate authority whose limits everyone shares. With
+/// `max_new_certificates_per_user_per_day = 3`, Mallory's two machines add three new names between
+/// them; the fourth is refused with `limit_reached` on either machine, and on a third machine
+/// enrolled afterwards; Alice's machine still adds a name. (The ACME server here is down, as in
+/// `one_machine_orders_at_most_its_share_of_new_certificates`: the order asked for is counted.)
+/// The control: the first three are accepted, on two machines.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_members_machines_order_at_most_their_share_of_new_certificates() {
+    let env = Env::with_settings(Tls::BrokenAcme, "trusted_proxies = [\"127.0.0.1/32\"]", "[users]\nmax_new_certificates_per_user_per_day = 3\n").await;
+    let cast = Cast::new(&env).await;
+    let web = |name: &str| Rpc::Register(RegisterTunnel { visibility: Some(Visibility::Public), ..hostile::http(name) });
+    let m1 = HostileAgent::connect(&env, &cast.laptop_m.token, Hello::default()).await.unwrap();
+    let m2 = HostileAgent::connect(&env, &machine_token(&env, &cast.admin, &cast.mallory.id, "laptop-m2").await, Hello::default()).await.unwrap();
+    for (m, name) in [(&m1, "new-0"), (&m1, "new-1"), (&m2, "new-2")] {
+        assert_eq!(outcome(&m.rpc(&web(name)).await), "tunnel", "the control: {name}");
+    }
+    let m3 = HostileAgent::connect(&env, &machine_token(&env, &cast.admin, &cast.mallory.id, "laptop-m3").await, Hello::default()).await.unwrap();
+    let mut wrong = Vec::new();
+    for (m, what) in [(&m1, "her first machine"), (&m2, "her second"), (&m3, "a third, enrolled afterwards")] {
+        let r = m.rpc(&web("new-3")).await;
+        if outcome(&r) != "limit_reached" {
+            wrong.push(format!("a fourth new name on {what}: {r:?}"));
+        }
+    }
+    let a = HostileAgent::connect(&env, &cast.laptop_a.token, Hello::default()).await.unwrap();
+    let alices = a.rpc(&web("alices-new")).await;
+    if outcome(&alices) != "tunnel" {
+        wrong.push(format!("Alice's machine got no new name once Mallory's had their share: {alices:?}"));
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 /// ISO-Q3, certificates and ACME orders. In ACME mode every new hostname costs an order from a
@@ -6716,14 +7195,18 @@ fn visible_text(html: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// SEC-081's rest, ISO-Q5, a record of what the owner decides (ledger 9s). Two identity providers,
-/// `idp` and `idp3`, never answer their token endpoints while 16 sign-ins through each wait on them
-/// (each provider may hold 8 of the server's 16 exchanges). Bob's sign-in through `idp2`, which
-/// answers, must still work within 10 s. Prints what Bob got and how long it took, and once the
-/// providers are let go, whether `idp2` works again. The controls: `idp2` signs Bob in before, and
-/// both stalled providers have sign-ins waiting at their token endpoints.
+/// SEC-081's rest, ISO-Q5 (the owner's decision 9: a share that shrinks as providers are added).
+/// Two identity providers, `idp` and `idp3`, never answer their token endpoints while 16 sign-ins
+/// through each are sent to them (with three providers each may hold 5 of the server's 16
+/// exchanges). Bob's sign-in through `idp2`, which answers, must still work within 10 s. Prints
+/// what Bob got and how long it took, and once the providers are let go, whether `idp2` works
+/// again. The controls: `idp2` signs Bob in before, and both stalled providers have sign-ins
+/// waiting at their token endpoints, each its whole share.
+///
+/// As first written (T08) the control waited for 8 sign-ins at each stalled provider, the share
+/// of that time, which two providers can't both hold once the third keeps its own; it now waits
+/// for 5 at each. What the test asserts about Bob is unchanged.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "SEC-081: two stalled providers still hold every code exchange (the owner's, ledger 9s)"]
 async fn two_providers_that_never_answer_hold_up_no_third_providers_sign_in() {
     use std::sync::atomic::Ordering::SeqCst;
     let env = server().await;
@@ -6751,7 +7234,7 @@ async fn two_providers_that_never_answer_hold_up_no_third_providers_sign_in() {
     let callbacks = futures_util::future::join_all(pending.iter().map(|(callback, attempt)| env.ui(callback, Some(attempt), None)));
     let probe = async {
         let until = std::time::Instant::now() + Duration::from_secs(10);
-        while idp.token_requests.load(SeqCst) < 8000 || idp3.token_requests.load(SeqCst) < 8000 {
+        while idp.token_requests.load(SeqCst) < 5000 || idp3.token_requests.load(SeqCst) < 5000 {
             assert!(std::time::Instant::now() < until, "the control: sign-ins didn't wait at both providers ({}, {})", idp.token_requests.load(SeqCst) / 1000, idp3.token_requests.load(SeqCst) / 1000);
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -6772,6 +7255,7 @@ async fn two_providers_that_never_answer_hold_up_no_third_providers_sign_in() {
     println!("SEC-081's rest: {} and {} sign-ins waiting at idp and idp3; Bob through idp2 during: {what} after {took:?}; once they answer: cookie {}", waiting.0, waiting.1, after.cookie.is_some());
     assert!(after.cookie.is_some(), "the control: idp2 signs Bob in once the stalled providers answer");
     assert!(during.is_ok_and(|r| r.cookie.is_some()), "Bob's sign-in through idp2 failed while {} and {} sign-ins waited at two other providers: {what}", waiting.0, waiting.1);
+    assert_eq!(waiting, (5, 5), "each stalled provider holds its share of the exchanges, a third of 16");
 }
 
 /// LR-34, ISO-Q3 (the agent's side), `CLAUDE.md` "The agent stays small". A writable terminal's
@@ -7380,12 +7864,16 @@ async fn echoed_port_connection(port: u16) -> Option<tokio::net::TcpStream> {
 
 /// SEC-091, ISO-Q1, CWE-770. One member's TCP port tunnel can't take every place of the server's
 /// port connections from another member's: with `[ports] max_connections = 8`, Mallory's
-/// `--allow-any` TCP tunnel, whose application never closes a connection, holds 8 connections
-/// (each echoed, so each is through to her application); Alice's `--allow-any` TCP tunnel must
-/// still take a connection and echo it, and her application see it. The controls: Alice's tunnel
-/// echoes before Mallory's 8, and all 8 of Mallory's got through.
+/// `--allow-any` TCP tunnel, whose application never closes a connection, tries to hold 8
+/// connections (each echoed, so each is through to her application); Alice's `--allow-any` TCP
+/// tunnel must still take a connection and echo it, and her application see it. The controls:
+/// Alice's tunnel echoes before Mallory's connections; Mallory's got through to her application
+/// up to her share (a quarter of the pool, 2) and no further.
+///
+/// As first written (T10) the control was that all 8 of Mallory's got through, which is the
+/// finding itself: with a share per member she can't hold 8 of 8, so the control now says what
+/// she holds after trying for all of them. What the test asserts about Alice is unchanged.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "SEC-091 (open, the owner's number): one member's port tunnel holds every place of [ports] max_connections"]
 async fn one_members_port_tunnel_cannot_hold_every_port_connection() {
     let env = Env::with_settings(Tls::DevCa, "trusted_proxies = [\"127.0.0.1/32\"]", "max_connections = 8\n").await;
     let cast = Cast::new(&env).await;
@@ -7397,27 +7885,65 @@ async fn one_members_port_tunnel_cannot_hold_every_port_connection() {
         let control = echoed_port_connection(alices).await;
         assert!(control.is_some(), "the control: Alice's port tunnel echoes before Mallory's connections");
     }
-    // The control's connection is closed; its place may take a moment to come back, so Mallory
-    // tries again until she holds 8 (at most 30 s).
-    let mut held = Vec::new();
-    let until = std::time::Instant::now() + Duration::from_secs(30);
-    while held.len() < 8 {
-        assert!(std::time::Instant::now() < until, "the control: Mallory got only {} connections through", held.len());
+    // Mallory tries for all 8 places and keeps every connection she gets; five tries in a row
+    // that the server turns away are where she stops.
+    let (mut held, mut turned_away) = (Vec::new(), 0);
+    while held.len() < 8 && turned_away < 5 {
         match echoed_port_connection(mallorys).await {
-            Some(c) => held.push(c),
-            None => tokio::time::sleep(Duration::from_millis(100)).await,
+            Some(c) => {
+                held.push(c);
+                turned_away = 0;
+            }
+            None => {
+                turned_away += 1;
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
         }
     }
-    assert!(mallory_app.accepted() >= 8, "the control: Mallory's application holds {} connections", mallory_app.accepted());
+    assert_eq!(held.len(), 2, "the control: of the 8 places Mallory tried for, her tunnel holds her share, a quarter");
+    assert!(mallory_app.accepted() >= 2, "the control: Mallory's application holds {} connections", mallory_app.accepted());
     let seen = alice_app.accepted();
     let alice = echoed_port_connection(alices).await;
     assert!(
         alice.is_some() && alice_app.accepted() > seen,
-        "with Mallory holding 8 connections, Alice's port tunnel took none: echoed {}, her application saw {} new",
+        "with Mallory holding all she can, Alice's port tunnel took none: echoed {}, her application saw {} new",
         alice.is_some(),
         alice_app.accepted() - seen
     );
+    // A place Mallory gives back is hers to take again: the share counts open connections.
+    held.pop();
+    env.eventually("a place Mallory gave back can be taken again", Duration::from_secs(10), || async { echoed_port_connection(mallorys).await.is_some() }).await;
     drop(held);
+}
+
+/// SEC-091, ISO-Q1, CWE-770. One client address can't take every place of the server's port
+/// connections either: with `[ports] max_connections = 8`, a member's share of all 8 and
+/// `max_connections_per_client = 2`, the address 203.0.113.7 (named by a trusted proxy's PROXY
+/// header) holds 2 connections to Alice's `--allow-any` TCP tunnel and its third is turned away;
+/// 203.0.113.8 still gets one through. The controls: the first two echoed, and a place the
+/// address gives back is its to take again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_address_holds_only_its_share_of_port_connections() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let ports = "max_connections = 8\nmax_connections_per_member = 8\nmax_connections_per_client = 2\nproxy_protocol = true\n";
+    let env = Env::with_settings(Tls::DevCa, "trusted_proxies = [\"127.0.0.1/32\"]", ports).await;
+    let cast = Cast::new(&env).await;
+    let app = entry::CountingTcp::start().await;
+    let port = cast.add(&env, &cast.laptop_a, &[&app.port.to_string(), "--tcp", "--allow-any", "--name", "adb"]).await["public_port"].as_u64().unwrap() as u16;
+    let from = |client: &'static str| async move {
+        let mut tcp = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.ok()?;
+        tcp.write_all(format!("PROXY TCP4 {client} 127.0.0.1 40000 {port}\r\nping").as_bytes()).await.ok()?;
+        let mut got = [0u8; 4];
+        tokio::time::timeout(Duration::from_secs(5), tcp.read_exact(&mut got)).await.ok()?.ok()?;
+        (&got == b"ping").then_some(tcp)
+    };
+    let mut held = vec![from("203.0.113.7").await, from("203.0.113.7").await];
+    assert!(held.iter().all(Option::is_some), "the control: the address's first two connections echo");
+    assert!(from("203.0.113.7").await.is_none(), "a third connection from one address got through, past max_connections_per_client = 2");
+    let other = from("203.0.113.8").await;
+    assert!(other.is_some(), "with one address at its limit, another address's connection was turned away");
+    held.pop();
+    env.eventually("a place the address gave back can be taken again", Duration::from_secs(10), || async { from("203.0.113.7").await.is_some() }).await;
 }
 
 /// LR-57, SEC-088, ISO-Q5. A session that ends on an I/O error says so in the server's log, every

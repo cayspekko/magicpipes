@@ -824,6 +824,8 @@ async fn enroll(server: &str, token: &str, ca_pem: Option<String>, tls: &Arc<rus
         connections: before.as_ref().and_then(|c| c.connections),
         // And whether the server may ask for an upgrade, but only the same server.
         allow_remote_upgrade: before.as_ref().is_some_and(|c| c.allow_remote_upgrade && c.server == server),
+        // What this server says now, or nothing yet from one that doesn't say (SEC-049).
+        public_port: enrolled.public_port,
     };
     cfg.save().map_err(|e| ErrorInfo::new(ErrorCode::ConfigError, format!("{e:#}")))?;
     Ok(enrolled)

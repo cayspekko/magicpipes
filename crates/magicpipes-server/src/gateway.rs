@@ -13,7 +13,7 @@ use hyper_util::rt::TokioIo;
 use magicpipes_core::error::ErrorCode;
 use magicpipes_core::mux::{self, Mode, MuxStream};
 use magicpipes_core::proto::{
-    self, ErrorBody, INSTANCE_HEADER, PROTOCOL_HEADER, PROTOCOL_VERSION, REMOTE_UPGRADE_HEADER, REPLACES_HEADER, Request as Rpc, Response as RpcResponse,
+    self, ErrorBody, INSTANCE_HEADER, PROTOCOL_HEADER, PROTOCOL_VERSION, PUBLIC_PORT_HEADER, REMOTE_UPGRADE_HEADER, REPLACES_HEADER, Request as Rpc, Response as RpcResponse,
     UPGRADE_PROTOCOL, VERSION_HEADER,
 };
 use tokio::io::AsyncWriteExt;
@@ -84,6 +84,8 @@ pub async fn connect(State(app): State<AppState>, mut req: Request) -> Response 
     resp.headers_mut().insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
     resp.headers_mut().insert(header::UPGRADE, HeaderValue::from_static(UPGRADE_PROTOCOL));
     resp.headers_mut().insert(PROTOCOL_HEADER, HeaderValue::from(PROTOCOL_VERSION));
+    // Protocol 14: the port of public addresses, which an agent not told at enrollment keeps.
+    resp.headers_mut().insert(PUBLIC_PORT_HEADER, HeaderValue::from(app.control.config().url_port()));
     resp
 }
 

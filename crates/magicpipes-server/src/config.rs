@@ -720,6 +720,21 @@ pub struct AgentsConfig {
     /// have up to 128 MiB of data on its way to the server. An agent asking for more goes on with
     /// these.
     pub max_connections: usize,
+    /// Tunnels one agent may add, change or remove per minute: each is a row in the audit log
+    /// and a new route table for everyone (SEC-066). Registering a tunnel again as it is, which
+    /// is what an agent does when it reconnects, isn't counted, and a removal is counted but
+    /// never refused. Unset: 60, or `max_tunnels_per_agent` if that is more, so an agent can
+    /// always bring all its tunnels back at once. 0: no limit.
+    pub max_registrations_per_minute: Option<u32>,
+    /// Days a removed tunnel's name is kept for whoever had it (SEC-007, SEC-012's remainder):
+    /// only the same person's machines, or the same service agent, take it again, and a name
+    /// that was private comes back only as private. An administrator releases a name sooner.
+    /// 0: names are free as soon as their tunnel is removed. At most 365.
+    pub name_hold_days: u32,
+    /// Names that may be kept at once for one person (across their machines) or one service
+    /// agent. At the limit their new tunnels take only names they already hold, so a name is
+    /// never dropped early to make room. 0: no limit.
+    pub max_held_names: usize,
 }
 
 impl Default for AgentsConfig {
@@ -731,6 +746,9 @@ impl Default for AgentsConfig {
             max_new_certificates_per_day: 20,
             enrollment_ttl_secs: 3600,
             max_connections: 4,
+            max_registrations_per_minute: None,
+            name_hold_days: 30,
+            max_held_names: 1000,
         }
     }
 }
@@ -802,6 +820,22 @@ pub struct UsersConfig {
     /// Machines a member may enroll for themself, counting tokens not used yet, since limits per
     /// agent would otherwise multiply with every machine. 0: no limit. Administrators aren't limited.
     pub max_agents_per_user: usize,
+    /// Tunnels a member may have across all their machines, since `max_tunnels_per_agent` would
+    /// otherwise multiply with every machine (SEC-080). 0: no limit. Administrators aren't
+    /// limited, and a service agent has only the limits per agent.
+    pub max_tunnels_per_user: usize,
+    /// Public TCP/UDP ports a member may hold across all their machines. Unset: a quarter of the
+    /// `[ports] range`, or `max_ports_per_agent` if that is more, so one member's machines can't
+    /// take the whole range. 0: no limit. Administrators aren't limited.
+    pub max_ports_per_user: Option<usize>,
+    /// With ACME, new HTTPS hostnames (certificate orders) a member's machines may add per 24
+    /// hours, together. 0: no limit. Administrators aren't limited.
+    pub max_new_certificates_per_user_per_day: usize,
+    /// Single sign-ons being finished with their providers at once (the code exchange). Each
+    /// provider may hold an equal share of them, at most half, so providers that stop answering
+    /// hold up only their own sign-ins (SEC-081); with more providers than places each holds
+    /// one, and that no longer follows.
+    pub max_sign_in_exchanges: usize,
     /// How often a single sign-on's session is checked with its provider, through the refresh token
     /// it gave: a refusal ends the session, and an answer updates tag rules. 0: never.
     pub sso_recheck_secs: u64,
@@ -820,6 +854,10 @@ impl Default for UsersConfig {
             bootstrap_admins: Vec::new(),
             allowed_email_domains: Vec::new(),
             max_agents_per_user: 25,
+            max_tunnels_per_user: 100,
+            max_ports_per_user: None,
+            max_new_certificates_per_user_per_day: 20,
+            max_sign_in_exchanges: 16,
             sso_recheck_secs: 3600,
             disable_idle_after_days: 0,
         }
@@ -872,6 +910,12 @@ pub struct PortsConfig {
     pub proxy_protocol: bool,
     /// Open TCP connections across all port tunnels.
     pub max_connections: usize,
+    /// Of those, what one member's tunnels may hold, across all their machines (a service agent
+    /// counts as a member of its own). Unset: a quarter of `max_connections` (SEC-091).
+    pub max_connections_per_member: Option<usize>,
+    /// Of those, what one client address may hold (an IPv6 /48 counts as one, as on the other
+    /// listeners).
+    pub max_connections_per_client: usize,
     /// Close a TCP connection after this long with no byte moving in either direction. Off by
     /// default: plenty of protocols keep a quiet connection open on purpose.
     pub tcp_idle_timeout_secs: Option<u64>,
@@ -889,6 +933,8 @@ impl Default for PortsConfig {
             public_host: None,
             proxy_protocol: false,
             max_connections: 10_000,
+            max_connections_per_member: None,
+            max_connections_per_client: 256,
             tcp_idle_timeout_secs: None,
             udp_idle_timeout_secs: 60,
             udp_max_flows: 128,
@@ -1023,6 +1069,12 @@ impl Config {
         if !(1..=magicpipes_core::proto::MAX_CONNECTIONS).contains(&self.agents.max_connections) {
             bail!("agents.max_connections must be between 1 and {}", magicpipes_core::proto::MAX_CONNECTIONS);
         }
+        if !(2..=256).contains(&self.users.max_sign_in_exchanges) {
+            bail!("users.max_sign_in_exchanges must be between 2 and 256");
+        }
+        if self.agents.name_hold_days > 365 {
+            bail!("agents.name_hold_days must be at most 365");
+        }
         if self.tls.mode == TlsMode::Files && (self.tls.cert_file.is_none() || self.tls.key_file.is_none()) {
             bail!("tls.mode = \"files\" requires tls.cert_file and tls.key_file");
         }
@@ -1094,6 +1146,32 @@ impl Config {
     /// The configured port range, or `None` when port tunnels are off.
     pub fn port_range(&self) -> Option<PortRange> {
         self.ports.range.as_deref().and_then(|r| PortRange::parse(r).ok())
+    }
+
+    /// Public ports one member may hold across their machines (`users.max_ports_per_user`);
+    /// `None`: no limit.
+    pub fn max_ports_per_user(&self) -> Option<usize> {
+        let max = match self.users.max_ports_per_user {
+            Some(n) => n,
+            None => self.port_range().map_or(0, |r| (r.len() / 4).max(self.agents.max_ports_per_agent)),
+        };
+        (max > 0).then_some(max)
+    }
+
+    /// Tunnels one agent may add, change or remove per minute
+    /// (`agents.max_registrations_per_minute`); `None`: no limit.
+    pub fn registrations_per_minute(&self) -> Option<u32> {
+        let max = match self.agents.max_registrations_per_minute {
+            Some(n) => n,
+            None => 60.max(u32::try_from(self.agents.max_tunnels_per_agent).unwrap_or(u32::MAX)),
+        };
+        (max > 0).then_some(max)
+    }
+
+    /// How long a removed tunnel's name is kept for whoever had it (`agents.name_hold_days`), in
+    /// seconds; 0: not at all.
+    pub fn name_hold_secs(&self) -> i64 {
+        i64::from(self.agents.name_hold_days) * 86_400
     }
 
     /// `tcp://host:port` or `udp://host:port`.
@@ -1355,6 +1433,7 @@ mode = "dev-ca"
 [ports]
 range = "65500-65535"
 tcp_idle_timeout_secs = 600
+max_connections_per_member = 300
 [users]
 bootstrap_admins = ["ann@example.com"]
 allowed_email_domains = ["example.com"]
@@ -1407,10 +1486,42 @@ key_file = "/data/provided-certs/abc.key"
         c.validate().unwrap();
         let written = c.to_toml().unwrap();
         assert_eq!(c.tls.certificates.len(), 2);
-        for line in ["kind = \"github\"", "[[tls.certificates]]", "cert_file = \"/data/provided-certs/abc.crt\"", "client_secret_file = \"/data/oidc-secrets/authentik\"", "trust_email = true", "allow_unverified_admin = true", "body_idle_timeout_secs = 90", "allow_cookie_domain = true", "max_connections = 100", "max_connections_per_client = 10", "tcp_idle_timeout_secs = 600", "max_agents_per_user = 3", "jwks_url = \"https://team.example.com/certs\"", "auto_create = true", "sign_out_url = \"https://team.example.com/logout\"", "[smtp]", "password_file = \"/data/smtp-password\""] {
+        for line in ["kind = \"github\"", "[[tls.certificates]]", "cert_file = \"/data/provided-certs/abc.crt\"", "client_secret_file = \"/data/oidc-secrets/authentik\"", "trust_email = true", "allow_unverified_admin = true", "body_idle_timeout_secs = 90", "allow_cookie_domain = true", "max_connections = 100", "max_connections_per_client = 10", "tcp_idle_timeout_secs = 600", "max_connections_per_member = 300", "max_connections_per_client = 256", "max_agents_per_user = 3", "jwks_url = \"https://team.example.com/certs\"", "auto_create = true", "sign_out_url = \"https://team.example.com/logout\"", "[smtp]", "password_file = \"/data/smtp-password\""] {
             assert!(written.contains(line), "{line} in {written}");
         }
         assert_eq!(written.matches("kind = ").count(), 1, "a provider that speaks OpenID Connect doesn't say so: {written}");
+    }
+
+    /// SEC-080, SEC-066's rest: the limits per member and the registration rate when the file
+    /// doesn't set them. Ports follow the range (a quarter, or a machine's share if that is
+    /// more); the rate is 60 a minute, or a machine's tunnels if that is more; 0 turns each off.
+    #[test]
+    fn limits_per_member_and_the_registration_rate_have_defaults() {
+        let with = |extra: &str| toml::from_str::<Config>(&format!("base_domain = \"t.example.com\"\n[management]\nhostname = \"example.com\"\n{extra}")).unwrap();
+        let c = with("");
+        assert_eq!((c.users.max_tunnels_per_user, c.users.max_new_certificates_per_user_per_day, c.users.max_sign_in_exchanges), (100, 20, 16));
+        assert_eq!((c.max_ports_per_user(), c.registrations_per_minute()), (None, Some(60)), "no port range: nothing to share");
+        assert_eq!(with("[ports]\nrange = \"65500-65535\"").max_ports_per_user(), Some(10), "a quarter of 36 is less than a machine's 10");
+        assert_eq!(with("[ports]\nrange = \"60000-60999\"").max_ports_per_user(), Some(250));
+        assert_eq!(with("[ports]\nrange = \"60000-60007\"\n[agents]\nmax_ports_per_agent = 3").max_ports_per_user(), Some(3));
+        assert_eq!(with("[ports]\nrange = \"60000-60999\"\n[users]\nmax_ports_per_user = 40").max_ports_per_user(), Some(40));
+        assert_eq!(with("[ports]\nrange = \"60000-60999\"\n[users]\nmax_ports_per_user = 0").max_ports_per_user(), None);
+        assert_eq!(with("[agents]\nmax_tunnels_per_agent = 200").registrations_per_minute(), Some(200));
+        assert_eq!(with("[agents]\nmax_registrations_per_minute = 30").registrations_per_minute(), Some(30));
+        assert_eq!(with("[agents]\nmax_registrations_per_minute = 0").registrations_per_minute(), None);
+        let mut few = with("[users]\nmax_sign_in_exchanges = 1");
+        assert!(few.validate().unwrap_err().to_string().contains("max_sign_in_exchanges"));
+    }
+
+    /// SEC-007, SEC-012's remainder: a removed tunnel's name is kept 30 days unless the file says
+    /// otherwise; 0 turns the hold off, and more than a year is a mistake.
+    #[test]
+    fn a_removed_tunnels_name_is_held_thirty_days_by_default() {
+        let with = |extra: &str| toml::from_str::<Config>(&format!("base_domain = \"t.example.com\"\n[management]\nhostname = \"example.com\"\n{extra}")).unwrap();
+        let c = with("");
+        assert_eq!((c.agents.name_hold_days, c.name_hold_secs(), c.agents.max_held_names), (30, 30 * 86_400, 1000));
+        assert_eq!(with("[agents]\nname_hold_days = 0").name_hold_secs(), 0);
+        assert!(with("[agents]\nname_hold_days = 366").validate().unwrap_err().to_string().contains("name_hold_days"));
     }
 
     /// LR-44, ASVS 14.2 / 16.2, CWE-532: an administrator writes a secret inline by mistake (an

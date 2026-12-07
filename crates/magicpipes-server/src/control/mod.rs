@@ -29,6 +29,7 @@ mod email;
 pub mod alerts;
 pub mod checks;
 pub mod health;
+mod held;
 pub mod history;
 mod hostnames;
 mod metrics;
@@ -68,7 +69,7 @@ use crate::certs::CertManager;
 use crate::config::Config;
 use crate::data::{AccessPolicy, AgentLink, DataPlane, GatewayKey, Route, RouteStats, RouteTable, TunnelUser};
 use crate::store::{Store, TunnelRow};
-pub use device::{API_PASS_SECS, DEVICE_LOGIN_TTL, DevicePoll, Purpose};
+pub use device::{DEVICE_LOGIN_TTL, DevicePoll, Purpose};
 pub use email::{AcceptError, INVITATION_DAYS, InvitationView, LinkError, OpenInvitation, SIGN_IN_LINK_MINUTES};
 pub use hostnames::HostnameView;
 pub use oidc::SignInError;
@@ -78,7 +79,7 @@ pub use settings::{CertificateView, GENERATED_CONFIG, NewProvider, NewSmtp, Prov
 pub use ssh::looks_private as looks_like_private_key;
 pub use tags::{EnrollmentOptions, TagView};
 pub use totp::{CodeError, SignedIn, TotpSetup};
-pub use users::{Login, LoginError, MIN_PASSWORD_CHARS, UserView};
+pub use users::{Login, LoginError, MIN_PASSWORD_CHARS, StillTheirs, UserView};
 pub use views::{AgentView, TunnelView};
 
 pub struct ControlPlane {
@@ -132,6 +133,11 @@ struct State {
     next_conn_id: u64,
     /// Per agent: when each of its recent tunnels needed a new certificate order.
     cert_orders: HashMap<String, Vec<Instant>>,
+    /// The same per member, across their machines, kept apart so that removing a machine gives
+    /// its member nothing back (SEC-080). An entry per member with an order in the last day.
+    member_cert_orders: HashMap<String, Vec<Instant>>,
+    /// Per agent: what it may still add, change or remove this minute ([`registry::Allowance`]).
+    registrations: HashMap<String, registry::Allowance>,
     dir: directory::Directory,
     /// SSH tunnels' host keys, by tunnel id (`store::ssh_host_keys`).
     host_keys: HashMap<String, String>,
@@ -341,6 +347,7 @@ impl ControlPlane {
         let effective = settings::effective_config(&cfg, &store, &certs)?;
         let sign_in = RwLock::new(Arc::new(settings::SignIn::new(&effective, &file_providers, file_mailer.as_ref())));
         settings::write_generated(&effective);
+        let oidc_exchanges = Semaphore::new(cfg.users.max_sign_in_exchanges);
         let cp = Arc::new(Self {
             cfg,
             store,
@@ -356,7 +363,7 @@ impl ControlPlane {
             file_mailer,
             sign_in,
             settings_lock: Mutex::new(()),
-            oidc_exchanges: Semaphore::new(oidc::MAX_EXCHANGES),
+            oidc_exchanges,
             oidc_per_provider: oidc::PerProvider::default(),
             proxy_auth,
             mail: email::MailState::default(),
@@ -547,7 +554,7 @@ impl ControlPlane {
                 // Beside `enrollment.create`, which says who made the token: that it was used, and for whom.
                 let owner = self.state.lock().unwrap().dir.owner(&agent_id).unwrap_or("-").to_string();
                 self.audit(&Principal::Agent(agent_id.clone()), "agent.enroll", &agent_id, &format!("{name} owner={owner}"));
-                Ok(proto::EnrollResponse { agent_id, agent_token, base_domain: self.cfg.base_domain.clone() })
+                Ok(proto::EnrollResponse { agent_id, agent_token, base_domain: self.cfg.base_domain.clone(), public_port: Some(self.cfg.url_port()) })
             }
             None => Err(err(ErrorCode::InvalidEnrollmentToken, "enrollment token is invalid, expired or already used")),
         }
@@ -561,6 +568,9 @@ impl ControlPlane {
         if !authz::authorize(who, Action::Manage, st.agent_resource(agent_id)) {
             return Ok(false);
         }
+        // Its tunnels' names are kept for its owner; a service agent's for itself, so for nobody
+        // until they are released or the hold ends.
+        self.hold_names(&st, st.tunnels.values().filter(|t| t.row.agent_id == agent_id).map(|t| &t.row))?;
         if !self.store.delete_agent(agent_id).map_err(internal)? {
             return Ok(false);
         }

@@ -7,8 +7,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use magicpipes_core::mux::MuxStream;
 use magicpipes_core::proto::{self, StreamStatus};
 use tokio::net::UdpSocket;
+use tokio_util::sync::CancellationToken;
 
-pub async fn relay(mut stream: MuxStream, host: &str, port: u16, streams_ok: &AtomicU64, reasons: bool) {
+/// Relays a client's datagrams until the server ends the stream or the tunnel is removed
+/// (`removed`: the agent's own end to it, whatever the server does; SEC-090).
+pub async fn relay(mut stream: MuxStream, host: &str, port: u16, streams_ok: &AtomicU64, reasons: bool, removed: CancellationToken) {
     let socket = match connect(host, port).await {
         Ok(s) => s,
         Err(e) => {
@@ -48,6 +51,7 @@ pub async fn relay(mut stream: MuxStream, host: &str, port: u16, streams_ok: &At
     tokio::select! {
         _ = to_local => {}
         _ = from_local => {}
+        _ = removed.cancelled() => {}
     }
 }
 
