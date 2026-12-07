@@ -295,6 +295,7 @@ All twelve were gone through on 2026-12-02 and 2026-12-03. **Not yet decided**: 
 | 2026-12-03 | 12. The comparison's proposals and a `SECURITY.md` ("For the owner" 9v, 9w) | **as proposed**. Done now: the six proposals are in `docs/ROADMAP.md` ("Security: what the 2026-11 audit proposed", phases 13 to 13c), in the auditor's order: a required second factor; API tokens that can't create lasting access; a signed identity for applications; an audit log export; an IP allow-list for HTTP tunnels; Public Suffix List guidance. `SECURITY.md` is at the repository's root, from the draft, with GitHub's private vulnerability reporting as the way to report and the draft's time frames (7 days to answer; 30 days for the serious, 90 for the rest). **Still the owner's to do**: turn on private vulnerability reporting in the repository's settings (the link in the file leads nowhere until then) | "Yes, as proposed" |
 | 2026-12-03 | Exceptions, group 1 (what the product is for; EXC-03 and EXC-04 as clarified: anonymous only on a public tunnel): EXC-01, EXC-03, EXC-04, EXC-09, EXC-16 | **accepted** (`EXCEPTIONS.md`) | "accept" |
 | 2026-12-03 | Exceptions, group 2 (what whoever runs the server can see): EXC-02, EXC-06, EXC-07, EXC-12 | **accepted** (`EXCEPTIONS.md`) | "Accept" |
+| 2026-12-07 | Exceptions, group 3 (limits that come from how networks and standard tools work): EXC-08, EXC-10, EXC-14, EXC-17, EXC-21 | **accepted** (`EXCEPTIONS.md`) | "Accept" |
 
 **The two that matter most (SEC-013 is High and open until decided; SEC-012 was High):**
 

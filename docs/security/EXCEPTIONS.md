@@ -47,20 +47,20 @@ really bounded as the documentation says, is the person told, and does a test ho
 | EXC-05 | The admin token always works, takes no second factor and has no control in the UI | T03 | proposed (T03), below |
 | EXC-06 | That a private tunnel exists is visible: a sign-in redirect where an unknown name gets 404, and "no access" against "not found" once signed in | T01 | **accepted by the owner, 2026-12-03**; was: proposed (T01), below |
 | EXC-07 | With per-name ACME certificates, every tunnel hostname is in public certificate logs | T07 | **accepted by the owner, 2026-12-03**; was: proposed (T07), below |
-| EXC-08 | A UDP allow-list is not authentication: a source address can be forged | T04 | proposed (T04), below |
+| EXC-08 | A UDP allow-list is not authentication: a source address can be forged | T04 | **accepted by the owner, 2026-12-07**; was: proposed (T04), below |
 | EXC-09 | The agent reaches sockets and folders as its own user; file permissions don't carry through. `--allow-sensitive-socket` and `--allow-sensitive-root` lift the refusals | T05 | **accepted by the owner, 2026-12-03**; was: proposed (T05), below |
-| EXC-10 | Trust on first use: `--local-https` certificates, RDP certificates, SSH host keys for the browser terminal | T04, T05 | proposed (T04, T05), below |
+| EXC-10 | Trust on first use: `--local-https` certificates, RDP certificates, SSH host keys for the browser terminal | T04, T05 | **accepted by the owner, 2026-12-07**; was: proposed (T04, T05), below |
 | EXC-11 | Windows: the IPC pipe's default ACL, state files under the profile's ACL, only the last path component protected against symlinks | T05 | proposed (T08) with an honest text, below; nothing on Windows was tested, and SEC-050 and SEC-051 stay open (deferred) |
 | EXC-12 | Browser RDP and VNC sessions are readable by the server; VNC also through `magicpipes connect`, since most VNC servers don't encrypt | T04 | **accepted by the owner, 2026-12-03**; was: proposed (T04), below |
 | EXC-13 | Tunnels and the management host share a registrable domain, so browsers treat them as one site, unless the base domain is on the Public Suffix List. `public.allow_cookie_domain` removes one of the mitigations | T02 | proposed (T02), below |
-| EXC-14 | Removal at the identity provider lags: up to `sso_recheck_secs` with a refresh token, up to `session_max_age_secs` without. No SCIM, no back-channel logout. API tokens and machines outlive it until the account is disabled | T03 | proposed (T03), below |
+| EXC-14 | Removal at the identity provider lags: up to `sso_recheck_secs` with a refresh token, up to `session_max_age_secs` without. No SCIM, no back-channel logout. API tokens and machines outlive it until the account is disabled | T03 | **accepted by the owner, 2026-12-07**; was: proposed (T03), below |
 | EXC-15 | No device posture: access is who you are and your tags, plus the network for ports | T08 | proposed (T08), below |
 | EXC-16 | Where a machine's user opted in (`--upgrade --allow-remote`), the server can have it install a genuine newer release | T05 | **accepted by the owner, 2026-12-03**; was: proposed (T05), below; SEC-054 is its open edge |
-| EXC-17 | Visitors of one tunnel share pooled connections to its application, so an application must not tie identity to a connection | T02 | proposed (T02), below |
+| EXC-17 | Visitors of one tunnel share pooled connections to its application, so an application must not tie identity to a connection | T02 | **accepted by the owner, 2026-12-07**; was: proposed (T02), below |
 | EXC-18 | Four client addresses can hold one agent connection's 224 data streams, and 14 all four connections' | T06 | proposed (T06), below; covers SEC-055 |
 | EXC-19 | Plain HTTP to this machine is allowed for providers and webhooks, and debug builds trust `MAGICPIPES_TEST_RELEASE_KEY`, both for tests | T07 | proposed (T07), below, with its text corrected: plain HTTP to this machine is allowed in release builds too. Covers SEC-078 |
 | EXC-20 | A second factor is each person's choice; an administrator can't require it | T03 | proposed (T03), below |
-| EXC-21 | The agent-to-application leg is plain TCP unless the application speaks TLS (`--local-https`), including to another host on the LAN with `--host` | T05 | proposed (T05), below |
+| EXC-21 | The agent-to-application leg is plain TCP unless the application speaks TLS (`--local-https`), including to another host on the LAN with `--host` | T05 | **accepted by the owner, 2026-12-07**; was: proposed (T05), below |
 | EXC-22 | Each agent connection may make the server hold about 184 MiB (documented; 123 to 155 MiB measured, 200 to 215 MiB by reading), 736 MiB a machine at the default four connections | T06 | proposed (T06), figures corrected in T08 (SEC-082), below |
 | EXC-24 | ASVS Level 2 requirements the product doesn't meet and no attack was traced for: no breached or common password check (6.2.4, 6.2.12), no inactivity timeout for sessions and tunnel cookies (7.3.1), unlimited concurrent sessions (7.1.2), no written key-management policy and no versioned algorithms (11.1, 11.2.2), no OCSP stapling or ECH (12.1.4, 12.1.5), no CSP reporting or COOP on the callback page (3.4.7, 3.4.8) (T02 and T03 reviews; lead LR-14) | T08 | proposed (T08), below |
 | EXC-23 | Credentials are as wide as their user: an API token carries the whole role, a connect pass every tunnel its user may reach, an SSH key every SSH tunnel; none narrows to one tunnel or to read-only, and an API token can add an SSH key, a machine or another token (lead L02, T01) | T08 | proposed (T08), below |
@@ -157,7 +157,7 @@ really bounded as the documentation says, is the person told, and does a test ho
   the limit is now about 28 (T09 review)
 
 ### EXC-17 Visitors of one tunnel share pooled connections to its application
-- **Status**: proposed (T02)
+- **Status**: **accepted by the owner, 2026-12-07** ("Accept"). Before that: proposed (T02)
 - **What isn't met**: nothing an invariant names; an application that ties identity to a TCP
   connection (NTLM, "first request authenticates the connection") would mix visitors
 - **Why**: reusing connections to the application is most of the proxy's speed
@@ -191,7 +191,7 @@ really bounded as the documentation says, is the person told, and does a test ho
 - **Look again**: T08 (a setting to turn it off once an administrator account exists)
 
 ### EXC-14 Removal at the identity provider lags
-- **Status**: proposed (T03). SEC-030 (removing the provider *here* leaves its sessions) is not
+- **Status**: **accepted by the owner, 2026-12-07** ("Accept"). Before that: proposed (T03). SEC-030 (removing the provider *here* leaves its sessions) is not
   part of it and stays a finding
 - **What isn't met**: ISO-I6 for a person removed at the provider: up to `sso_recheck_secs` with
   a refresh token, up to `session_max_age_secs` without; API tokens and machines until the
@@ -219,7 +219,7 @@ really bounded as the documentation says, is the person told, and does a test ho
 - **Look again**: T08 proposal: a setting that requires sign-in codes for password accounts or for administrators
 
 ### EXC-08 A UDP allow-list is not authentication
-- **Status**: proposed (T04)
+- **Status**: **accepted by the owner, 2026-12-07** ("Accept"). Before that: proposed (T04)
 - **What isn't met**: ASVS 8.1.3 for UDP ports: the network attribute an allow-list decides on
   (the source address) is whatever the sender wrote
 - **Why**: UDP has no handshake; nothing at this layer proves a datagram's source
@@ -241,7 +241,7 @@ really bounded as the documentation says, is the person told, and does a test ho
 - **Look again**: T08 (one sentence on reflection in the README)
 
 ### EXC-10 Trust on first use: RDP certificates and SSH host keys for the browser terminal
-- **Status**: proposed (T04) for these two; `--local-https` certificates are the entry below (T05)
+- **Status**: **accepted by the owner, 2026-12-07** ("Accept"). Before that: proposed (T04) for these two; `--local-https` certificates are the entry below (T05)
 - **What isn't met**: ASVS 12.3.2, 12.3.4 (the identity of an internal service is verified) on
   the first connection to a machine
 - **Why**: the machines are the user's own, behind the agent, with self-made keys; there is no
@@ -405,7 +405,7 @@ really bounded as the documentation says, is the person told, and does a test ho
 - **Look again**: T07 (the release keys and pipeline), T08
 
 ### EXC-21 The agent-to-application leg is plain TCP unless the application speaks TLS
-- **Status**: proposed (T05)
+- **Status**: **accepted by the owner, 2026-12-07** ("Accept"). Before that: proposed (T05)
 - **What isn't met**: ASVS 12.3.1, 12.3.3 between the agent and its target, on another host of
   the LAN too when `--host` names one
 - **Why**: local applications mostly listen in plain HTTP on loopback
