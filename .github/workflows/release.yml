@@ -24,8 +24,12 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-# The toolchain is pinned (dtolnay/rust-toolchain@1.99) to the workspace rust-version and the
-# Dockerfile, so new compiler or clippy releases never break a release build.
+# The toolchain is pinned (dtolnay/rust-toolchain's 1.99 branch) to the workspace rust-version and
+# the Dockerfile, so new compiler or clippy releases never break a release build.
+#
+# Every action is named by the commit its tag pointed to when it was pinned, with the tag in a
+# comment: a tag can be moved to other code, a commit can't. The README's "CI and releases" says
+# how to move a pin.
 
 jobs:
   name:
@@ -35,7 +39,7 @@ jobs:
     outputs:
       tag: ${{ steps.name.outputs.tag }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
       - name: Check the tag
@@ -74,11 +78,12 @@ jobs:
         os: [ubuntu-24.04, macos-15]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.99
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@263313d2989f864a2b8613f97277288638e7d8f8 # 1.99
         with:
           components: clippy
-      - uses: Swatinem/rust-cache@v2
+      # Nothing this job compiles is shipped, so it may use the cache CI fills. The build job may not.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --locked --workspace
 
@@ -103,9 +108,9 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: dtolnay/rust-toolchain@1.99
+      - uses: dtolnay/rust-toolchain@263313d2989f864a2b8613f97277288638e7d8f8 # 1.99
         with:
           targets: ${{ matrix.target }}
 
@@ -119,10 +124,8 @@ jobs:
           # C dependencies (ring, bundled SQLite) must be compiled against musl, not glibc.
           echo "CC_${TARGET//-/_}=musl-gcc" >> "$GITHUB_ENV"
 
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: ${{ matrix.target }}
-
+      # No build cache here, on purpose: what this job compiles is signed and published, so it is
+      # built from the checkout and Cargo.lock alone, never from files an earlier run left behind.
       - name: Build
         run: cargo build --locked --release --target ${{ matrix.target }} --bin magicpipes --bin magicpipesd
 
@@ -176,7 +179,7 @@ jobs:
             tar -czf "upload/$name.tar.gz" "$name"
           fi
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ${{ matrix.target }}
           path: dist/upload/*
@@ -188,13 +191,13 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: '*-linux-musl'
           path: dist
           merge-multiple: true
-      - uses: docker/setup-buildx-action@v4
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
       - name: Build the images
         run: scripts/release-images.sh dist "${{ needs.name.outputs.tag }}"
 
@@ -209,10 +212,10 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           path: src
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: dist
           merge-multiple: true
@@ -279,15 +282,15 @@ jobs:
             exit 1
           fi
           echo "push=1" >> "$GITHUB_OUTPUT"
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         if: steps.registry.outputs.push
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         if: steps.registry.outputs.push
         with:
           pattern: '*-linux-musl'
           path: dist
           merge-multiple: true
-      - uses: docker/setup-buildx-action@v4
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
         if: steps.registry.outputs.push
       - name: Sign in to the registry
         if: steps.registry.outputs.push
