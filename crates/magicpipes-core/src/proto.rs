@@ -985,6 +985,33 @@ mod mutation_tests {
         }
     }
 
+    /// RUSTSEC-2026-0650: a RawValue key must not reset the depth limit and overflow the stack.
+    #[test]
+    fn nested_raw_value_keys_do_not_overflow_the_stack() {
+        fn payload(layers: usize) -> String {
+            let mut nested = "1".to_string();
+            for _ in 0..layers {
+                let inner = format!("{}{nested}{}", "[".repeat(120), "]".repeat(120));
+                let quoted = inner.replace('\\', "\\\\").replace('"', "\\\"");
+                nested = format!("{{\"$serde_json::private::RawValue\":\"{quoted}\"}}");
+            }
+            nested
+        }
+        let parse = |layers| {
+            let input = payload(layers);
+            let thread = std::thread::Builder::new().stack_size(2 * 1024 * 1024);
+            thread.spawn(move || serde_json::from_str::<serde_json::Value>(&input).is_err()).unwrap().join().unwrap()
+        };
+        let _ = parse(3);
+        // The key means RawValue only when serde_json's raw_value feature is on (axum turns it on in the workspace;
+        // `cargo test -p magicpipes-core` alone leaves it off); otherwise the payload is an ordinary string.
+        let raw_value = serde_json::from_str::<serde_json::Value>(r#"{"$serde_json::private::RawValue":"1"}"#);
+        if raw_value.is_ok_and(|v| v.is_number()) {
+            // Each layer doubles the escaping, so 16 layers (266 KB, nesting about 1,900 deep) stand in for 400.
+            assert!(parse(16));
+        }
+    }
+
     /// ISO-Q6, L33
     #[test]
     fn no_stream_bytes_panic_the_frame_and_datagram_readers() {
