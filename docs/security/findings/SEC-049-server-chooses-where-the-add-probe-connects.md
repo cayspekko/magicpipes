@@ -1,7 +1,7 @@
 # SEC-049 A hostile server chooses where the agent's `add` probe connects
 
 - **Severity**: Low (a TCP connection, a TLS hello and, to an HTTPS host, one GET with the user's probe path, to any host and port the agent's machine reaches; no token is sent)
-- **Status**: the port: fixed after the audit (not reviewed by the audit's reviewer), `5ec90c6`; the owner approved the optional field on 2026-12-03. The host is pinned (T06) and a base domain or hostname that reads as an IP address is refused (T07, verified)
+- **Status**: the port: fixed after the audit (reviewed after the audit, `turns/after-audit/REVIEW.md`), `5ec90c6`; the owner approved the optional field on 2026-12-03. The host is pinned (T06) and a base domain or hostname that reads as an IP address is refused (T07, verified)
 - **Found**: T05, by the reviewer (candidate T05-R-2); the auditor read the path
 - **Breaks**: ISO-A1 and `CLAUDE.md` "The server names a tunnel, never an address" · API Security API7, API10 · ASVS 13.2.4 · CWE-918
 - **Attacker**: T5, a hostile or compromised server, when a user runs `magicpipes add` for a public HTTP tunnel
@@ -35,7 +35,7 @@ T07: tests for the rest: `trust` `a_hostile_server_cannot_make_an_ip_address_the
 
 T07, `16cebef`: `login` and the `add` probe refuse a base domain or hostname that reads as an IP address. Reviewer verified; `trust` `a_hostile_server_cannot_make_an_ip_address_the_tunnels_hostname` passes on `c3310ae`.
 
-### After the audit: the port (`5ec90c6`; not reviewed by the audit's reviewer)
+### After the audit: the port (`5ec90c6`; reviewed after the audit, `turns/after-audit/REVIEW.md`)
 
 The owner approved the optional field (ledger "Decided after the final report", 11). Protocol 14:
 

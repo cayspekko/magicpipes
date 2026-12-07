@@ -1,7 +1,7 @@
 # SEC-091 Raw TCP port tunnels share one pool of connections with no share per client or per machine: one member's machines can hold them all
 
 - **Severity**: Medium (one member stops every other tenant's TCP port tunnels for as long as they hold the connections; HTTP tunnels, SSH and the management host are not affected)
-- **Status**: fixed after the audit (not reviewed by the audit's reviewer). The owner decided on 2026-12-02 to add the limits (ledger "Decided after the final report", 5); built on 2026-12-03, see "Fix"
+- **Status**: fixed after the audit (reviewed after the audit, `turns/after-audit/REVIEW.md`). The owner decided on 2026-12-02 to add the limits (ledger "Decided after the final report", 5); built on 2026-12-03, see "Fix"
 - **Found**: T09, by the fixer (a sibling of SEC-077) and confirmed by the reviewer (candidate T09-R-2)
 - **Breaks**: ISO-Q1 · ASVS 15.2.2, 2.4.1 · API Security API4 · CWE-770
 - **Attacker**: T2, a member with a few enrolled machines; or T1 against a member's `--allow-any` port tunnel whose application holds connections
@@ -25,7 +25,7 @@ One client address, and one machine's tunnels, hold at most a share of the serve
 
 ## Fix
 
-Fixed after the audit (not reviewed by the audit's reviewer), commit `990e8ce`: two shares of `[ports] max_connections`, both settings (`data/ports.rs` `Shares`).
+Fixed after the audit (reviewed after the audit, `turns/after-audit/REVIEW.md`), commit `990e8ce`: two shares of `[ports] max_connections`, both settings (`data/ports.rs` `Shares`).
 
 - `max_connections_per_member`: what one member's port tunnels may hold, counted across all their machines; a service agent, which nobody owns, has a share of its own. Unset: a quarter of `max_connections` (2,500 at the default).
 - `max_connections_per_client`: what one client address may hold (an IPv6 /48 counts as one, as on the other listeners). Default 256.

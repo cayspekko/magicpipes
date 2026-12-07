@@ -2,7 +2,7 @@
 
 - **Severity**: Medium (needs an earlier compromise of the account's session or API token; then
   access outlives the documented way to take the account back)
-- **Status**: fixed after the audit (not reviewed by the audit's reviewer), `8072ad6`, as the owner decided on 2026-12-03 (ledger "Decided after the final report", 7): a reset lists the account's SSH keys and machines for review with a way to remove each, and always deletes unused enrollment tokens. It does not remove the keys and machines itself. `agent.enroll` is audited since T02
+- **Status**: fixed after the audit (reviewed after the audit, `turns/after-audit/REVIEW.md`), `8072ad6`, as the owner decided on 2026-12-03 (ledger "Decided after the final report", 7): a reset lists the account's SSH keys and machines for review with a way to remove each, and always deletes unused enrollment tokens. It does not remove the keys and machines itself. `agent.enroll` is audited since T02
 - **Found**: T01, by review (candidate T01-R-3); no test yet
 - **Breaks**: ISO-I7 · ASVS V6, V7 (credentials and sessions ended on recovery) · CWE-613
 - **Attacker**: whoever briefly held Alice's session or one of her API tokens
@@ -37,7 +37,7 @@ fixer proposes, and implements only what needs no decision.
 
 `503cd92`: `agent.enroll` audit entry only. The test stays ignored.
 
-### After the audit (`8072ad6`; not reviewed by the audit's reviewer)
+### After the audit (`8072ad6`; reviewed after the audit, `turns/after-audit/REVIEW.md`)
 
 The owner chose the second of the two readings above ("shows them to the administrator at that
 moment with a way to remove them"), and that unused enrollment tokens always go.

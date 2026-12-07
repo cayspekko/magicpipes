@@ -1,7 +1,7 @@
 # SEC-080 One member's machines can take every public port, tunnel name and new certificate of the day
 
 - **Severity**: Low (what members share is limited per machine, and a member may have 25 machines)
-- **Status**: fixed after the audit (not reviewed by the audit's reviewer). The owner decided on 2026-12-03 to add a limit per member (ledger "Decided after the final report", 9); built on 2026-12-03, see "Fix"
+- **Status**: fixed after the audit (reviewed after the audit, `turns/after-audit/REVIEW.md`). The owner decided on 2026-12-03 to add a limit per member (ledger "Decided after the final report", 9); built on 2026-12-03, see "Fix"
 - **Found**: T08, by test (candidate T08-2); the tunnels and certificates by reading
 - **Breaks**: ISO-Q3 · ASVS 2.4.1 · CWE-770
 - **Attacker**: a member allowed public tunnels who can enroll machines (a device login, or tokens an administrator gives)
@@ -23,7 +23,7 @@ A limit per member beside the limit per machine, for ports, tunnels and new cert
 
 ## Fix
 
-Fixed after the audit (not reviewed by the audit's reviewer), commit `d6cafc8`: a member's machines are counted together (`control/registry.rs` `limited_member`, `tunnels_of_member`, `room_for_a_port`), with three settings in `[users]`:
+Fixed after the audit (reviewed after the audit, `turns/after-audit/REVIEW.md`), commit `d6cafc8`: a member's machines are counted together (`control/registry.rs` `limited_member`, `tunnels_of_member`, `room_for_a_port`), with three settings in `[users]`:
 
 - `max_tunnels_per_user`: 100.
 - `max_ports_per_user`: unset, a quarter of the `[ports]` range, or `max_ports_per_agent` if that is more (so a member can always fill one machine's share).
