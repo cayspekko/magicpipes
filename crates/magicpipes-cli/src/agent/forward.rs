@@ -295,7 +295,7 @@ mod tests {
         let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         let tunnels = Arc::new(Tunnels::default());
         let json = format!(r#"{{"id":"tn_1","name":"a","hostname":"a.t.test","public_url":"https://a.t.test","host":"127.0.0.1","port":{closed},"created_at":1}}"#);
-        tunnels.upsert(serde_json::from_str(&json).unwrap(), super::super::tunnels::Registration::Registered);
+        tunnels.add_unsaved(serde_json::from_str(&json).unwrap(), super::super::tunnels::Registration::Registered);
         let (a, b) = tokio::io::duplex(64 * 1024);
         let (server, _rpcs) = mux::spawn(a, Mode::Server);
         let (_agent, inbound) = mux::spawn(b, Mode::Client);
