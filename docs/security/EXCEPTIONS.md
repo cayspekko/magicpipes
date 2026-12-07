@@ -57,15 +57,15 @@ really bounded as the documentation says, is the person told, and does a test ho
 | EXC-15 | No device posture: access is who you are and your tags, plus the network for ports | T08 | proposed (T08), below |
 | EXC-16 | Where a machine's user opted in (`--upgrade --allow-remote`), the server can have it install a genuine newer release | T05 | **accepted by the owner, 2026-12-03**; was: proposed (T05), below; SEC-054 is its open edge |
 | EXC-17 | Visitors of one tunnel share pooled connections to its application, so an application must not tie identity to a connection | T02 | **accepted by the owner, 2026-12-07**; was: proposed (T02), below |
-| EXC-18 | Four client addresses can hold one agent connection's 224 data streams, and 14 all four connections' | T06 | proposed (T06), below; covers SEC-055 |
+| EXC-18 | Four client addresses can hold one agent connection's 224 data streams, and 14 all four connections' | T06 | **accepted by the owner, 2026-12-07**; was: proposed (T06), below; covers SEC-055 |
 | EXC-19 | Plain HTTP to this machine is allowed for providers and webhooks, and debug builds trust `MAGICPIPES_TEST_RELEASE_KEY`, both for tests | T07 | proposed (T07), below, with its text corrected: plain HTTP to this machine is allowed in release builds too. Covers SEC-078 |
 | EXC-20 | A second factor is each person's choice; an administrator can't require it | T03 | proposed (T03), below |
 | EXC-21 | The agent-to-application leg is plain TCP unless the application speaks TLS (`--local-https`), including to another host on the LAN with `--host` | T05 | **accepted by the owner, 2026-12-07**; was: proposed (T05), below |
-| EXC-22 | Each agent connection may make the server hold about 184 MiB (documented; 123 to 155 MiB measured, 200 to 215 MiB by reading), 736 MiB a machine at the default four connections | T06 | proposed (T06), figures corrected in T08 (SEC-082), below |
+| EXC-22 | Each agent connection may make the server hold about 184 MiB (documented; 123 to 155 MiB measured, 200 to 215 MiB by reading), 736 MiB a machine at the default four connections | T06 | **accepted by the owner, 2026-12-07**; was: proposed (T06), figures corrected in T08 (SEC-082), below |
 | EXC-24 | ASVS Level 2 requirements the product doesn't meet and no attack was traced for: no breached or common password check (6.2.4, 6.2.12), no inactivity timeout for sessions and tunnel cookies (7.3.1), unlimited concurrent sessions (7.1.2), no written key-management policy and no versioned algorithms (11.1, 11.2.2), no OCSP stapling or ECH (12.1.4, 12.1.5), no CSP reporting or COOP on the callback page (3.4.7, 3.4.8) (T02 and T03 reviews; lead LR-14) | T08 | proposed (T08), below |
 | EXC-23 | Credentials are as wide as their user: an API token carries the whole role, a connect pass every tunnel its user may reach, an SSH key every SSH tunnel; none narrows to one tunnel or to read-only, and an API token can add an SSH key, a machine or another token (lead L02, T01) | T08 | proposed (T08), below |
 | EXC-25 | What a name's previous holder left in a browser shows once: its cached page at the tunnel's address, one tab that never loads, the visitor's address in a refusal (SEC-012's remainder, SEC-038) | T04 | proposed (T04), below; the alternative is a rule about names |
-| EXC-26 | Shared limits that enough client addresses can fill: the device-login table (SEC-023's edge), the sign-in limiter's blocked buckets (SEC-067), sign-in links (SEC-068's edge), archive downloads (SEC-052's edge), the DNS responder (SEC-065's edge) | T07 | proposed (T07), below |
+| EXC-26 | Shared limits that enough client addresses can fill: the device-login table (SEC-023's edge), the sign-in limiter's blocked buckets (SEC-067), sign-in links (SEC-068's edge), archive downloads (SEC-052's edge), the DNS responder (SEC-065's edge) | T07 | **accepted by the owner, 2026-12-07**; was: proposed (T07), below |
 
 ## Proposed and decided
 
@@ -418,7 +418,7 @@ really bounded as the documentation says, is the person told, and does a test ho
 - **Look again**: T08
 
 ### EXC-18 A few client addresses can hold an agent connection's data streams
-- **Status**: proposed (T06). Covers SEC-055. The alternative is a share per tunnel (a design
+- **Status**: **accepted by the owner, 2026-12-07** ("Accept"). Before that: proposed (T06). Covers SEC-055. The alternative is a share per tunnel (a design
   change with numbers of its own)
 - **What isn't met**: ISO-Q2 between sibling tunnels of one agent: a flood of one tunnel can
   take every data stream of the agent's connections
@@ -442,7 +442,7 @@ really bounded as the documentation says, is the person told, and does a test ho
 - **Look again**: T08 (the README sentence; a share per tunnel on the roadmap)
 
 ### EXC-22 Each agent connection may make the server hold about 184 MiB
-- **Status**: proposed (T06); measured and corrected in T08 (SEC-082), measured again in T09:
+- **Status**: **accepted by the owner, 2026-12-07** ("Accept"). Before that: proposed (T06); measured and corrected in T08 (SEC-082), measured again in T09:
   on macOS the documented figure held in every case that could be measured (download only
   123 to 130 MiB alone and 176 MiB once inside a full suite run; upload only 77 to 90 MiB).
   **Not verified on Linux** (lead LR-59)
@@ -517,7 +517,7 @@ really bounded as the documentation says, is the person told, and does a test ho
 - **Look again**: T08 (a setting that turns plain HTTP to this machine off)
 
 ### EXC-26 Shared limits that enough client addresses can fill
-- **Status**: proposed (T07), extended in T09. A register of the edges that fixes left, each
+- **Status**: **accepted by the owner, 2026-12-07** ("Accept"). Before that: proposed (T07), extended in T09. A register of the edges that fixes left, each
   small and each stated where the limit is documented. Since T09 it includes what is left of
   SEC-064, SEC-077 and SEC-083 (the listeners' places), now that one network can't hold them.
   It does **not** cover SEC-091 (raw ports share one pool, with no share per client at all),
