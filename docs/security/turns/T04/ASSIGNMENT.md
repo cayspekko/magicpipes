@@ -1,6 +1,6 @@
 # T04 assignment: W4 ports, SSH, terminals and desktops
 
-- **Checkout**: `/Users/eappdou/playground/magicpipes/.claude/worktrees/magicpipes-security-audit-d49c74`,
+- **Checkout**: `.claude/worktrees/magicpipes-security-audit-d49c74`,
   branch `claude/magicpipes-security-audit-d49c74`. Commit here; never push.
 - **Base commit**: `eb9f7af` (`Security audit T03: verdict`; the reviewer diffs from here).
 - **Scope** (under `crates/magicpipes-server/src/` unless a crate is named): `data/` (`ports.rs`,

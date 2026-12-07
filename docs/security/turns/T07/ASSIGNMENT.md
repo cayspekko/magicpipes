@@ -4,7 +4,7 @@ Two workstreams in one turn: T06 did not reach all of W6, and W7 is independent 
 (ledger, "Now"). **Order of work for the test author: part A, then B, then C.** Say in TESTS.md
 what was not reached; T09 is the last turn with a test author.
 
-- **Checkout**: `/Users/eappdou/playground/magicpipes/.claude/worktrees/magicpipes-security-audit-d49c74`,
+- **Checkout**: `.claude/worktrees/magicpipes-security-audit-d49c74`,
   branch `claude/magicpipes-security-audit-d49c74`. Commit here; never push.
 - **Base commit**: `3be90a4` (`Security audit T06: verdict`; the reviewer diffs from here).
 

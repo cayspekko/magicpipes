@@ -1,6 +1,6 @@
 # T06 assignment: W6 shared resources and failure
 
-- **Checkout**: `/Users/eappdou/playground/magicpipes/.claude/worktrees/magicpipes-security-audit-d49c74`,
+- **Checkout**: `.claude/worktrees/magicpipes-security-audit-d49c74`,
   branch `claude/magicpipes-security-audit-d49c74`. Commit here; never push.
 - **Base commit**: `2b0d08d` (`Security audit T05: verdict`; the reviewer diffs from here).
 - **Scope** (under `crates/magicpipes-server/src/` unless a crate is named): `listen.rs`,

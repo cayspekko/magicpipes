@@ -1,6 +1,6 @@
 # T03 assignment: W3 identity, sessions and the management site
 
-- **Checkout**: `/Users/eappdou/playground/magicpipes/.claude/worktrees/magicpipes-security-audit-d49c74`,
+- **Checkout**: `.claude/worktrees/magicpipes-security-audit-d49c74`,
   branch `claude/magicpipes-security-audit-d49c74`. Commit here; never push.
 - **Base commit**: `a0acd18` (`Security audit T02: verdict`; the reviewer diffs from here).
 - **Scope** (under `crates/magicpipes-server/src/` unless a crate is named): `mgmt/` (every page,

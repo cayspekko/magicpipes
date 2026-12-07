@@ -1,6 +1,6 @@
 # T02 assignment: W2 tunnel-to-tunnel isolation on the data plane
 
-- **Checkout**: `/Users/eappdou/playground/magicpipes/.claude/worktrees/magicpipes-security-audit-d49c74`,
+- **Checkout**: `.claude/worktrees/magicpipes-security-audit-d49c74`,
   branch `claude/magicpipes-security-audit-d49c74`. Commit here; never push.
 - **Base commit**: `4b72d19` (`Security audit T01: verdict`; the reviewer diffs from here).
 - **Scope** (under `crates/magicpipes-server/src/` unless a crate is named): `data/` (`mod.rs`,

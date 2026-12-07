@@ -5,7 +5,7 @@ turn has code to deal with: T07 ended with two High findings open and the worksp
 failing. **Order of work for the test author: part A, then part B.** T09 is the last turn with
 a test author, so say in TESTS.md what was not reached.
 
-- **Checkout**: `/Users/eappdou/playground/magicpipes/.claude/worktrees/magicpipes-security-audit-d49c74`,
+- **Checkout**: `.claude/worktrees/magicpipes-security-audit-d49c74`,
   branch `claude/magicpipes-security-audit-d49c74`. Commit here; never push.
 - **Base commit**: `8ad36ce` (`Security audit T07: verdict`; the reviewer diffs from here).
 

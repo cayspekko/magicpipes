@@ -1,6 +1,6 @@
 # T05 assignment: W5 the agent and its machine
 
-- **Checkout**: `/Users/eappdou/playground/magicpipes/.claude/worktrees/magicpipes-security-audit-d49c74`,
+- **Checkout**: `.claude/worktrees/magicpipes-security-audit-d49c74`,
   branch `claude/magicpipes-security-audit-d49c74`. Commit here; never push.
 - **Base commit**: `90da131` (`Security audit T04: verdict`; the reviewer diffs from here).
 - **Scope**: `crates/magicpipes-core/src/` (`proto.rs`, `mux.rs`, `upgrade.rs`, `release.rs`,

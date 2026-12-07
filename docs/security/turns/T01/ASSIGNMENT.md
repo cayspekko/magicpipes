@@ -1,6 +1,6 @@
 # T01 assignment: W1 authorization and tenancy
 
-- **Checkout**: `/Users/eappdou/playground/magicpipes/.claude/worktrees/magicpipes-security-audit-d49c74`,
+- **Checkout**: `.claude/worktrees/magicpipes-security-audit-d49c74`,
   branch `claude/magicpipes-security-audit-d49c74`. Commit here; never push.
 - **Base commit**: `2c5803baab02e15ed1c1e6c13b26307f5af036a8` (the reviewer diffs from here; it is
   release 0.2.0, `cb242fe`, plus the audit plan).
