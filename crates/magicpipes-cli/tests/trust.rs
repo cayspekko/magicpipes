@@ -2317,11 +2317,11 @@ async fn a_removed_name_is_kept_for_whoever_had_it_until_an_administrator_releas
     if page.status != StatusCode::OK || !text.contains("blog") || !text.contains(&cast.alice.email) {
         wrong.push(format!("the page of removed names doesn't show blog and who it is kept for: {} {text}", page.status));
     }
-    let front = env.ui("/", Some(&cast.root.cookie), None).await;
+    let front = env.ui("/tunnels", Some(&cast.root.cookie), None).await;
     if !front.html.contains(r#"href="/tunnels/released""#) {
         wrong.push("the administrator's Tunnels page doesn't lead to the removed names".to_string());
     }
-    if env.ui("/", Some(&cast.mallory.cookie), None).await.html.contains("/tunnels/released") {
+    if env.ui("/tunnels", Some(&cast.mallory.cookie), None).await.html.contains("/tunnels/released") {
         wrong.push("a member's Tunnels page leads to the removed names".to_string());
     }
     for (who, api) in [("Mallory", &cast.mallory.api), ("Alice", &cast.alice.api)] {
@@ -2369,7 +2369,7 @@ async fn a_removed_name_is_kept_for_whoever_had_it_until_an_administrator_releas
         env.api("DELETE", &format!("/api/v1/agents/{old}"), Some(&cast.admin)).await;
         env.api("DELETE", &format!("/api/v1/agents/{}", cast.svc_1.id), Some(&cast.admin)).await;
         save("released.html", &env.ui("/tunnels/released", Some(&cast.root.cookie), None).await.html);
-        save("tunnels.html", &env.ui("/", Some(&cast.root.cookie), None).await.html);
+        save("tunnels.html", &env.ui("/tunnels", Some(&cast.root.cookie), None).await.html);
     }
 }
 
