@@ -117,6 +117,13 @@ impl Tunnels {
         Self::persist(&map);
     }
 
+    /// Adds a tunnel to the table only. A unit test uses this, never `upsert` or `remove`: those
+    /// write `tunnels.json`, which without `MAGICPIPES_HOME` is the developer's real one.
+    #[cfg(test)]
+    pub fn add_unsaved(&self, t: LocalTunnel, registration: Registration) {
+        self.map.lock().unwrap().insert(t.id.clone(), Entry::new(t, registration));
+    }
+
     /// Ends everything running for every tunnel (web terminal programs), keeping the tunnels.
     pub fn end_all(&self) {
         for e in self.map.lock().unwrap().values() {
@@ -215,8 +222,7 @@ mod tests {
         let json = r#"{"id":"tn_1","name":"a","hostname":"a.t.test","public_url":"https://a.t.test","host":"127.0.0.1","port":8080,"created_at":1}"#;
         let t: LocalTunnel = serde_json::from_str(json).unwrap();
         let tunnels = Tunnels::default();
-        // Inserted directly: `upsert` would write the real ~/.magicpipes/tunnels.json.
-        tunnels.map.lock().unwrap().insert(t.id.clone(), Entry::new(t, Registration::Registered));
+        tunnels.add_unsaved(t, Registration::Registered);
         let ended = tunnels.route("tn_1").expect("served").ended;
         tunnels.withdraw("tn_1", "the server no longer supports private tunnels".into());
         assert!(tunnels.route("tn_1").is_none());
