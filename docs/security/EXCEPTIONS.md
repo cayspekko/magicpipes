@@ -50,9 +50,9 @@ really bounded as the documentation says, is the person told, and does a test ho
 | EXC-08 | A UDP allow-list is not authentication: a source address can be forged | T04 | **accepted by the owner, 2026-12-07**; was: proposed (T04), below |
 | EXC-09 | The agent reaches sockets and folders as its own user; file permissions don't carry through. `--allow-sensitive-socket` and `--allow-sensitive-root` lift the refusals | T05 | **accepted by the owner, 2026-12-03**; was: proposed (T05), below |
 | EXC-10 | Trust on first use: `--local-https` certificates, RDP certificates, SSH host keys for the browser terminal | T04, T05 | **accepted by the owner, 2026-12-07**; was: proposed (T04, T05), below |
-| EXC-11 | Windows: the IPC pipe's default ACL, state files under the profile's ACL, only the last path component protected against symlinks | T05 | proposed (T08) with an honest text, below; nothing on Windows was tested, and SEC-050 and SEC-051 stay open (deferred) |
+| EXC-11 | Windows: the IPC pipe's default ACL, state files under the profile's ACL, only the last path component protected against symlinks | T05 | **accepted by the owner, 2026-12-07**; was: proposed (T08) with an honest text, below; nothing on Windows was tested, and SEC-050 and SEC-051 stay open (deferred) |
 | EXC-12 | Browser RDP and VNC sessions are readable by the server; VNC also through `magicpipes connect`, since most VNC servers don't encrypt | T04 | **accepted by the owner, 2026-12-03**; was: proposed (T04), below |
-| EXC-13 | Tunnels and the management host share a registrable domain, so browsers treat them as one site, unless the base domain is on the Public Suffix List. `public.allow_cookie_domain` removes one of the mitigations | T02 | proposed (T02), below |
+| EXC-13 | Tunnels and the management host share a registrable domain, so browsers treat them as one site, unless the base domain is on the Public Suffix List. `public.allow_cookie_domain` removes one of the mitigations | T02 | **accepted by the owner, 2026-12-07**; was: proposed (T02), below |
 | EXC-14 | Removal at the identity provider lags: up to `sso_recheck_secs` with a refresh token, up to `session_max_age_secs` without. No SCIM, no back-channel logout. API tokens and machines outlive it until the account is disabled | T03 | **accepted by the owner, 2026-12-07**; was: proposed (T03), below |
 | EXC-15 | No device posture: access is who you are and your tags, plus the network for ports | T08 | **accepted by the owner, 2026-12-07**; was: proposed (T08), below |
 | EXC-16 | Where a machine's user opted in (`--upgrade --allow-remote`), the server can have it install a genuine newer release | T05 | **accepted by the owner, 2026-12-03**; was: proposed (T05), below; SEC-054 is its open edge |
@@ -64,7 +64,7 @@ really bounded as the documentation says, is the person told, and does a test ho
 | EXC-22 | Each agent connection may make the server hold about 184 MiB (documented; 123 to 155 MiB measured, 200 to 215 MiB by reading), 736 MiB a machine at the default four connections | T06 | **accepted by the owner, 2026-12-07**; was: proposed (T06), figures corrected in T08 (SEC-082), below |
 | EXC-24 | ASVS Level 2 requirements the product doesn't meet and no attack was traced for: no breached or common password check (6.2.4, 6.2.12), no inactivity timeout for sessions and tunnel cookies (7.3.1), unlimited concurrent sessions (7.1.2), no written key-management policy and no versioned algorithms (11.1, 11.2.2), no OCSP stapling or ECH (12.1.4, 12.1.5), no CSP reporting or COOP on the callback page (3.4.7, 3.4.8) (T02 and T03 reviews; lead LR-14) | T08 | **accepted by the owner, 2026-12-07**; was: proposed (T08), below |
 | EXC-23 | Credentials are as wide as their user: an API token carries the whole role, a connect pass every tunnel its user may reach, an SSH key every SSH tunnel; none narrows to one tunnel or to read-only, and an API token can add an SSH key, a machine or another token (lead L02, T01) | T08 | **accepted by the owner, 2026-12-07**; was: proposed (T08), below |
-| EXC-25 | What a name's previous holder left in a browser shows once: its cached page at the tunnel's address, one tab that never loads, the visitor's address in a refusal (SEC-012's remainder, SEC-038) | T04 | proposed (T04), below; the alternative is a rule about names |
+| EXC-25 | What a name's previous holder left in a browser shows once: its cached page at the tunnel's address, one tab that never loads, the visitor's address in a refusal (SEC-012's remainder, SEC-038) | T04 | **accepted by the owner, 2026-12-07**; was: proposed (T04), below; the alternative is a rule about names |
 | EXC-26 | Shared limits that enough client addresses can fill: the device-login table (SEC-023's edge), the sign-in limiter's blocked buckets (SEC-067), sign-in links (SEC-068's edge), archive downloads (SEC-052's edge), the DNS responder (SEC-065's edge) | T07 | **accepted by the owner, 2026-12-07**; was: proposed (T07), below |
 
 ## Proposed and decided
@@ -116,7 +116,7 @@ really bounded as the documentation says, is the person told, and does a test ho
 - **Look again**: T08 (names per account or per namespace would end the registration channel)
 
 ### EXC-13 Tunnels and the management host are one site to a browser
-- **Status**: proposed (T02), revised in T09. The two High findings at its edge are closed:
+- **Status**: **accepted by the owner, 2026-12-07** ("Accept"). Before that: proposed (T02), revised in T09. The two High findings at its edge are closed:
   SEC-012 is verified in Chrome (its remainder is EXC-25) and SEC-013 is fixed by the edge
   rule the owner chose. What this exception now covers: cookies set by script (SEC-014,
   SEC-084), and **a tunnel added with `--allow-cross-site`, which gives up the edge rule for
@@ -287,7 +287,7 @@ really bounded as the documentation says, is the person told, and does a test ho
 - **Look again**: T08 (with EXC-02)
 
 ### EXC-25 What a name's previous holder left in a browser shows once
-- **Status**: proposed (T04). The alternative is a rule about who may take a released name
+- **Status**: **accepted by the owner, 2026-12-07** ("Accept"). Before that: proposed (T04). The alternative is a rule about who may take a released name
   (ledger, "For the owner" 1); with such a rule this exception isn't needed
 - **What isn't met**: ISO-R5 and ISO-B5 in full: a service worker a public tunnel registered
   stays in a visitor's browser when the name passes to another owner's private tunnel
@@ -373,7 +373,7 @@ really bounded as the documentation says, is the person told, and does a test ho
 - **Look again**: T08
 
 ### EXC-10 (continued) Trust on first use: `--local-https` certificates
-- **Status**: proposed (T05)
+- **Status**: **accepted by the owner, 2026-12-07** ("Accept", with the rest of EXC-10). Before that: proposed (T05)
 - **What isn't met**: ASVS 12.3.2 on the first connection to an application that speaks TLS
   with a certificate no authority signed
 - **Why**: local applications use self-made certificates
@@ -649,7 +649,7 @@ really bounded as the documentation says, is the person told, and does a test ho
 - **Look again**: each release; 15.1.1 closes with `SECURITY.md`, 15.1.2 with SEC-075
 
 ### EXC-11 On Windows, other local users are not kept out
-- **Status**: proposed (T08) with the text below, which is worse than what the documents say
+- **Status**: **accepted by the owner, 2026-12-07** ("Accept"). Before that: proposed (T08) with the text below, which is worse than what the documents say
   today. **Nothing on Windows was tested in this audit**; SEC-050 and the Windows half of
   SEC-051 stay open (Medium, deferred: no Windows machine). The owner may prefer to fix them
   (ledger 9e)
