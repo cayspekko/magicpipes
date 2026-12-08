@@ -832,7 +832,8 @@ outstanding**, and what the audit proposed.
 - Leads left for the owner in the ledger: LR-60, LR-62, LR-63, LR-64, LR-66 (full test runs leave
   agents running), LR-68 (on Linux the `trust` tests need more than the usual 1,024 open files:
   run them after `ulimit -n 65536`), LR-69 (an archive's walk has no cap on depth of names or on
-  one folder's size, and few tests).
+  one folder's size, and few tests), LR-70 (one test failed once in CI on macOS and passed when run
+  again: read that log and find the test).
 
 **Not yet proven or measured.**
 
