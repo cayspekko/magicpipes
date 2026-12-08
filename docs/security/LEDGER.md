@@ -51,9 +51,18 @@ first. If this file and anything else disagree, this file is wrong: fix it befor
   by the auditor on Linux and macOS, reviewed (`turns/after-audit/REVIEW-SEC-094.md`). With the
   fix, all six suites pass on Linux in that machine (once, at CI's limit of 65,536 open files),
   and clippy, `cargo deny check` and `cargo test --locked --workspace` pass on macOS. At the
-  machine's own limit of 1,024 open files the `trust` suite fails (lead LR-68). `91d1c00` and
-  what follows it are not pushed: that needs the owner's word again. No release exists yet, and
-  the deployed servers are not touched.
+  machine's own limit of 1,024 open files the `trust` suite fails (lead LR-68).
+- **The fix pushed; CI passes on Linux and failed once on macOS, cause not known** (2026-12-07,
+  on the owner's word: "Yes, push the fix"). `main` is at `da3f08a` on GitHub. CI on it:
+  "Test (ubuntu-24.04)" passes (the first time the `e2e` and `trust` suites ran on GitHub's
+  Linux), cargo-deny, the Windows clippy check and the Docker images pass; **"Test (macos-15)"
+  failed** in `cargo test --locked --workspace` after 13 minutes (exit 101; the same job passed
+  on `e36ed29` in 15 minutes, and the two commits differ in the archive walk and in documents).
+  Which test failed is not known: the log needs a sign-in. Not reproduced: on the auditor's Mac
+  the full suite passes on `91d1c00`, and `trust` and the server's tests pass two of two runs at
+  background priority with three test threads (about ten times slower than usual). Until the
+  log is read or the job is run again, this is an unexplained failure, not a finding. No release
+  exists yet, and the deployed servers are not touched.
 - **Since the audit ended, two dependencies were updated** (2026-12-07, on the owner's word, by a
   fixer; lead LR-65 has the runs): `serde_json` 1.0.157 for two advisories published after the
   final gates (RUSTSEC-2026-0649, RUSTSEC-2026-0650; `3af6de0`), and `pin-project-lite` 0.2.19
