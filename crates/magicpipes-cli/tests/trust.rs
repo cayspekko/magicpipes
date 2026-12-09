@@ -4301,7 +4301,7 @@ async fn an_open_terminal_desktop_or_connection_ends_with_the_credential_that_op
     let link = {
         use tokio::io::AsyncBufReadExt;
         let mut lines = tokio::io::BufReader::new(child.stderr.take().unwrap()).lines();
-        tokio::time::timeout(Duration::from_secs(30), async {
+        let link = tokio::time::timeout(Duration::from_secs(30), async {
             while let Ok(Some(line)) = lines.next_line().await {
                 if let Some(at) = line.find("/cli?code=") {
                     return line[at..].trim().to_string();
@@ -4310,7 +4310,11 @@ async fn an_open_terminal_desktop_or_connection_ends_with_the_credential_that_op
             panic!("no approval link");
         })
         .await
-        .unwrap()
+        .unwrap();
+        // Read the rest of its stderr until it ends: the prompt goes out in several writes, and a
+        // write to a closed pipe makes `eprintln!` panic, which would end `connect` here.
+        tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
+        link
     };
     let approval = env.ui(&link, Some(&session), None).await;
     let code = link.split("code=").nth(1).unwrap().to_string();
