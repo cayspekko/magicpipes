@@ -2669,6 +2669,12 @@ fn issued_at(cookie: &str) -> i64 {
 /// the same second: someone holding a stolen session can mint cookies as fast as they like, and one
 /// minted in the second of the sign-out must not outlive it. The test repeats until the cookie and
 /// the sign-out fall in one second (they usually do at once). The control: the cookie worked.
+///
+/// Before signing in again it waits for the second of the sign-out (and of the cookie) to pass.
+/// What is issued in a second with a revocation counts from the next second, and each revocation
+/// counts from at least one second after the last (`tunnel_auth::issued_after`, `REVOKED`), so
+/// signing out and in again several times a second pushes both ahead of the clock; a sign-in code
+/// more than 5 s ahead is refused (`gate.rs`), which a slow CI machine reached.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_cookie_from_the_second_of_a_sign_out_ends_with_it() {
     let env = server().await;
@@ -2691,6 +2697,10 @@ async fn a_cookie_from_the_second_of_a_sign_out_ends_with_it() {
             }
         } else {
             env.ui("/account/logout-everywhere", Some(&session), Some(&[("csrf", &token)])).await;
+        }
+        let revoked = magicpipes_core::unix_now().max(issued);
+        while magicpipes_core::unix_now() <= revoked {
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
         session = common::cast::sign_in_again(&env, &cast.carol.email).await;
     }
