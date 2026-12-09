@@ -6896,6 +6896,10 @@ async fn a_new_server_process_takes_no_connection_before_its_certificates_are_in
         }
         // Nobody to take it: connected, its handshake waits until the certificates are in.
         unsafe { libc::kill(old, libc::SIGSTOP) };
+        if !stopped(old).await {
+            unsafe { libc::kill(old, libc::SIGCONT) };
+            panic!("the old process {old} didn't stop within 5 s of SIGSTOP\nserver log:\n{}", log());
+        }
         let waiting = tokio::net::TcpStream::connect(("127.0.0.1", env.https_port)).await;
         let name = rustls_pki_types::ServerName::try_from(host.clone()).unwrap();
         let handshake = waiting.map(|tcp| tokio::spawn(tokio_rustls::TlsConnector::from(env.tls()).connect(name, tcp)));
@@ -6917,6 +6921,25 @@ async fn a_new_server_process_takes_no_connection_before_its_certificates_are_in
     assert!(said["upgraded"] == true && said["pid"].as_i64() != Some(i64::from(old)), "{said}");
     assert!(!log.contains("no server certificate chain resolved"), "{log}");
     assert_eq!(env.public_status(&host).await, Some(StatusCode::OK));
+}
+
+/// Waits up to 5 s for `pid`, a child of this process sent SIGSTOP, to have stopped. `kill` returns
+/// once the signal is queued, and until the stop reaches every thread a busy process can still
+/// accept a connection and then freeze holding it. `WNOWAIT` leaves the child and its report as they
+/// were, so the harness's `std::process::Child` still waits for and reaps it as before.
+async fn stopped(pid: i32) -> bool {
+    let start = std::time::Instant::now();
+    loop {
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let r = unsafe { libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, libc::WSTOPPED | libc::WNOHANG | libc::WNOWAIT) };
+        if r == 0 && info.si_code == libc::CLD_STOPPED {
+            return true;
+        }
+        if r != 0 || start.elapsed() > Duration::from_secs(5) {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
 }
 
 /// `magicpipes --upgrade --restart` has a new agent take over from the running one while
