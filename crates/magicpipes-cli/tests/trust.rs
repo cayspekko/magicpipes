@@ -7571,14 +7571,17 @@ async fn status_with_cookie_of(env: &Env, host: &str, port: u16, path: &str, kib
     std::str::from_utf8(&buf[..n]).ok()?.strip_prefix("HTTP/1.1 ")?.get(..3)?.parse().ok()
 }
 
-/// SEC-084, EXC-13, ISO-B4: where the limit for a request's head is. The finding (by reading)
-/// put it at hyper's `max_buf_size`, 64 KiB (`listen.rs` `CONN_BUFFER`), so that 60 KiB of `Cookie`
-/// would be served and 70 KiB refused. Measured, the edge is between 110 and 120 KiB on both the
-/// management host and the tunnels: so this asserts 100 KiB served and 128 KiB answered 431 by both,
-/// and that the tunnel's application saw only the request within the limit. EXC-13's edge is then
-/// about 28 cookies of 4 KiB set for the base domain by any tunnel's page, not 16.
+/// SEC-084, EXC-13, ISO-B4: where the limit for a request's head is: hyper's `max_buf_size`, 64 KiB
+/// (`listen.rs` `CONN_BUFFER`). hyper refuses a head that is still incomplete once its buffer holds
+/// 64 KiB, but one read may take the buffer from just under that to just under 128 KiB (its spare
+/// capacity, `Buffered::parse` and `poll_read_from_io` in hyper's `proto/h1/io.rs`). So a head of up
+/// to 64 KiB is always served, one of 128 KiB or more is always refused, and in between it depends on
+/// how the bytes arrive: 100 KiB was served on a fast loopback and refused (431) in CI. This asserts
+/// 60 KiB served and 128 KiB answered 431 by both the management host and a tunnel, and that the
+/// tunnel's application saw only the request within the limit. EXC-13's dependable edge is then
+/// about 16 cookies of 4 KiB set for the base domain by any tunnel's page.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_requests_head_may_carry_100_kib_of_cookies_and_not_128() {
+async fn a_requests_head_may_carry_60_kib_of_cookies_and_not_128() {
     let env = server().await;
     let cast = Cast::new(&env).await;
     let app = CountingApp::start("crumbs").await;
@@ -7589,9 +7592,9 @@ async fn a_requests_head_may_carry_100_kib_of_cookies_and_not_128() {
     let before = app.hits();
     let mut wrong = Vec::new();
     for (side, host, port, path) in [("the management host", env.mgmt_host.clone(), env.mgmt_port, "/login"), ("a tunnel", t.hostname.clone(), env.https_port, "/")] {
-        let within = status_with_cookie_of(&env, &host, port, path, 100).await;
+        let within = status_with_cookie_of(&env, &host, port, path, 60).await;
         if within != Some(200) {
-            wrong.push(format!("{side}: 100 KiB of cookies got {within:?}, not 200"));
+            wrong.push(format!("{side}: 60 KiB of cookies got {within:?}, not 200"));
         }
         let over = status_with_cookie_of(&env, &host, port, path, 128).await;
         if over != Some(431) {

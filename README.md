@@ -917,9 +917,10 @@ set, since any page under the base domain can set one for you. (`/.magicpipes/lo
 MagicPipes' own: it signs a visitor out only for a `POST` from your tunnel's own pages, and shows
 anything else a button to do it.)
 
-**Limits on headers.** A request whose head (request line, headers and cookies) is over about
-110 KiB gets `431`, on tunnels and the management host alike, so about 28 cookies of 4 KiB set for
-the whole base domain are enough to lock a browser out until they expire or are cleared. An
+**Limits on headers.** A request whose head (request line, headers and cookies) is up to 64 KiB is
+always served; one of 128 KiB or more always gets `431`, on tunnels and the management host alike,
+and in between it depends on how the bytes arrive. So about 16 cookies of 4 KiB set for the whole
+base domain can be enough to lock a browser out until they expire or are cleared. An
 application's response head over 64 to 100 KiB (cookies, mostly) isn't passed on: the visitor gets
 `502 upstream_error` saying the application answered with more headers than can be passed on. That
 isn't counted under "Couldn't reach app", since the application did answer.
