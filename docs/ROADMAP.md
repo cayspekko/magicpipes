@@ -771,7 +771,7 @@ outstanding**, and what the audit proposed.
   (protocol 14).
 - `serde_json` and `pin-project-lite` updated for two advisories and a yanked release; `serde`
   and `ecdsa` for two more yanked releases (the second a P-521 fix that by reading doesn't reach
-  this server: ledger LR-74).
+  this server: ledger LR-74); `lettre` and `p521` for six advisories of 2026-12-10 (LR-75).
 - The release pipeline's actions and base images pinned (see "Not yet proven" below).
 - Found by the first CI run on Linux and fixed: an archive of a served folder more than about
   1,000 levels deep left files out and used up the agent's file handles (SEC-094).
