@@ -63,7 +63,8 @@ report".** This list is as it stood at the end of the audit.
    first); every visitor of a private tunnel signs in once more after upgrading from 0.2.0;
    a `connect` connection opened with an API token ends after 5 to 15 minutes (ledger 6a: the
    auditor suggests a longer pass for tokens); a sign-out link now takes one more click;
-   request headers over about 110 KiB are refused.
+   request headers are dependably served only up to 64 KiB, and 128 KiB or more are always
+   refused (corrected 2026-12-09, SEC-084: this said "over about 110 KiB are refused").
 
 **Decide: findings left open for you**
 

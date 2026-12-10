@@ -134,7 +134,7 @@ really bounded as the documentation says, is the person told, and does a test ho
   host (ISO-B1), cannot change anything on the management host (ISO-B2: CSRF tokens, `__Host-`
   cookies, `Sec-Fetch-Site`), cannot read or replace MagicPipes' own cookies; `Set-Cookie` headers
   from applications never name a shared domain or a domain with another hostname below it
-  (SEC-017). **Changed in T08 (SEC-084), measured in T09**: a request's head must fit in about 110 KiB since SEC-082's fix (100 and 110 KiB are served, 120 KiB gets 431), so about 28 cookies of 4 KiB set for the base domain make every request from that browser to the management host and to every other tunnel fail with 431 until they expire or are cleared (before, it took about 100 cookies). **Not inside
+  (SEC-017). **Changed in T08 (SEC-084), measured in T09**: a request's head is dependably served only up to 64 KiB since SEC-082's fix (128 KiB and more always get 431; in between it depends on how the bytes arrive: **corrected 2026-12-09**, T09 had measured about 110 KiB and 28 cookies on one machine, and the owner accepted this exception with that figure), so about 16 cookies of 4 KiB set for the base domain make every request from that browser to the management host and to every other tunnel fail with 431 until they expire or are cleared (before, it took about 100 cookies). **Not inside
   this exception**: acting on a sibling tunnel as its visitor (SEC-013) and a name's next holder
   inheriting the origin (SEC-012). `public.allow_cookie_domain = true` gives up the `Set-Cookie`
   edges, and the README's line for the option doesn't yet say it also skips SEC-017's check
@@ -144,7 +144,7 @@ really bounded as the documentation says, is the person told, and does a test ho
   rule, SEC-013), `e2e` `a_private_tunnel_takes_changes_from_other_origins_only_when_added_with_allow_cross_site`
   (what the opt-in gives up),
   `browser_a_sibling_cannot_plant_or_push_out_cookies` (SEC-014, ignored: what the exception
-  costs), `a_requests_head_may_carry_100_kib_of_cookies_and_not_128` (SEC-084's edge), `our_cookies_never_reach_an_application_and_its_cookies_stay_on_its_host`,
+  costs), `a_requests_head_may_carry_60_kib_of_cookies_and_not_128` (SEC-084's edge), `our_cookies_never_reach_an_application_and_its_cookies_stay_on_its_host`,
   `an_applications_cookie_never_reaches_a_hostname_below_its_own`
 - **Told where**: README "Choosing the names" and "What an application behind a tunnel still does
   itself" (added in T02), the `[public] allow_cookie_domain` row; ARCHITECTURE.md "Cookies don't

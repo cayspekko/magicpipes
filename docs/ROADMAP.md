@@ -769,7 +769,9 @@ outstanding**, and what the audit proposed.
   password reset; an 8-hour pass for `magicpipes connect` with an API token; the agent ending a
   removed tunnel's raw connections; the server telling agents the port of its public addresses
   (protocol 14).
-- `serde_json` and `pin-project-lite` updated for two advisories and a yanked release.
+- `serde_json` and `pin-project-lite` updated for two advisories and a yanked release; `serde`
+  and `ecdsa` for two more yanked releases (the second a P-521 fix that by reading doesn't reach
+  this server: ledger LR-74).
 - The release pipeline's actions and base images pinned (see "Not yet proven" below).
 - Found by the first CI run on Linux and fixed: an archive of a served folder more than about
   1,000 levels deep left files out and used up the agent's file handles (SEC-094).
@@ -832,9 +834,10 @@ outstanding**, and what the audit proposed.
 - Leads left for the owner in the ledger: LR-60, LR-62, LR-63, LR-64, LR-66 (full test runs leave
   agents running), LR-68 (on Linux the `trust` tests need more than the usual 1,024 open files:
   run them after `ulimit -n 65536`), LR-69 (an archive's walk has no cap on depth of names or on
-  one folder's size, and few tests), LR-70 (test jobs on GitHub failed three times in five on one commit, most likely the handover
-  test's race, fixed in the test: read a log to confirm), LR-64 and LR-71 (the tests pick a port
-  that something else can take first; one sign-in test failed once).
+  one folder's size, and few tests), LR-73 (on macOS the flood test's flood doesn't stay in
+  place, and its bar went from 200 to 169 of 224 requests: make its client and application ride
+  out a buffer shortage as the product does), LR-64 (the tests pick a port that something else
+  can take first).
 
 **Not yet proven or measured.**
 
