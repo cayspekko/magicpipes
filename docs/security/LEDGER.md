@@ -128,6 +128,11 @@ first. If this file and anything else disagree, this file is wrong: fix it befor
   again before asking; on that commit, on macOS, clippy is clean, the whole suite passes (55,
   354, 70, 90, 1, 126) and `cargo deny check` says "advisories ok, bans ok, licenses ok,
   sources ok". Not run on Linux: no code of ours changed. Not pushed.
+- **CI is green on `main`** (2026-12-10, pushed on the owner's word: "Yes, push"). `main` is at
+  `b4070a6`. CI run 48669149062: all five jobs succeeded (the tests on ubuntu-24.04 and
+  macos-15, Windows clippy, cargo-deny, the images), read with `gh`. The release `v0.3.0` is
+  still on `da3f08a` with no files: its workflow has not run on this commit, and what it builds
+  and signs has never been seen to finish since the pins.
 - **Since the audit ended, two dependencies were updated** (2026-12-07, on the owner's word, by a
   fixer; lead LR-65 has the runs): `serde_json` 1.0.157 for two advisories published after the
   final gates (RUSTSEC-2026-0649, RUSTSEC-2026-0650; `3af6de0`), and `pin-project-lite` 0.2.19
