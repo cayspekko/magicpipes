@@ -265,10 +265,16 @@ its own (`agent/session.rs` "lanes"; `control/sessions.rs` `Link`; `data::AgentL
   comes back from none.
 * **Kept together by instance.** Every connection carries `x-magicpipes-instance`, random per run
   of the agent. The server keeps one instance's connections together, up to
-  `agents.max_connections` (default 4, at most 8, answered with 409 beyond, and the agent goes on
-  with fewer); a connection with another instance, or none (an agent before protocol 9), replaces
-  them, as the newest connection always did. An older server lets each new connection replace the
-  last, so an agent opens more than one only once a connection has told it the server's protocol.
+  `agents.max_connections` (default 4, at most 8, answered with 409 beyond); a connection with
+  another instance, or none (an agent before protocol 9), replaces them, as the newest connection
+  always did. An older server lets each new connection replace the last, so an agent opens more
+  than one only once a connection has told it the server's protocol.
+* **Refused for room, never for good.** A lane answered 409 while the agent's other connections
+  serve goes on with fewer and asks again after 1 minute, doubling to 10 (±20%), or at once if the
+  others go. With none open, a 409 means the server still counts connections that are gone (after
+  a network change, until their pings stop for `session_timeout_secs`), so the lane retries with
+  the usual backoff, and the agent shows itself connecting with that reason. Giving up there left
+  an agent offline until restarted (LR-77).
 * **Placement.** A new stream goes on the open connection with the fewest data streams in use
   (`AgentLink::pick`, an atomic read per connection). Streams stay where they're opened: a lost
   connection ends its own streams, and the next requests go on the others.
@@ -296,8 +302,9 @@ its own (`agent/session.rs` "lanes"; `control/sessions.rs` `Link`; `data::AgentL
 * **Tests:** `streams_go_where_an_agents_connections_have_room` (placement, waiting across
   connections), `an_agents_connections_stay_together_up_to_a_limit` (joining, the limit,
   replacing), `several_connections_carry_more_than_one_can` (300 requests held open: 224 with one
-  connection, all with four; one client still 64) and
-  `an_agents_connections_carry_on_when_one_is_cut` (a relay cuts one, then all).
+  connection, all with four; one client still 64),
+  `an_agents_connections_carry_on_when_one_is_cut` (a relay cuts one, then all) and
+  `an_agent_refused_for_room_on_every_connection_comes_back` (the server still counts all four).
 
 The server's static Linux builds use mimalloc rather than musl's allocator, which takes a global
 lock around every allocation. In `secure` mode (guard pages and encoded free lists, since this

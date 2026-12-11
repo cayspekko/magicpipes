@@ -5718,6 +5718,7 @@ async fn add_fails(env: &Env, args: &[&str]) -> (i32, String, String) {
 struct Relay {
     port: u16,
     live: Arc<std::sync::Mutex<Vec<tokio::task::AbortHandle>>>,
+    strand: Arc<tokio::sync::Notify>,
     _task: tokio::task::JoinHandle<()>,
 }
 
@@ -5726,13 +5727,23 @@ impl Relay {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let live: Arc<std::sync::Mutex<Vec<tokio::task::AbortHandle>>> = Arc::default();
+        let strand = Arc::new(tokio::sync::Notify::new());
         let task = tokio::spawn({
-            let live = live.clone();
+            let (live, strand) = (live.clone(), strand.clone());
             async move {
                 while let Ok((mut inbound, _)) = listener.accept().await {
+                    let strand = strand.clone();
                     let pass = tokio::spawn(async move {
                         let Ok(mut outbound) = tokio::net::TcpStream::connect(("127.0.0.1", to)).await else { return };
-                        let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+                        let stranded = tokio::select! {
+                            _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound) => false,
+                            _ = strand.notified() => true,
+                        };
+                        if stranded {
+                            // The agent's side closes; the server's stays open and silent until aborted.
+                            drop(inbound);
+                            std::future::pending::<()>().await;
+                        }
                     });
                     let mut live = live.lock().unwrap();
                     live.retain(|h| !h.is_finished());
@@ -5740,7 +5751,15 @@ impl Relay {
                 }
             }
         });
-        Relay { port, live, _task: task }
+        Relay { port, live, strand, _task: task }
+    }
+
+    /// Cuts every connection on the agent's side only, as when the agent's network changes under
+    /// it: the server's side stays open, so the server goes on counting them. Returns them, for the
+    /// server's side to be cut later.
+    fn strand_all(&self) -> Vec<tokio::task::AbortHandle> {
+        self.strand.notify_waiters();
+        self.live.lock().unwrap().drain(..).collect()
     }
 
     /// Cuts the connection open longest.
@@ -5792,6 +5811,41 @@ async fn an_agents_connections_carry_on_when_one_is_cut() {
     relay.cut_all();
     env.eventually("the tunnel back", Duration::from_secs(30), async || env.get_public(&host, "/").await.0 == StatusCode::OK).await;
     env.eventually("all four back", Duration::from_secs(30), async || connections(&env, &admin).await == (4, 4)).await;
+    env.cli_ok(&["agent", "stop"]).await;
+}
+
+/// LR-77: after a network change the agent reconnects before the server has noticed its old
+/// connections are gone, so the server refuses every new one for room (409). The agent must keep
+/// trying, and be back once the server lets the old ones go, without a restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_agent_refused_for_room_on_every_connection_comes_back() {
+    let env = Env::new(Tls::DevCa).await;
+    let admin = env.admin_token();
+    let relay = Relay::start(env.mgmt_port).await;
+    let (url, ca) = (format!("https://localhost:{}", relay.port), env.ca_path.to_string_lossy().to_string());
+    env.cli_ok(&["login", "--server", &url, "--token", &env.enrollment_token(), "--ca-cert", &ca, "--name", "stranded"]).await;
+    let app = common::http_app(Arc::new(tokio::sync::Notify::new())).await;
+    let t = add_json(&env, &[&app.port.to_string(), "--name", "stranded"]).await;
+    assert_eq!(t["status"], "ready", "{t}");
+    let host = format!("stranded.{BASE}");
+    env.eventually("four connections, as both ends see them", Duration::from_secs(20), async || connections(&env, &admin).await == (4, 4)).await;
+
+    // The agent loses its connections; the server still counts all four, and refuses each again.
+    let refusals = || env.agent_log().matches("has no room for another connection").count();
+    let stale = relay.strand_all();
+    env.eventually("every connection refused for room", Duration::from_secs(20), async || refusals() >= 4).await;
+    assert_eq!(connections(&env, &admin).await, (0, 4), "only the server counts them");
+    let status = env.cli_json(&["status", "--json"]).await;
+    assert_eq!(status["connection"], "connecting", "{status}");
+    assert!(status["last_error"].as_str().unwrap_or("").contains("still counts earlier ones"), "{status}");
+
+    // The server lets the old ones go (it would once their pings stop for `session_timeout_secs`).
+    for h in stale {
+        h.abort();
+    }
+    env.eventually("the tunnel back", Duration::from_secs(30), async || env.get_public(&host, "/").await.0 == StatusCode::OK).await;
+    let (agent, server) = connections(&env, &admin).await;
+    assert!(agent >= 1 && server >= 1, "{agent} {server}");
     env.cli_ok(&["agent", "stop"]).await;
 }
 

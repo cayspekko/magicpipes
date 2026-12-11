@@ -40,6 +40,17 @@ const RETIRE_WITHIN: Duration = Duration::from_secs(2 * 3600);
 /// A session that lasted this long resets the reconnect backoff; a shorter one (the server closing
 /// it at once, say, or another machine with the same credentials) keeps it growing.
 const STABLE_SESSION: Duration = Duration::from_secs(30);
+/// How long a lane the server has no room for waits before asking again while the agent's other
+/// connections serve: the first wait, doubled after each refusal up to the last. Long, since a
+/// server configured to keep fewer than the agent wants says the same each time; short enough that
+/// an agent that came back while the server still counted its old connections (until it notices
+/// they're gone, up to its `agents.session_timeout_secs` after their last ping) gets the rest back
+/// before the server's "Fewer connections" alert (5 minutes).
+const ROOM_RETRY_FIRST: Duration = Duration::from_secs(60);
+const ROOM_RETRY_MAX: Duration = Duration::from_secs(600);
+/// What a refused agent with no connection says it's waiting for.
+const STILL_COUNTED: &str =
+    "the server has no room for another connection of this agent's: it still counts earlier ones, until it notices they're gone";
 /// Connections held to a server that keeps them together, unless `MAGICPIPES_CONNECTIONS` or
 /// `connections` in config.json says otherwise.
 pub const DEFAULT_CONNECTIONS: usize = 4;
@@ -228,10 +239,13 @@ impl Session {
     }
 
     /// One connection, kept until `shutdown`, with its own backoff. Past the first, it connects
-    /// only to a server known to keep an agent's connections together, and gives up on one that
-    /// has no room for more.
+    /// only to a server known to keep an agent's connections together. One the server has no room
+    /// for asks again: with the usual backoff while the agent has no connection (the server still
+    /// counts ones that are gone), else rarely ([`room_backoff`]), or at once if the others go.
     async fn lane(self: Arc<Self>, lane: usize, shutdown: CancellationToken) {
         let mut attempt: u32 = 0;
+        // Refusals for room in a row while the agent's other connections served.
+        let mut refused: u32 = 0;
         let mut moved = false;
         loop {
             if lane > 0 && !self.server_keeps_connections(&shutdown).await {
@@ -243,6 +257,7 @@ impl Session {
             };
             match result {
                 Ok((handle, inbound, server_protocol)) => {
+                    refused = 0;
                     self.reached.send_replace(server_protocol);
                     if !may_connect(lane, server_protocol) {
                         // The server changed under us: an older one would drop the others for this.
@@ -273,8 +288,26 @@ impl Session {
                     continue;
                 }
                 Err(ConnectError::Full) => {
-                    tracing::info!(lane, "the server has no room for another connection of this agent's; going on with fewer");
-                    return;
+                    attempt = attempt.saturating_add(1);
+                    if self.connections() == 0 {
+                        // Never given up: the agent would stay offline (LR-77).
+                        tracing::warn!(lane, attempt, "{STILL_COUNTED}; trying again");
+                        self.state.send_replace(ConnState::Connecting { attempt, last_error: Some(STILL_COUNTED.into()) });
+                    } else {
+                        refused = refused.saturating_add(1);
+                        let wait = room_backoff(refused);
+                        if refused == 1 {
+                            tracing::info!(lane, retry_in_secs = wait.as_secs(), "the server has no room for another connection of this agent's; going on with fewer for now");
+                        }
+                        let mut state = self.state.subscribe();
+                        tokio::select! {
+                            _ = shutdown.cancelled() => return,
+                            _ = tokio::time::sleep(wait) => continue,
+                            // The others are gone: this lane may be the one to bring the agent back,
+                            // after the usual backoff below.
+                            _ = state.wait_for(|s| matches!(s, ConnState::Connecting { .. })) => {}
+                        }
+                    }
                 }
                 Err(ConnectError::Other(e)) => {
                     attempt = attempt.saturating_add(1);
@@ -629,8 +662,16 @@ fn backoff(attempt: u32) -> Duration {
     if attempt == 0 {
         return Duration::from_millis(200);
     }
-    let base = Duration::from_millis(500).saturating_mul(1 << attempt.min(6)).min(MAX_BACKOFF);
-    // +-20% jitter so many agents don't reconnect in lockstep after a server restart.
+    jittered(Duration::from_millis(500).saturating_mul(1 << attempt.min(6)).min(MAX_BACKOFF))
+}
+
+/// The wait before a lane asks again after its `refused`th refusal for room in a row (from 1).
+fn room_backoff(refused: u32) -> Duration {
+    jittered(ROOM_RETRY_FIRST.saturating_mul(1 << refused.saturating_sub(1).min(4)).min(ROOM_RETRY_MAX))
+}
+
+/// `base` +-20%, so many agents don't reconnect in lockstep after a server restart.
+fn jittered(base: Duration) -> Duration {
     let jitter = (magicpipes_core::secret::random_u64() % 400) as i64 - 200;
     let ms = (base.as_millis() as i64 * (1000 + jitter) / 1000).max(100) as u64;
     Duration::from_millis(ms)
@@ -645,6 +686,18 @@ mod tests {
         assert!(may_connect(0, 0), "the first finds out what the server is");
         assert!(!may_connect(1, 0) && !may_connect(3, CONNECTIONS_PROTOCOL - 1), "an older server would drop the others");
         assert!(may_connect(1, CONNECTIONS_PROTOCOL) && may_connect(7, CONNECTIONS_PROTOCOL + 1));
+    }
+
+    #[test]
+    fn a_lane_without_room_asks_again_rarely_and_within_bounds() {
+        let within = |d: Duration, base: Duration| d >= base * 4 / 5 && d <= base * 6 / 5;
+        for _ in 0..100 {
+            assert!(within(room_backoff(1), ROOM_RETRY_FIRST), "{:?}", room_backoff(1));
+            assert!(within(room_backoff(2), ROOM_RETRY_FIRST * 2));
+            assert!(within(room_backoff(5), ROOM_RETRY_MAX) && within(room_backoff(u32::MAX), ROOM_RETRY_MAX));
+            assert!(within(room_backoff(0), ROOM_RETRY_FIRST), "never shorter than the first");
+            assert!(backoff(u32::MAX) <= MAX_BACKOFF * 6 / 5);
+        }
     }
 
     #[test]

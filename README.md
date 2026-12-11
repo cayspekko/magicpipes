@@ -1637,7 +1637,9 @@ others go on serving while it reconnects. `magicpipes status` shows how many are
 * **The server decides how many it keeps** (`agents.max_connections`, 4 by default, 8 at most),
   since each may make the server hold up to 128 MiB on its way there (its receive window), and about
   56 MiB more for visitors who read slowly (up to 256 KiB for each of its 224 public streams). An
-  agent asking for more goes on with what's allowed.
+  agent asking for more goes on with what's allowed, and asks again every few minutes. One that
+  reconnects before the server has noticed its old connections are gone (after a network change, up
+  to `[agents] session_timeout_secs`, 45 s) keeps trying, and `magicpipes status` says why.
 * An agent opens more than one only to a server that keeps them together (`magicpipesd` with
   protocol 9). Older servers get one, as before.
 
