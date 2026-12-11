@@ -152,6 +152,12 @@ first. If this file and anything else disagree, this file is wrong: fix it befor
   the test by a fixer (`bc73b5d`), verified by the auditor on Linux and macOS (the row has the
   runs). `main` is at `de0f7f5`, where CI is red for this one test; the release is not
   affected (its own jobs passed there).
+- **CI is green on `main` at `dbd34af`** (2026-12-11, pushed on the owner's word). Run
+  48854150518 succeeded in every job: "Test (ubuntu-24.04)", "Test (macos-15)", "Clippy
+  (windows-2022)", "cargo-deny" and "Docker images". The head-limit test passed on both systems.
+  One run is not proof the race is gone in CI; the reasons to think so are the forced variant
+  in LR-76's row. Release 0.3.0 stays on `de0f7f5`; the three commits after it change a test and
+  this record, no product code.
 - **Since the audit ended, two dependencies were updated** (2026-12-07, on the owner's word, by a
   fixer; lead LR-65 has the runs): `serde_json` 1.0.157 for two advisories published after the
   final gates (RUSTSEC-2026-0649, RUSTSEC-2026-0650; `3af6de0`), and `pin-project-lite` 0.2.19
