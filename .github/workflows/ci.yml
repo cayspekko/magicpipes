@@ -1,14 +1,19 @@
-# Runs on every push to main and every pull request: clippy and tests on Linux and macOS, a
-# Windows compile check, the cargo-deny policy (deny.toml: advisories, licenses, bans,
-# sources) and both images from the Dockerfile. The release workflow repeats the tests and
-# adds builds and smoke tests.
+# Runs on every push to main and every pull request, unless all it changes is documentation (files
+# under docs/ and Markdown files anywhere, which no build or test reads): clippy and tests on Linux
+# and macOS, a Windows clippy check, the cargo-deny policy (deny.toml: advisories, licenses, bans,
+# sources) and both images from the Dockerfile. The tests run in three jobs per OS, side by side: the
+# trust suite, the e2e suite, and the rest (unit tests, the flood test, doc tests) with clippy; the
+# rest job first checks that every test target is run by one of them. The release workflow repeats
+# the tests and adds builds and smoke tests.
 
 name: CI
 
 on:
   push:
     branches: [main]
+    paths-ignore: ["docs/**", "**.md"]
   pull_request:
+    paths-ignore: ["docs/**", "**.md"]
 
 permissions:
   contents: read
@@ -25,12 +30,24 @@ env:
 
 jobs:
   test:
-    name: Test (${{ matrix.os }})
+    name: Test ${{ matrix.part }} (${{ matrix.os }})
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04, macos-15]
+        part: [trust, e2e, rest]
+        # What each part gives `cargo test --locked --workspace`. Every part selects the whole
+        # workspace, so features resolve alike and each compiles what a plain `cargo test
+        # --workspace` would. A test target (crates/*/tests/*.rs) must be named by `--test` on one of
+        # these lines, or the rest part's first step fails; unit tests of every package run in rest.
+        include:
+          - part: trust
+            tests: --test trust
+          - part: e2e
+            tests: --test e2e
+          - part: rest
+            tests: --lib --bins --test flood
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -38,8 +55,32 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
-      - run: cargo test --locked --workspace
+        with:
+          key: ${{ matrix.part }}
+      - name: Every test target runs in one of these jobs
+        if: matrix.part == 'rest'
+        shell: bash
+        run: |
+          # cargo metadata lists each test target as an object starting `"kind":["test"]`.
+          targets=$(cargo metadata --locked --no-deps --format-version 1 | tr '{' '\n' \
+            | sed -n 's/^"kind":\["test"\].*"name":"\([^"]*\)".*/\1/p')
+          if [ -z "$targets" ]; then
+            echo "::error::cargo metadata named no test target; this check needs updating"
+            exit 1
+          fi
+          missing=0
+          for t in $targets; do
+            if ! grep -Eq "^ +tests: .*--test $t( |\$)" .github/workflows/ci.yml; then
+              echo "::error::no CI job runs the test target '$t': add --test $t to a tests line in ci.yml"
+              missing=1
+            fi
+          done
+          exit $missing
+      - if: matrix.part == 'rest'
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo test --locked --workspace ${{ matrix.tests }}
+      - if: matrix.part == 'rest'
+        run: cargo test --locked --workspace --doc
 
   windows:
     name: Clippy (windows-2022)

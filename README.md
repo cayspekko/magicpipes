@@ -1942,7 +1942,14 @@ scripts/bench/compare.sh base new
 [`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs on every push to `main` and every
 pull request: clippy and the test suite on Linux and macOS, clippy on Windows, `cargo deny
 check`, and a build of both images from the `Dockerfile` (the server, and `--target agent`),
-each of which then runs its binary's `--version`. Images are built, never pushed.
+each of which then runs its binary's `--version`. Images are built, never pushed. A push or pull
+request that changes only documentation (files under `docs/`, and Markdown files anywhere) doesn't
+run it: no build or test reads them.
+
+The test suite runs in three jobs per OS at once: the trust suite (`--test trust`), the e2e suite
+(`--test e2e`), and the rest (every package's unit tests, `--test flood` and the doc tests) with
+clippy. The rest job first checks that every test target is named by one of the three, so a new
+file under `crates/*/tests/` fails CI until it's added to the `tests:` lines of `ci.yml`.
 
 [`.github/workflows/release.yml`](.github/workflows/release.yml) runs when a GitHub release is
 published:
