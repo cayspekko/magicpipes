@@ -168,9 +168,14 @@ first. If this file and anything else disagree, this file is wrong: fix it befor
   `magicpipes:pre-0.3.0` with the backup `magicpipes-20261211-193708.db`, both needed.
   **dappleboxsp** (from 0.2.0): down about 8 to 11 s; both machines back within 2 s; from the box
   itself 300 of 300 requests answered; rollback is `magicpipes:0.2.0` with
-  `data.bak-0.2.0-20261211-194807`. **Not done**: the six agent containers still run older
-  builds (protocol 13; each has an `outdated_agent` alert); no release file was downloaded, the
-  servers were built from source, so the signature and checksums are still unchecked by hand.
+  `data.bak-0.2.0-20261211-194807`. **The six agent containers followed** the same day, at the
+  owner's word ("Yes, recreate"): three on doug-mini, one on its devbox VM (the image copied
+  over), two on dappleboxsp. Each came back at protocol 14 with its tunnels restored, each
+  site failed for half a second or less, and every `outdated_agent` alert closed; the older
+  agent images are kept (`magicpipes:pre-one-port` on doug-mini, `magicpipes:pre-0.3.0` on
+  devbox, `magicpipes-agent:0.2.0` on dappleboxsp). **Not done**: no release file was
+  downloaded, the servers were built from source, so the signature and checksums are still
+  unchecked by hand; the owner's own machines (laptops) were not touched.
   **Seen on the way**: ten private tunnels on doug-mini now fall under the rule that refuses
   changes from other origins (SEC-013); nobody has tried their applications in a browser since.
   `live-media.vibya.app` answers 502 because its application has been stopped for ten days, not

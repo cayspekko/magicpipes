@@ -847,8 +847,8 @@ outstanding**, and what the audit proposed.
 - The release pipeline's pins ran in the release workflow for 0.3.0 on 2026-12-10, and every job
   succeeded (SEC-075). Nobody has yet checked a downloaded file against `release.json.sig` and
   `SHA256SUMS` by hand, or upgraded a machine from a release file: the owner's two servers went
-  to 0.3.0 on 2026-12-11 built from source, and their agent containers are still on older
-  builds. Then: an SBOM, provenance and signed images.
+  and their six agent containers went to 0.3.0 on 2026-12-11 built from source. Then: an SBOM,
+  provenance and signed images.
 - On Linux: the 184 MiB per agent connection behind EXC-22 (SEC-082); two unexplained benchmark
   results (`upload_1gib` 12 to 20% slower in T08, `small_c400` 3 to 7% lower in T09); the `wan`
   benchmark suite, never run; server idle memory 1 to 3 MB higher after the follow-up work.
