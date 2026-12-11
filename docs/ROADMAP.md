@@ -838,14 +838,17 @@ outstanding**, and what the audit proposed.
   place, and its bar went from 200 to 169 of 224 requests: make its client and application ride
   out a buffer shortage as the product does), LR-64 (the tests pick a port that something else
   can take first), LR-76 (a client that sends too large a head can get a closed connection in
-  place of the 431: read what is left for a moment before closing).
+  place of the 431: read what is left for a moment before closing), LR-77 (an agent refused for
+  room on all its connections at once stays disconnected until restarted; seen on one machine
+  for two days: have a refused connection try again while the agent has none).
 
 **Not yet proven or measured.**
 
 - The release pipeline's pins ran in the release workflow for 0.3.0 on 2026-12-10, and every job
   succeeded (SEC-075). Nobody has yet checked a downloaded file against `release.json.sig` and
-  `SHA256SUMS` by hand, or upgraded a machine to it. Then: an SBOM, provenance and signed
-  images.
+  `SHA256SUMS` by hand, or upgraded a machine from a release file: the owner's two servers went
+  to 0.3.0 on 2026-12-11 built from source, and their agent containers are still on older
+  builds. Then: an SBOM, provenance and signed images.
 - On Linux: the 184 MiB per agent connection behind EXC-22 (SEC-082); two unexplained benchmark
   results (`upload_1gib` 12 to 20% slower in T08, `small_c400` 3 to 7% lower in T09); the `wan`
   benchmark suite, never run; server idle memory 1 to 3 MB higher after the follow-up work.
