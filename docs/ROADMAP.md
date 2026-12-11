@@ -841,8 +841,9 @@ outstanding**, and what the audit proposed.
 
 **Not yet proven or measured.**
 
-- The release pipeline's pins ran once in CI and resolved (SEC-075); the release workflow itself
-  has not run with them: a release dry run is its test. Then: an SBOM, provenance and signed
+- The release pipeline's pins ran in the release workflow for 0.3.0 on 2026-12-10, and every job
+  succeeded (SEC-075). Nobody has yet checked a downloaded file against `release.json.sig` and
+  `SHA256SUMS` by hand, or upgraded a machine to it. Then: an SBOM, provenance and signed
   images.
 - On Linux: the 184 MiB per agent connection behind EXC-22 (SEC-082); two unexplained benchmark
   results (`upload_1gib` 12 to 20% slower in T08, `small_c400` 3 to 7% lower in T09); the `wan`
