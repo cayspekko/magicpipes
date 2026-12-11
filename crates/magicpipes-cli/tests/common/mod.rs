@@ -84,6 +84,10 @@ pub async fn body(resp: Response<Incoming>, what: &str) -> Bytes {
 static BUILD: Once = Once::new();
 
 /// Path of a workspace binary; builds `magicpipesd` once (cargo only builds this package's bins).
+///
+/// The build asks for tokio's `test-util`, as the dev-dependencies of every package with tests do,
+/// so features resolve as they did for the `cargo test` that built this binary and the build reuses
+/// its compiled dependencies instead of compiling tokio and everything above it again.
 pub fn bin(name: &str) -> PathBuf {
     let cli = PathBuf::from(env!("CARGO_BIN_EXE_magicpipes"));
     if name == "magicpipes" {
@@ -91,7 +95,7 @@ pub fn bin(name: &str) -> PathBuf {
     }
     BUILD.call_once(|| {
         let status = std::process::Command::new(env!("CARGO"))
-            .args(["build", "-p", "magicpipes-server", "--bin", "magicpipesd"])
+            .args(["build", "-p", "magicpipes-server", "--bin", "magicpipesd", "--features", "tokio/test-util"])
             .status()
             .expect("running cargo build");
         assert!(status.success(), "building magicpipesd failed");

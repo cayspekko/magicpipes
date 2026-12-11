@@ -52,3 +52,7 @@ sha2.workspace = true
 rcgen.workspace = true
 # The hostile SSH server of the trust tests (SEC-034); the server already depends on it.
 russh.workspace = true
+# Not used by these tests: core and the server ask for it in theirs, and asking here too makes
+# `cargo test -p magicpipes-cli` resolve tokio as `cargo test --workspace` does, so the
+# `magicpipesd` the tests build (`common::bin`) reuses what either already compiled.
+tokio = { workspace = true, features = ["test-util"] }
