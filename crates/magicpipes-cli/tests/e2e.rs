@@ -5959,7 +5959,8 @@ async fn https_apps() {
     let host = format!("pve.{BASE}");
 
     // The agent speaks TLS to the app and keeps the certificate it shows.
-    let (port, pin, app) = https_app(0, "hello over https").await;
+    // Below the ephemeral ports, so no other test's connection takes it while the app restarts.
+    let (port, pin, app) = https_app(common::free_port(), "hello over https").await;
     let t = add_json(&env, &[&port.to_string(), "--local-https", "--name", "pve"]).await;
     assert_eq!((t["status"].as_str(), t["target"].as_str()), (Some("ready"), Some(format!("https://127.0.0.1:{port}").as_str())), "{t}");
     assert_eq!(t["local_certificate"].as_str(), Some(pin.as_str()));

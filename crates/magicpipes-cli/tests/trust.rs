@@ -6571,7 +6571,8 @@ async fn a_changed_local_certificate_is_refused_and_reported_until_its_user_adds
     let env = server().await;
     env.login().await;
     let host = format!("pve.{BASE}");
-    let (port, pin, _, app) = https_app(0, "the first").await;
+    // Below the ephemeral ports, so no other test's connection takes it while the app restarts.
+    let (port, pin, _, app) = https_app(common::free_port(), "the first").await;
     let t = env.cli_json(&["add", &port.to_string(), "--local-https", "--public", "--name", "pve", "--json"]).await;
     assert_eq!(t["local_certificate"].as_str(), Some(pin.as_str()), "{t}");
     assert_eq!(env.get_public(&host, "/").await, (StatusCode::OK, None, "the first".to_string()), "the control: Eve is served");
