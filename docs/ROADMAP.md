@@ -775,6 +775,10 @@ outstanding**, and what the audit proposed.
 - The release pipeline's actions and base images pinned (see "Not yet proven" below).
 - Found by the first CI run on Linux and fixed: an archive of a served folder more than about
   1,000 levels deep left files out and used up the agent's file handles (SEC-094).
+- After 0.3.0, not yet in a release: an agent that the server refused for room on every
+  connection at once (after a network change, while the server still counted the old ones) gave
+  up and stayed disconnected until restarted, seen on one machine for two days. It now keeps
+  trying (ledger LR-77).
 - [`SECURITY.md`](../SECURITY.md), and all 26 [exceptions](security/EXCEPTIONS.md) accepted by
   the owner.
 
@@ -838,9 +842,10 @@ outstanding**, and what the audit proposed.
   place, and its bar went from 200 to 169 of 224 requests: make its client and application ride
   out a buffer shortage as the product does), LR-64 (the tests pick a port that something else
   can take first), LR-76 (a client that sends too large a head can get a closed connection in
-  place of the 431: read what is left for a moment before closing), LR-77 (an agent refused for
-  room on all its connections at once stays disconnected until restarted; seen on one machine
-  for two days: have a refused connection try again while the agent has none).
+  place of the 431: read what is left for a moment before closing), LR-77's rest (the
+  agent that stayed disconnected after being refused for room is fixed, see "Built"; still to
+  try: the slow retry and its early wake in a running test, and whether the server should check
+  a run's counted connections at once when it refuses for room).
 
 **Not yet proven or measured.**
 
