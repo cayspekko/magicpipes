@@ -837,7 +837,8 @@ outstanding**, and what the audit proposed.
   one folder's size, and few tests), LR-73 (on macOS the flood test's flood doesn't stay in
   place, and its bar went from 200 to 169 of 224 requests: make its client and application ride
   out a buffer shortage as the product does), LR-64 (the tests pick a port that something else
-  can take first).
+  can take first), LR-76 (a client that sends too large a head can get a closed connection in
+  place of the 431: read what is left for a moment before closing).
 
 **Not yet proven or measured.**
 
