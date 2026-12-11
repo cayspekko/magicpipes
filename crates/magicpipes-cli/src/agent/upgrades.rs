@@ -25,6 +25,19 @@ pub fn source() -> String {
 /// the agent read the release source once a minute at most.
 const ASK_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// In a debug build only (tests), seconds to take instead of [`ASK_COOLDOWN`], so a test can show a
+/// failed upgrade's [`BACK_OFF`] holding past it without waiting a minute: never in a release build.
+const TEST_COOLDOWN_ENV: &str = "MAGICPIPES_TEST_ASK_COOLDOWN_SECS";
+
+fn ask_cooldown() -> std::time::Duration {
+    if cfg!(debug_assertions)
+        && let Some(secs) = std::env::var(TEST_COOLDOWN_ENV).ok().and_then(|s| s.parse().ok())
+    {
+        return std::time::Duration::from_secs(secs);
+    }
+    ASK_COOLDOWN
+}
+
 /// After an upgrade the server asked for failed (and was rolled back), the next one it asks for
 /// waits this long, then twice as long after each further failure, up to [`MAX_BACK_OFF`]: a
 /// server can't keep the agent downloading, installing and rolling back (SEC-054). Kept only in
@@ -36,7 +49,7 @@ const MAX_BACK_OFF: std::time::Duration = std::time::Duration::from_secs(24 * 60
 /// How long after an ask the next one is taken, after `failed` upgrades in a row.
 fn wait_after(failed: u32) -> std::time::Duration {
     match failed {
-        0 => ASK_COOLDOWN,
+        0 => ask_cooldown(),
         n => BACK_OFF.saturating_mul(1 << (n - 1).min(16)).min(MAX_BACK_OFF),
     }
 }
@@ -112,6 +125,10 @@ mod tests {
 
     #[test]
     fn each_failed_upgrade_doubles_the_wait_for_the_next() {
+        // The trust test that asks again after a rollback shortens the cooldown in its agent, so
+        // its value is pinned here.
+        assert_eq!(ASK_COOLDOWN, std::time::Duration::from_secs(60));
+        assert_eq!(BACK_OFF, std::time::Duration::from_secs(600));
         assert_eq!(wait_after(0), ASK_COOLDOWN);
         assert_eq!(wait_after(1), BACK_OFF);
         assert_eq!(wait_after(2), BACK_OFF * 2);

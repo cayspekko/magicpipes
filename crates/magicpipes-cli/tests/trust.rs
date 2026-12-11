@@ -1413,10 +1413,12 @@ async fn pooled_connections_carry_only_their_own_tunnels_requests() {
 /// lengths, odd `Transfer-Encoding`s, a folded header, bare LF, an oversized head, `Expect`), and
 /// `evil-app` answers some requests twice, short, or with a body where none belongs. After each,
 /// client B's requests get B's own answers, and no request A hid in a body reaches the app unless A
-/// got its answer.
+/// got its answer. A reads until the server closes its connection, which it does to one left idle
+/// after `header_read_timeout_secs`: 3 s here, not the 30 s default, which four of the attacks
+/// waited out.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn one_visitors_message_never_lands_in_anothers() {
-    let env = server().await;
+    let env = Env::with_public_settings(Tls::DevCa, "trusted_proxies = [\"127.0.0.1/32\"]", "header_read_timeout_secs = 3", "").await;
     let cast = Cast::new(&env).await;
     let app = EvilApp::start(std::sync::Arc::new(|s: &Seen| {
         let ok = |body: &str| respond(200, &[], body);
@@ -5083,7 +5085,9 @@ async fn the_agent_tells_nothing_to_a_server_it_cannot_authenticate() {
     v["ca_cert_pem"] = json!(other_ca);
     std::fs::write(&config, v.to_string()).unwrap();
     let app = entry::CountingTcp::start().await;
-    let out = s.cli(&["add", &app.port.to_string(), "--tcp", "--allow-any", "--name", "db", "--json"]).await;
+    // `add` gives up on the server after 5 s (its least `--timeout`) rather than 20; the agent goes
+    // on trying it until it's stopped below.
+    let out = s.cli(&["add", &app.port.to_string(), "--tcp", "--allow-any", "--name", "db", "--json", "--timeout", "5"]).await;
     let said: Value = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);
     let mut wrong = Vec::new();
     if out.status.success() {
@@ -5331,10 +5335,10 @@ async fn a_streaming_response_from_a_private_tunnel_ends_with_the_visitors_acces
     assert!(ended, "Carol's stream from the private tunnel went on after team:a was taken from her");
 }
 
-/// The cast on a server where sessions, and so tunnel cookies, last 30 s, with Alice's private
-/// `wiki` (team:a) on `app`; Carol's fresh tunnel cookie for it, which expires 30 s from now.
+/// The cast on a server where sessions, and so tunnel cookies, last 15 s, with Alice's private
+/// `wiki` (team:a) on `app`; Carol's fresh tunnel cookie for it, which expires 15 s from now.
 async fn with_short_cookies(app: &EvilApp) -> (Env, Cast, String, String) {
-    let env = Env::with_settings(Tls::DevCa, "trusted_proxies = [\"127.0.0.1/32\"]\n[users]\nsession_max_age_secs = 30", "").await;
+    let env = Env::with_settings(Tls::DevCa, "trusted_proxies = [\"127.0.0.1/32\"]\n[users]\nsession_max_age_secs = 15", "").await;
     let cast = Cast::new(&env).await;
     let wiki = hostname(cast.add(&env, &cast.laptop_a, &[&app.port.to_string(), "--name", "wiki", "--tag", TEAM_A]).await["public_url"].as_str().unwrap());
     let session = common::cast::sign_in_again(&env, &cast.carol.email).await;
@@ -6426,9 +6430,12 @@ async fn a_writable_terminal_cannot_read_the_agents_tokens_from_its_parent() {
 
 /// SEC-054, ISO-A6, EXC-16. A server allowed to ask for upgrades can't keep the agent downloading,
 /// installing and rolling back: after an upgrade that was rolled back (the new binary passes its
-/// self-test and then can't start), the next ask, a minute later (past `ASK_COOLDOWN`, which no
-/// setting shortens), downloads nothing within 20 s. The control: the first ask downloads the
-/// release once, and the rollback puts the binary back byte for byte. Takes about 90 s.
+/// self-test and then can't start), the next ask, past `ASK_COOLDOWN`, downloads nothing within
+/// 20 s, and the agent says it waits out the back-off (600 s). The cooldown is a minute; this agent
+/// takes 2 s instead (`MAGICPIPES_TEST_ASK_COOLDOWN_SECS`, read by debug builds only), and the
+/// minute is pinned by the unit test `each_failed_upgrade_doubles_the_wait_for_the_next`. The
+/// control: the first ask downloads the release once, and the rollback puts the binary back byte
+/// for byte.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_upgrade_rolled_back_is_not_asked_for_again_at_once() {
     let dir = scratch("loop");
@@ -6439,23 +6446,32 @@ async fn an_upgrade_rolled_back_is_not_asked_for_again_at_once() {
     std::fs::write(&broken, "#!/bin/sh\ncase \"$1\" in --version) echo 'magicpipes 99.0.0';; *) exit 1;; esac\n").unwrap();
     std::fs::set_permissions(&broken, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
     let release = common::FakeRelease::start("99.0.0", &[("magicpipes", broken)], false).await;
-    let h = hostile_server(true, Some(&exe), &release.vars()).await;
+    let mut vars = release.vars().to_vec();
+    vars.push(("MAGICPIPES_TEST_ASK_COOLDOWN_SECS", "2"));
+    let h = hostile_server(true, Some(&exe), &vars).await;
     let first = std::time::Instant::now();
     let (_s, status) = h.server.open_json(&json!({ "kind": "upgrade" })).await;
     assert_eq!(status, Some(0), "the agent starts the upgrade");
     env_wait("the first upgrade to be rolled back", Duration::from_secs(60), || h.server.agent_log().contains("couldn't upgrade")).await;
     assert_eq!(release.downloads.load(Ordering::SeqCst), 1, "the control: one download");
     assert!(std::fs::read(&exe).unwrap() == original, "the control: the rollback put the binary back");
-    tokio::time::sleep(Duration::from_secs(62).saturating_sub(first.elapsed())).await;
+    // Past the cooldown by as much as the minute's version of this test was (62 s for 60).
+    tokio::time::sleep(Duration::from_secs(4).saturating_sub(first.elapsed())).await;
     let (_s, status) = h.server.open_json(&json!({ "kind": "upgrade" })).await;
+    let refused = || h.server.agent_log().lines().any(|l| l.contains("asked again to upgrade too soon") && l.contains("wait_secs=600"));
     let mut again = false;
     for _ in 0..200 {
         if release.downloads.load(Ordering::SeqCst) > 1 {
             again = true;
             break;
         }
+        // Said once the agent has decided on this ask: nothing more can come of it.
+        if refused() {
+            break;
+        }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+    assert!(again || refused(), "the agent didn't say it waits out the back-off\n{}", h.server.agent_log());
     let _ = h.server.cli_with(&exe, &release.vars(), &["agent", "stop"]).await;
     assert!(!again, "a minute after a rollback the server's next ask ({status:?}) downloaded the release again\n{}", h.server.agent_log());
 }

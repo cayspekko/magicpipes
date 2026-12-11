@@ -188,28 +188,33 @@ impl Env {
 
     /// `top` goes before the first section of the server's configuration, `extra` after the last.
     pub async fn with_settings(tls: Tls, top: &str, extra: &str) -> Env {
-        Self::build(tls, top, "", extra, false, "localhost").await
+        Self::build(tls, top, "", "", extra, false, "localhost").await
+    }
+
+    /// As [`Env::with_settings`], with `public` added to the server's `[public]` section.
+    pub async fn with_public_settings(tls: Tls, top: &str, public: &str, extra: &str) -> Env {
+        Self::build(tls, top, public, "", extra, false, "localhost").await
     }
 
     /// As [`Env::with_settings`], with `agents` added to the server's `[agents]` section (where
     /// the per-agent limits are).
     pub async fn with_agent_settings(tls: Tls, top: &str, agents: &str, extra: &str) -> Env {
-        Self::build(tls, top, agents, extra, false, "localhost").await
+        Self::build(tls, top, "", agents, extra, false, "localhost").await
     }
 
     /// The management host on the tunnels' port (`mgmt_port` is `https_port`), told apart by SNI.
     pub async fn sharing_one_port(tls: Tls) -> Env {
-        Self::build(tls, "", "", "", true, "localhost").await
+        Self::build(tls, "", "", "", "", true, "localhost").await
     }
 
     /// As [`Env::with_settings`], with the management host at `host` (for example under the base
     /// domain, where a browser counts it as the same site as the tunnels). Only clients that connect
     /// to 127.0.0.1 themselves reach it, as the helpers here do: `magicpipes login` can't resolve it.
     pub async fn with_management_host(tls: Tls, host: &str, top: &str, extra: &str) -> Env {
-        Self::build(tls, top, "", extra, false, host).await
+        Self::build(tls, top, "", "", extra, false, host).await
     }
 
-    async fn build(tls: Tls, top: &str, agents: &str, extra: &str, one_port: bool, mgmt_host: &str) -> Env {
+    async fn build(tls: Tls, top: &str, public: &str, agents: &str, extra: &str, one_port: bool, mgmt_host: &str) -> Env {
         let root = std::env::temp_dir().join(format!("mpe2e-{}", magicpipes_core_rand()));
         std::fs::create_dir_all(root.join("home")).unwrap();
         let (https_port, mut http_port) = (free_port(), free_port());
@@ -264,6 +269,7 @@ data_dir = "{data}"
 https_listen = "127.0.0.1:{https_port}"
 http_listen = "127.0.0.1:{http_port}"
 websocket_idle_timeout_secs = 30
+{public}
 [management]
 listen = "127.0.0.1:{mgmt_port}"
 hostname = "{mgmt_host}"
@@ -734,6 +740,8 @@ udp_idle_timeout_secs = 5
         Fut: std::future::Future<Output = bool>,
     {
         let start = Instant::now();
+        // Soon at first, as most conditions hold within a moment, then every 200 ms.
+        let mut pause = Duration::from_millis(25);
         loop {
             if f().await {
                 return;
@@ -741,7 +749,8 @@ udp_idle_timeout_secs = 5
             if start.elapsed() > timeout {
                 panic!("timed out waiting for: {what}\nagent log:\n{}\nserver log:\n{}", self.agent_log(), self.server_log());
             }
-            tokio::time::sleep(Duration::from_millis(200)).await;
+            tokio::time::sleep(pause).await;
+            pause = (pause * 2).min(Duration::from_millis(200));
         }
     }
 

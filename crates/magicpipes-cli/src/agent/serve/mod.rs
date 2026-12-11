@@ -686,15 +686,23 @@ mod tests {
         let root = std::fs::canonicalize(std::env::temp_dir()).unwrap().join(format!("mpdeep{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
+        // Folders are made until one can't be, then those that can't be canonicalized are taken back
+        // but the first, as a loop that stopped at the first folder failing either way leaves them.
+        // Canonicalizing as each one is made costs time cubic in the depth (each call looks up every
+        // prefix of the path): on Linux, whose paths are four times as long as macOS's, that was
+        // half of this test's time.
         let mut deepest = root.clone();
         let mut depth = 0;
-        loop {
-            let next = deepest.join("a");
-            if std::fs::create_dir(&next).is_err() || std::fs::canonicalize(&next).is_err() {
-                break;
-            }
-            deepest = next;
+        while std::fs::create_dir(deepest.join("a")).is_ok() {
+            deepest.push("a");
             depth += 1;
+        }
+        while depth > 0 && std::fs::canonicalize(&deepest).is_err() {
+            if deepest.parent().is_some_and(|p| std::fs::canonicalize(p).is_err()) {
+                let _ = std::fs::remove_dir(&deepest);
+            }
+            deepest.pop();
+            depth -= 1;
         }
         // The deepest place a file can still be made, and opened by its path.
         let mut at = deepest.clone();

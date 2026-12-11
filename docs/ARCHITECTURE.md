@@ -1317,7 +1317,9 @@ it on (`magicpipes --upgrade --allow-remote`, kept in `config.json`, which the s
 The agent then reads the release from its own source and checks the signature itself, so the most a
 compromised server can do is have an opted-in machine install a genuine newer release early. It
 can't keep one installing and rolling back either: after a failed upgrade the next ask waits 10
-minutes, doubling after each further failure up to a day (`agent/upgrades.rs`, SEC-054).
+minutes, doubling after each further failure up to a day (`agent/upgrades.rs`, SEC-054). Asks a
+minute apart at most are taken otherwise; debug builds read `MAGICPIPES_TEST_ASK_COOLDOWN_SECS` in
+place of that minute, so a test can ask past it without waiting.
 
 ## Security model (Milestone 1)
 
