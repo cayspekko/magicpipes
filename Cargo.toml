@@ -63,3 +63,11 @@ portable-pty = "0.9"
 socket2 = { version = "0.6", features = ["all"] }
 russh = { version = "0.65", default-features = false, features = ["ring"] }
 lettre = { version = "0.11", default-features = false, features = ["smtp-transport", "builder", "tokio1", "tokio1-rustls", "ring", "webpki-roots"] }
+
+# Password hashing (Argon2id, 19 MiB a hash) is most of what an unoptimized build spends in the
+# tests: a trust test signs five people in before it starts. These two crates are optimized in dev
+# and test builds too. Debug assertions and overflow checks stay on; release builds don't change.
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.blake2]
+opt-level = 3
