@@ -7574,15 +7574,35 @@ async fn every_buffer_full_holds_no_more_than_the_documented_bound() {
 
 /// The status line's code for `GET path` to `host` on `port` with a `Cookie` header of `kib` KiB
 /// (within 10 s); `None` if the connection closed without one.
+///
+/// It reads while it writes. hyper answers 431 and closes as soon as its buffer is full, while the
+/// rest of the head is still on its way; closing with bytes unread resets the connection, so the
+/// write fails, but the answer that came before the reset can still be read. A client that waits
+/// for its write to finish before reading takes that failure for the answer, as this one did in CI.
 async fn status_with_cookie_of(env: &Env, host: &str, port: u16, path: &str, kib: usize) -> Option<u16> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let mut tls = env.connect(host, port).await;
+    let tls = env.connect(host, port).await;
     let cookie = format!("c={}", "a".repeat(kib * 1024 - 2));
     let req = format!("GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nX-Forwarded-For: {}\r\nCookie: {cookie}\r\nConnection: close\r\n\r\n", fresh_client());
-    tls.write_all(req.as_bytes()).await.ok()?;
-    let mut buf = [0u8; 32];
-    let n = tokio::time::timeout(Duration::from_secs(10), tls.read(&mut buf)).await.ok()?.ok()?;
-    std::str::from_utf8(&buf[..n]).ok()?.strip_prefix("HTTP/1.1 ")?.get(..3)?.parse().ok()
+    let (mut r, mut w) = tokio::io::split(tls);
+    let writing = tokio::spawn(async move {
+        let _ = w.write_all(req.as_bytes()).await;
+        w
+    });
+    let read = async {
+        let mut head = Vec::new();
+        let mut buf = [0u8; 32];
+        while head.len() < 12 {
+            match r.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => head.extend_from_slice(&buf[..n]),
+            }
+        }
+        head
+    };
+    let head = tokio::time::timeout(Duration::from_secs(10), read).await;
+    writing.abort();
+    std::str::from_utf8(&head.ok()?).ok()?.strip_prefix("HTTP/1.1 ")?.get(..3)?.parse().ok()
 }
 
 /// SEC-084, EXC-13, ISO-B4: where the limit for a request's head is: hyper's `max_buf_size`, 64 KiB
