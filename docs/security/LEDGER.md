@@ -233,6 +233,9 @@ first. If this file and anything else disagree, this file is wrong: fix it befor
     The suites themselves: `trust` 157 s on Linux (416 s) and 236 s on macOS (517 s); `e2e` 138 s
     (148 s) and 199 s (234 s). Every test job started without a cache (the cache keys are new),
     so each compiled everything; a later run should be shorter, which is not measured.
+  - **The skip seen working**: the commit that added this record (`9e97185`, `docs/` only) was
+    pushed and started no CI run (none listed for it a minute later; the last run is still
+    the one on `389eb63`).
   - **Not done, and costs.** The alert, health, single-sign-on and mail tests that wait on fixed
     product intervals (10 s samples, a 12 s send timeout) are as long as before: 20 to 50 s
     each. The archive test still takes 30 s on Linux; what is left is the product's own lookup
