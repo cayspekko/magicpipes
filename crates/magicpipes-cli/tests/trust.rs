@@ -5085,9 +5085,7 @@ async fn the_agent_tells_nothing_to_a_server_it_cannot_authenticate() {
     v["ca_cert_pem"] = json!(other_ca);
     std::fs::write(&config, v.to_string()).unwrap();
     let app = entry::CountingTcp::start().await;
-    // `add` gives up on the server after 5 s (its least `--timeout`) rather than 20; the agent goes
-    // on trying it until it's stopped below.
-    let out = s.cli(&["add", &app.port.to_string(), "--tcp", "--allow-any", "--name", "db", "--json", "--timeout", "5"]).await;
+    let out = s.cli(&["add", &app.port.to_string(), "--tcp", "--allow-any", "--name", "db", "--json"]).await;
     let said: Value = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);
     let mut wrong = Vec::new();
     if out.status.success() {
