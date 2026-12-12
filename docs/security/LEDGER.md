@@ -181,10 +181,67 @@ first. If this file and anything else disagree, this file is wrong: fix it befor
   `live-media.vibya.app` answers 502 because its application has been stopped for ten days, not
   because of the upgrade. The owner's Mac's agent has been disconnected since 2026-12-10 (lead
   LR-77).
-- **LR-77 fixed here; not pushed, in no release** (2026-12-11, `46299a5`). An agent refused for
-  room on all its connections now keeps trying and comes back by itself. The row has the test
-  and the runs on macOS and Linux. Machines get it with the next release or a rebuild; the
-  owner's Mac's agent still runs its build of 2026-11-30 and was not touched.
+- **LR-77 fixed and on `main`; in no release** (2026-12-11, `46299a5`, pushed with `1711a76` on
+  the owner's word: "Yes, push"). An agent refused for room on all its connections now keeps
+  trying and comes back by itself. The row has the test and the runs on macOS and Linux. CI run
+  48884553069 on `1711a76` succeeded in every job, the Windows clippy check included (the first
+  time the fix was compiled for Windows). Machines get it with the next release or a rebuild;
+  the owner's Mac's agent still runs its build of 2026-11-30 and was not touched.
+- **The tests and CI take less than half the time, with the same tests** (2026-12-11, at the
+  owner's word: "lets run through this plan automtatically, the objective is to reduce the test
+  churn and long running test without losing any coverage"). Measured first, changed by a fixer,
+  checked by the auditor, pushed as `1711a76..389eb63`.
+  - **Where the time went** (CI run 48854150518, the `cargo test` step): Linux 724 s, of which
+    `trust` 416, `e2e` 148, the CLI's unit tests 81, compiling 45; macOS 897 s, of which `trust`
+    517, `e2e` 234, compiling 93. About 80 `trust` tests begin by signing five people in, some
+    twenty password hashes by an unoptimized server, 7 s each before the test proper.
+  - **What changed.** `91c3b34`: `argon2` and `blake2` are optimized in dev and test builds
+    (debug assertions stay on; release builds unchanged). `95a3a91`: the `magicpipesd` the tests
+    build asks for the same tokio features as `cargo test`, so it no longer compiles tokio and
+    fifteen crates above it a second time (the server under test now has tokio's `test-util`
+    compiled in, as the agent under test already had). `01c843d`: four tests wait out a shorter
+    interval of the same kind (below), `Env::eventually` looks sooner at first, and the deepest-
+    folder archive test builds its folders without a lookup per level. `2308641`: CI runs the
+    tests in three jobs per system side by side (`trust`, `e2e`, the rest with clippy), and not
+    at all for a push or pull request that changes only `docs/` or Markdown files. `41c3480`: two
+    tests whose application restarts on its port take one below the ephemeral range (one failed
+    once with "address in use" during the fixer's runs). `389eb63`: one shortening taken back at
+    the auditor's word (next point).
+  - **Nothing a test proves was given up; one change was refused.** The auditor read every
+    changed line. No test function, `#[ignore]` or assertion was removed; two assertions were
+    added. The names of the 723 tests in the auditor's run before the work and in the run after
+    it are identical (22 of them ignored in both). The four shortened waits: the message-mixing
+    test's server closes an idle connection after 3 s instead of 30 (four attacks end by that
+    close; what is asserted after each is unchanged); the two cookie-expiry tests use 15 s
+    sessions instead of 30; the rolled-back-upgrade test's agent takes 2 s for the one-minute
+    cooldown, through `MAGICPIPES_TEST_ASK_COOLDOWN_SECS`, which only debug builds read (the
+    only product code changed), still asks past the cooldown, now also demands the agent's line
+    that it waits out the 600 s back-off, and the minute and the 600 s are pinned by a unit
+    test. **Refused**: `the_agent_tells_nothing_to_a_server_it_cannot_authenticate` had been cut
+    from watching the agent's attempts for 20 s to 5 s; that is a shorter look at the thing
+    under test, so it went back to 20 s (`389eb63`).
+  - **Runs by the auditor on the final code.** macOS (16 cores): clippy clean, `cargo deny check`
+    passes, the full suite passes with core 55, server 354 (3 ignored), CLI 71, `e2e` 91 (8),
+    `flood` 1, `trust` 126 (11); `trust` took 57 s where it took 171 s. Static Linux (the VM, 4
+    CPUs): every suite passes, `trust` three times and `e2e` twice without a failure; `trust`
+    119 s where it took 346 s, `e2e` 104 s (115 s), the CLI's unit tests 30 s (54 s). The CI
+    guard was run by hand: it passes as committed and fails, naming the target, when a test
+    file is named by no job.
+  - **CI on `389eb63`** (run 48906325900, every job succeeded, with the same counts in the logs):
+    the whole run took 7 min 2 s where the last took about 16. Longest job "Test trust
+    (macos-15)" 6 min 26 s; on Linux `trust` 3 min 57 s, `e2e` 3 min 36 s, the rest 5 min 45 s.
+    The suites themselves: `trust` 157 s on Linux (416 s) and 236 s on macOS (517 s); `e2e` 138 s
+    (148 s) and 199 s (234 s). Every test job started without a cache (the cache keys are new),
+    so each compiled everything; a later run should be shorter, which is not measured.
+  - **Not done, and costs.** The alert, health, single-sign-on and mail tests that wait on fixed
+    product intervals (10 s samples, a 12 s send timeout) are as long as before: 20 to 50 s
+    each. The archive test still takes 30 s on Linux; what is left is the product's own lookup
+    per entry. Three test jobs per system use more runner minutes in total than one did (each
+    compiles for itself) and keep three caches where there was one. Job names changed ("Test
+    trust (ubuntu-24.04)" and so on); `main` has no branch protection or ruleset, so nothing
+    waits on the old names. No build or test that CI runs reads a Markdown file or `docs/`
+    (searched: every `include_str!`, the test sources, the `Dockerfile`); the release workflow
+    copies `README.md` and license files into its archives, which CI never checked.
 - **Since the audit ended, two dependencies were updated** (2026-12-07, on the owner's word, by a
   fixer; lead LR-65 has the runs): `serde_json` 1.0.157 for two advisories published after the
   final gates (RUSTSEC-2026-0649, RUSTSEC-2026-0650; `3af6de0`), and `pin-project-lite` 0.2.19

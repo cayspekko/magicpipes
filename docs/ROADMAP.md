@@ -779,6 +779,12 @@ outstanding**, and what the audit proposed.
   connection at once (after a network change, while the server still counted the old ones) gave
   up and stayed disconnected until restarted, seen on one machine for two days. It now keeps
   trying (ledger LR-77).
+- The tests and CI take less than half the time with the same 723 tests (2026-12-11): password
+  hashing is optimized in test builds, the server under test is compiled once, four tests wait
+  out a shorter interval of the same kind, and CI runs the tests in three jobs per system and
+  skips changes that are documentation only. A CI run took 7 minutes where it took 16. Left as
+  they are: the tests that wait on fixed product intervals (alerts, health, single sign-on,
+  mail), 20 to 50 s each. The ledger's "Now" has the measurements.
 - [`SECURITY.md`](../SECURITY.md), and all 26 [exceptions](security/EXCEPTIONS.md) accepted by
   the owner.
 
