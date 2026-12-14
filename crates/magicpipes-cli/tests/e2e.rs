@@ -1202,6 +1202,214 @@ async fn connect_reaches_private_port_tunnels() {
     env.cli_ok(&["agent", "stop"]).await;
 }
 
+/// Waits for `magicpipes up --json` to say where its apps are, and returns that line.
+async fn up_line(child: &mut tokio::process::Child) -> Value {
+    use tokio::io::AsyncBufReadExt;
+    let mut line = String::new();
+    let mut stdout = tokio::io::BufReader::new(child.stdout.as_mut().unwrap());
+    tokio::time::timeout(Duration::from_secs(60), stdout.read_line(&mut line)).await.expect("up never said where its apps are").unwrap();
+    serde_json::from_str(&line).unwrap_or_else(|_| panic!("not where its apps are: {line:?}"))
+}
+
+/// Where `up --json` says the app `name` is.
+fn app_at(line: &Value, name: &str) -> std::net::SocketAddr {
+    let app = line["apps"].as_array().unwrap().iter().find(|a| a["name"] == name).unwrap_or_else(|| panic!("no {name} in {line}"));
+    format!("{}:{}", app["address"].as_str().unwrap(), app["port"]).parse().unwrap()
+}
+
+async fn tcp_roundtrip_at(at: std::net::SocketAddr, msg: &[u8]) -> Vec<u8> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let Ok(Ok(mut s)) = tokio::time::timeout(Duration::from_secs(5), tokio::net::TcpStream::connect(at)).await else { return Vec::new() };
+    if s.write_all(msg).await.is_err() {
+        return Vec::new();
+    }
+    let mut got = vec![0u8; msg.len()];
+    match tokio::time::timeout(Duration::from_secs(5), s.read_exact(&mut got)).await {
+        Ok(Ok(_)) => got,
+        _ => Vec::new(),
+    }
+}
+
+async fn udp_roundtrip_at(at: std::net::SocketAddr, msg: &[u8]) -> Vec<u8> {
+    let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mut buf = vec![0u8; 65536];
+    for _ in 0..5 {
+        client.send_to(msg, at).await.unwrap();
+        if let Ok(Ok((n, _))) = tokio::time::timeout(Duration::from_secs(1), client.recv_from(&mut buf)).await {
+            return buf[..n].to_vec();
+        }
+    }
+    Vec::new()
+}
+
+/// A person, Ann, with a machine that serves a private TCP tunnel `db` and a private UDP tunnel
+/// `dns`, and an API token of hers.
+async fn two_private_apps() -> (Env, String, common::App, common::App) {
+    let env = Env::new(Tls::DevCa).await;
+    let admin = env.admin_token();
+    let (_, v) = env.api_json("POST", "/api/v1/users", Some(&admin), serde_json::json!({ "email": "ann@example.com", "password": "correct horse battery" })).await;
+    let ann_id = v["user"]["id"].as_str().unwrap().to_string();
+    let ann = sign_in(&env, "ann@example.com", "correct horse battery").await;
+    let (_, v) = env.api_json("POST", "/api/v1/enrollments", Some(&admin), serde_json::json!({ "owner_user_id": ann_id, "allow_public": false })).await;
+    let (url, ca) = (env.server_url(), env.ca_path.to_string_lossy().to_string());
+    env.cli_ok(&["login", "--server", &url, "--token", v["enrollment_token"].as_str().unwrap(), "--ca-cert", &ca, "--name", "anns-laptop"]).await;
+    let (echo, dns) = (common::tcp_echo_app().await, common::udp_echo_app().await);
+    assert_eq!(add_json(&env, &[&echo.port.to_string(), "--tcp", "--name", "db"]).await["visibility"], "private");
+    assert_eq!(add_json(&env, &[&dns.port.to_string(), "--udp", "--name", "dns"]).await["visibility"], "private");
+    let token = api_token(&env, &ann).await;
+    (env, token, echo, dns)
+}
+
+/// `magicpipes up` without administrator rights: a TCP and a UDP app through one process, each at
+/// the address and port its line says; one taken away closes alone; one `up` at a time; `down`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn up_reaches_several_private_apps_at_once() {
+    use tokio::io::AsyncReadExt;
+    let (env, token, _echo, _dns) = two_private_apps().await;
+    let mut up = env.cli_spawn(&["up", "db", "dns", "--no-admin", "--api-token", &token, "--json"]);
+    let line = up_line(&mut up).await;
+    assert_eq!((line["server"].as_str(), &line["domain"]), (Some(env.server_url().as_str()), &Value::Null), "{line}");
+    let apps = line["apps"].as_array().unwrap();
+    assert_eq!(apps.len(), 2, "{line}");
+    for (app, kind) in apps.iter().zip(["tcp", "udp"]) {
+        assert_eq!((app["kind"].as_str(), app["online"].as_bool(), app.get("hostname")), (Some(kind), Some(true), None), "{line}");
+        assert!(app["port"].as_u64().unwrap() > 1024, "{line}");
+    }
+    let (db, dns) = (app_at(&line, "db"), app_at(&line, "dns"));
+    // On its own address on Linux, and on 127.0.0.1 on macOS, where those need administrator rights.
+    let want = if cfg!(target_os = "macos") { "127.0.0.1" } else { "127.77." };
+    assert!(db.ip().to_string().starts_with(want) && dns.ip().to_string().starts_with(want), "{line}");
+    assert_ne!(db, dns);
+    assert_eq!(tcp_roundtrip_at(db, b"hello over up").await, b"hello over up");
+    let big: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+    assert_eq!(tcp_roundtrip_at(db, &big).await, big, "large transfers arrive intact");
+    assert_eq!(udp_roundtrip_at(dns, b"ping").await, b"echo:ping");
+
+    // The same places next time: the address book keeps them.
+    let book: Value = serde_json::from_str(&std::fs::read_to_string(env.home().join("addresses.json")).unwrap()).unwrap();
+    let spot = &book["servers"][env.server_url()]["apps"]["db"];
+    assert_eq!(spot["port"].as_u64(), Some(u64::from(db.port())), "{book}");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(env.home().join("addresses.json")).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+
+    // One at a time.
+    let out = env.cli(&["up", "dns", "--no-admin", "--api-token", &token, "--json"]).await;
+    let e = last_json(&out);
+    assert_eq!((out.status.code(), e["error"]["code"].as_str()), (Some(1), Some("busy")), "{e}");
+    assert!(e["error"]["message"].as_str().unwrap().contains("magicpipes down"), "{e}");
+
+    // The tunnel `db` goes: its next connection is refused, its listener closes, and `dns` carries on.
+    env.cli_ok(&["remove", "db"]).await;
+    assert!(tcp_roundtrip_at(db, b"gone?").await.is_empty());
+    env.eventually("db's listener to close", Duration::from_secs(10), || async { tokio::net::TcpStream::connect(db).await.is_err() }).await;
+    assert_eq!(udp_roundtrip_at(dns, b"still").await, b"echo:still");
+
+    // `down` stops it, and says so; it ends cleanly.
+    let out = env.cli_ok(&["down", "--json"]).await;
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!((v["stopped"].as_bool(), v["pid"].as_u64(), v["cleared"].as_bool()), (Some(true), up.id().map(u64::from), Some(false)), "{v}");
+    let ended = tokio::time::timeout(Duration::from_secs(10), up.wait()).await.expect("up still running").unwrap();
+    assert!(ended.success(), "{ended:?}");
+    let mut stderr = String::new();
+    up.stderr.take().unwrap().read_to_string(&mut stderr).await.unwrap();
+    assert!(stderr.contains("db: ") && stderr.contains("Closed it; the others carry on."), "{stderr}");
+    assert!(!stderr.contains("dns: "), "{stderr}");
+    let out = env.cli_ok(&["down"]).await;
+    assert!(String::from_utf8_lossy(&out.stdout).contains("isn't running, and nothing was left behind"), "{out:?}");
+
+    // Without --json, a list for people, at the same place as before.
+    let mut up = env.cli_spawn(&["up", "dns", "--no-admin", "--api-token", &token]);
+    let mut text = String::new();
+    {
+        use tokio::io::AsyncBufReadExt;
+        let mut lines = tokio::io::BufReader::new(up.stdout.as_mut().unwrap()).lines();
+        while let Ok(Ok(Some(line))) = tokio::time::timeout(Duration::from_secs(60), lines.next_line()).await {
+            text.push_str(&line);
+            text.push('\n');
+            if line.starts_with("Press Ctrl+C") {
+                break;
+            }
+        }
+    }
+    let want = format!("Connected to {}, as you. 1 app:\n\n  {dns}  UDP", env.server_url());
+    assert!(text.starts_with(&want) && text.ends_with("\nPress Ctrl+C to disconnect.\n"), "{text}");
+    let out = env.cli_ok(&["down"]).await;
+    assert!(String::from_utf8_lossy(&out.stdout).contains("Disconnected: stopped magicpipes up"), "{out:?}");
+    assert!(tokio::time::timeout(Duration::from_secs(10), up.wait()).await.unwrap().unwrap().success());
+
+    // A name the server refuses ends it before anything is set up, naming it.
+    let out = env.cli(&["up", "dns", "nope", "--no-admin", "--api-token", &token, "--json"]).await;
+    let e = last_json(&out);
+    assert_eq!((out.status.code(), e["error"]["code"].as_str()), (Some(6), Some("not_found")), "{e}");
+    assert!(e["error"]["message"].as_str().unwrap().starts_with("nope: "), "{e}");
+    env.cli_ok(&["agent", "stop"]).await;
+}
+
+/// The privileged path, for a machine where `sudo` needs no password (the Linux VM, a CI runner):
+/// names in the hosts file, ports below 1024, and nothing left after `down` or after `up` is
+/// killed. Elsewhere it returns at once, saying why.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs sudo without a password; changes /etc/hosts while it runs"]
+async fn up_gives_apps_names_and_usual_ports_with_administrator_rights() {
+    let sudo_ok = std::process::Command::new("sudo").args(["-n", "true"]).stdin(std::process::Stdio::null()).output().is_ok_and(|o| o.status.success());
+    if !sudo_ok {
+        println!("skipped: `sudo -n true` failed, so sudo would ask for a password here");
+        return;
+    }
+    let hosts_before = std::fs::read("/etc/hosts").unwrap();
+    let left = || async {
+        let aliases = if cfg!(target_os = "macos") {
+            String::from_utf8_lossy(&std::process::Command::new("/sbin/ifconfig").arg("lo0").output().unwrap().stdout).contains("inet 127.77.")
+        } else {
+            false
+        };
+        let table = cfg!(target_os = "linux")
+            && String::from_utf8_lossy(&std::process::Command::new("sudo").args(["-n", "nft", "list", "tables"]).output().unwrap().stdout).contains("magicpipes");
+        (std::fs::read("/etc/hosts").unwrap() != hosts_before, aliases, table)
+    };
+    let (env, token, _echo, _dns) = two_private_apps().await;
+    let names = ["up", "db:22", "dns:53", "--domain", BASE, "--api-token", &token, "--json"];
+    for ending in ["down", "kill -9"] {
+        let mut up = env.cli_spawn(&names);
+        let line = up_line(&mut up).await;
+        assert_eq!(line["domain"].as_str(), Some(BASE), "{line}");
+        let (db, dns) = (app_at(&line, "db"), app_at(&line, "dns"));
+        assert_eq!((db.port(), dns.port()), (22, 53), "{line}");
+        assert!(db.ip().to_string().starts_with("127.77.") && dns.ip().to_string().starts_with("127.77."), "{line}");
+        let host = format!("db.{BASE}");
+        assert_eq!(line["apps"][0]["hostname"].as_str(), Some(host.as_str()), "{line}");
+        // Through the system's resolver, the hosts file included.
+        use std::net::ToSocketAddrs;
+        let resolved: Vec<std::net::SocketAddr> = (host.as_str(), 22).to_socket_addrs().unwrap().collect();
+        assert!(resolved.contains(&db), "{resolved:?}");
+        assert_eq!(tcp_roundtrip_at(resolved[0], b"by name").await, b"by name");
+        let dns_by_name = (format!("dns.{BASE}").as_str(), 53).to_socket_addrs().unwrap().next().unwrap();
+        assert_eq!(udp_roundtrip_at(dns_by_name, b"q").await, b"echo:q");
+        if cfg!(target_os = "linux") {
+            // Every other port in the range is refused, so no name leads to this computer's own
+            // services (sshd on every address).
+            let other = std::net::SocketAddr::new(db.ip(), 2222);
+            assert!(tokio::net::TcpStream::connect(other).await.is_err(), "another port of db's address");
+            assert!(tokio::net::TcpStream::connect("127.77.0.200:22").await.is_err(), "port 22 of an address nobody has");
+        }
+        if ending == "down" {
+            let v: Value = serde_json::from_slice(&env.cli_ok(&["down", "--json"]).await.stdout).unwrap();
+            assert_eq!(v["stopped"], true, "{v}");
+            tokio::time::timeout(Duration::from_secs(10), up.wait()).await.unwrap().unwrap();
+            assert_eq!(left().await, (false, false, false), "everything is gone after down");
+        } else {
+            std::process::Command::new("kill").args(["-9", &up.id().unwrap().to_string()]).status().unwrap();
+            env.eventually("the helper to clear up after a killed up", Duration::from_secs(10), || async { left().await == (false, false, false) }).await;
+            // And `down` afterwards is fine.
+            env.cli_ok(&["down"]).await;
+            assert_eq!(left().await, (false, false, false));
+        }
+    }
+    env.cli_ok(&["agent", "stop"]).await;
+}
+
 /// The first message of an RDP client, the X.224 connection request, asking for TLS and NLA.
 const RDP_REQUEST: [u8; 19] = [3, 0, 0, 19, 14, 0xe0, 0, 0, 0, 0, 0, 1, 0, 8, 0, 3, 0, 0, 0];
 /// What Windows answers it with: NLA chosen.

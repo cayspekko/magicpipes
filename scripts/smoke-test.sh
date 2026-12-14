@@ -92,7 +92,7 @@ export MAGICPIPES_HOME
 MAGICPIPES_HOME=$(native "$WORK/home")
 export MAGICPIPES_PROBE_ADDR=127.0.0.1
 
-SRV="" APPPID="" ECHOPID="" SOCKPID="" CONNTCP="" CONNUDP="" CONNRDP="" CONNVNC="" HTTPSAPP="" PODPID=""
+SRV="" APPPID="" ECHOPID="" SOCKPID="" CONNTCP="" CONNUDP="" CONNRDP="" CONNVNC="" HTTPSAPP="" PODPID="" UPPID=""
 cleanup() {
   status=$?
   trap - EXIT
@@ -107,6 +107,7 @@ cleanup() {
   stop_pid "$CONNVNC"
   stop_pid "$HTTPSAPP"
   stop_pid "$PODPID"
+  stop_pid "$UPPID"
   if [[ $status -ne 0 ]]; then
     echo "smoke test FAILED during step: $STEP (exit $status)"
     echo "---- server.log"; cat server.log 2>/dev/null || true
@@ -287,10 +288,13 @@ def serve(tcp, udp):
         data, addr = u.recvfrom(65536)
         u.sendto(b"echo:" + data, addr)
 
-def check(kind, port, msg):
+def check(kind, at, msg):
+    # A port on 127.0.0.1, or address:port.
+    host, _, port = at.rpartition(":")
+    host, port = host or "127.0.0.1", int(port)
     msg = msg.encode()
     if kind == "tcp":
-        with socket.create_connection(("127.0.0.1", port), timeout=10) as s:
+        with socket.create_connection((host, port), timeout=10) as s:
             s.sendall(msg)
             got = b""
             while len(got) < len(msg) and (chunk := s.recv(65536)):
@@ -301,7 +305,7 @@ def check(kind, port, msg):
         s.settimeout(2)
         got, want = b"", b"echo:" + msg
         for _ in range(5):
-            s.sendto(msg, ("127.0.0.1", port))
+            s.sendto(msg, (host, port))
             try:
                 got = s.recvfrom(65536)[0]
                 break
@@ -313,7 +317,7 @@ def check(kind, port, msg):
 if sys.argv[1] == "serve":
     serve(int(sys.argv[2]), int(sys.argv[3]))
 else:
-    check(sys.argv[1], int(sys.argv[2]), sys.argv[3])
+    check(sys.argv[1], sys.argv[2], sys.argv[3])
 PYEOF
 "$PY" ports.py serve "$ECHO_TCP" "$ECHO_UDP" > echo.log 2>&1 < /dev/null &
 ECHOPID=$!
@@ -399,6 +403,30 @@ run "$PY" ports.py udp 39522 "smoke over connect"
 stop_pid "$CONNTCP"
 stop_pid "$CONNUDP"
 CONNTCP="" CONNUDP=""
+
+step "private tcp and udp at once through magicpipes up"
+if [[ -n "$WINDOWS" ]]; then
+  # It says so, rather than doing something else.
+  rc=0
+  run "$MP" up pdb --no-admin --json || rc=$?
+  [[ $rc -eq 6 ]] || { echo "expected exit code 6, got $rc"; exit 1; }
+  grep -q '"unsupported"' cmd.out
+else
+  # Both through one process, without administrator rights: each at the address and port its
+  # line says. Names and usual ports, which need sudo, are in an ignored end-to-end test.
+  MAGICPIPES_API_TOKEN=$SMOKE_TOKEN "$MP" up pdb pdns --no-admin --json > up.out 2> up.err < /dev/null &
+  UPPID=$!
+  for _ in $(seq 1 100); do grep -q '"apps"' up.out && break; sleep 0.2; done
+  cat up.out up.err | tee -a transcript.log
+  at() { "$PY" -c 'import json, sys; v = json.loads(open("up.out").readline()); a = [a for a in v["apps"] if a["name"] == sys.argv[1]][0]; print("%s:%s" % (a["address"], a["port"]))' "$1"; }
+  run "$PY" ports.py tcp "$(at pdb)" "smoke over up"
+  run "$PY" ports.py udp "$(at pdns)" "smoke over up"
+  run "$MP" down --json
+  grep -q '"stopped":true' cmd.out
+  # `down` returns once `up` has let go of its lock, as it exits; it ended cleanly.
+  wait "$UPPID"
+  UPPID=""
+fi
 run "$MP" remove pdb
 run "$MP" remove pdns
 
