@@ -1461,6 +1461,67 @@ psql -h 127.0.0.1 -p 5432 -U me mydb    # in another terminal
 * The audit log records approvals (`connect.approve`) and use (`tunnel.connect`, once a minute at
   most per person and tunnel).
 
+#### Several at once, by name, with `magicpipes up`
+
+`magicpipes up` reaches several private apps from one command, each at an address of its own on
+this computer and, with administrator rights, at its usual port and under a name (macOS and Linux;
+not on Windows yet):
+
+```console
+$ magicpipes up db:5432 office-pc dns:53 --domain t.example.com
+magicpipes up needs administrator rights for names and addresses. Password for you:
+Connected to https://example.com:8443, as you. 3 apps:
+
+  db.t.example.com:5432         TCP
+  office-pc.t.example.com:3389  RDP   offline
+  dns.t.example.com:53          UDP
+
+Press Ctrl+C to disconnect.
+```
+
+```bash
+psql -h db.t.example.com -U me mydb     # in another terminal: no port to remember
+```
+
+* **The apps are named**, each a tunnel's name, with `:PORT` for the port it should be at. Remote
+  desktops default to 3389 (RDP) and 5900 (VNC); a TCP or UDP app without a port gets one of its
+  own above 1024, shown in the list (today's servers don't tell `up` which port the app uses). A
+  name the server doesn't know, or doesn't let you reach, stops `up` before anything is set up.
+* **Names come only from you**: `--domain`, or a name typed in full (`db.t.example.com:5432`). It is
+  kept for the server, so later runs need only the short names; another domain later needs
+  `--domain` again. Without a domain, apps get addresses and ports but no names. All names of one
+  run are under one domain.
+* **Addresses are kept**: each app has its own address in `127.77.0.0/16`, the same every time
+  (`~/.magicpipes/addresses.json`), so `known_hosts` entries and saved connections keep working.
+* **Administrator rights** are asked for through `sudo`, each time, and only a small helper holds
+  them: it adds the apps' loopback addresses (macOS), opens their ports below 1024 or keeps a
+  redirect table of its own (Linux, `nft`), and writes a marked block in `/etc/hosts`. Everything
+  outside the block stays as it was. It undoes all of it when `up` ends, however it ends; whatever
+  a helper that was killed left, the next `up` or `magicpipes down` clears. `--no-names` keeps the
+  addresses and usual ports but writes no names.
+* **Without administrator rights** (`--no-admin`, for containers, CI and scripts): no names, and
+  each app at its own port above 1024, on its own address on Linux and on `127.0.0.1` on macOS
+  (where other loopback addresses need administrator rights). The list says where each is.
+* **`--json`** prints one line, then keeps running:
+  `{"server", "domain", "apps": [{"name", "kind", "address", "port", "hostname", "online"}]}`.
+  `domain` is `null` and `hostname` is left out when there are no names.
+* **`magicpipes down`** (from another terminal) stops a running `up` and says so; it also clears
+  what a killed one left, asking for administrator rights only then. With nothing running and
+  nothing left, it says so and succeeds. `--json`: `{"stopped", "pid", "cleared"}`. One `up` runs
+  at a time for each user; a second is refused (`busy`).
+* **Access** works as for `connect`, for every connection. An app taken away (its tunnel removed,
+  or no longer shared with you) closes on its own, with a line saying so, and the others carry on.
+  When the sign-in ends, `up` cleans up and ends with `unauthenticated`. The 64 connections and UDP
+  clients the server allows a person are shared by all the apps.
+* **Its limits:** it is for a personal computer, not a shared one: anyone logged in to this
+  computer can use the apps' addresses, as yours (as with `connect` and `ssh -L`). Once
+  disconnected, a name means what it meant before: `db.t.example.com` resolves on the internet to
+  the server again. On macOS, a port an app doesn't use answers with this computer's own programs
+  that listen on every address (`ssh db.t.example.com` reaches this Mac's own sshd if Remote Login
+  is on); on Linux, the redirect table refuses those ports. Programs that ask a DNS server
+  directly (`dig`, `nslookup`) don't see the names. Administrator rights refused, or a helper that
+  couldn't start, is `admin_unavailable`.
+
 ### `add` semantics
 
 * The local service must already be accepting connections. The agent tries `127.0.0.1` and then
@@ -1523,7 +1584,7 @@ On failure:
 | 0 | | Success (for `add`: verified ready) |
 | 1 | `internal`, `invalid_request`, `bad_request`, `protocol`, `busy`, `rate_limited`, `invalid_server`, ... | Unexpected error, or a request that can't be served as it is |
 | 2 | | Invalid command-line usage |
-| 3 | `not_logged_in`, `unauthorized`, `invalid_enrollment_token`, `config_error`, `forbidden`, `unauthenticated` | Enrollment, credentials or local configuration |
+| 3 | `not_logged_in`, `unauthorized`, `invalid_enrollment_token`, `config_error`, `forbidden`, `unauthenticated`, `admin_unavailable` | Enrollment, credentials or local configuration; for `magicpipes up`, administrator rights refused or not set up |
 | 4 | `local_unreachable`, `invalid_port`, `invalid_host`, `invalid_directory`, `invalid_command`, `invalid_socket`, `spawn_failed` | Nothing listening locally, `--serve` directory missing, `--unix` path not a socket or refused, or `--shell` program not found |
 | 5 | `server_unreachable`, `agent_unavailable`, `agent_start_failed`, `agent_not_running`, `agent_protocol`, `agent_outdated`, `mail_failed` | Cannot reach server or agent, or the running agent (or, for the server, the machine's magicpipes) is too old for the request |
 | 6 | `name_conflict`, `name_taken`, `email_taken`, `tag_unknown`, `public_not_allowed`, `invalid_name`, `limit_reached`, `not_found`, `port_unavailable`, `kind_mismatch`, `ports_disabled`, `ssh_disabled`, `ssh_key_taken`, `server_outdated`, `unsupported`, `invalid_cidr`, `mail_not_configured` | Naming/registry, the server cannot give out that port, or the server needs a newer version |
@@ -1647,7 +1708,7 @@ others go on serving while it reconnects. `magicpipes status` shows how many are
 
 | | |
 |---|---|
-| `MAGICPIPES_HOME` | State directory (default `~/.magicpipes`, mode 0700): `config.json`, `tunnels.json`, `connect.json`, `agent.sock`, `agent.lock`, `agent-start.lock`, `agent.pid`, `agent.log` |
+| `MAGICPIPES_HOME` | State directory (default `~/.magicpipes`, mode 0700): `config.json`, `tunnels.json`, `connect.json`, `addresses.json`, `up.lock`, `agent.sock`, `agent.lock`, `agent-start.lock`, `agent.pid`, `agent.log` |
 | `MAGICPIPES_SOCKET` | IPC endpoint override: Unix socket path (limited to ~104 bytes), or a named pipe name (`\\.\pipe\...`) on Windows. On Unix, put it in a directory only you can write to: the CLI ignores a socket another user owns or serves, and `--upgrade` only ever replaces the binary it was run as |
 | `MAGICPIPES_TOKEN` | Enrollment token for `login`, and for `agent run`'s first start (or `MAGICPIPES_TOKEN_FILE`) |
 | `MAGICPIPES_SERVER`, `MAGICPIPES_CA_CERT`, `MAGICPIPES_AGENT_NAME` | `login`'s `--server`, `--ca-cert` and `--name`; with a token, `agent run` enrolls with them at its first start |
@@ -1656,7 +1717,7 @@ others go on serving while it reconnects. `magicpipes status` shows how many are
 | `MAGICPIPES_HEALTH_LISTEN` | `agent run` answers `/livez` and `/readyz` here: a port, or `address:port` |
 | `MAGICPIPES_INGRESS_CLASS`, `MAGICPIPES_INGRESS_NAMESPACE` | `agent run` serves the cluster's Ingress objects of this class (in this namespace) as tunnels ([Kubernetes](docs/KUBERNETES.md#ingress)) |
 | `MAGICPIPES_KUBE_DIR` | Where the Kubernetes service account's `token` and `ca.crt` are (default `/var/run/secrets/kubernetes.io/serviceaccount`) |
-| `MAGICPIPES_API_TOKEN` | API token for `connect`, instead of signing in in a browser |
+| `MAGICPIPES_API_TOKEN` | API token for `connect` and `up`, instead of signing in in a browser |
 | `MAGICPIPES_LOG` | Agent log filter, e.g. `debug` |
 | `MAGICPIPES_CONNECTIONS` | Connections the agent holds to the server, 1 to 8 (default 4, or `connections` in `config.json`) |
 | `MAGICPIPES_RELEASE_SOURCE` | Where `--upgrade` reads releases from (`release.json` and its signature) instead of the project's latest GitHub release |

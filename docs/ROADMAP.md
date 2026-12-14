@@ -953,3 +953,10 @@ Each phase ships on its own with end-to-end tests and a case in the cross-platfo
 | 14b | Security, outstanding from the audit ([list](#outstanding)): two decisions and the follow-up work's choices for the owner; the review's R-1 to R-6; the Windows findings; the open Low findings; measurements on Linux; what the README doesn't yet say | yes | outstanding |
 | 14c | Security, proposed by the audit ([list](#proposed-features)): a required second factor; API tokens that can't create lasting access; a signed identity for applications; an audit log export; an IP allow-list for HTTP tunnels; Public Suffix List guidance | yes | planned, in that order |
 | 14d | The release pipeline: actions and base images pinned, no restored cache in release builds; then an SBOM, provenance and signed images | none | pinned, not yet proven by a run; the rest planned |
+| 15-0 | The private client, trial: the helper through sudo, a low port handed over, loopback addresses, the hosts block, nothing left after a crash ([plan](PRIVATE-CLIENT.md)) | none | done (thrown away; results in the plan) |
+| 15a | The private client: `magicpipes up <names…>` and `down` on macOS and Linux against today's servers; one listener loop shared with `connect`; the address book, the hosts block and the helper; the redirect table on Linux | none | done (foreground only) |
+| 15b | The app list: `GET /api/v1/connect`, the port and title, `up` with no names, refresh while running, `magicpipes apps`, SSH tunnels through `connect`, the domain approval | yes, small | planned |
+| 15c | Background and service: `up --detach`, `status`, an installed service holding the helper | none | planned |
+| 15d | The private client on Windows | none | planned |
+| 15e | A resolver with per-name rules, where the hosts file isn't enough | none | planned |
+| 15f | Measure a connection each against one session for the client | maybe | planned |

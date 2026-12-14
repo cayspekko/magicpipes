@@ -70,7 +70,7 @@ present a URL. Act on the code:
 | 5 | `server_unreachable`, `agent_start_failed` | Check `magicpipes status`; see `magicpipes agent logs`. |
 | 5 | `agent_outdated` | The background agent is older than the CLI: run `magicpipes agent stop`, then the command again (the agent restarts). If the message says to upgrade magicpipes, the machine's install is too old for its server. |
 | 6 | `name_conflict`, `name_taken`, `invalid_name` | Choose another `--name`, or `magicpipes remove <name>` first. `name_taken` is also the answer for a name someone else's tunnel had until it was removed in the last 30 days: choose another name. |
-| 6 | `server_outdated`, `unsupported` | The server is too old for this request (for a private `--tcp`/`--udp` tunnel, or `connect`). Tell the user it needs a newer `magicpipesd`. With `--unix`, `unsupported` means this machine is on Windows: use a port. |
+| 6 | `server_outdated`, `unsupported` | The server is too old for this request (for a private `--tcp`/`--udp` tunnel, or `connect`). Tell the user it needs a newer `magicpipesd`. With `--unix`, `unsupported` means this machine is on Windows: use a port; so does it from `up` and `down`: use `connect`. |
 | 6 | `public_not_allowed` | This machine may only publish private tunnels, or the tunnel exists already as a private one, which an `add` never makes public, or its name was a private tunnel's until lately. Retry without `--public`, or use another `--name`. Removing the tunnel and adding it again with `--public` does not work: the name stays private for 30 days unless an administrator releases it, so tell the user that. |
 | 6 | `tag_unknown` | The tag doesn't exist. Ask the user which tag to use. |
 | 3 | `forbidden` | The user doesn't hold that tag (or it is someone's personal tag). Retry without `--tag`, or ask the user. |
@@ -138,6 +138,22 @@ minutes, with the short pass it was opened with (after an approval: when the sig
 reconnect when one closes. `not_found` means there's no such tunnel the user can reach;
 `unauthenticated` means the sign-in expired or was ended: run it again. Without `magicpipes login`
 on this machine, add `--server <management URL>`. Stop it when done (`kill %1`).
+
+To reach several at once (macOS and Linux), use `up` without administrator rights, which needs no
+password and writes nothing outside `~/.magicpipes`:
+
+```bash
+magicpipes up db dns --no-admin --json &
+```
+
+The first line on stdout is `{"server","domain","apps":[{"name","kind","address","port","online"}]}`:
+connect each client to its app's `address` and `port` (each app keeps them between runs). Signing
+in works as for `connect`. An app that is taken away closes alone, with a line on stderr, and the
+others carry on. Stop it with `magicpipes down --json` (`{"stopped","pid","cleared"}`), which also
+works when nothing runs. Only one `up` runs per user: `busy` means one is running already; run
+`magicpipes down` first if it's yours. Don't run `up` without `--no-admin` for the user: it asks for
+their password through `sudo` to give apps names and usual ports, which they should do themselves
+in a terminal. `admin_unavailable` means those rights were refused: suggest `--no-admin`.
 
 ## Other commands
 

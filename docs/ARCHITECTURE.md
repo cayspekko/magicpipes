@@ -1061,6 +1061,70 @@ tunnel, never an address.
   MB/s, and 1,970 both; 445 ms and 530. `connect` itself held 5.5 MB on Linux and 9.7 MB on macOS. It
   runs on one thread like the rest of the CLI: two or four changed nothing on macOS.
 
+## `magicpipes up` (`magicpipes-cli/src/up/`)
+
+Several private apps on the person's computer at once, each at an address of its own and, with
+administrator rights, at its usual port and under a name (docs/PRIVATE-CLIENT.md has the plan, the
+owner's decisions and the trial this follows; this is phase 15a, against today's servers). Nothing
+changes on the server, the agent or the wire: every connection is a `magicpipes connect`
+connection, through the same `connect::Link` and the same loops (`connect::serve_tcp`,
+`serve_udp`), so access is checked per connection on the server exactly as above.
+
+* **An address per app, on loopback.** Each app gets one address in `127.77.0.0/16` from `.0.10`
+  up (`.0.0` to `.0.9` kept; `.0.1` for a later resolver), and a port of its own from 20000 to
+  31999, kept per server and name in `addresses.json` (`up/book.rs`), at most 256. A listener on
+  loopback is something the system delivers ordinary connections to: no virtual adapter, no driver,
+  no packet parser fed by every program on the machine, which a TUN design (what phones need) would
+  add for the same result on a desktop. The cost: containers and virtual machines don't share the
+  host's loopback, and names are IPv4 only.
+* **The client never runs privileged.** `up` starts its own binary as `magicpipes up-helper`
+  through `sudo` (directly when already root), with one end of a socket pair as its standard input,
+  and asks it for things one JSON line at a time (`up/rules.rs` has the whole list and the checks).
+  The helper may add and remove loopback addresses inside the range (macOS: `/sbin/ifconfig lo0
+  alias`), open a listening socket on one of them and pass it back (`SCM_RIGHTS`), replace its own
+  nftables table (Linux), and rewrite its marked block in `/etc/hosts` with names that are exactly
+  one tunnel label under the domain it was started with; and undo all of it. It checks every field
+  again, whatever the client checked: a hostile program running as the person could be talking to
+  it. It opens no network connection, reads nothing under the MagicPipes home, and runs programs
+  by absolute path with an empty environment. It undoes everything when told to, when its socket
+  closes (the client ended, however), and on SIGINT, SIGTERM and SIGHUP; first thing, it clears
+  what a killed helper may have left (the block, every address in the range, its table).
+* **Names only from the person.** The domain is what they typed (`--domain`, or a name typed in
+  full), kept per server; another domain later needs `--domain` again. Nothing the server says can
+  add a name, and the helper is given the domain as an argument, not in a request.
+* **macOS:** an ordinary user can't listen on `127.77.x` until the address is added, so the helper
+  adds each as its app appears (about 8 ms each) and opens the app's port there, low or not. An
+  app's own listener there takes its connections even where another program listens on that port
+  on every address (the trial). A port an app doesn't use still answers with the computer's own
+  programs: closing that needs a packet filter rule, a system-wide setting, so it's a stated limit.
+* **Linux: a redirect table.** Every `127.77.x` address works unprivileged, but a program listening
+  on a port on every address (sshd) holds that port on all of them, so the helper opens nothing:
+  the client listens on the app's address at its own port, and the helper's `table ip magicpipes`
+  leads the usual port there. One `nft -f` transaction replaces the whole table on every change
+  (create, delete, create, so it works whether or not it was there):
+  a `redirect` chain (nat, `output` hook, priority -100) with `ip daddr A tcp dport 22 dnat to
+  A:T` per app, and a `refuse` chain (filter, `output`, priority 0, so after the redirect) that
+  accepts what isn't in the range, then established flows, then each app's own listener, and
+  refuses the rest of the range: TCP with a reset, UDP with ICMP port unreachable. So a name never
+  leads to one of the computer's own services. Without `nft` (some containers), the helper opens
+  the ports as on macOS; an app whose port is taken there gets its own port and no name. Root
+  alone can list nftables tables, so `down` assumes a table may be left when the `up` that made
+  one didn't finish, and runs the helper to make sure.
+* **Without administrator rights** (`--no-admin`: containers, CI, the tests): no helper and no
+  names; each app at its own port, on its address (Linux) or `127.0.0.1` (macOS).
+* **The hosts file** is rewritten only between `# magicpipes: begin` and `# magicpipes: end`
+  (`up/hosts.rs`, a pure function): everything else stays byte for byte, and taking the block out
+  gives back the exact bytes. The helper refuses a hosts file that isn't a regular file or is over
+  1 MiB, and replaces it through a new file beside it (`O_CREAT | O_EXCL | O_NOFOLLOW`, same owner
+  and mode, flushed), renamed over it. If names can't be written, the apps still work by address.
+* **Bounds:** 256 apps; 64 connections and UDP flows in all, one semaphore shared by every app (the
+  server allows a person 64); a request line of 64 KiB, beyond which the helper undoes and ends;
+  256 entries per request; answers read with the same limit; the process's open-file limit raised
+  to 4096 or the hard limit (a terminal on macOS starts programs with 256). One `up` per user,
+  held by `up.lock`, which also has its pid for `magicpipes down`.
+* **Access ending:** a connection refused as `not_found` or `forbidden` closes that app only (its
+  listener, name, redirect and address); an ended sign-in ends `up`, after it has cleaned up.
+
 ## Wire protocol
 
 Defined in `magicpipes-core/src/proto.rs`. It is a yamux session over the upgraded connection.
