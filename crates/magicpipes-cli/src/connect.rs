@@ -6,6 +6,9 @@
 //! the tunnel's: raw bytes for TCP, and for UDP each datagram behind its `u16` length, as the agent
 //! carries them.
 //!
+//! `magicpipes up` (`crate::up`) serves many tunnels at once through the same [`Link`] and the
+//! same loops ([`serve_tcp`], [`serve_udp`]), sharing one budget of open connections.
+//!
 //! A pass comes from signing in: approved in a browser, on this computer or any other, and kept in
 //! `connect.json` until it expires. For scripts, an API token (`MAGICPIPES_API_TOKEN`) is traded for
 //! a short pass instead, and again before that one expires. The agent plays no part, so a computer
@@ -35,8 +38,9 @@ use crate::ipc::ErrorInfo;
 use crate::state::{AgentConfig, ConnectPasses, SavedPass};
 use crate::{https, platform};
 
-/// Connections and UDP clients at once; the server allows a person as many.
-const MAX_OPEN: usize = 64;
+/// Connections and UDP clients at once; the server allows a person as many, in all, so `up` shares
+/// one budget between every app it serves.
+pub(crate) const MAX_OPEN: usize = 64;
 /// How long a UDP client's flow lasts without a datagram either way.
 const UDP_IDLE: Duration = Duration::from_secs(60);
 /// Datagrams queued for a flow while it connects or is busy; more are dropped.
@@ -147,22 +151,46 @@ fn token_pass_serves(left: i64, held: i64) -> bool {
     left > RENEW_BEFORE_SECS && held < REFRESH_AFTER_SECS
 }
 
+/// How `connect` or `up` reaches the server and signs in.
+pub(crate) struct LinkOptions<'a> {
+    pub server: Option<&'a str>,
+    pub ca_cert: Option<&'a std::path::Path>,
+    pub api_token: Option<&'a str>,
+    pub no_browser: bool,
+    pub quiet: bool,
+    /// The command to run again to sign in, in messages: `connect` or `up`.
+    pub command: &'static str,
+}
+
+/// What the server says a tunnel is, for someone who may connect to it.
+pub(crate) struct Found {
+    pub kind: Kind,
+    pub online: bool,
+    /// The tunnel's bare name, as the server answers it (servers have always said it; `None` if
+    /// one didn't). Only `up` reads it, which isn't on Windows yet.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub name: Option<String>,
+}
+
 /// The server, and the pass this computer connects with.
-struct Link {
+pub(crate) struct Link {
     server: String,
     tls: Arc<ClientConfig>,
     ca_pem: Option<String>,
     api_token: Option<String>,
+    no_browser: bool,
+    quiet: bool,
+    command: &'static str,
     /// The pass in use, when it expires and when this run got it. Held while one is renewed, so
     /// one at a time is.
     pass: tokio::sync::Mutex<Option<(String, i64, i64)>>,
 }
 
 impl Link {
-    fn new(o: &Options) -> Result<Self, ErrorInfo> {
+    pub(crate) fn new(o: &LinkOptions<'_>) -> Result<Self, ErrorInfo> {
         let config = |e: String| ErrorInfo::new(ErrorCode::ConfigError, e);
         let enrolled = AgentConfig::load().map_err(|e| config(format!("{e:#}")))?;
-        let server = match (&o.server, &enrolled) {
+        let server = match (o.server, &enrolled) {
             (Some(s), _) => s.trim().trim_end_matches('/').to_string(),
             (None, Some(c)) => c.server.clone(),
             (None, None) => {
@@ -174,15 +202,20 @@ impl Link {
         };
         https::parse_server(&server).map_err(|e| ErrorInfo::new(ErrorCode::InvalidServer, e.to_string()))?;
         let saved = ConnectPasses::load().passes.remove(&server);
-        let ca_pem = match &o.ca_cert {
+        let ca_pem = match o.ca_cert {
             Some(p) => Some(std::fs::read_to_string(p).map_err(|e| config(format!("reading {}: {e}", p.display())))?),
             None => saved.as_ref().and_then(|s| s.ca_cert_pem.clone()).or_else(|| enrolled.filter(|c| c.server == server).and_then(|c| c.ca_cert_pem)),
         };
         let tls = https::tls_config(ca_pem.as_deref()).map_err(|e| config(format!("{e:#}")))?;
-        let api_token = o.api_token.as_deref().map(str::trim).filter(|t| !t.is_empty()).map(str::to_string);
+        let api_token = o.api_token.map(str::trim).filter(|t| !t.is_empty()).map(str::to_string);
         // An API token stands for its own person, whoever signed in on this computer.
         let pass = if api_token.is_none() { saved.map(|s| (s.pass, s.expires_at, unix_now())) } else { None };
-        Ok(Self { server, tls, ca_pem, api_token, pass: tokio::sync::Mutex::new(pass) })
+        Ok(Self { server, tls, ca_pem, api_token, no_browser: o.no_browser, quiet: o.quiet, command: o.command, pass: tokio::sync::Mutex::new(pass) })
+    }
+
+    /// The server's management URL.
+    pub(crate) fn server(&self) -> &str {
+        &self.server
     }
 
     /// The pass to present: the current one while it lasts; with an API token, a new one once
@@ -204,21 +237,21 @@ impl Link {
                 *current = Some((pass.clone(), v["expires_at"].as_i64().unwrap_or(0), now));
                 Ok(pass)
             }
-            (_, None) => Err(signed_out()),
+            (_, None) => Err(signed_out(self.command)),
         }
     }
 
     /// Signs in in a browser and keeps the pass, for later runs too.
-    async fn sign_in(&self, o: &Options) -> Result<(), ErrorInfo> {
+    async fn sign_in(&self) -> Result<(), ErrorInfo> {
         let s = SignIn {
             start: "/api/v1/passes/device",
             body: json!({ "machine": platform::hostname() }),
-            command: "connect",
+            command: self.command,
             ask: "To connect as you, open this page and approve it, in a browser here or on any other device:",
             refused: ErrorCode::Unauthenticated,
         };
-        let open = !o.no_browser && std::io::stdin().is_terminal();
-        let v = approve_in_browser(&self.server, &self.tls, s, open, o.quiet).await?.ok_or_else(outdated)?;
+        let open = !self.no_browser && std::io::stdin().is_terminal();
+        let v = approve_in_browser(&self.server, &self.tls, s, open, self.quiet).await?.ok_or_else(outdated)?;
         let bad = || ErrorInfo::new(ErrorCode::Protocol, "unexpected answer to the sign-in");
         let pass = v["pass"].as_str().ok_or_else(bad)?.to_string();
         let expires_at = v["expires_at"].as_i64().ok_or_else(bad)?;
@@ -243,12 +276,12 @@ impl Link {
 
     /// What the tunnel is and whether it's online, signing in first when this computer has no pass
     /// that will last a while.
-    async fn find(&self, name: &str, o: &Options) -> Result<(Kind, bool), ErrorInfo> {
+    pub(crate) async fn find(&self, name: &str) -> Result<Found, ErrorInfo> {
         let mut signed_in = false;
         loop {
             let lasting = self.pass.lock().await.as_ref().is_some_and(|(_, expires, _)| expires - unix_now() > RENEW_BEFORE_SECS);
             if self.api_token.is_none() && !lasting {
-                self.sign_in(o).await?;
+                self.sign_in().await?;
                 signed_in = true;
             }
             let pass = self.pass().await?;
@@ -258,7 +291,8 @@ impl Link {
                 // An RDP tunnel is TCP to a Remote Desktop client.
                 let kind = serde_json::from_value::<Kind>(v["kind"].clone()).ok().filter(|k| k.has_port() || k.is_desktop());
                 let kind = kind.ok_or_else(|| ErrorInfo::new(ErrorCode::Protocol, "unexpected answer about the tunnel"))?;
-                return Ok((kind, v["online"].as_bool().unwrap_or(true)));
+                let name = v["name"].as_str().map(str::to_string);
+                return Ok(Found { kind, online: v["online"].as_bool().unwrap_or(true), name });
             }
             // Signed out everywhere, or a pass from before the server's key changed.
             if status == StatusCode::UNAUTHORIZED && self.api_token.is_none() && !signed_in {
@@ -270,7 +304,7 @@ impl Link {
     }
 
     /// A connection to the tunnel through the server.
-    async fn open(&self, name: &str) -> Result<TokioIo<hyper::upgrade::Upgraded>, ErrorInfo> {
+    pub(crate) async fn open(&self, name: &str) -> Result<TokioIo<hyper::upgrade::Upgraded>, ErrorInfo> {
         let pass = self.pass().await?;
         let (host, port) = https::parse_server(&self.server).map_err(|e| ErrorInfo::new(ErrorCode::InvalidServer, e.to_string()))?;
         let attempt = async {
@@ -298,45 +332,85 @@ impl Link {
     }
 }
 
-fn signed_out() -> ErrorInfo {
-    ErrorInfo::new(ErrorCode::Unauthenticated, "your sign-in has expired or was ended; run magicpipes connect again to sign in")
+pub(crate) fn signed_out(command: &str) -> ErrorInfo {
+    ErrorInfo::new(ErrorCode::Unauthenticated, format!("your sign-in has expired or was ended; run magicpipes {command} again to sign in"))
+}
+
+/// Whether a connection refused with `e` means no connection to that tunnel can open any more:
+/// the sign-in ended, or the tunnel is gone or no longer shared.
+pub(crate) fn ends_serving(e: &ErrorInfo) -> bool {
+    e.is(ErrorCode::Unauthenticated) || e.is(ErrorCode::Unauthorized) || e.is(ErrorCode::Forbidden) || e.is(ErrorCode::NotFound)
 }
 
 /// What one connection or flow that couldn't open means: a line about it, or the end, when no
 /// connection can open any more.
 fn failed(e: ErrorInfo, what: &str, fatal: &mpsc::Sender<ErrorInfo>, quiet: bool) {
-    if e.is(ErrorCode::Unauthenticated) || e.is(ErrorCode::Unauthorized) || e.is(ErrorCode::Forbidden) || e.is(ErrorCode::NotFound) {
+    if ends_serving(&e) {
         let _ = fatal.try_send(e);
     } else if !quiet {
         eprintln!("{what}: {}", crate::shown(&e.message));
     }
 }
 
+/// One tunnel's listener, as `connect` and `up` serve it.
+pub(crate) struct Serving {
+    pub link: Arc<Link>,
+    pub name: Arc<str>,
+    /// Connections and UDP flows open, shared by every tunnel one command serves ([`MAX_OPEN`]).
+    pub open: Arc<Semaphore>,
+    /// Where a refusal that ends serving goes ([`ends_serving`]).
+    pub fatal: mpsc::Sender<ErrorInfo>,
+    /// Named in lines about failed connections when one command serves several tunnels.
+    pub named: bool,
+    pub quiet: bool,
+}
+
+impl Serving {
+    /// The start of a line about a connection or flow that failed.
+    fn what(&self, failed: &str, peer: SocketAddr) -> String {
+        match (self.named, failed) {
+            (true, "connection") => format!("A connection from {peer} to {} failed", self.name),
+            (false, "connection") => format!("A connection from {peer} failed"),
+            (true, _) => format!("Datagrams from {peer} to {} couldn't get through", self.name),
+            (false, _) => format!("Datagrams from {peer} couldn't get through"),
+        }
+    }
+}
+
 pub async fn run(o: Options) -> Result<(), ErrorInfo> {
     let name = tunnel_name(&o.tunnel)?;
-    let link = Link::new(&o)?;
-    let (kind, online) = link.find(&name, &o).await?;
+    let options = LinkOptions {
+        server: o.server.as_deref(),
+        ca_cert: o.ca_cert.as_deref(),
+        api_token: o.api_token.as_deref(),
+        no_browser: o.no_browser,
+        quiet: o.quiet,
+        command: "connect",
+    };
+    let link = Link::new(&options)?;
+    let Found { kind, online, .. } = link.find(&name).await?;
     let local = o.local.unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 0)));
     let cannot_listen = |e: std::io::Error| ErrorInfo::new(ErrorCode::InvalidPort, format!("can't listen on {local}: {e}. Choose another with --local"));
     let (link, name): (Arc<Link>, Arc<str>) = (Arc::new(link), name.into());
     let (fatal, mut ended) = mpsc::channel(1);
+    let serving = Serving { link: link.clone(), name: name.clone(), open: Arc::new(Semaphore::new(MAX_OPEN)), fatal, named: false, quiet: o.quiet };
     let (bound, serving) = match kind {
         Kind::Udp => {
             let socket = UdpSocket::bind(local).await.map_err(cannot_listen)?;
             let bound = socket.local_addr().map_err(cannot_listen)?;
-            (bound, futures_util::future::Either::Left(serve_udp(link.clone(), name.clone(), socket, fatal, o.quiet)))
+            (bound, futures_util::future::Either::Left(serve_udp(serving, socket)))
         }
         _ => {
             let listener = TcpListener::bind(local).await.map_err(cannot_listen)?;
             let bound = listener.local_addr().map_err(cannot_listen)?;
-            (bound, futures_util::future::Either::Right(serve_tcp(link.clone(), name.clone(), listener, fatal, o.quiet)))
+            (bound, futures_util::future::Either::Right(serve_tcp(serving, listener)))
         }
     };
     if o.json {
         // One line, so a script can read it and carry on while this keeps running.
-        println!("{}", json!({ "tunnel": &*name, "kind": kind, "local": bound.to_string(), "server": link.server, "online": online }));
+        println!("{}", json!({ "tunnel": &*name, "kind": kind, "local": bound.to_string(), "server": link.server(), "online": online }));
     } else {
-        println!("Forwarding {bound} to {name} ({}), as you, through {}.\nPress Ctrl+C to stop.", kind.to_string().to_uppercase(), link.server);
+        println!("Forwarding {bound} to {name} ({}), as you, through {}.\nPress Ctrl+C to stop.", kind.to_string().to_uppercase(), link.server());
     }
     if !online && !o.quiet {
         eprintln!("Warning: the machine serving {name} is offline right now; connections fail until it's back.");
@@ -345,12 +419,14 @@ pub async fn run(o: Options) -> Result<(), ErrorInfo> {
         _ = serving => Ok(()),
         _ = platform::interrupt() => Ok(()),
         _ = platform::terminate() => Ok(()),
-        e = ended.recv() => Err(e.unwrap_or_else(signed_out)),
+        e = ended.recv() => Err(e.unwrap_or_else(|| signed_out("connect"))),
     }
 }
 
-async fn serve_tcp(link: Arc<Link>, name: Arc<str>, listener: TcpListener, fatal: mpsc::Sender<ErrorInfo>, quiet: bool) {
-    let open = Arc::new(Semaphore::new(MAX_OPEN));
+/// Serves a TCP listener until dropped: each connection goes through the server on a connection of
+/// its own.
+pub(crate) async fn serve_tcp(s: Serving, listener: TcpListener) {
+    let s = Arc::new(s);
     loop {
         let (mut local, peer) = match listener.accept().await {
             Ok(v) => v,
@@ -359,27 +435,30 @@ async fn serve_tcp(link: Arc<Link>, name: Arc<str>, listener: TcpListener, fatal
                 continue;
             }
         };
-        let Ok(permit) = open.clone().try_acquire_owned() else {
-            if !quiet {
+        let Ok(permit) = s.open.clone().try_acquire_owned() else {
+            if !s.quiet {
                 eprintln!("{MAX_OPEN} connections are open already; refused one from {peer}");
             }
             continue;
         };
         let _ = local.set_nodelay(true);
-        let (link, name, fatal) = (link.clone(), name.clone(), fatal.clone());
+        let s = s.clone();
         tokio::spawn(async move {
             let _permit = permit;
-            match link.open(&name).await {
+            match s.link.open(&s.name).await {
                 Ok(mut remote) => {
                     let _ = tokio::io::copy_bidirectional_with_sizes(&mut local, &mut remote, COPY_BUFFER, COPY_BUFFER).await;
                 }
-                Err(e) => failed(e, &format!("A connection from {peer} failed"), &fatal, quiet),
+                Err(e) => failed(e, &s.what("connection", peer), &s.fatal, s.quiet),
             }
         });
     }
 }
 
-async fn serve_udp(link: Arc<Link>, name: Arc<str>, socket: UdpSocket, fatal: mpsc::Sender<ErrorInfo>, quiet: bool) {
+/// Serves a UDP socket until dropped: each local client's datagrams go through the server on a
+/// connection of their own, which holds one of the shared places while it lasts.
+pub(crate) async fn serve_udp(s: Serving, socket: UdpSocket) {
+    let s = Arc::new(s);
     let socket = Arc::new(socket);
     let mut flows: HashMap<SocketAddr, mpsc::Sender<Bytes>> = HashMap::new();
     let mut buf = vec![0u8; proto::MAX_DATAGRAM];
@@ -398,14 +477,16 @@ async fn serve_udp(link: Arc<Link>, name: Arc<str>, socket: UdpSocket, fatal: mp
         if flows.len() >= MAX_OPEN {
             continue;
         }
+        let Ok(permit) = s.open.clone().try_acquire_owned() else { continue };
         let (tx, rx) = mpsc::channel(FLOW_QUEUE);
         let _ = tx.try_send(datagram);
         flows.insert(peer, tx);
-        let (link, name, socket, fatal) = (link.clone(), name.clone(), socket.clone(), fatal.clone());
+        let (s, socket) = (s.clone(), socket.clone());
         tokio::spawn(async move {
-            match link.open(&name).await {
+            let _permit = permit;
+            match s.link.open(&s.name).await {
                 Ok(remote) => udp_flow(remote, &socket, peer, rx).await,
-                Err(e) => failed(e, &format!("Datagrams from {peer} couldn't get through"), &fatal, quiet),
+                Err(e) => failed(e, &s.what("datagrams", peer), &s.fatal, s.quiet),
             }
         });
     }

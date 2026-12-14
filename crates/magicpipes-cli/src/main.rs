@@ -9,6 +9,8 @@ mod ipc;
 mod platform;
 mod probe;
 mod state;
+#[cfg(unix)]
+mod up;
 mod upgrading;
 
 use std::io::{IsTerminal, Write};
@@ -39,6 +41,7 @@ use crate::state::AgentConfig;
   magicpipes add 22 --tcp --allow-cidr 203.0.113.0/24   Open a raw TCP port to one network
   magicpipes add 5432 --tcp --tag team:dev           A private TCP tunnel, for people with that tag
   magicpipes connect db --local 5432                 Reach a private TCP or UDP tunnel from here
+  magicpipes up db:5432 office-pc --domain t.example.com   Reach private apps by name
   magicpipes probe                                   Check your tunnels' addresses from here
   magicpipes list                                    See what's running
   magicpipes remove <name>                           Stop one
@@ -292,6 +295,64 @@ device with the address and code it prints. That lasts as long as a browser sess
         #[command(flatten)]
         out: Output,
     },
+    /// Reach private apps from this computer at addresses and names of their own, through the
+    /// server, as you, until stopped (macOS and Linux).
+    #[command(after_help = "Examples:
+  magicpipes up db:5432 office-pc --domain t.example.com   Then: psql -h db.t.example.com
+  magicpipes up db.t.example.com:5432 nas.t.example.com:22  The domain typed in full instead
+  magicpipes up db --no-admin --json                        No administrator rights: an address and port each
+  magicpipes down                                           Disconnect, from another terminal
+
+Names and usual ports need administrator rights: it asks for your password through sudo, and only
+a small helper holds them. A TCP or UDP app without :PORT is at a port of its own, shown in the
+list. Signing in works as for `magicpipes connect`.")]
+    Up {
+        /// The apps: each a tunnel's name, or its name under the domain, with :PORT for the port
+        /// it should be at (RDP and VNC default to 3389 and 5900).
+        #[arg(value_name = "NAME[:PORT]")]
+        names: Vec<String>,
+        /// The domain names are made under, such as t.example.com (also: type a name in full). Kept
+        /// for the server; needed again only to change it.
+        #[arg(long, value_name = "DOMAIN")]
+        domain: Option<String>,
+        /// No administrator rights: no names, and each app at a port of its own above 1024 (on
+        /// 127.0.0.1 on macOS), for containers, CI and scripts.
+        #[arg(long)]
+        no_admin: bool,
+        /// Addresses and usual ports, but no names in the hosts file.
+        #[arg(long, conflicts_with = "no_admin")]
+        no_names: bool,
+        /// The server's management URL (default: the server this machine is enrolled with).
+        #[arg(long)]
+        server: Option<String>,
+        /// Extra CA certificate (PEM) to trust, e.g. the server's development CA.
+        #[arg(long)]
+        ca_cert: Option<PathBuf>,
+        /// Don't open a browser to sign in; approve with the address and code shown, on any device.
+        #[arg(long)]
+        no_browser: bool,
+        /// Connect with an API token from your account page instead of signing in, for scripts.
+        /// Prefer the environment variable or --api-token-file, which other programs can't see.
+        #[arg(long, env = "MAGICPIPES_API_TOKEN", hide_env_values = true)]
+        api_token: Option<String>,
+        /// Read the API token from this file.
+        #[arg(long, value_name = "FILE", conflicts_with = "api_token")]
+        api_token_file: Option<PathBuf>,
+        #[command(flatten)]
+        out: Output,
+    },
+    /// Disconnect: stop a running `magicpipes up`, and remove any names and addresses one that
+    /// was killed left behind.
+    Down {
+        #[command(flatten)]
+        out: Output,
+    },
+    /// The helper `magicpipes up` runs with administrator rights. Not for direct use.
+    #[command(hide = true)]
+    UpHelper {
+        #[arg(long)]
+        domain: Option<String>,
+    },
     /// Check your tunnels' public addresses from this computer, as a visitor would, and tell the server.
     #[command(after_help = "Run it outside the server's network, on a schedule, with an API token from your Account page:
   */5 * * * *  MAGICPIPES_API_TOKEN=tok_... magicpipes probe --server https://mp.example.com --quiet
@@ -430,6 +491,16 @@ fn main() -> ExitCode {
     check_add_args(&command);
     if let Command::Agent { command: AgentCommand::Run { detached } } = command {
         return run_agent(detached);
+    }
+    // The helper runs as root: nothing else of the CLI's, no runtime, no files under the home.
+    if let Command::UpHelper { domain } = command {
+        #[cfg(unix)]
+        return up::helper_main(domain);
+        #[cfg(not(unix))]
+        {
+            let _ = domain;
+            return ExitCode::from(ErrorCode::Unsupported.exit_code());
+        }
     }
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("tokio runtime");
     rt.block_on(dispatch(command))
@@ -668,6 +739,34 @@ async fn dispatch(cmd: Command) -> ExitCode {
             };
             (out, result)
         }
+        Command::Up { names, domain, no_admin, no_names, server, ca_cert, no_browser, api_token, api_token_file, out } => {
+            let api_token = match api_token_file {
+                Some(path) => std::fs::read_to_string(&path).map(Some).map_err(|e| ErrorInfo::new(ErrorCode::ConfigError, format!("reading {}: {e}", path.display()))),
+                None => Ok(api_token),
+            };
+            #[cfg(unix)]
+            let result = match api_token {
+                Ok(api_token) => {
+                    let o = up::Options { names, server, ca_cert, no_browser, api_token, json: out.json, quiet: out.quiet, domain, no_admin, no_names };
+                    up::run(o).await
+                }
+                Err(e) => Err(e),
+            };
+            #[cfg(not(unix))]
+            let result = {
+                let _ = (names, domain, no_admin, no_names, server, ca_cert, no_browser, api_token);
+                Err(not_on_windows("up"))
+            };
+            (out, result)
+        }
+        Command::Down { out } => {
+            #[cfg(unix)]
+            let result = up::down(out.json).await;
+            #[cfg(not(unix))]
+            let result = Err(not_on_windows("down"));
+            (out, result)
+        }
+        Command::UpHelper { .. } => unreachable!("handled in main"),
         Command::Probe { tunnels, server, ca_cert, api_token, api_token_file, no_report, out } => {
             let api_token = match api_token_file {
                 Some(path) => std::fs::read_to_string(&path).map(Some).map_err(|e| ErrorInfo::new(ErrorCode::ConfigError, format!("reading {}: {e}", path.display()))),
@@ -715,6 +814,12 @@ async fn dispatch(cmd: Command) -> ExitCode {
             ExitCode::from(magicpipes_core::error::exit_code(&e.code))
         }
     }
+}
+
+/// `up` and `down` on Windows, until they come there (docs/PRIVATE-CLIENT.md, phase 15d).
+#[cfg(not(unix))]
+fn not_on_windows(command: &str) -> ErrorInfo {
+    ErrorInfo::new(ErrorCode::Unsupported, format!("magicpipes {command} isn't on Windows yet; use magicpipes connect for one app at a time"))
 }
 
 /// Text from a server (or anything relayed from one), as it may be written to a terminal: every
