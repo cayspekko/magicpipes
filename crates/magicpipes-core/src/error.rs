@@ -75,6 +75,9 @@ codes! {
     /// Sign in first (private tunnels).
     Unauthenticated = "unauthenticated", http 401, exit 3;
     ConfigError = "config_error", http 500, exit 3;
+    /// `magicpipes up`: administrator rights were refused (a wrong password, no terminal to ask
+    /// on) or the helper that holds them couldn't be set up.
+    AdminUnavailable = "admin_unavailable", http 403, exit 3;
 
     // ---- local targets -----------------------------------------------------------------------
     /// Nothing answered at the tunnel's local target.
@@ -198,7 +201,7 @@ mod tests {
     fn exit_codes_match_the_documented_table() {
         // The CLI's exit statuses are an API (README "JSON output and exit codes").
         let table: &[(u8, &[&str])] = &[
-            (3, &["not_logged_in", "unauthorized", "invalid_enrollment_token", "config_error", "forbidden", "unauthenticated"]),
+            (3, &["not_logged_in", "unauthorized", "invalid_enrollment_token", "config_error", "forbidden", "unauthenticated", "admin_unavailable"]),
             (4, &["local_unreachable", "invalid_port", "invalid_host", "invalid_directory", "invalid_command", "invalid_socket", "spawn_failed"]),
             (5, &["server_unreachable", "agent_unavailable", "agent_start_failed", "agent_not_running", "agent_protocol", "agent_outdated", "mail_failed"]),
             (6, &["name_conflict", "name_taken", "email_taken", "tag_unknown", "public_not_allowed", "invalid_name", "limit_reached", "not_found", "port_unavailable", "kind_mismatch",
