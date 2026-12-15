@@ -1513,12 +1513,13 @@ psql -h db.t.example.com -U me mydb     # in another terminal: no port to rememb
   or no longer shared with you) closes on its own, with a line saying so, and the others carry on.
   When the sign-in ends, `up` cleans up and ends with `unauthenticated`. The 64 connections and UDP
   clients the server allows a person are shared by all the apps.
-* **Its limits:** it is for a personal computer, not a shared one: anyone logged in to this
-  computer can use the apps' addresses, as yours (as with `connect` and `ssh -L`). Once
+* **Its limits:** it is for a personal computer, not a shared one: anyone else who signs in to
+  this computer can use the apps' addresses, as yours (as with `connect` and `ssh -L`). Once
   disconnected, a name means what it meant before: `db.t.example.com` resolves on the internet to
   the server again. On macOS, a port an app doesn't use answers with this computer's own programs
   that listen on every address (`ssh db.t.example.com` reaches this Mac's own sshd if Remote Login
-  is on); on Linux, the redirect table refuses those ports. Programs that ask a DNS server
+  is on); on Linux, the redirect table refuses those ports at once (a TCP connection is reset, and
+  sending a UDP datagram fails). Programs that ask a DNS server
   directly (`dig`, `nslookup`) don't see the names. Administrator rights refused, or a helper that
   couldn't start, is `admin_unavailable`.
 

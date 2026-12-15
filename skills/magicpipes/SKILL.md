@@ -133,9 +133,11 @@ It keeps running until stopped, so start it in the background. The first line on
 `{"tunnel","kind","local","server","online"}`; connect clients to `local` (here `127.0.0.1:5432`).
 The first time, it prints an approval address and code on stderr and waits up to 10 minutes: give the
 user both, and they approve it in a browser on any device. With `MAGICPIPES_API_TOKEN` set (an API
-token from the user's account page), it needs no approval, but each connection ends after 5 to 15
-minutes, with the short pass it was opened with (after an approval: when the sign-in expires);
-reconnect when one closes. `not_found` means there's no such tunnel the user can reach;
+token from the user's account page), it needs no approval. Each connection ends with the pass it was
+opened with: one from a token lasts 8 hours (less if the token expires sooner), and a new one is
+fetched for connections opened after it has been held 15 minutes, so a connection lasts between
+7 hours 45 minutes and 8 hours unless the token ends first (after an approval: until the sign-in expires). Reconnect when one
+closes. `not_found` means there's no such tunnel the user can reach;
 `unauthenticated` means the sign-in expired or was ended: run it again. Without `magicpipes login`
 on this machine, add `--server <management URL>`. Stop it when done (`kill %1`).
 

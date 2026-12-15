@@ -1102,11 +1102,14 @@ connection, through the same `connect::Link` and the same loops (`connect::serve
   the client listens on the app's address at its own port, and the helper's `table ip magicpipes`
   leads the usual port there. One `nft -f` transaction replaces the whole table on every change
   (create, delete, create, so it works whether or not it was there):
-  a `redirect` chain (nat, `output` hook, priority -100) with `ip daddr A tcp dport 22 dnat to
-  A:T` per app, and a `refuse` chain (filter, `output`, priority 0, so after the redirect) that
-  accepts what isn't in the range, then established flows, then each app's own listener, and
-  refuses the rest of the range: TCP with a reset, UDP with ICMP port unreachable. So a name never
-  leads to one of the computer's own services. Without `nft` (some containers), the helper opens
+  a `to_apps` chain (nat, `output` hook, priority -100; not `redirect`, which is a word of nft's
+  own) with `ip daddr A tcp dport 22 dnat to A:T` per app, and a `refuse` chain (filter, `output`,
+  priority 0, so after `to_apps`) that accepts what isn't in the range, then established flows,
+  then each app's own listener, and refuses the rest of the range at once: a TCP connection gets
+  a reset, and sending a UDP datagram there fails with "Operation not permitted" (for a sender on
+  this computer, the reject is the send's own error; nft lists the rules back as `reject with tcp
+  reset` and `meta l4proto udp reject`). So a name never leads to one of the computer's own
+  services. Without `nft` (some containers), the helper opens
   the ports as on macOS; an app whose port is taken there gets its own port and no name. Root
   alone can list nftables tables, so `down` assumes a table may be left when the `up` that made
   one didn't finish, and runs the helper to make sure.
