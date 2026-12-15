@@ -1260,12 +1260,18 @@ async fn two_private_apps() -> (Env, String, common::App, common::App) {
     (env, token, echo, dns)
 }
 
-/// `magicpipes up` without administrator rights: a TCP and a UDP app through one process, each at
-/// the address and port its line says; one taken away closes alone; one `up` at a time; `down`.
+/// `magicpipes up` without administrator rights: the agent reaches a TCP and a UDP app, each at
+/// the address and port the line says; `list` and `status` show it; one taken away closes alone;
+/// one `up` at a time; `down` takes them away before it answers, and the command ends.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn up_reaches_several_private_apps_at_once() {
     use tokio::io::AsyncReadExt;
     let (env, token, _echo, _dns) = two_private_apps().await;
+    // Refused before anything is done: with administrator rights it stays attached, for now.
+    let out = env.cli(&["up", "db", "--detach", "--api-token", &token, "--json"]).await;
+    assert_eq!((out.status.code(), last_json(&out)["error"]["code"].as_str()), (Some(1), Some("invalid_request")), "{out:?}");
+    assert!(last_json(&out)["error"]["message"].as_str().unwrap().contains("--no-admin"), "{out:?}");
+
     let mut up = env.cli_spawn(&["up", "db", "dns", "--no-admin", "--api-token", &token, "--json"]);
     let line = up_line(&mut up).await;
     assert_eq!((line["server"].as_str(), &line["domain"]), (Some(env.server_url().as_str()), &Value::Null), "{line}");
@@ -1285,6 +1291,20 @@ async fn up_reaches_several_private_apps_at_once() {
     assert_eq!(tcp_roundtrip_at(db, &big).await, big, "large transfers arrive intact");
     assert_eq!(udp_roundtrip_at(dns, b"ping").await, b"echo:ping");
 
+    // The agent does it: `status` says so, and `list` shows where the apps are, beside the tunnels.
+    let status = env.cli_json(&["status", "--json"]).await;
+    let agent_pid = status["agent"]["pid"].as_u64().unwrap();
+    assert_eq!((status["up"]["server"].as_str(), status["up"]["apps"].as_u64()), (Some(env.server_url().as_str()), Some(2)), "{status}");
+    assert_eq!((status["up"]["attached"].as_bool(), status["up"]["detached"].as_bool()), (Some(true), Some(false)), "{status}");
+    assert!(status["up"]["since"].as_str().is_some() && status["tunnels"] == 2, "{status}");
+    let list = env.cli_json(&["list", "--json"]).await;
+    assert_eq!((list["tunnels"].as_array().map(Vec::len), list["up"]["apps"].as_array().map(Vec::len)), (Some(2), Some(2)), "{list}");
+    assert_eq!(list["up"]["apps"], line["apps"], "{list}");
+    let text = String::from_utf8_lossy(&env.cli_ok(&["list"]).await.stdout).to_string();
+    assert!(text.contains(&format!("Reaching from {} (magicpipes up):", env.server_url())) && text.contains(&db.to_string()), "{text}");
+    let text = String::from_utf8_lossy(&env.cli_ok(&["status"]).await.stdout).to_string();
+    assert!(text.contains("Up:         2 apps from ") && text.contains("(magicpipes up is attached)"), "{text}");
+
     // The same places next time: the address book keeps them.
     let book: Value = serde_json::from_str(&std::fs::read_to_string(env.home().join("addresses.json")).unwrap()).unwrap();
     let spot = &book["servers"][env.server_url()]["apps"]["db"];
@@ -1293,28 +1313,36 @@ async fn up_reaches_several_private_apps_at_once() {
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(std::fs::metadata(env.home().join("addresses.json")).unwrap().permissions().mode() & 0o777, 0o600);
     }
+    assert!(!env.home().join("up.lock").exists());
 
     // One at a time.
     let out = env.cli(&["up", "dns", "--no-admin", "--api-token", &token, "--json"]).await;
     let e = last_json(&out);
     assert_eq!((out.status.code(), e["error"]["code"].as_str()), (Some(1), Some("busy")), "{e}");
     assert!(e["error"]["message"].as_str().unwrap().contains("magicpipes down"), "{e}");
+    // Nor does an agent reaching apps count as idle.
+    let out = env.cli(&["agent", "stop", "--if-idle"]).await;
+    assert!(!out.status.success() && env.agent_pid() == Some(agent_pid as i32), "{out:?}");
 
     // The tunnel `db` goes: its next connection is refused, its listener closes, and `dns` carries on.
     env.cli_ok(&["remove", "db"]).await;
     assert!(tcp_roundtrip_at(db, b"gone?").await.is_empty());
     env.eventually("db's listener to close", Duration::from_secs(10), || async { tokio::net::TcpStream::connect(db).await.is_err() }).await;
     assert_eq!(udp_roundtrip_at(dns, b"still").await, b"echo:still");
+    assert_eq!(env.cli_json(&["status", "--json"]).await["up"]["apps"], 1);
 
-    // `down` stops it, and says so; it ends cleanly.
+    // `down` stops it, and says so once the listener is gone; the command ends cleanly.
     let out = env.cli_ok(&["down", "--json"]).await;
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!((v["stopped"].as_bool(), v["pid"].as_u64(), v["cleared"].as_bool()), (Some(true), up.id().map(u64::from), Some(false)), "{v}");
+    assert_eq!((v["stopped"].as_bool(), v["pid"].as_u64(), v["cleared"].as_bool()), (Some(true), Some(agent_pid), Some(false)), "{v}");
+    assert!(udp_roundtrip_at(dns, b"gone?").await.is_empty() || tokio::net::UdpSocket::bind(dns).await.is_ok(), "dns's socket is closed");
+    assert_eq!(env.cli_json(&["status", "--json"]).await["up"], Value::Null);
     let ended = tokio::time::timeout(Duration::from_secs(10), up.wait()).await.expect("up still running").unwrap();
     assert!(ended.success(), "{ended:?}");
     let mut stderr = String::new();
     up.stderr.take().unwrap().read_to_string(&mut stderr).await.unwrap();
     assert!(stderr.contains("db: ") && stderr.contains("Closed it; the others carry on."), "{stderr}");
+    assert!(stderr.contains("Without --no-admin, apps also get names"), "{stderr}");
     assert!(!stderr.contains("dns: "), "{stderr}");
     let out = env.cli_ok(&["down"]).await;
     assert!(String::from_utf8_lossy(&out.stdout).contains("isn't running, and nothing was left behind"), "{out:?}");
@@ -1335,21 +1363,248 @@ async fn up_reaches_several_private_apps_at_once() {
     }
     let want = format!("Connected to {}, as you. 1 app:\n\n  {dns}  UDP", env.server_url());
     assert!(text.starts_with(&want) && text.ends_with("\nPress Ctrl+C to disconnect.\n"), "{text}");
-    let out = env.cli_ok(&["down"]).await;
-    assert!(String::from_utf8_lossy(&out.stdout).contains("Disconnected: stopped magicpipes up"), "{out:?}");
-    assert!(tokio::time::timeout(Duration::from_secs(10), up.wait()).await.unwrap().unwrap().success());
+    // Ctrl+C: the command asks the agent to go down, and ends once it has, saying nothing.
+    unsafe { libc::kill(up.id().unwrap() as i32, libc::SIGINT) };
+    let out = tokio::time::timeout(Duration::from_secs(10), up.wait_with_output()).await.unwrap().unwrap();
+    assert!(out.status.success() && !String::from_utf8_lossy(&out.stderr).contains("rror"), "{out:?}");
+    assert_eq!(env.cli_json(&["status", "--json"]).await["up"], Value::Null);
+    assert!(udp_roundtrip_at(dns, b"gone?").await.is_empty());
 
     // A name the server refuses ends it before anything is set up, naming it.
     let out = env.cli(&["up", "dns", "nope", "--no-admin", "--api-token", &token, "--json"]).await;
     let e = last_json(&out);
     assert_eq!((out.status.code(), e["error"]["code"].as_str()), (Some(6), Some("not_found")), "{e}");
     assert!(e["error"]["message"].as_str().unwrap().starts_with("nope: "), "{e}");
+    assert_eq!(env.cli_json(&["status", "--json"]).await["up"], Value::Null);
     env.cli_ok(&["agent", "stop"]).await;
 }
 
+/// However the command attached to `up` ends, the agent goes down: killed, it can't ask, but its
+/// connection closes. And the agent stopping takes everything down, telling the command why.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn up_goes_down_with_its_command_and_with_the_agent() {
+    let (env, token, _echo, _dns) = two_private_apps().await;
+    let mut up = env.cli_spawn(&["up", "db", "--no-admin", "--api-token", &token, "--json"]);
+    let db = app_at(&up_line(&mut up).await, "db");
+    assert_eq!(tcp_roundtrip_at(db, b"hi").await, b"hi");
+    unsafe { libc::kill(up.id().unwrap() as i32, libc::SIGKILL) };
+    let _ = up.wait().await;
+    env.eventually("the agent to go down", Duration::from_secs(10), || async { env.cli_json(&["status", "--json"]).await["up"].is_null() }).await;
+    assert!(tokio::net::TcpStream::connect(db).await.is_err(), "db's listener is closed");
+    // It publishes as before.
+    assert_eq!(env.cli_json(&["status", "--json"]).await["tunnels"], 2);
+
+    // `agent stop` while up: the command hears why, and nothing is left.
+    let mut up = env.cli_spawn(&["up", "db", "--no-admin", "--api-token", &token, "--json"]);
+    let db = app_at(&up_line(&mut up).await, "db");
+    let mut open = tokio::net::TcpStream::connect(db).await.unwrap();
+    env.cli_ok(&["agent", "stop"]).await;
+    let out = tokio::time::timeout(Duration::from_secs(20), up.wait_with_output()).await.unwrap().unwrap();
+    assert_eq!((out.status.code(), last_json(&out)["error"]["code"].as_str()), (Some(5), Some("agent_unavailable")), "{out:?}");
+    assert!(tokio::net::TcpStream::connect(db).await.is_err(), "db's listener is closed");
+    let mut got = [0u8; 1];
+    let read = tokio::time::timeout(Duration::from_secs(10), tokio::io::AsyncReadExt::read(&mut open, &mut got)).await.expect("the open connection was closed");
+    assert!(matches!(read, Ok(0) | Err(_)), "{read:?}");
+    assert!(env.cli(&["status", "--json"]).await.status.success());
+    assert_eq!(env.cli_json(&["status", "--json"]).await["agent"]["running"], false);
+}
+
+/// A machine never enrolled: `up` starts an agent that only reaches apps, `--detach` returns and
+/// leaves it up for `list` and `status`, it publishes nothing, and it exits after `down`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn up_works_on_a_machine_never_enrolled() {
+    let (env, token, _echo, _dns) = two_private_apps().await;
+    let other = env.root.join("h2");
+    let (home, sock) = (other.to_string_lossy().to_string(), env.root.join("b.sock").to_string_lossy().to_string());
+    let vars = [("MAGICPIPES_HOME", home.as_str()), ("MAGICPIPES_SOCKET", sock.as_str())];
+    // Stops the agent this test starts there, if it fails half way.
+    struct Stop(std::path::PathBuf);
+    impl Drop for Stop {
+        fn drop(&mut self) {
+            if let Some(pid) = std::fs::read_to_string(self.0.join("agent.pid")).ok().and_then(|p| p.trim().parse::<i32>().ok()) {
+                unsafe { libc::kill(pid, libc::SIGTERM) };
+            }
+        }
+    }
+    let _stop = Stop(other.clone());
+    let (url, ca) = (env.server_url(), env.ca_path.to_string_lossy().to_string());
+    let out = env.cli_with(&vars, &["up", "db", "dns", "--no-admin", "--detach", "--server", &url, "--ca-cert", &ca, "--api-token", &token, "--json"]).await;
+    assert!(out.status.success(), "{out:?}\n{}", std::fs::read_to_string(other.join("agent.log")).unwrap_or_default());
+    let line: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let (db, dns) = (app_at(&line, "db"), app_at(&line, "dns"));
+    assert_eq!(tcp_roundtrip_at(db, b"never enrolled").await, b"never enrolled");
+    assert_eq!(udp_roundtrip_at(dns, b"q").await, b"echo:q");
+
+    let json = |out: std::process::Output| -> Value { serde_json::from_slice(&out.stdout).unwrap_or_else(|_| panic!("{out:?}")) };
+    let status = json(env.cli_with(&vars, &["status", "--json"]).await);
+    assert_eq!((status["logged_in"].as_bool(), status["connection"].as_str()), (Some(false), Some("not_logged_in")), "{status}");
+    assert_eq!((status["up"]["apps"].as_u64(), status["up"]["attached"].as_bool(), status["up"]["detached"].as_bool()), (Some(2), Some(false), Some(true)), "{status}");
+    let list = json(env.cli_with(&vars, &["list", "--json"]).await);
+    assert_eq!((list["tunnels"].as_array().map(Vec::len), &list["up"]["apps"]), (Some(0), &line["apps"]), "{list}");
+    // It publishes nothing.
+    let out = env.cli_with(&vars, &["add", "8080", "--json"]).await;
+    assert_eq!(last_json(&out)["error"]["code"].as_str(), Some("not_logged_in"), "{out:?}");
+    let pid = status["agent"]["pid"].as_i64().unwrap() as i32;
+
+    let v = json(env.cli_with(&vars, &["down", "--json"]).await);
+    assert_eq!((v["stopped"].as_bool(), v["cleared"].as_bool()), (Some(true), Some(false)), "{v}");
+    assert!(tokio::net::TcpStream::connect(db).await.is_err(), "db's listener is closed");
+    env.eventually("the agent to exit, with nothing to do", Duration::from_secs(20), || async { (unsafe { libc::kill(pid, 0) }) != 0 }).await;
+    assert!(!other.join("b.sock").exists() && !std::path::Path::new(&sock).exists());
+}
+
+/// A connection open through `up` outlasts a new agent taking over, the command attaches to the
+/// new agent, which accepts new connections at the same places; Ctrl+C then takes it down.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn up_carries_on_when_a_new_agent_takes_over() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (env, token, _echo, _dns) = two_private_apps().await;
+    let mut up = env.cli_spawn(&["up", "db", "dns", "--no-admin", "--api-token", &token, "--json"]);
+    let line = up_line(&mut up).await;
+    let (db, dns) = (app_at(&line, "db"), app_at(&line, "dns"));
+    let before = env.agent_pid().unwrap();
+    let mut open = tokio::net::TcpStream::connect(db).await.unwrap();
+    open.write_all(b"before").await.unwrap();
+    let mut got = [0u8; 6];
+    open.read_exact(&mut got).await.unwrap();
+    assert_eq!(&got, b"before");
+
+    let said = env.cli_json(&["--upgrade", "--restart", "--json"]).await;
+    let after = said["pid"].as_i64().unwrap() as i32;
+    assert_ne!(after, before, "{said}");
+    // The connection open through the old agent carries on there.
+    open.write_all(b"during").await.unwrap();
+    open.read_exact(&mut got).await.unwrap();
+    assert_eq!(&got, b"during");
+    // New ones are the new agent's, at the same places.
+    assert_eq!(tcp_roundtrip_at(db, b"new agent").await, b"new agent");
+    assert_eq!(udp_roundtrip_at(dns, b"new").await, b"echo:new");
+    env.eventually("the command to attach to the new agent", Duration::from_secs(15), || async {
+        let status = env.cli_json(&["status", "--json"]).await;
+        status["agent"]["pid"] == after && status["up"]["attached"] == true
+    })
+    .await;
+    drop(open);
+    env.eventually("the old agent to exit", Duration::from_secs(40), || async { (unsafe { libc::kill(before, 0) }) != 0 }).await;
+    assert!(env.agent_log().contains("took over magicpipes up from the agent before"), "{}", env.agent_log());
+    assert_eq!(tcp_roundtrip_at(db, b"still").await, b"still");
+
+    // The command still runs, and Ctrl+C takes the new agent's `up` down.
+    assert!(up.try_wait().unwrap().is_none(), "the command is still attached");
+    unsafe { libc::kill(up.id().unwrap() as i32, libc::SIGINT) };
+    let out = tokio::time::timeout(Duration::from_secs(15), up.wait_with_output()).await.unwrap().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(env.cli_json(&["status", "--json"]).await["up"], Value::Null);
+    assert!(tokio::net::TcpStream::connect(db).await.is_err(), "db's listener is closed");
+    env.cli_ok(&["agent", "stop"]).await;
+}
+
+/// What a command can make the reaching role do never touches what the agent publishes: a request
+/// with something else than the helper's socket where that goes is refused, as is one that sends
+/// more than its request; the agent carries on, and `up` works after.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failing_up_leaves_published_tunnels_alone() {
+    use std::io::{BufRead, Write};
+    use std::os::fd::AsRawFd;
+    let (env, token, _echo, _dns) = two_private_apps().await;
+    let pid = env.agent_pid().unwrap();
+    let sock = env.root.join("a.sock");
+    let request = serde_json::json!({ "op": "up", "names": ["db"], "api_token": token, "helper": true }).to_string() + "\n";
+    // A pipe where the helper's socket goes.
+    let mut conn = std::os::unix::net::UnixStream::connect(&sock).unwrap();
+    conn.write_all(request.as_bytes()).unwrap();
+    let mut reader = std::io::BufReader::new(conn.try_clone().unwrap());
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    assert!(line.contains(r#""event":"helper""#), "{line}");
+    let (pipe_r, _pipe_w) = std::io::pipe().unwrap();
+    send_fd(&conn, pipe_r.as_raw_fd());
+    line.clear();
+    reader.read_line(&mut line).unwrap();
+    assert!(line.contains("admin_unavailable") && line.contains("isn't a local socket"), "{line}");
+    // More than the request, at once.
+    let mut conn = std::os::unix::net::UnixStream::connect(&sock).unwrap();
+    conn.write_all(format!("{request}xx").as_bytes()).unwrap();
+    let mut rest = String::new();
+    let _ = std::io::Read::read_to_string(&mut conn, &mut rest);
+    assert!(rest.is_empty(), "{rest}");
+
+    // The agent is the same one, publishes as before, and reaches apps.
+    assert_eq!(env.agent_pid(), Some(pid));
+    let status = env.cli_json(&["status", "--json"]).await;
+    assert_eq!((status["tunnels"].as_u64(), status["connection"].as_str(), &status["up"]), (Some(2), Some("connected"), &Value::Null), "{status}");
+    let mut up = env.cli_spawn(&["up", "db", "--no-admin", "--api-token", &token, "--json"]);
+    assert_eq!(tcp_roundtrip_at(app_at(&up_line(&mut up).await, "db"), b"fine").await, b"fine");
+    env.cli_ok(&["down"]).await;
+    env.cli_ok(&["agent", "stop"]).await;
+}
+
+/// Sends one byte with `fd` alongside it, as `magicpipes up` hands over the helper's socket.
+fn send_fd(conn: &std::os::unix::net::UnixStream, fd: i32) {
+    use std::os::fd::AsRawFd;
+    let size = std::mem::size_of::<libc::c_int>() as libc::c_uint;
+    let space = unsafe { libc::CMSG_SPACE(size) } as usize;
+    let mut control = vec![0u64; space.div_ceil(8)];
+    let byte = *b"h";
+    let mut iov = libc::iovec { iov_base: byte.as_ptr() as *mut libc::c_void, iov_len: 1 };
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = control.as_mut_ptr().cast();
+    msg.msg_controllen = space as _;
+    unsafe {
+        let cmsg = libc::CMSG_FIRSTHDR(&msg);
+        (*cmsg).cmsg_level = libc::SOL_SOCKET;
+        (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+        (*cmsg).cmsg_len = libc::CMSG_LEN(size) as _;
+        std::ptr::write_unaligned(libc::CMSG_DATA(cmsg).cast::<libc::c_int>(), fd);
+        assert_eq!(libc::sendmsg(conn.as_raw_fd(), &msg, 0), 1);
+    }
+}
+
+/// An agent from before `up` moved into it answers only `status` here: `up` says the agent is
+/// outdated and how to restart it, and asks nothing else of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn up_asks_an_older_agent_nothing() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+    let env = Env::new(Tls::DevCa).await;
+    std::fs::create_dir_all(env.home()).unwrap();
+    let listener = tokio::net::UnixListener::bind(env.root.join("a.sock")).unwrap();
+    let asked = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let seen = asked.clone();
+    let fake = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let (r, mut w) = stream.into_split();
+            let mut line = String::new();
+            if tokio::io::BufReader::new(r).read_line(&mut line).await.unwrap_or(0) == 0 {
+                continue;
+            }
+            let op = serde_json::from_str::<Value>(&line).unwrap()["op"].as_str().unwrap_or_default().to_string();
+            let answer = match op.as_str() {
+                "status" => r#"{"event":"ok","data":{"agent":{"running":true,"ipc_version":13},"tunnels":0}}"#,
+                _ => r#"{"event":"error","code":"bad_request","message":"unknown variant"}"#,
+            };
+            seen.lock().unwrap().push(op);
+            let _ = w.write_all(format!("{answer}\n").as_bytes()).await;
+        }
+    });
+    let out = env.cli(&["up", "db", "--no-admin", "--server", &env.server_url(), "--api-token", "tok_x", "--json"]).await;
+    let e = last_json(&out);
+    assert_eq!((out.status.code(), e["error"]["code"].as_str()), (Some(5), Some("agent_outdated")), "{out:?}");
+    assert!(e["error"]["message"].as_str().unwrap().contains("--upgrade --restart"), "{e}");
+    assert_eq!(*asked.lock().unwrap(), ["status"]);
+    // `down` asks it nothing either: an agent that old reaches nothing.
+    let out = env.cli(&["down", "--json"]).await;
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(*asked.lock().unwrap(), ["status", "status"]);
+    fake.abort();
+}
+
 /// The privileged path, for a machine where `sudo` needs no password (the Linux VM, a CI runner):
-/// names in the hosts file, ports below 1024, and nothing left after `down` or after `up` is
-/// killed. Elsewhere it returns at once, saying why.
+/// the command starts the helper and hands it to the agent; names in the hosts file, ports below
+/// 1024, and nothing left after `down`, after the command is killed, or after the agent is killed
+/// (then the helper undoes when its socket closes, and `down` clears the redirect table only root
+/// can see). Elsewhere it returns at once, saying why.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs sudo without a password; changes /etc/hosts while it runs"]
 async fn up_gives_apps_names_and_usual_ports_with_administrator_rights() {
@@ -1395,7 +1650,7 @@ async fn up_gives_apps_names_and_usual_ports_with_administrator_rights() {
     };
     let (env, token, _echo, _dns) = two_private_apps().await;
     let names = ["up", "db:22", "dns:53", "--domain", BASE, "--api-token", &token, "--json"];
-    for ending in ["down", "kill -9"] {
+    for ending in ["down", "kill -9", "kill -9 the agent"] {
         let mut up = env.cli_spawn(&names);
         let line = up_line(&mut up).await;
         assert_eq!(line["domain"].as_str(), Some(BASE), "{line}");
@@ -1427,16 +1682,36 @@ async fn up_gives_apps_names_and_usual_ports_with_administrator_rights() {
             let table = String::from_utf8_lossy(&table.stdout);
             assert!(table.contains("chain to_apps") && table.contains("chain refuse") && table.contains("dnat to"), "{table}");
         }
+        // The agent holds the helper: `status` says so, and the command is attached.
+        let status = env.cli_json(&["status", "--json"]).await;
+        assert_eq!((status["up"]["admin"].as_bool(), status["up"]["attached"].as_bool()), (Some(true), Some(true)), "{status}");
         if ending == "down" {
             let v: Value = serde_json::from_slice(&env.cli_ok(&["down", "--json"]).await.stdout).unwrap();
             assert_eq!(v["stopped"], true, "{v}");
-            tokio::time::timeout(Duration::from_secs(10), up.wait()).await.unwrap().unwrap();
+            // Gone before `down` answered.
             assert_eq!(left().await, (false, false, false), "everything is gone after down");
-        } else {
+            assert!(tokio::time::timeout(Duration::from_secs(10), up.wait()).await.unwrap().unwrap().success());
+        } else if ending == "kill -9" {
             std::process::Command::new("kill").args(["-9", &up.id().unwrap().to_string()]).status().unwrap();
-            env.eventually("the helper to clear up after a killed up", Duration::from_secs(10), || async { left().await == (false, false, false) }).await;
+            env.eventually("the agent to go down after its command was killed", Duration::from_secs(10), || async { left().await == (false, false, false) }).await;
+            assert_eq!(env.cli_json(&["status", "--json"]).await["up"], Value::Null);
             // And `down` afterwards is fine.
             env.cli_ok(&["down"]).await;
+            assert_eq!(left().await, (false, false, false));
+        } else {
+            let agent = env.agent_pid().unwrap();
+            std::process::Command::new("kill").args(["-9", &agent.to_string()]).status().unwrap();
+            // The helper sees its socket close and undoes; the command says the agent stopped.
+            let out = tokio::time::timeout(Duration::from_secs(20), up.wait_with_output()).await.unwrap().unwrap();
+            assert_eq!(last_json(&out)["error"]["code"].as_str(), Some("agent_unavailable"), "{out:?}");
+            env.eventually("the helper to clear up after a killed agent", Duration::from_secs(10), || async {
+                let (hosts, aliases, _) = left().await;
+                !hosts && !aliases
+            })
+            .await;
+            // `down` clears the redirect table a killed agent may have left, which only root sees.
+            let v: Value = serde_json::from_slice(&env.cli_ok(&["down", "--json"]).await.stdout).unwrap();
+            assert_eq!(v["stopped"], false, "{v}");
             assert_eq!(left().await, (false, false, false));
         }
     }
