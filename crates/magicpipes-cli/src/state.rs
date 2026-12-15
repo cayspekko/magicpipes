@@ -11,8 +11,7 @@
 //! | `agent.pid`   | pid of the running agent                         |
 //! | `agent.log`   | background agent log                             |
 //! | `connect.json`| `magicpipes connect`'s passes, one per server (0600) |
-//! | `addresses.json` | `magicpipes up`'s address and port for each app, and the domain approved for names, per server (0600) |
-//! | `up.lock`     | exclusive lock held by a running `magicpipes up`, with its pid (0600) |
+//! | `addresses.json` | `magicpipes up`'s address and port for each app, and the domain approved for names, per server; whether a redirect table may be left (0600) |
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -74,10 +73,6 @@ fn connect_path() -> PathBuf {
 #[cfg(unix)]
 pub fn addresses_path() -> PathBuf {
     home().join("addresses.json")
-}
-#[cfg(unix)]
-pub fn up_lock_path() -> PathBuf {
-    home().join("up.lock")
 }
 
 /// A connect pass from signing in, kept until it expires.

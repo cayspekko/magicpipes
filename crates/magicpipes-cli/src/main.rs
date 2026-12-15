@@ -296,16 +296,18 @@ device with the address and code it prints. That lasts as long as a browser sess
         out: Output,
     },
     /// Reach private apps from this computer at addresses and names of their own, through the
-    /// server, as you, until stopped (macOS and Linux).
+    /// server, as you, until stopped (macOS and Linux). The agent does the reaching.
     #[command(after_help = "Examples:
   magicpipes up db:5432 office-pc --domain t.example.com   Then: psql -h db.t.example.com
   magicpipes up db.t.example.com:5432 nas.t.example.com:22  The domain typed in full instead
   magicpipes up db --no-admin --json                        No administrator rights: an address and port each
+  magicpipes up db --no-admin --detach                      Return at once; the agent stays up
   magicpipes down                                           Disconnect, from another terminal
 
 Names and usual ports need administrator rights: it asks for your password through sudo, and only
 a small helper holds them. A TCP or UDP app without :PORT is at a port of its own, shown in the
-list. Signing in works as for `magicpipes connect`.")]
+list. Signing in works as for `magicpipes connect`. The agent starts if it isn't running, on a
+machine not enrolled too.")]
     Up {
         /// The apps: each a tunnel's name, or its name under the domain, with :PORT for the port
         /// it should be at (RDP and VNC default to 3389 and 5900).
@@ -322,6 +324,10 @@ list. Signing in works as for `magicpipes connect`.")]
         /// Addresses and usual ports, but no names in the hosts file.
         #[arg(long, conflicts_with = "no_admin")]
         no_names: bool,
+        /// Return once the apps are up, and leave the agent reaching them until `magicpipes down`
+        /// (with --no-admin, for now).
+        #[arg(long)]
+        detach: bool,
         /// The server's management URL (default: the server this machine is enrolled with).
         #[arg(long)]
         server: Option<String>,
@@ -341,8 +347,8 @@ list. Signing in works as for `magicpipes connect`.")]
         #[command(flatten)]
         out: Output,
     },
-    /// Disconnect: stop a running `magicpipes up`, and remove any names and addresses one that
-    /// was killed left behind.
+    /// Disconnect: the agent stops reaching apps (`magicpipes up`), and any names and addresses a
+    /// killed one left behind are removed.
     Down {
         #[command(flatten)]
         out: Output,
@@ -739,7 +745,7 @@ async fn dispatch(cmd: Command) -> ExitCode {
             };
             (out, result)
         }
-        Command::Up { names, domain, no_admin, no_names, server, ca_cert, no_browser, api_token, api_token_file, out } => {
+        Command::Up { names, domain, no_admin, no_names, detach, server, ca_cert, no_browser, api_token, api_token_file, out } => {
             let api_token = match api_token_file {
                 Some(path) => std::fs::read_to_string(&path).map(Some).map_err(|e| ErrorInfo::new(ErrorCode::ConfigError, format!("reading {}: {e}", path.display()))),
                 None => Ok(api_token),
@@ -747,14 +753,14 @@ async fn dispatch(cmd: Command) -> ExitCode {
             #[cfg(unix)]
             let result = match api_token {
                 Ok(api_token) => {
-                    let o = up::Options { names, server, ca_cert, no_browser, api_token, json: out.json, quiet: out.quiet, domain, no_admin, no_names };
+                    let o = up::Options { names, server, ca_cert, no_browser, api_token, json: out.json, quiet: out.quiet, domain, no_admin, no_names, detach };
                     up::run(o).await
                 }
                 Err(e) => Err(e),
             };
             #[cfg(not(unix))]
             let result = {
-                let _ = (names, domain, no_admin, no_names, server, ca_cert, no_browser, api_token);
+                let _ = (names, domain, no_admin, no_names, detach, server, ca_cert, no_browser, api_token);
                 Err(not_on_windows("up"))
             };
             (out, result)
@@ -996,11 +1002,17 @@ async fn login(
         }
     };
     // A running agent still uses the previous identity: stop it; the next command restarts it.
+    // One reaching apps (`magicpipes up`) hands over to a new one instead, which carries on.
     let was_running = client::connect().await.is_some();
     let enrolled = enroll(&server, &token, ca_pem, &tls, &agent_name).await?;
+    let mut handed_over = false;
     if was_running {
-        let _ = client::request(&IpcRequest::Shutdown { if_idle: false }, |_, _| {}).await;
-        client::wait_stopped(Duration::from_secs(5)).await;
+        let up = client::request(&IpcRequest::Status, |_, _| {}).await.is_ok_and(|s| !s["up"].is_null() && s["agent"]["detached"] == true);
+        handed_over = up && client::request(&IpcRequest::HandOver, |_, _| {}).await.is_ok();
+        if !handed_over {
+            let _ = client::request(&IpcRequest::Shutdown { if_idle: false }, |_, _| {}).await;
+            client::wait_stopped(Duration::from_secs(5)).await;
+        }
     }
     if out.json {
         print_json(&json!({ "server": server, "agent_id": enrolled.agent_id, "base_domain": enrolled.base_domain }));
@@ -1008,7 +1020,9 @@ async fn login(
         println!("Logged in to {server}");
         println!("  Agent:       {} ({})", agent_name, shown(&enrolled.agent_id));
         println!("  Base domain: {}", shown(&enrolled.base_domain));
-        if was_running {
+        if handed_over {
+            println!("  The running agent handed over to one with the new identity; magicpipes up carries on.");
+        } else if was_running {
             println!("  The running agent was stopped; it restarts with the new identity on the next command.");
         }
         println!("\nNext: magicpipes add <port>");
@@ -1239,7 +1253,7 @@ async fn list(out: Output) -> Result<(), ErrorInfo> {
                             "visibility": t.visibility, "tags": t.tags })
                 })
                 .collect();
-            json!({ "agent_running": false, "connection": "stopped", "tunnels": tunnels })
+            json!({ "agent_running": false, "connection": "stopped", "tunnels": tunnels, "up": null })
         }
         Err(e) => return Err(e),
     };
@@ -1248,7 +1262,10 @@ async fn list(out: Output) -> Result<(), ErrorInfo> {
         return Ok(());
     }
     let tunnels = data["tunnels"].as_array().cloned().unwrap_or_default();
-    if tunnels.is_empty() {
+    let up = &data["up"];
+    if tunnels.is_empty() && !up.is_null() {
+        // Reaching apps only: no word about publishing.
+    } else if tunnels.is_empty() {
         println!("No tunnels. Create one with: magicpipes add <port>");
     } else {
         let width = |field: &str, heading: &str| tunnels.iter().map(|t| shown_str(&t[field]).chars().count()).max().unwrap_or(0).max(heading.len());
@@ -1263,6 +1280,18 @@ async fn list(out: Output) -> Result<(), ErrorInfo> {
                 shown(t["visibility"].as_str().unwrap_or("-")),
                 shown_str(&t["status"]),
             );
+        }
+    }
+    if let Some(apps) = up["apps"].as_array() {
+        if !tunnels.is_empty() {
+            println!();
+        }
+        println!("Reaching from {} (magicpipes up):", shown_str(&up["server"]));
+        let at = |a: &Value| format!("{}:{}", shown(a["hostname"].as_str().or(a["address"].as_str()).unwrap_or("?")), a["port"]);
+        let width = apps.iter().map(|a| at(a).chars().count()).max().unwrap_or(0);
+        for a in apps {
+            let line = format!("  {:<width$}  {:<4}  {}", at(a), shown_str(&a["kind"]).to_uppercase(), if a["online"] == false { "offline" } else { "" });
+            println!("{}", line.trim_end());
         }
     }
     if data["agent_running"] == false {
@@ -1293,6 +1322,8 @@ async fn status(out: Output) -> Result<(), ErrorInfo> {
         // Open connections to the server (older agents don't say).
         "connections": agent.as_ref().map(|a| a["connections"].clone()).unwrap_or(json!(0)),
         "tunnels": agent.as_ref().map(|a| a["tunnels"].clone()).unwrap_or(json!(state::load_tunnels().map(|t| t.len()).unwrap_or(0))),
+        // Reaching apps (`magicpipes up`), or null.
+        "up": agent.as_ref().map(|a| a["up"].clone()).unwrap_or(Value::Null),
     });
     if out.json {
         print_json(&data);
@@ -1316,6 +1347,15 @@ async fn status(out: Output) -> Result<(), ErrorInfo> {
         None => println!("Agent:      not running"),
     }
     println!("Tunnels:    {}", data["tunnels"]);
+    let up = &data["up"];
+    if !up.is_null() {
+        let apps = match up["apps"].as_u64() {
+            Some(1) => "1 app".to_string(),
+            n => format!("{} apps", n.unwrap_or(0)),
+        };
+        let how = if up["attached"] == true { "magicpipes up is attached" } else { "until magicpipes down" };
+        println!("Up:         {apps} from {}, since {} ({how})", shown_str(&up["server"]), shown_str(&up["since"]));
+    }
     Ok(())
 }
 

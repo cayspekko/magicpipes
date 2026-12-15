@@ -10,6 +10,11 @@
 //! 3. The old one stops answering commands, says go, finishes its streams (at most
 //!    [`DRAIN`]) and exits. The new one answers commands from then on.
 //!
+//! An agent reaching apps (`magicpipes up`) also hands on each app's listener and the helper's
+//! socket, named `up-…`, and after go, on the pipe, what else the new one needs
+//! (`crate::up::Reach::carry`): it stops accepting then, and lets the connections open through it
+//! finish within the same [`DRAIN`]; the command attached to it attaches to the new one.
+//!
 //! On Windows, or for an agent run in the foreground (`agent run` under a service manager or in a
 //! container), there's no take-over: the CLI stops the agent and starts it again.
 
@@ -20,7 +25,7 @@ use std::time::Duration;
 
 use magicpipes_core::error::ErrorCode;
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio_util::sync::CancellationToken;
 
 use super::ops::Agent;
@@ -83,6 +88,9 @@ impl Agent {
             Ok(Err(e)) => return Err(failed(e.message)),
             Err(e) => return Err(failed(e.to_string())),
         };
+        // Taken before the new agent starts, which inherits the descriptors; until go, this one
+        // carries on serving through them.
+        let carried = self.reach.carry()?;
         let (ours, theirs) = std::os::unix::net::UnixStream::pair().map_err(|e| failed(e.to_string()))?;
         let log = crate::platform::private_options().create(true).append(true).open(state::log_path()).map_err(|e| failed(e.to_string()))?;
         let mut cmd = std::process::Command::new(&exe);
@@ -91,15 +99,21 @@ impl Agent {
             cmd.env_remove(var);
         }
         cmd.args(["agent", "run", "--detached"])
-            .env(REPLACES_ENV, self.session.instance())
+            .env(REPLACES_ENV, self.session().map(|s| s.instance()).unwrap_or_default())
             .stdin(std::process::Stdio::null())
             .stdout(log.try_clone().map_err(|e| failed(e.to_string()))?)
             .stderr(log);
         crate::platform::detach(&mut cmd);
-        let fds = [("lock".to_string(), h.lock.as_raw_fd()), ("ipc".to_string(), h.ipc.as_raw_fd()), ("handover".to_string(), theirs.as_raw_fd())];
+        let mut fds = vec![("lock".to_string(), h.lock.as_raw_fd()), ("ipc".to_string(), h.ipc.as_raw_fd()), ("handover".to_string(), theirs.as_raw_fd())];
+        if let Some((_, up_fds)) = &carried {
+            fds.extend(up_fds.iter().map(|(name, fd)| (name.clone(), fd.as_raw_fd())));
+        }
         magicpipes_core::fds::pass(&mut cmd, &fds);
         let mut child = cmd.spawn().map_err(|e| failed(format!("starting the new agent: {e}")))?;
         drop(theirs);
+        let (carried, up_fds) = carried.map_or((None, Vec::new()), |(text, fds)| (Some(text), fds));
+        // The new agent has its own now.
+        drop(up_fds);
         let pid = child.id();
         tracing::info!(pid, "started a new agent to take over");
 
@@ -121,7 +135,18 @@ impl Agent {
         // From now on, commands are the new agent's.
         h.stop_commands.cancel();
         h.handed.store(true, Ordering::SeqCst);
-        let _ = w.write_all(b"go\n").await;
+        match carried {
+            // Then what `up` carries, on one line; an older new agent reads only the first.
+            Some(mut text) => {
+                text.push(b'\n');
+                let _ = w.write_all(b"go up\n").await;
+                let _ = w.write_all(&text).await;
+                self.reach.moved();
+            }
+            None => {
+                let _ = w.write_all(b"go\n").await;
+            }
+        }
         // Not waited for: it outlives this agent, which exits once its streams are done.
         drop(child);
         let version = said.split_whitespace().nth(1).unwrap_or_default().to_string();
@@ -154,8 +179,8 @@ impl Joining {
     /// Waits until this agent is connected and has registered every tunnel it can (or gives up
     /// after [`READY_WITHIN`], saying why), tells the old one, and waits for it to stop answering
     /// commands. A tunnel the server turned down doesn't hold it up: the old agent couldn't serve
-    /// it either.
-    pub async fn ready(self, agent: &Arc<Agent>) -> anyhow::Result<()> {
+    /// it either. Returns what the old agent's `up` carried, if it was up.
+    pub async fn ready(self, agent: &Arc<Agent>) -> anyhow::Result<Option<Vec<u8>>> {
         let mut channel = tokio::net::UnixStream::from_std(self.channel)?;
         let served = tokio::time::timeout(READY_WITHIN, async {
             loop {
@@ -172,9 +197,27 @@ impl Joining {
             anyhow::bail!("couldn't serve every tunnel in time: {why}");
         }
         channel.write_all(b"ready\n").await?;
-        let mut lines = BufReader::new(&mut channel).lines();
+        let mut reader = BufReader::new(&mut channel);
+        let mut go = Vec::new();
         // The old agent says go, or goes: either way the commands are this one's.
-        let _ = lines.next_line().await;
-        Ok(())
+        let _ = (&mut reader).take(64).read_until(b'\n', &mut go).await;
+        if go != b"go up\n" {
+            return Ok(None);
+        }
+        let mut carried = Vec::new();
+        let limit = crate::up::MAX_CARRIED as u64 + 1;
+        let read = tokio::time::timeout(Duration::from_secs(10), (&mut reader).take(limit).read_until(b'\n', &mut carried)).await;
+        match read {
+            Ok(Ok(_)) if carried.last() == Some(&b'\n') => {
+                carried.pop();
+                Ok(Some(carried))
+            }
+            _ => {
+                tracing::warn!("the agent before was reaching apps, but didn't say how; that's down");
+                // Closed, so the helper sees its socket's end and undoes.
+                drop(magicpipes_core::fds::take_prefixed(crate::up::FD_PREFIX));
+                Ok(None)
+            }
+        }
     }
 }

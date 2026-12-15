@@ -127,7 +127,7 @@ impl Answer {
 }
 
 /// One redirect, every number checked.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Redirect {
     pub address: Ipv4Addr,
     pub protocol: Protocol,

@@ -35,10 +35,18 @@ pub fn require_login() -> Result<AgentConfig, ErrorInfo> {
 
 /// Ensures an agent is running. Returns `true` if this call started it.
 pub async fn ensure_agent() -> Result<bool, ErrorInfo> {
+    ensure_agent_for(true).await
+}
+
+/// Ensures an agent is running; with `enrolled`, only on a machine enrolled. One started on a
+/// machine that isn't only reaches apps (`magicpipes up`), and exits once nothing asks it to.
+pub async fn ensure_agent_for(enrolled: bool) -> Result<bool, ErrorInfo> {
     if connect().await.is_some() {
         return Ok(false);
     }
-    require_login()?;
+    if enrolled {
+        require_login()?;
+    }
     state::ensure_home().map_err(|e| ErrorInfo::new(ErrorCode::ConfigError, format!("{e:#}")))?;
     let start_failed = |e: std::io::Error| ErrorInfo::new(ErrorCode::AgentStartFailed, format!("could not start agent: {e}"));
     // Held until we stop waiting; the agents we start run only while some command holds it.
@@ -145,6 +153,23 @@ pub async fn check_agent_understands(req: &ipc::AddRequest) -> Result<(), ErrorI
         ErrorCode::AgentOutdated,
         "the running agent is an older version that would ignore some of these options. \
          Restart it with `magicpipes agent stop`, then run the command again",
+    ))
+}
+
+/// Refuses, before anything is done, when the running agent is older than IPC `version`, which
+/// it needs to `what`.
+#[cfg(unix)]
+pub async fn require_agent(version: u32, what: &str) -> Result<(), ErrorInfo> {
+    let status = request(&IpcRequest::Status, |_, _| {}).await?;
+    if status["agent"]["ipc_version"].as_u64().unwrap_or(1) >= u64::from(version) {
+        return Ok(());
+    }
+    Err(ErrorInfo::new(
+        ErrorCode::AgentOutdated,
+        format!(
+            "the running agent is an older version that can't {what}. Restart it with `magicpipes --upgrade --restart` \
+             (its tunnels carry on), or `magicpipes agent stop`, then run the command again"
+        ),
     ))
 }
 

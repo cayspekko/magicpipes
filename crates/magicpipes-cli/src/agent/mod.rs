@@ -16,6 +16,11 @@
 //! named pipe on Windows; see `platform`). Because the lock dies with the process, a stale socket
 //! file can always be removed safely by the lock holder. An agent the CLI started (`--detached`)
 //! that gets the lock when no CLI is waiting for one any more exits too.
+//!
+//! Its second role is reaching apps from this computer (`magicpipes up`, `crate::up::Reach`). For
+//! that alone, `magicpipes up` starts one on a machine not enrolled: it publishes nothing, answers
+//! `add` and `remove` with `not_logged_in`, and exits once nothing asks anything of it
+//! ([`UNENROLLED_IDLE`]).
 
 mod declared;
 mod forward;
@@ -42,7 +47,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, bail};
 use magicpipes_core::error::ErrorCode;
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -50,6 +55,10 @@ use crate::ipc::{self, ErrorInfo, IpcEvent, IpcRequest};
 use crate::platform::{self, IpcListener};
 use crate::state::{self, AgentConfig};
 use ops::Agent;
+
+/// How long an agent of a machine not enrolled stays with nothing to do: no `up`, and no command
+/// connected.
+const UNENROLLED_IDLE: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// Where `--upgrade` reads releases from (`MAGICPIPES_RELEASE_SOURCE`, else the project's).
 pub fn upgrade_source() -> String {
@@ -110,12 +119,14 @@ pub fn run(detached: bool) -> anyhow::Result<Start> {
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     let res = rt.block_on(async {
         let cfg = match AgentConfig::load()? {
-            Some(cfg) => cfg,
+            Some(cfg) => Some(cfg),
             // In a container, the first start enrolls it.
             None if !detached => match crate::enroll_from_env().await.map_err(|e| anyhow::anyhow!("enrolling: {}", e.message))? {
-                Some(cfg) => cfg,
+                Some(cfg) => Some(cfg),
                 None => bail!("not logged in; run `magicpipes login --server <url> --token <token>` first, or set MAGICPIPES_SERVER and MAGICPIPES_TOKEN"),
             },
+            // Started by `magicpipes up` on a machine not enrolled, only to reach apps.
+            None if cfg!(unix) => None,
             None => bail!("not logged in; run `magicpipes login --server <url> --token <token>` first"),
         };
         serve(cfg, detached, declared, health, ingress, &lock, joining).await
@@ -142,7 +153,7 @@ fn awaited() -> bool {
 /// Serves until stopped; `true` if it handed over to a new agent.
 #[allow(clippy::too_many_arguments)]
 async fn serve(
-    cfg: AgentConfig,
+    cfg: Option<AgentConfig>,
     detached: bool,
     declared: Option<Vec<crate::declared::Declared>>,
     health: Option<std::net::SocketAddr>,
@@ -172,10 +183,13 @@ async fn serve(
 
     let shutdown = CancellationToken::new();
     let tunnels = tunnels::Tunnels::load()?;
-    let tls = crate::https::tls_config(cfg.ca_cert_pem.as_deref())?;
-    let base_domain = cfg.base_domain.clone();
-    let remote_upgrades = cfg.allow_remote_upgrade;
-    let session = session::Session::new(cfg, tunnels.clone(), replaces)?;
+    let tls = crate::https::tls_config(cfg.as_ref().and_then(|c| c.ca_cert_pem.as_deref()))?;
+    let base_domain = cfg.as_ref().map(|c| c.base_domain.clone()).unwrap_or_default();
+    let remote_upgrades = cfg.as_ref().is_some_and(|c| c.allow_remote_upgrade);
+    let session = match cfg {
+        Some(cfg) => Some(session::Session::new(cfg, tunnels.clone(), replaces)?),
+        None => None,
+    };
     let agent = Agent::new(session.clone(), tunnels.clone(), tls, shutdown.clone());
     agent.detached.store(detached, std::sync::atomic::Ordering::Relaxed);
     #[cfg(unix)]
@@ -183,12 +197,12 @@ async fn serve(
         let handing = takeover::Handing::new(std::os::fd::AsFd::as_fd(lock).try_clone_to_owned()?, listener.handed()?);
         let _ = agent.handing.set(handing);
     }
-    tracing::info!(pid = std::process::id(), tunnels = tunnels.len(), declared = declared.as_ref().map(Vec::len), detached, "agent started");
+    tracing::info!(pid = std::process::id(), tunnels = tunnels.len(), declared = declared.as_ref().map(Vec::len), detached, enrolled = session.is_some(), "agent started");
     if remote_upgrades {
         upgrades::listen(&agent);
     }
 
-    let session_task = tokio::spawn(session.clone().run(shutdown.clone()));
+    let session_task = session.clone().map(|s| tokio::spawn(s.run(shutdown.clone())));
     let declarations = (declared.is_some() || ingress.is_some()).then(|| declared::Declarations::new(agent.clone(), shutdown.clone(), ingress.is_none()));
     if let Some(d) = &declarations {
         declared::start(d, declared.unwrap_or_default(), ingress.is_some());
@@ -202,13 +216,22 @@ async fn serve(
     }
     #[cfg(unix)]
     if let Some(j) = joining {
-        if let Err(e) = j.ready(&agent).await {
-            shutdown.cancel();
-            tunnels.end_all();
-            return Err(e);
-        }
+        let carried = match j.ready(&agent).await {
+            Ok(carried) => carried,
+            Err(e) => {
+                shutdown.cancel();
+                tunnels.end_all();
+                return Err(e);
+            }
+        };
         state::write_private(&state::pid_path(), std::process::id().to_string().as_bytes())?;
         tracing::info!("took over from the agent before");
+        // Before the first command is taken: one may be `up` attaching again.
+        if let Some(carried) = carried
+            && let Err(e) = agent.reach.restore(&carried, shutdown.clone()).await
+        {
+            tracing::warn!(error = %e, "couldn't take over magicpipes up; it's down");
+        }
     }
     #[cfg(not(unix))]
     let _ = joining;
@@ -219,6 +242,10 @@ async fn serve(
     let terminate = platform::terminate();
     tokio::pin!(terminate);
     let mut handed = false;
+    // Not enrolled: it exits once nothing has asked anything of it for a while.
+    let mut idle = tokio::time::interval(std::time::Duration::from_millis(500));
+    let mut idle_since = tokio::time::Instant::now();
+    let enrolled = agent.enrolled();
     loop {
         tokio::select! {
             _ = shutdown.cancelled() => break,
@@ -227,6 +254,14 @@ async fn serve(
             _ = handed_over.cancelled() => {
                 handed = true;
                 break;
+            }
+            _ = idle.tick(), if !enrolled => {
+                if agent.reaching() || agent.commands.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+                    idle_since = tokio::time::Instant::now();
+                } else if idle_since.elapsed() >= UNENROLLED_IDLE {
+                    tracing::info!("not enrolled, and nothing to do: stopping");
+                    break;
+                }
             }
             conn = listener.accept() => {
                 let stream = match conn {
@@ -237,30 +272,52 @@ async fn serve(
                         continue;
                     }
                 };
+                // Counted here, before the next turn of the loop could find it idle.
+                agent.commands.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let agent = agent.clone();
-                tokio::spawn(async move { handle_ipc(agent, stream).await });
+                tokio::spawn(async move {
+                    handle_ipc(agent.clone(), stream).await;
+                    agent.commands.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                });
             }
         }
     }
+    let active = || session.as_ref().map_or(0, |s| s.active_streams()) + reach_draining(&agent);
     if handed {
-        // The new agent gets every new stream; these finish first.
+        // The new agent gets every new stream and connection; these finish first.
         let deadline = tokio::time::Instant::now() + takeover_drain();
-        while session.active_streams() > 0 && tokio::time::Instant::now() < deadline {
+        while active() > 0 && tokio::time::Instant::now() < deadline {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
-        tracing::info!(left = session.active_streams(), "handed over to the new agent; stopping");
+        tracing::info!(left = active(), "handed over to the new agent; stopping");
     } else {
         tracing::info!("agent stopping");
+        // Down first: the helper undoes what it did, and the attached command hears why.
+        #[cfg(unix)]
+        agent.reach.stop().await;
     }
     shutdown.cancel();
     // Web terminal programs get SIGHUP now and SIGKILL after shell::KILL_GRACE; those timers
     // run on this runtime, so it must outlive them.
     tunnels.end_all();
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(3), session_task).await;
+    if let Some(task) = session_task {
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(3), task).await;
+    }
     if tunnels.list().iter().any(|t| matches!(t.target, state::Target::Shell { .. })) {
         tokio::time::sleep(shell::KILL_GRACE + std::time::Duration::from_millis(200)).await;
     }
     Ok(handed)
+}
+
+/// Connections still open through a `magicpipes up` handed to a new agent.
+fn reach_draining(agent: &Agent) -> usize {
+    #[cfg(unix)]
+    return agent.reach.draining();
+    #[cfg(not(unix))]
+    {
+        let _ = agent;
+        0
+    }
 }
 
 fn takeover_drain() -> std::time::Duration {
@@ -270,23 +327,42 @@ fn takeover_drain() -> std::time::Duration {
     std::time::Duration::ZERO
 }
 
-async fn handle_ipc<S: AsyncRead + AsyncWrite>(agent: Arc<Agent>, stream: S) {
-    let (r, mut w) = tokio::io::split(stream);
-    let mut reader = BufReader::new(r).take(ipc::MAX_LINE as u64);
+async fn handle_ipc(agent: Arc<Agent>, mut stream: platform::IpcConn) {
     let mut line = String::new();
     // The CLI sends its request at once; a connection that sends nothing would otherwise hold
-    // a task (and on Windows a pipe instance) forever.
-    match tokio::time::timeout(std::time::Duration::from_secs(5), reader.read_line(&mut line)).await {
-        Ok(Ok(_)) => {}
-        _ => return,
+    // a task (and on Windows a pipe instance) forever. Read through a buffer that's dropped
+    // after: `up` may send a descriptor next, which only a read of its own takes.
+    let read = {
+        let mut reader = BufReader::new(&mut stream).take(ipc::MAX_LINE as u64);
+        let read = tokio::time::timeout(std::time::Duration::from_secs(5), reader.read_line(&mut line)).await;
+        // Nothing may follow the request before the agent asks for it.
+        let extra = !reader.get_ref().buffer().is_empty();
+        matches!(read, Ok(Ok(_))) && !extra
+    };
+    if !read {
+        return;
     }
     let req: IpcRequest = match serde_json::from_str(&line) {
         Ok(r) => r,
         Err(e) => {
-            let _ = ipc::write_line(&mut w, &IpcEvent::Error(ErrorInfo::new(ErrorCode::BadRequest, e.to_string()))).await;
+            let _ = ipc::write_line(&mut stream, &IpcEvent::Error(ErrorInfo::new(ErrorCode::BadRequest, e.to_string()))).await;
             return;
         }
     };
+    let req = match req {
+        #[cfg(unix)]
+        IpcRequest::Up(up) => return agent.reach.up(*up, stream, agent.shutdown.clone()).await,
+        #[cfg(unix)]
+        IpcRequest::Down { hold } => return agent.reach.down(hold, stream).await,
+        #[cfg(not(unix))]
+        IpcRequest::Up(_) | IpcRequest::Down { .. } => {
+            let e = ErrorInfo::new(ErrorCode::Unsupported, "magicpipes up and down need Linux or macOS for now");
+            let _ = ipc::write_line(&mut stream, &IpcEvent::Error(e)).await;
+            return;
+        }
+        other => other,
+    };
+    let (_r, mut w) = tokio::io::split(stream);
     let (tx, mut rx) = mpsc::channel::<IpcEvent>(16);
     let work = async {
         let res = match req {
@@ -299,6 +375,7 @@ async fn handle_ipc<S: AsyncRead + AsyncWrite>(agent: Arc<Agent>, stream: S) {
             IpcRequest::HandOver => agent.hand_over().await,
             #[cfg(not(unix))]
             IpcRequest::HandOver => Err(ErrorInfo::new(ErrorCode::Unsupported, "a take-over without a gap needs Linux or macOS")),
+            IpcRequest::Up(_) | IpcRequest::Down { .. } => Err(ErrorInfo::new(ErrorCode::Internal, "answered above")),
         };
         let _ = tx.send(match res {
             Ok(data) => IpcEvent::Ok { data },

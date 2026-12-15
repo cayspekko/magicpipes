@@ -271,8 +271,9 @@ impl Watcher {
             self.declarations.settle();
             if first {
                 first = false;
-                // Removing needs the server.
-                while self.agent.session.wait_connected(Duration::from_secs(30)).await.is_err() {
+                // Removing needs the server (which a machine that serves Ingress objects is enrolled with).
+                let Ok(session) = self.agent.session().cloned() else { return };
+                while session.wait_connected(Duration::from_secs(30)).await.is_err() {
                     if shutdown.is_cancelled() {
                         return;
                     }

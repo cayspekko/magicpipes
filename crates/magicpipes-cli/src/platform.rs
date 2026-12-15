@@ -468,15 +468,15 @@ pub fn limit_send_queue(_tcp: &tokio::net::TcpStream, _bytes: u32) {}
 /// What `magicpipes up` and its helper ask of the system (`crate::up`), on macOS and Linux: the
 /// socket pair to the helper and the descriptors passed over it, starting the helper through
 /// `sudo`, loopback addresses (macOS), the redirect table (Linux, `nft`), the hosts file, the
-/// open-file limit, signals and stopping a running `up`. Programs run only by absolute path, with
-/// an empty environment.
+/// open-file limit and signals; and the helper's socket, handed from the command to the agent and
+/// watched there. Programs run only by absolute path, with an empty environment.
 #[cfg(unix)]
 pub mod access {
     use std::ffi::OsStr;
     use std::fs::File;
     use std::io::{self, Read, Write};
     use std::net::{Ipv4Addr, SocketAddrV4};
-    use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
+    use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
     use std::os::unix::net::UnixStream;
     use std::path::Path;
     use std::process::{Child, Command, Stdio};
@@ -554,6 +554,14 @@ pub mod access {
     /// Writes all of `data`, with `fd` passed alongside its first byte (`SCM_RIGHTS`) if given.
     pub fn send_with_fd(stream: &UnixStream, data: &[u8], fd: Option<BorrowedFd<'_>>) -> io::Result<()> {
         let Some(fd) = fd else { return (&*stream).write_all(data) };
+        let sent = send_fd_on(stream.as_fd(), data, fd)?;
+        (&*stream).write_all(data.get(sent..).unwrap_or_default())
+    }
+
+    /// One `sendmsg` on the socket `on`: as much of `data` as it takes, with `fd` passed alongside
+    /// its first byte (`SCM_RIGHTS`). Returns how many bytes went; on a socket that doesn't wait,
+    /// `WouldBlock` when none could.
+    pub fn send_fd_on(on: BorrowedFd<'_>, data: &[u8], fd: BorrowedFd<'_>) -> io::Result<usize> {
         let raw = fd.as_raw_fd();
         let size = std::mem::size_of::<libc::c_int>() as libc::c_uint;
         // SAFETY: CMSG_SPACE is a size computation.
@@ -575,15 +583,28 @@ pub mod access {
             (*cmsg).cmsg_len = libc::CMSG_LEN(size) as _;
             std::ptr::write_unaligned(libc::CMSG_DATA(cmsg).cast::<libc::c_int>(), raw);
         }
-        // SAFETY: `msg` describes valid buffers, as above.
-        let sent = unsafe { libc::sendmsg(stream.as_raw_fd(), &msg, 0) };
-        let sent = usize::try_from(sent).map_err(|_| io::Error::last_os_error())?;
-        (&*stream).write_all(data.get(sent..).unwrap_or_default())
+        loop {
+            // SAFETY: `msg` describes valid buffers, as above.
+            let sent = unsafe { libc::sendmsg(on.as_raw_fd(), &msg, 0) };
+            if let Ok(sent) = usize::try_from(sent) {
+                return Ok(sent);
+            }
+            let e = io::Error::last_os_error();
+            if e.kind() != io::ErrorKind::Interrupted {
+                return Err(e);
+            }
+        }
     }
 
     /// Reads what has arrived, up to `buf.len()` bytes, and keeps any descriptors passed with it in
     /// `fds` (at most 4 at a time; more are closed). `Ok(0)` at end of file.
     pub fn recv_with_fds(stream: &UnixStream, buf: &mut [u8], fds: &mut Vec<OwnedFd>) -> io::Result<usize> {
+        recv_fds_on(stream.as_fd(), buf, fds)
+    }
+
+    /// [`recv_with_fds`] on the socket `on`; on a socket that doesn't wait, `WouldBlock` when
+    /// nothing has arrived.
+    pub fn recv_fds_on(on: BorrowedFd<'_>, buf: &mut [u8], fds: &mut Vec<OwnedFd>) -> io::Result<usize> {
         const MAX_FDS: usize = 4;
         let size = (MAX_FDS * std::mem::size_of::<libc::c_int>()) as libc::c_uint;
         // SAFETY: CMSG_SPACE is a size computation.
@@ -602,7 +623,7 @@ pub mod access {
         let flags = 0;
         let n = loop {
             // SAFETY: `msg` describes valid buffers, as above.
-            let n = unsafe { libc::recvmsg(stream.as_raw_fd(), &mut msg, flags) };
+            let n = unsafe { libc::recvmsg(on.as_raw_fd(), &mut msg, flags) };
             if n >= 0 {
                 break n as usize;
             }
@@ -632,6 +653,52 @@ pub mod access {
             fds.truncate(MAX_FDS);
         }
         Ok(n)
+    }
+
+    /// Whether `fd` is a connected local stream socket (`AF_UNIX`, `SOCK_STREAM`): what a helper's
+    /// end of its socket pair is.
+    pub fn is_local_stream(fd: BorrowedFd<'_>) -> bool {
+        // SAFETY: fstat writes one stat into `st`, which is zeroed plain data.
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(fd.as_raw_fd(), &mut st) } != 0 || (st.st_mode & libc::S_IFMT) != libc::S_IFSOCK {
+            return false;
+        }
+        let (mut kind, mut len) = (0 as libc::c_int, std::mem::size_of::<libc::c_int>() as libc::socklen_t);
+        // SAFETY: getsockopt writes one int into `kind`, its size in `len`.
+        if unsafe { libc::getsockopt(fd.as_raw_fd(), libc::SOL_SOCKET, libc::SO_TYPE, (&raw mut kind).cast(), &mut len) } != 0 || kind != libc::SOCK_STREAM {
+            return false;
+        }
+        // SAFETY: sockaddr_storage is plain data with room for any address; getsockname writes at most `len` bytes.
+        let mut addr: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+        let mut len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+        unsafe { libc::getsockname(fd.as_raw_fd(), (&raw mut addr).cast(), &mut len) == 0 && i32::from(addr.ss_family) == libc::AF_UNIX }
+    }
+
+    /// Resolves once the other end of `stream` has closed, or sent something nobody asked for:
+    /// either way it isn't answering any more. `quiet` is asked each time there is something to
+    /// read: it gives a guard while nobody else reads `stream`, held while this looks, and `None`
+    /// while someone does (a call reading its answer). Never resolves if `stream` can't be watched.
+    pub async fn until_closed<G>(stream: &UnixStream, quiet: impl Fn() -> Option<G>) {
+        let Ok(own) = stream.try_clone() else { return std::future::pending().await };
+        // SAFETY: `own` is a descriptor of its own, owned by the AsyncFd until it's dropped.
+        let watch = unsafe { tokio::io::unix::AsyncFd::register_with_interest(own, tokio::io::Interest::READABLE) };
+        let Ok(watch) = watch else { return std::future::pending().await };
+        loop {
+            let Ok(mut ready) = watch.readable().await else { return };
+            let Some(_held) = quiet() else {
+                drop(ready);
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                continue;
+            };
+            let mut byte = 0u8;
+            // SAFETY: peeks at one byte at most, into `byte`, without waiting.
+            let n = unsafe { libc::recv(watch.get_ref().as_raw_fd(), (&raw mut byte).cast(), 1, libc::MSG_PEEK | libc::MSG_DONTWAIT) };
+            if n < 0 && matches!(io::Error::last_os_error().kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) {
+                ready.clear_ready();
+                continue;
+            }
+            return;
+        }
     }
 
     /// A socket listening on `addr`: TCP (with `SO_REUSEADDR`, as std sets it) or UDP.
@@ -837,19 +904,6 @@ pub mod access {
             }
             Err(_) => std::future::pending().await,
         }
-    }
-
-    /// Asks process `pid` to end (SIGTERM). Only a real process number: never 0 or 1, which `kill`
-    /// takes to mean a group, or init.
-    pub fn terminate_process(pid: u32) -> io::Result<()> {
-        let pid = libc::pid_t::try_from(pid).ok().filter(|p| *p > 1).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "not a process number"))?;
-        // SAFETY: sends SIGTERM to one process.
-        if unsafe { libc::kill(pid, libc::SIGTERM) } == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
-    }
-
-    /// This process's number.
-    pub fn pid() -> u32 {
-        std::process::id()
     }
 }
 

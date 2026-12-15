@@ -37,7 +37,9 @@ use crate::ipc::{AddRequest, ErrorInfo, IpcEvent, Step, StepState};
 use crate::state::{LocalTunnel, Target, address, target_url};
 
 pub struct Agent {
-    pub session: Arc<Session>,
+    /// The machine's connection to its server; `None` in an agent of a machine not enrolled, which
+    /// only reaches apps (`magicpipes up`) and publishes nothing.
+    session: Option<Arc<Session>>,
     pub tunnels: Arc<Tunnels>,
     pub shutdown: CancellationToken,
     tls: Arc<ClientConfig>,
@@ -48,6 +50,11 @@ pub struct Agent {
     pub handing: std::sync::OnceLock<super::takeover::Handing>,
     /// Started by a command, in the background, rather than with `agent run`.
     pub detached: std::sync::atomic::AtomicBool,
+    /// Reaching apps from this computer (`magicpipes up`): nothing until the first `up`.
+    #[cfg(unix)]
+    pub reach: Arc<crate::up::Reach>,
+    /// Commands connected now, so an agent with nothing to do knows it's not wanted.
+    pub commands: AtomicUsize,
 }
 
 struct Events<'a>(&'a mpsc::Sender<IpcEvent>);
@@ -66,7 +73,7 @@ impl Drop for InflightGuard<'_> {
 }
 
 impl Agent {
-    pub fn new(session: Arc<Session>, tunnels: Arc<Tunnels>, tls: Arc<ClientConfig>, shutdown: CancellationToken) -> Arc<Self> {
+    pub fn new(session: Option<Arc<Session>>, tunnels: Arc<Tunnels>, tls: Arc<ClientConfig>, shutdown: CancellationToken) -> Arc<Self> {
         Arc::new(Self {
             session,
             tunnels,
@@ -77,10 +84,26 @@ impl Agent {
             #[cfg(unix)]
             handing: std::sync::OnceLock::new(),
             detached: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(unix)]
+            reach: Arc::default(),
+            commands: AtomicUsize::new(0),
         })
     }
 
+    /// The connection to the server, or `not_logged_in` on a machine not enrolled.
+    pub fn session(&self) -> Result<&Arc<Session>, ErrorInfo> {
+        self.session.as_ref().ok_or_else(|| {
+            ErrorInfo::new(ErrorCode::NotLoggedIn, "this machine is not enrolled; run `magicpipes login --server https://<server>`, then run the command again")
+        })
+    }
+
+    /// Whether it serves the machine's own tunnels: not on a machine not enrolled.
+    pub fn enrolled(&self) -> bool {
+        self.session.is_some()
+    }
+
     pub async fn add(&self, req: AddRequest, tx: &mpsc::Sender<IpcEvent>) -> Result<Value, ErrorInfo> {
+        self.session()?;
         self.inflight.fetch_add(1, Ordering::SeqCst);
         let _guard = InflightGuard(&self.inflight);
         let ev = Events(tx);
@@ -111,9 +134,9 @@ impl Agent {
 
         // 2. Server session.
         ev.step(Step::Connect, StepState::Running).await;
-        if let Err(msg) = self.session.wait_connected(remaining().min(Duration::from_secs(20))).await {
+        if let Err(msg) = self.session()?.wait_connected(remaining().min(Duration::from_secs(20))).await {
             ev.step(Step::Connect, StepState::Failed).await;
-            let code = if matches!(self.session.state(), ConnState::Unauthorized(_)) { ErrorCode::Unauthorized } else { ErrorCode::ServerUnreachable };
+            let code = if matches!(self.session()?.state(), ConnState::Unauthorized(_)) { ErrorCode::Unauthorized } else { ErrorCode::ServerUnreachable };
             return Err(ErrorInfo::new(code, msg).at(Step::Connect));
         }
         ev.step(Step::Connect, StepState::Done).await;
@@ -194,7 +217,9 @@ impl Agent {
 
     /// Unregisters a tunnel this request created and forgets it locally.
     async fn forget(&self, tunnel: &LocalTunnel) {
-        let _ = self.session.rpc(&Rpc::Unregister { id: tunnel.id.clone() }, Duration::from_secs(10)).await;
+        if let Some(session) = &self.session {
+            let _ = session.rpc(&Rpc::Unregister { id: tunnel.id.clone() }, Duration::from_secs(10)).await;
+        }
         self.tunnels.remove(&tunnel.id);
     }
 
@@ -203,7 +228,7 @@ impl Agent {
     async fn register(&self, req: &AddRequest, mut target: Target) -> Result<(LocalTunnel, bool, Option<(String, String)>), ErrorInfo> {
         // Serializes the find-or-register step so concurrent `add`s of one port don't duplicate,
         // and keeps it apart from restoring tunnels after a reconnect.
-        let _lock = self.session.register_lock.lock().await;
+        let _lock = self.session()?.register_lock.lock().await;
         let name = match &req.name {
             Some(n) => Some(magicpipes_core::names::validate(n).map_err(|m| ErrorInfo::new(ErrorCode::InvalidName, m))?),
             None => None,
@@ -231,17 +256,17 @@ impl Agent {
             ));
         }
         // An older server would ignore the hostname and serve it at <name>.<base domain>.
-        if hostname.is_some() && self.session.server_protocol().is_some_and(|v| v < 4) {
+        if hostname.is_some() && self.session()?.server_protocol().is_some_and(|v| v < 4) {
             return Err(ErrorInfo::new(ErrorCode::ServerOutdated, "the server does not support custom hostnames; it needs a newer magicpipesd"));
         }
         // An older server can't read this kind of tunnel at all.
-        if req.kind == Kind::Ssh && self.session.server_protocol().is_some_and(|v| v < 5) {
+        if req.kind == Kind::Ssh && self.session()?.server_protocol().is_some_and(|v| v < 5) {
             return Err(ErrorInfo::new(ErrorCode::ServerOutdated, "the server does not support SSH tunnels; it needs a newer magicpipesd"));
         }
-        if req.kind == Kind::Rdp && self.session.server_protocol().is_some_and(|v| v < 7) {
+        if req.kind == Kind::Rdp && self.session()?.server_protocol().is_some_and(|v| v < 7) {
             return Err(ErrorInfo::new(ErrorCode::ServerOutdated, "the server does not support RDP tunnels; it needs a newer magicpipesd"));
         }
-        if req.kind == Kind::Vnc && self.session.server_protocol().is_some_and(|v| v < 8) {
+        if req.kind == Kind::Vnc && self.session()?.server_protocol().is_some_and(|v| v < 8) {
             return Err(ErrorInfo::new(ErrorCode::ServerOutdated, "the server does not support VNC tunnels; it needs a newer magicpipesd"));
         }
         // A writable shell keeps its key across re-adds, so links already shared keep working. A new
@@ -266,7 +291,7 @@ impl Agent {
             .collect();
         let allow_list = !asked.is_empty() || req.allow_any;
         // A newer server takes private TCP and UDP tunnels, which people reach with `magicpipes connect`.
-        let private_ports = self.session.server_protocol().is_some_and(|v| v >= 6);
+        let private_ports = self.session()?.server_protocol().is_some_and(|v| v >= 6);
         if req.kind.has_port() && req.visibility == Some(Visibility::Private) && !private_ports {
             return Err(ErrorInfo::new(ErrorCode::ServerOutdated, "the server does not support private TCP and UDP tunnels; it needs a newer magicpipesd"));
         }
@@ -341,7 +366,7 @@ impl Agent {
         };
         // An older server makes every tunnel public, so `--public` gets what it asks for there.
         let needs_v3 = req.visibility == Some(Visibility::Private) || !req.tags.is_empty();
-        if needs_v3 && self.session.server_protocol().is_some_and(|v| v < 3) {
+        if needs_v3 && self.session()?.server_protocol().is_some_and(|v| v < 3) {
             return Err(ErrorInfo::new(ErrorCode::ServerOutdated, "the server does not support private tunnels; it needs a newer magicpipesd"));
         }
         let mut rpc_req = RegisterTunnel {
@@ -361,7 +386,7 @@ impl Agent {
             cross_site: req.kind.is_http().then_some(req.allow_cross_site),
         };
         let info: TunnelInfo = loop {
-            match self.session.rpc(&Rpc::Register(rpc_req.clone()), Duration::from_secs(15)).await {
+            match self.session()?.rpc(&Rpc::Register(rpc_req.clone()), Duration::from_secs(15)).await {
                 Ok(RpcResponse::Tunnel(info)) => break info,
                 Err(RpcError::Server(e)) if e.is(ErrorCode::NotFound) && rpc_req.id.is_some() => {
                     // Deleted on the server while we still had it: forget it and register anew,
@@ -394,11 +419,12 @@ impl Agent {
         // The readiness probe connects where `public_url` says, so the server names a tunnel there,
         // never an address (SEC-049): only the tunnel's own hostname will do.
         let kept_hostname = existing.as_ref().filter(|t| t.custom_hostname).map(|t| t.hostname.as_str());
-        let (custom, base_domain) = (hostname.as_deref().or(kept_hostname), &self.session.config().base_domain);
-        let foreign = req.kind.is_http().then(|| foreign_address(&info, custom, base_domain, self.session.public_port())).flatten();
+        let (custom, base_domain) = (hostname.as_deref().or(kept_hostname), &self.session()?.config().base_domain);
+        let public_port = self.session()?.public_port();
+        let foreign = req.kind.is_http().then(|| foreign_address(&info, custom, base_domain, public_port)).flatten();
         if let Some(message) = differs.as_ref().or(foreign.as_ref()) {
             if info.created {
-                let _ = self.session.rpc(&Rpc::Unregister { id: info.id.clone() }, Duration::from_secs(10)).await;
+                let _ = self.session()?.rpc(&Rpc::Unregister { id: info.id.clone() }, Duration::from_secs(10)).await;
             }
             let code = if differs.is_some() { ErrorCode::ServerOutdated } else { ErrorCode::Protocol };
             return Err(ErrorInfo::new(code, message.clone()));
@@ -434,7 +460,7 @@ impl Agent {
         loop {
             let wait = remaining().min(Duration::from_secs(25));
             let rpc = Rpc::CertStatus { hostname: t.hostname.clone(), wait_ms: wait.as_millis() as u64 };
-            match self.session.rpc(&rpc, wait + Duration::from_secs(10)).await {
+            match self.session()?.rpc(&rpc, wait + Duration::from_secs(10)).await {
                 Ok(RpcResponse::Cert(CertState::Ready)) => break,
                 Ok(RpcResponse::Cert(CertState::Failed { message })) => {
                     ev.step(Step::Tls, StepState::Failed).await;
@@ -504,7 +530,7 @@ impl Agent {
     async fn verify_port(&self, t: &LocalTunnel, ev: &Events<'_>, deadline: Instant) -> Result<Option<bool>, ErrorInfo> {
         let remaining = || deadline.saturating_duration_since(Instant::now());
         ev.step(Step::Check, StepState::Running).await;
-        match self.session.rpc(&Rpc::Check { id: t.id.clone() }, remaining().min(Duration::from_secs(30))).await {
+        match self.session()?.rpc(&Rpc::Check { id: t.id.clone() }, remaining().min(Duration::from_secs(30))).await {
             Ok(_) => ev.step(Step::Check, StepState::Done).await,
             Err(e) => {
                 ev.step(Step::Check, StepState::Failed).await;
@@ -571,9 +597,9 @@ impl Agent {
             },
         };
         if !force {
-            let _ = self.session.wait_connected(Duration::from_secs(10)).await;
+            let _ = self.session()?.wait_connected(Duration::from_secs(10)).await;
         }
-        match self.session.rpc(&Rpc::Unregister { id: t.id.clone() }, Duration::from_secs(15)).await {
+        match self.session()?.rpc(&Rpc::Unregister { id: t.id.clone() }, Duration::from_secs(15)).await {
             Ok(_) => {}
             Err(e) if !force => {
                 return Err(ErrorInfo::new(
@@ -589,7 +615,8 @@ impl Agent {
     }
 
     fn connection(&self) -> (&'static str, Option<String>) {
-        match self.session.state() {
+        let Some(session) = &self.session else { return ("not_logged_in", None) };
+        match session.state() {
             ConnState::Connected { handle, .. } if !handle.is_closed() => ("connected", None),
             ConnState::Connected { .. } => ("connecting", None),
             ConnState::Connecting { last_error, .. } => ("connecting", last_error),
@@ -632,6 +659,10 @@ impl Agent {
     #[cfg(unix)]
     pub fn settled(&self) -> Result<(), Value> {
         let (conn, _) = self.connection();
+        // Not enrolled: nothing to register, and no server to connect to.
+        if self.session.is_none() {
+            return Ok(());
+        }
         let pending: Vec<Value> = self.tunnels.snapshots().iter().filter(|s| s.registration == Registration::Pending).map(|s| json!(s.tunnel.name)).collect();
         if conn == "connected" && pending.is_empty() { Ok(()) } else { Err(json!({ "connection": conn, "pending": pending })) }
     }
@@ -665,16 +696,43 @@ impl Agent {
                 })
             })
             .collect();
-        json!({ "agent_running": true, "connection": conn, "tunnels": tunnels })
+        json!({ "agent_running": true, "connection": conn, "tunnels": tunnels, "up": self.up_listed() })
+    }
+
+    #[cfg(unix)]
+    fn up_listed(&self) -> Value {
+        self.reach.listed()
+    }
+    #[cfg(not(unix))]
+    fn up_listed(&self) -> Value {
+        Value::Null
+    }
+    #[cfg(unix)]
+    fn up_status(&self) -> Value {
+        self.reach.status()
+    }
+    #[cfg(not(unix))]
+    fn up_status(&self) -> Value {
+        Value::Null
+    }
+    /// Whether it's reaching apps, or about to (`magicpipes up`, or `down` clearing).
+    #[cfg(unix)]
+    pub fn reaching(&self) -> bool {
+        !self.reach.is_down()
+    }
+    #[cfg(not(unix))]
+    pub fn reaching(&self) -> bool {
+        false
     }
 
     pub fn status(&self) -> Value {
         let (conn, err) = self.connection();
-        let (connected_since, reconnect_attempt, server_protocol) = match self.session.state() {
-            ConnState::Connected { since, server_protocol, .. } => (Some(magicpipes_core::rfc3339(since)), None, Some(server_protocol)),
-            ConnState::Connecting { attempt, .. } => (None, Some(attempt), None),
-            ConnState::Unauthorized(_) => (None, None, None),
+        let (connected_since, reconnect_attempt, server_protocol) = match self.session.as_ref().map(|s| s.state()) {
+            Some(ConnState::Connected { since, server_protocol, .. }) => (Some(magicpipes_core::rfc3339(since)), None, Some(server_protocol)),
+            Some(ConnState::Connecting { attempt, .. }) => (None, Some(attempt), None),
+            Some(ConnState::Unauthorized(_)) | None => (None, None, None),
         };
+        let session = self.session.as_ref();
         json!({
             "agent": {
                 "running": true,
@@ -682,25 +740,26 @@ impl Agent {
                 "version": magicpipes_core::VERSION,
                 "exe": magicpipes_core::upgrade::exe(),
                 "detached": self.detached.load(Ordering::Relaxed),
-                "allow_remote_upgrade": self.session.config().allow_remote_upgrade,
+                "allow_remote_upgrade": session.is_some_and(|s| s.config().allow_remote_upgrade),
                 "ipc_version": crate::ipc::IPC_VERSION,
                 "started_at": magicpipes_core::rfc3339(self.started_at),
             },
-            "server": self.session.server(),
+            "server": session.map(|s| s.server()),
             "connection": conn,
             "connected_since": connected_since,
             "reconnect_attempt": reconnect_attempt,
             "server_protocol": server_protocol,
-            "connections": self.session.connections(),
+            "connections": session.map_or(0, |s| s.connections()),
             "last_error": err,
             "tunnels": self.tunnels.len(),
+            "up": self.up_status(),
         })
     }
 
     pub fn shutdown(&self, if_idle: bool) -> Result<Value, ErrorInfo> {
         // The request asking for shutdown is not itself counted as in-flight work.
-        if if_idle && (self.tunnels.len() > 0 || self.inflight.load(Ordering::SeqCst) > 0) {
-            return Err(ErrorInfo::new(ErrorCode::Busy, "agent has active tunnels or operations"));
+        if if_idle && (self.tunnels.len() > 0 || self.inflight.load(Ordering::SeqCst) > 0 || self.reaching()) {
+            return Err(ErrorInfo::new(ErrorCode::Busy, "agent has active tunnels or operations, or is reaching apps"));
         }
         self.shutdown.cancel();
         Ok(json!({ "stopping": true }))

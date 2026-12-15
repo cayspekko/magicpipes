@@ -1,6 +1,10 @@
 //! The helper: the only part of `magicpipes up` that runs with administrator rights, and the
 //! client's end of the socket pair it is told things on.
 //!
+//! The command starts it, because `sudo` may ask for a password on the terminal, greets it, and
+//! hands its end to the agent over the IPC socket (`SCM_RIGHTS`), closing its own copy: from then
+//! on the agent talks to it, and the helper sees the agent's end close however the agent ends.
+//!
 //! `up` starts this same binary as `magicpipes up-helper [--domain D]` through `sudo`, with one end
 //! of a socket pair as its standard input. The helper takes one request per line ([`super::rules`]
 //! lists them and checks each), answers each with one line, and does nothing else: it opens no
@@ -223,11 +227,14 @@ const PROMPT: &str = "magicpipes up needs administrator rights for names and add
 const START_TIMEOUT: Duration = Duration::from_secs(300);
 /// How long any other request may take.
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a helper handed over has to answer before it is trusted with anything.
+const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// A running helper.
 pub struct Helper {
     conn: Arc<Mutex<Conn>>,
-    child: std::process::Child,
+    /// `sudo`, in the command that started it; `None` in the agent, which was handed the socket.
+    child: Option<std::process::Child>,
     pub mode: Mode,
 }
 
@@ -296,7 +303,7 @@ impl Helper {
         }
         let child = access::spawn_as_root(exe, &args, PROMPT, OwnedFd::from(theirs)).map_err(|e| unavailable(format!("can't start the helper through sudo: {e}")))?;
         let conn = Arc::new(Mutex::new(Conn { stream: mine, pending: Vec::new(), dead: false }));
-        let mut helper = Helper { conn, child, mode: Mode::Listen };
+        let mut helper = Helper { conn, child: Some(child), mode: Mode::Listen };
         match helper.call_with(Request::Hello {}, START_TIMEOUT).await {
             Ok((answer, _)) if answer.ok => {
                 helper.mode = answer.mode.unwrap_or(Mode::Listen);
@@ -304,18 +311,51 @@ impl Helper {
             }
             Ok((answer, _)) => Err(unavailable(format!("the helper refused to start: {}", answer.error.unwrap_or_default()))),
             Err(_) => {
+                let mut child = helper.child.take();
                 let status = tokio::task::spawn_blocking(move || {
-                    let _ = helper.child.kill();
-                    helper.child.wait()
+                    let child = child.as_mut()?;
+                    let _ = child.kill();
+                    child.wait().ok()
                 })
                 .await;
-                let code = status.ok().and_then(|s| s.ok()).and_then(|s| s.code());
+                let code = status.ok().flatten().and_then(|s| s.code());
                 Err(match code {
                     Some(rules::EXIT_NO_SOCKET) => unavailable("administrator rights couldn't be set up: sudo didn't pass the helper its socket. Use --no-admin to connect without names"),
                     _ => unavailable("administrator rights were refused (sudo didn't start the helper). Use --no-admin to connect without names"),
                 })
             }
         }
+    }
+
+    /// A helper whose socket a command handed over (the agent): it must be a local stream socket,
+    /// and a helper must answer on it, before anything else is sent to it.
+    pub async fn adopt(fd: OwnedFd) -> Result<Helper, ErrorInfo> {
+        if !access::is_local_stream(fd.as_fd()) {
+            return Err(unavailable("what came as the helper's socket isn't a local socket"));
+        }
+        let conn = Arc::new(Mutex::new(Conn { stream: UnixStream::from(fd), pending: Vec::new(), dead: false }));
+        let mut helper = Helper { conn, child: None, mode: Mode::Listen };
+        match helper.call_with(Request::Hello {}, HELLO_TIMEOUT).await {
+            Ok((answer, fds)) if answer.ok && fds.is_empty() => {
+                helper.mode = answer.mode.unwrap_or(Mode::Listen);
+                Ok(helper)
+            }
+            Ok(_) => Err(unavailable("what came as the helper's socket didn't answer as the helper does")),
+            Err(e) => Err(unavailable(format!("the helper didn't answer: {e}"))),
+        }
+    }
+
+    /// Another descriptor for its socket: to hand to the agent (the command), or to a new agent
+    /// taking over (the agent).
+    pub fn socket(&self) -> io::Result<OwnedFd> {
+        self.conn.lock().unwrap_or_else(|e| e.into_inner()).stream.as_fd().try_clone_to_owned()
+    }
+
+    /// Resolves once the helper's end has closed (it ended, however), or it sent something nobody
+    /// asked for. A call in progress reads its own answer meanwhile.
+    pub async fn gone(&self) {
+        let Ok(stream) = self.conn.lock().unwrap_or_else(|e| e.into_inner()).stream.try_clone() else { return std::future::pending().await };
+        access::until_closed(&stream, || self.conn.try_lock().ok()).await
     }
 
     async fn call_with(&self, request: Request, timeout: Duration) -> io::Result<(Answer, Vec<OwnedFd>)> {
@@ -332,23 +372,43 @@ impl Helper {
         }
     }
 
-    /// Asks the helper to undo everything, closes its socket (which also makes it undo and end),
-    /// and waits a while for it to finish.
-    pub async fn finish(self) {
-        let _ = self.call_with(Request::Undo {}, CALL_TIMEOUT).await;
-        let Helper { conn, mut child, .. } = self;
-        drop(conn);
-        let _ = tokio::task::spawn_blocking(move || {
-            let deadline = std::time::Instant::now() + Duration::from_secs(10);
-            while std::time::Instant::now() < deadline {
-                if let Ok(Some(_)) = child.try_wait() {
-                    return;
-                }
-                std::thread::sleep(Duration::from_millis(20));
-            }
-        })
-        .await;
+    /// Asks the helper to undo everything and closes the socket (which also makes it undo and
+    /// end), in the agent, which holds the only other end. Whether the helper answers or has gone
+    /// already (Ctrl+C reaches it too) is all the same: either way it undid. Whether it said so.
+    pub async fn release(&self) -> bool {
+        let undone = matches!(self.call_with(Request::Undo {}, CALL_TIMEOUT).await, Ok((answer, _)) if answer.ok);
+        let _ = self.conn.lock().unwrap_or_else(|e| e.into_inner()).stream.shutdown(std::net::Shutdown::Both);
+        undone
     }
+
+    /// The command's part once it has handed the socket on: its own copy closed, so the helper
+    /// sees the end of the agent's however the agent ends, and `sudo`, to wait for at the end.
+    pub fn into_child(self) -> Option<std::process::Child> {
+        self.child
+    }
+
+    /// [`release`](Self::release), then, where this process started it, waits a while for it to
+    /// finish (`magicpipes down` clearing what a killed agent left).
+    pub async fn finish(self) -> bool {
+        let undone = self.release().await;
+        wait_for(self.child).await;
+        undone
+    }
+}
+
+/// Waits a while for `sudo` and the helper to end, after the agent let it go.
+pub async fn wait_for(child: Option<std::process::Child>) {
+    let Some(mut child) = child else { return };
+    let _ = tokio::task::spawn_blocking(move || {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
+            if let Ok(Some(_)) = child.try_wait() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    })
+    .await;
 }
 
 #[cfg(test)]
@@ -385,6 +445,44 @@ mod tests {
         assert!(read_answer().ok);
         drop(conn);
         assert_eq!(served.join().unwrap(), 0, "end of file ends it");
+    }
+
+    /// The agent trusts a socket handed to it as the helper's only once it is a local socket and a
+    /// helper answers on it; and it hears when the helper's end closes, while no call reads.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_handed_socket_is_checked_greeted_and_watched() {
+        let (pipe, _w) = std::io::pipe().unwrap();
+        let e = Helper::adopt(OwnedFd::from(pipe)).await.err().unwrap();
+        assert!(e.message.contains("isn't a local socket"), "{e}");
+        let (datagrams, _other) = std::os::unix::net::UnixDatagram::pair().unwrap();
+        assert!(Helper::adopt(OwnedFd::from(datagrams)).await.is_err(), "a datagram socket isn't the helper's");
+        // Something that answers, but not as the helper does.
+        let (client, other) = access::socket_pair().unwrap();
+        let liar = std::thread::spawn(move || access::send_with_fd(&other, b"{\"nonsense\":1}\n", None).map(|_| other));
+        assert!(Helper::adopt(OwnedFd::from(client)).await.is_err());
+        drop(liar.join());
+        // The helper's loop.
+        let (client, helper_end) = access::socket_pair().unwrap();
+        let served = std::thread::spawn(move || {
+            let state = Mutex::new(State { mode: Mode::Listen, added: BTreeSet::new() });
+            serve(&helper_end, &state, None)
+        });
+        let helper = Helper::adopt(OwnedFd::from(client)).await.unwrap();
+        assert_eq!(helper.mode, Mode::Listen);
+        assert!(helper.call(Request::Names { entries: Vec::new() }).await.is_ok());
+        // Not gone while it answers.
+        assert!(tokio::time::timeout(Duration::from_millis(200), helper.gone()).await.is_err());
+        // Its socket closing ends `gone`; the undo finds it gone, which is no error.
+        let copy = helper.socket().unwrap();
+        let _ = close_both_ways(&copy);
+        tokio::time::timeout(Duration::from_secs(5), helper.gone()).await.expect("the end of its socket is seen");
+        assert!(!helper.release().await);
+        assert_eq!(served.join().unwrap(), 0);
+    }
+
+    /// Closes both directions of the socket `fd` is one of, as a helper that ends does.
+    fn close_both_ways(fd: &OwnedFd) -> io::Result<()> {
+        UnixStream::from(fd.try_clone()?).shutdown(std::net::Shutdown::Both)
     }
 
     /// After a call that timed out, a late answer is never taken for the next call's.

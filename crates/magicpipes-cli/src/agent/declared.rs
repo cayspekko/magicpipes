@@ -150,8 +150,9 @@ pub fn start(declarations: &Arc<Declarations>, declared: Vec<crate::declared::De
     }
     let me = declarations.clone();
     tokio::spawn(async move {
-        // Removing needs the server.
-        while me.agent.session.wait_connected(Duration::from_secs(30)).await.is_err() {
+        // Removing needs the server (which a machine that declares tunnels is enrolled with).
+        let Ok(session) = me.agent.session().cloned() else { return };
+        while session.wait_connected(Duration::from_secs(30)).await.is_err() {
             if me.shutdown.is_cancelled() {
                 return;
             }

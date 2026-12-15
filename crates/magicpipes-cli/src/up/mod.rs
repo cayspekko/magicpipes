@@ -1,5 +1,5 @@
 //! `magicpipes up <names…>` and `magicpipes down`: private apps on this computer at addresses and
-//! names of their own, through the server, as yourself (docs/PRIVATE-CLIENT.md, phase 15a).
+//! names of their own, through the server, as yourself (docs/PRIVATE-CLIENT.md, phases 15a and 15b).
 //!
 //! Each app gets an address of its own in `127.77.0.0/16`, kept between runs ([`book`]), and a
 //! listener there served exactly as `magicpipes connect` serves its one (`connect::serve_tcp`,
@@ -10,6 +10,11 @@
 //! at a port of its own above 1024, on its address where the system allows that (Linux) and on
 //! `127.0.0.1` where it doesn't (macOS).
 //!
+//! The agent does the reaching ([`reach`]), as one of its two roles: the command makes sure an
+//! agent runs (on a machine not enrolled too), signs in, starts the helper through `sudo` when the
+//! agent asks for it and hands the agent its socket, then stays attached, printing what changes,
+//! until stopped. The agent goes down when the command's connection closes, however it ends.
+//!
 //! Against today's servers the names are given: a server that can list a person's apps comes in a
 //! later phase. The domain is only ever what the person typed, so nothing the server says can add a
 //! name.
@@ -17,38 +22,36 @@
 mod book;
 mod helper;
 mod hosts;
+mod reach;
 mod rules;
 
+pub use reach::{FD_PREFIX, MAX_CARRIED, Reach};
+
 use std::collections::HashSet;
-use std::fs::File;
-use std::future::Future;
-use std::io::{Seek, Write};
 use std::net::{Ipv4Addr, SocketAddrV4};
+use std::os::fd::AsFd;
 use std::path::PathBuf;
-use std::pin::Pin;
-use std::sync::Arc;
 use std::time::Duration;
 
-use futures_util::StreamExt;
-use futures_util::stream::FuturesUnordered;
 use magicpipes_core::error::ErrorCode;
 use magicpipes_core::proto::Kind;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, UdpSocket};
-use tokio::sync::{Semaphore, mpsc};
 
 use self::book::{Book, Spot};
 use self::helper::Helper;
-use self::rules::{Mode, NameEntry, Protocol, Redirect, RedirectEntry, Request};
-use crate::connect::{self, Link, LinkOptions, Serving};
-use crate::ipc::ErrorInfo;
+use self::rules::{Protocol, Redirect};
+use crate::connect::{self, Link, LinkOptions};
+use crate::ipc::{self, ErrorInfo, IpcEvent, IpcRequest, UpRequest};
 use crate::platform::{self, access};
-use crate::{shown, state};
+use crate::{client, shown, state};
 
-/// The open-file limit `up` asks for: a listener per app, plus its connections.
-const OPEN_FILES: u64 = 4096;
-/// How long `down` waits for a running `up` to finish.
-const STOP_TIMEOUT: Duration = Duration::from_secs(20);
+/// How long the command waits for the agent to go down once asked, before it stops waiting.
+const DOWN_WAIT: Duration = Duration::from_secs(60);
+/// How long the command tries to attach again to a new agent that took over.
+const REJOIN_WAIT: Duration = Duration::from_secs(8);
 
 pub struct Options {
     pub names: Vec<String>,
@@ -61,6 +64,7 @@ pub struct Options {
     pub domain: Option<String>,
     pub no_admin: bool,
     pub no_names: bool,
+    pub detach: bool,
 }
 
 /// An app as typed: `db`, `db:5432`, `db.t.example.com` or `db.t.example.com:5432`.
@@ -114,6 +118,31 @@ fn typed_domain(asked: &[Asked], flag: Option<&str>) -> Result<Option<String>, S
     }
 }
 
+/// The apps asked for, and the domain typed, checked: by the command before anything happens, and
+/// again by the agent, which takes nothing on trust.
+fn checked(names: &[String], domain: Option<&str>) -> Result<(Vec<Asked>, Option<String>, bool), ErrorInfo> {
+    if names.is_empty() {
+        return Err(ErrorInfo::new(
+            ErrorCode::InvalidRequest,
+            "name the apps to connect to, such as: magicpipes up db:5432 office-pc. (Connecting to every app you may open needs a newer server.)",
+        ));
+    }
+    if names.len() > rules::MAX_APPS {
+        return Err(ErrorInfo::new(ErrorCode::LimitReached, format!("at most {} apps at once", rules::MAX_APPS)));
+    }
+    let asked: Vec<Asked> = names.iter().map(|n| parse_app(n)).collect::<Result<_, _>>().map_err(|e| ErrorInfo::new(ErrorCode::InvalidName, e))?;
+    let mut labels = HashSet::new();
+    if let Some(twice) = asked.iter().find(|a| !labels.insert(a.label.clone())) {
+        return Err(ErrorInfo::new(ErrorCode::InvalidName, format!("{} is named twice", twice.label)));
+    }
+    let flag = domain.map(|d| d.trim().trim_end_matches('.').to_ascii_lowercase());
+    if let Some(d) = flag.as_deref().filter(|d| !rules::valid_domain(d)) {
+        return Err(ErrorInfo::new(ErrorCode::InvalidName, format!("--domain {d} isn't a domain names can be made under")));
+    }
+    let typed = typed_domain(&asked, flag.as_deref()).map_err(|e| ErrorInfo::new(ErrorCode::InvalidName, e))?;
+    Ok((asked, typed, flag.is_some()))
+}
+
 /// The port an app is at with administrator rights: the one given, or a desktop's usual one. A
 /// TCP or UDP app without one is at its own port, since today's servers don't say its usual one.
 fn usual_port(kind: Kind, given: Option<u16>) -> Option<u16> {
@@ -137,15 +166,25 @@ impl Listener {
         })
     }
 
-    fn from_helper(fd: std::os::fd::OwnedFd, protocol: Protocol) -> std::io::Result<Self> {
+    /// From a socket the helper opened, or the agent before this one handed on.
+    fn from_fd(fd: std::os::fd::OwnedFd, protocol: Protocol) -> std::io::Result<Self> {
         Ok(match protocol {
             Protocol::Tcp => Listener::Tcp(access::tcp_listener_from(fd)?),
             Protocol::Udp => Listener::Udp(access::udp_socket_from(fd)?),
         })
     }
+
+    /// Another descriptor for it, to hand to a new agent taking over.
+    fn handed(&self) -> std::io::Result<std::os::fd::OwnedFd> {
+        match self {
+            Listener::Tcp(l) => l.as_fd().try_clone_to_owned(),
+            Listener::Udp(u) => u.as_fd().try_clone_to_owned(),
+        }
+    }
 }
 
-/// One app of this run.
+/// One app, as reached.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct App {
     label: String,
     kind: Kind,
@@ -173,33 +212,11 @@ impl App {
         }
         v
     }
-
-    fn shown_at(&self) -> String {
-        format!("{}:{}", self.hostname.clone().unwrap_or_else(|| self.address.to_string()), self.port)
-    }
 }
 
-/// The record in `up.lock`: who holds it, and what `down` may have to clear if it was killed.
-#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
-struct Record {
-    #[serde(default)]
-    pid: Option<u32>,
-    /// It ran with the helper.
-    #[serde(default)]
-    admin: bool,
-    /// Its helper kept a redirect table (Linux), which only root can see.
-    #[serde(default)]
-    redirect: bool,
-}
-
-fn write_record(lock: &File, r: &Record) {
-    let mut f = lock;
-    let text = serde_json::to_vec(r).unwrap_or_default();
-    let _ = f.set_len(0).and_then(|_| f.rewind()).and_then(|_| f.write_all(&text));
-}
-
-fn read_record() -> Record {
-    std::fs::read_to_string(state::up_lock_path()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+fn shown_at(app: &Value) -> String {
+    let at = app["hostname"].as_str().or(app["address"].as_str()).unwrap_or("?");
+    format!("{}:{}", shown(at), app["port"])
 }
 
 fn config(e: impl std::fmt::Display) -> ErrorInfo {
@@ -211,232 +228,169 @@ fn port_free(port: u16) -> bool {
     std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() && std::net::UdpSocket::bind(("127.0.0.1", port)).is_ok()
 }
 
-pub async fn run(o: Options) -> Result<(), ErrorInfo> {
-    if o.names.is_empty() {
-        return Err(ErrorInfo::new(
-            ErrorCode::InvalidRequest,
-            "name the apps to connect to, such as: magicpipes up db:5432 office-pc. (Connecting to every app you may open needs a newer server.)",
-        ));
-    }
-    if o.names.len() > rules::MAX_APPS {
-        return Err(ErrorInfo::new(ErrorCode::LimitReached, format!("at most {} apps at once", rules::MAX_APPS)));
-    }
-    let asked: Vec<Asked> = o.names.iter().map(|n| parse_app(n)).collect::<Result<_, _>>().map_err(|e| ErrorInfo::new(ErrorCode::InvalidName, e))?;
-    let mut labels = HashSet::new();
-    if let Some(twice) = asked.iter().find(|a| !labels.insert(a.label.clone())) {
-        return Err(ErrorInfo::new(ErrorCode::InvalidName, format!("{} is named twice", twice.label)));
-    }
-    let flag = o.domain.as_deref().map(|d| d.trim().trim_end_matches('.').to_ascii_lowercase());
-    if let Some(d) = flag.as_deref().filter(|d| !rules::valid_domain(d)) {
-        return Err(ErrorInfo::new(ErrorCode::InvalidName, format!("--domain {d} isn't a domain names can be made under")));
-    }
-    let typed = typed_domain(&asked, flag.as_deref()).map_err(|e| ErrorInfo::new(ErrorCode::InvalidName, e))?;
-
-    // One `up` at a time for this user.
-    state::ensure_home().map_err(config)?;
-    let lock = platform::open_lock(&state::up_lock_path()).map_err(config)?;
-    if lock.try_lock().is_err() {
-        let pid = read_record().pid.map(|p| format!(" (pid {p})")).unwrap_or_default();
-        return Err(ErrorInfo::new(ErrorCode::Busy, format!("magicpipes up is already running{pid}; run magicpipes down first")));
-    }
-    let mut record = Record { pid: Some(access::pid()), admin: !o.no_admin, redirect: false };
-    write_record(&lock, &record);
-    let result = serve(&o, &asked, typed, &lock, &mut record).await;
-    write_record(&lock, &Record::default());
-    result
+/// Why `up` ended before the apps were up, which may be tried again once, or after.
+enum Failed {
+    Before(ErrorInfo),
+    After(ErrorInfo),
 }
 
-async fn serve(o: &Options, asked: &[Asked], typed: Option<String>, lock: &File, record: &mut Record) -> Result<(), ErrorInfo> {
-    access::raise_open_files(OPEN_FILES);
+pub async fn run(o: Options) -> Result<(), ErrorInfo> {
+    checked(&o.names, o.domain.as_deref())?;
+    if o.detach && !o.no_admin {
+        return Err(ErrorInfo::new(
+            ErrorCode::InvalidRequest,
+            "--detach works only with --no-admin for now: use --no-admin, or leave out --detach and press Ctrl+C to disconnect",
+        ));
+    }
+    // 1. An agent, as `add` starts one, on a machine not enrolled too; one that can reach apps.
+    client::ensure_agent_for(false).await?;
+    client::require_agent(ipc::UP_VERSION, "reach apps").await?;
+    // 2. Signing in happens here, where there is a terminal and a browser: the agent never asks,
+    //    and uses the pass kept in connect.json.
+    let ca_pem = connect::read_ca(o.ca_cert.as_deref())?;
     let options = LinkOptions {
         server: o.server.as_deref(),
-        ca_cert: o.ca_cert.as_deref(),
+        ca_pem: ca_pem.clone(),
         api_token: o.api_token.as_deref(),
         no_browser: o.no_browser,
         quiet: o.quiet,
         command: "up",
+        interactive: true,
     };
-    let link = Arc::new(Link::new(&options)?);
-    let server = link.server().to_string();
-
-    // What each one is, before anything is set up: one the server refuses ends it here.
-    let mut found = Vec::with_capacity(asked.len());
-    for a in asked {
-        let f = link.find(&a.query()).await.map_err(|e| match connect::ends_serving(&e) && !e.is(ErrorCode::Unauthenticated) {
-            true => ErrorInfo::wire(&e.code, format!("{}: {}", a.label, e.message)),
-            false => e,
-        })?;
-        if f.name.as_deref().is_some_and(|n| n != a.label) {
-            return Err(ErrorInfo::new(ErrorCode::Protocol, format!("the server answered about another tunnel than {}", a.label)));
+    let link = Link::new(&options)?;
+    link.sign_in_if_needed().await?;
+    let request = UpRequest {
+        names: o.names.clone(),
+        server: Some(link.server().to_string()),
+        ca_pem,
+        api_token: o.api_token.clone(),
+        domain: o.domain.clone(),
+        helper: !o.no_admin,
+        no_names: o.no_names,
+        detach: o.detach,
+        rejoin: false,
+    };
+    let mut again = true;
+    loop {
+        // An agent with nothing to do may have stopped while this signed in (on a machine not
+        // enrolled, it does after a few seconds).
+        client::ensure_agent_for(false).await?;
+        match go_up(&o, &request).await {
+            Ok(()) => return Ok(()),
+            // The server no longer takes the pass the agent read: once more, signed in again.
+            Err(Failed::Before(e)) if again && e.is(ErrorCode::Unauthenticated) && o.api_token.is_none() => {
+                again = false;
+                link.sign_in_again().await?;
+            }
+            // It stopped just as this connected.
+            Err(Failed::Before(e)) if again && e.is(ErrorCode::AgentUnavailable) => again = false,
+            Err(Failed::Before(e) | Failed::After(e)) => return Err(e),
         }
-        found.push(f);
     }
+}
 
-    let mut book = Book::load();
-    let domain = book.pin_domain(&server, typed.as_deref(), o.domain.is_some()).map_err(|e| ErrorInfo::new(ErrorCode::InvalidName, e))?;
-    let keep: HashSet<(String, String)> = asked.iter().map(|a| (server.clone(), a.label.clone())).collect();
-    let now = magicpipes_core::unix_now();
-    let mut apps = Vec::with_capacity(asked.len());
-    for (a, f) in asked.iter().zip(&found) {
-        let spot = book.spot(&server, &a.label, now, &keep, port_free).map_err(|e| ErrorInfo::new(ErrorCode::LimitReached, format!("{}: {e}", a.label)))?;
-        let protocol = if f.kind == Kind::Udp { Protocol::Udp } else { Protocol::Tcp };
-        apps.push((a, App { label: a.label.clone(), kind: f.kind, online: f.online, protocol, spot, address: spot.address, port: spot.port, hostname: None, redirect: None, added: false, nameable: false }));
+fn notice(o: &Options, text: &str) {
+    if !o.quiet {
+        eprintln!("{}", shown(text));
     }
-    if let Err(e) = book.save() {
-        eprintln!("Warning: couldn't keep the apps' addresses for next time: {e:#}");
-    }
+}
 
-    let helper = if o.no_admin {
-        None
-    } else {
-        let names = if o.no_names { None } else { domain.as_deref() };
-        let h = Helper::start(names).await?;
-        record.redirect = h.mode == Mode::Redirect;
-        write_record(lock, record);
-        Some(h)
-    };
-    let result = serve_apps(o, &link, apps, helper.as_ref(), domain.as_deref()).await;
-    if let Some(h) = helper {
-        h.finish().await;
+fn unavailable(e: impl std::fmt::Display) -> ErrorInfo {
+    ErrorInfo::new(ErrorCode::AgentUnavailable, format!("talking to the agent: {e}"))
+}
+
+fn odd() -> ErrorInfo {
+    ErrorInfo::new(ErrorCode::AgentProtocol, "the agent answered `up` in a way this command doesn't know")
+}
+
+/// 3 and 4: asks the agent to go up, starting the helper when it asks; then 5: prints where the
+/// apps are and stays attached until stopped.
+async fn go_up(o: &Options, request: &UpRequest) -> Result<(), Failed> {
+    let stream = client::connect().await.ok_or_else(|| Failed::Before(ErrorInfo::new(ErrorCode::AgentUnavailable, "the agent stopped")))?;
+    let (r, mut w) = stream.into_split();
+    ipc::write_line(&mut w, &IpcRequest::Up(Box::new(request.clone()))).await.map_err(|e| Failed::Before(unavailable(e)))?;
+    let mut reader = BufReader::new(r);
+    let mut sudo = None;
+    let result = async {
+        let mut line = Vec::new();
+        let data = loop {
+            match ipc::read_event(&mut reader, &mut line).await.map_err(Failed::Before)? {
+                Some(IpcEvent::Helper { domain }) => {
+                    if !request.helper || sudo.is_some() || domain.as_deref().is_some_and(|d| !rules::valid_domain(d)) {
+                        return Err(Failed::Before(odd()));
+                    }
+                    let h = Helper::start(if request.no_names { None } else { domain.as_deref() }).await.map_err(Failed::Before)?;
+                    let fd = h.socket().map_err(|e| Failed::Before(unavailable(e)))?;
+                    send_fd(&w, fd).await.map_err(|e| Failed::Before(unavailable(e)))?;
+                    // Its own copy closed: from now on the agent's is the only one.
+                    sudo = Some(h.into_child());
+                }
+                Some(IpcEvent::Notice { text }) => notice(o, &text),
+                Some(IpcEvent::Up { data }) => break data,
+                Some(IpcEvent::Error(e)) => return Err(Failed::Before(e)),
+                Some(_) => return Err(Failed::Before(odd())),
+                None => return Err(Failed::Before(ErrorInfo::new(ErrorCode::AgentUnavailable, "the agent closed the connection before the apps were up"))),
+            }
+        };
+        print_list(o, &data);
+        if request.detach {
+            // Up until `magicpipes down`: the agent says so, and this returns.
+            loop {
+                match ipc::read_event(&mut reader, &mut line).await.map_err(Failed::After)? {
+                    Some(IpcEvent::Notice { text }) => notice(o, &text),
+                    Some(IpcEvent::Ok { .. }) => return Ok(()),
+                    Some(IpcEvent::Error(e)) => return Err(Failed::After(e)),
+                    _ => return Err(Failed::After(odd())),
+                }
+            }
+        }
+        attached(o, reader, w).await.map_err(Failed::After)
     }
+    .await;
+    helper::wait_for(sudo.flatten()).await;
     result
 }
 
-/// Opens each app's listener, writes names and redirects, prints the list, then serves until
-/// stopped, until the sign-in ends or until no app is left.
-async fn serve_apps(o: &Options, link: &Arc<Link>, asked: Vec<(&Asked, App)>, helper: Option<&Helper>, domain: Option<&str>) -> Result<(), ErrorInfo> {
-    let warn = |line: String| {
-        if !o.quiet {
-            eprintln!("{line}");
-        }
-    };
-    let mut apps: Vec<App> = Vec::with_capacity(asked.len());
-    let mut listeners = Vec::with_capacity(asked.len());
-    for (a, mut app) in asked {
-        let usual = usual_port(app.kind, a.port);
-        let own = SocketAddrV4::new(app.spot.address, app.spot.port);
-        let opened = match helper.map(|h| (h, h.mode)) {
-            None => {
-                // Where an ordinary user may listen: the app's own address, or 127.0.0.1 on macOS.
-                let at = if access::ADDRESSES_NEED_ADMIN { SocketAddrV4::new(Ipv4Addr::LOCALHOST, app.spot.port) } else { own };
-                app.address = *at.ip();
-                Listener::bind(at, app.protocol).await.map_err(|e| format!("can't listen on {at}: {e}"))
-            }
-            Some((h, Mode::Listen)) => match h.call(Request::AddAddress { address: app.spot.address.to_string() }).await {
-                Err(e) => Err(format!("couldn't add the address {}: {e}", app.spot.address)),
-                Ok(_) => {
-                    app.added = true;
-                    let port = usual.unwrap_or(app.spot.port);
-                    let request = Request::Listen { address: app.spot.address.to_string(), port, protocol: app.protocol };
-                    match h.call(request).await.and_then(|mut fds| fds.pop().ok_or_else(|| "no socket came with the answer".to_string())) {
-                        Ok(fd) => {
-                            (app.port, app.nameable) = (port, true);
-                            Listener::from_helper(fd, app.protocol).map_err(|e| e.to_string())
-                        }
-                        Err(e) => {
-                            // Its port is taken here: at its own port instead, and without a name,
-                            // which would lead to whatever holds the port.
-                            warn(format!("{}: port {port} isn't free on this computer ({e}); it's at {own} instead, without a name.", app.label));
-                            Listener::bind(own, app.protocol).await.map_err(|e| format!("can't listen on {own}: {e}"))
-                        }
-                    }
-                }
-            },
-            Some((_, Mode::Redirect)) => {
-                let listener = Listener::bind(own, app.protocol).await.map_err(|e| format!("can't listen on {own}: {e}"));
-                if listener.is_ok() {
-                    let port = usual.unwrap_or(app.spot.port);
-                    app.redirect = Some(Redirect { address: app.spot.address, protocol: app.protocol, port, to: app.spot.port });
-                    (app.port, app.nameable) = (port, true);
-                }
-                listener
-            }
-        };
-        match opened {
-            Ok(l) => {
-                listeners.push(l);
-                apps.push(app);
-            }
-            Err(e) => {
-                warn(format!("{}: {}; left out.", app.label, shown(&e)));
-                if app.added
-                    && let Some(h) = helper
-                {
-                    let _ = h.call(Request::RemoveAddress { address: app.spot.address.to_string() }).await;
-                }
-            }
+/// Sends the helper's socket: one byte, with the descriptor alongside it (`SCM_RIGHTS`).
+async fn send_fd(w: &tokio::net::unix::OwnedWriteHalf, fd: std::os::fd::OwnedFd) -> std::io::Result<()> {
+    let stream: &tokio::net::UnixStream = w.as_ref();
+    loop {
+        stream.writable().await?;
+        match stream.try_io(tokio::io::Interest::WRITABLE, || access::send_fd_on(stream.as_fd(), b"h", fd.as_fd())) {
+            Ok(1) => return Ok(()),
+            Ok(_) => return Err(std::io::Error::new(std::io::ErrorKind::WriteZero, "the socket took nothing")),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+            Err(e) => return Err(e),
         }
     }
-    if apps.is_empty() {
-        return Err(ErrorInfo::new(ErrorCode::InvalidPort, "none of the apps could be given a listener here"));
-    }
+}
 
-    let names_wanted = helper.is_some() && !o.no_names && domain.is_some();
-    if let Some(h) = helper {
-        if h.mode == Mode::Redirect && !set_redirects(h, &apps).await.unwrap_or_else(|e| {
-            warn(format!("The redirect table couldn't be set ({e}); apps are at their own ports, without names."));
-            false
-        }) {
-            for app in &mut apps {
-                (app.redirect, app.port, app.nameable) = (None, app.spot.port, false);
-            }
-        }
-        if let Some(d) = domain.filter(|_| names_wanted) {
-            for app in apps.iter_mut().filter(|a| a.nameable) {
-                app.hostname = Some(format!("{}.{d}", app.label));
-            }
-            if let Err(e) = set_names(h, &apps).await {
-                warn(format!("Names are unavailable ({e}); the apps still work at their addresses."));
-                for app in &mut apps {
-                    app.hostname = None;
-                }
-            }
-        }
-    }
-
-    let shown_domain = apps.iter().any(|a| a.hostname.is_some()).then_some(domain).flatten();
+fn print_list(o: &Options, data: &Value) {
     if o.json {
         // One line, so a script can read it and carry on while this keeps running.
-        println!("{}", json!({ "server": link.server(), "domain": shown_domain, "apps": apps.iter().map(App::json).collect::<Vec<_>>() }));
+        println!("{data}");
+        return;
+    }
+    let apps = data["apps"].as_array().cloned().unwrap_or_default();
+    let count = if apps.len() == 1 { "1 app".to_string() } else { format!("{} apps", apps.len()) };
+    println!("Connected to {}, as you. {count}:\n", shown(data["server"].as_str().unwrap_or_default()));
+    let width = apps.iter().map(|a| shown_at(a).chars().count()).max().unwrap_or(0);
+    for app in &apps {
+        let state = if app["online"] == false { "offline" } else { "" };
+        let kind = shown(app["kind"].as_str().unwrap_or_default()).to_uppercase();
+        let line = format!("  {:<width$}  {kind:<4}  {state}", shown_at(app));
+        println!("{}", line.trim_end());
+    }
+    if o.detach {
+        println!("\nRun magicpipes down to disconnect.");
     } else {
-        let count = if apps.len() == 1 { "1 app".to_string() } else { format!("{} apps", apps.len()) };
-        println!("Connected to {}, as you. {count}:\n", link.server());
-        let width = apps.iter().map(|a| a.shown_at().len()).max().unwrap_or(0);
-        for app in &apps {
-            let state = if app.online { "" } else { "offline" };
-            let line = format!("  {:<width$}  {:<4}  {state}", app.shown_at(), app.kind.to_string().to_uppercase());
-            println!("{}", line.trim_end());
-        }
         println!("\nPress Ctrl+C to disconnect.");
     }
-    if helper.is_some() && !o.no_names && domain.is_none() {
-        warn("No names: say which domain they're under with --domain, or type a name in full (db.t.example.com).".into());
-    } else if helper.is_none() {
-        warn("Without --no-admin, apps also get names and their usual ports.".into());
-    }
+}
 
-    // Each app's listener, served until it's dropped or a refusal ends it.
-    type Ending = Pin<Box<dyn Future<Output = (usize, Option<ErrorInfo>)>>>;
-    let open = Arc::new(Semaphore::new(connect::MAX_OPEN));
-    let mut serving: FuturesUnordered<Ending> = FuturesUnordered::new();
-    for (i, (app, listener)) in apps.iter().zip(listeners).enumerate() {
-        let (fatal, mut ended) = mpsc::channel(1);
-        let s = Serving { link: link.clone(), name: app.label.clone().into(), open: open.clone(), fatal, named: true, quiet: o.quiet };
-        serving.push(Box::pin(async move {
-            let serve = async move {
-                match listener {
-                    Listener::Tcp(l) => connect::serve_tcp(s, l).await,
-                    Listener::Udp(u) => connect::serve_udp(s, u).await,
-                }
-            };
-            tokio::select! {
-                _ = serve => (i, None),
-                e = ended.recv() => (i, e),
-            }
-        }));
-    }
-    let mut left = apps.len();
-    let mut open_apps: Vec<bool> = vec![true; apps.len()];
+/// Attached: prints what the agent says until stopped, or until the agent goes down. A new agent
+/// taking over is attached to again.
+async fn attached(o: &Options, mut reader: BufReader<tokio::net::unix::OwnedReadHalf>, mut w: tokio::net::unix::OwnedWriteHalf) -> Result<(), ErrorInfo> {
     // Watched once for the whole run, so no signal falls between two turns of the loop.
     let stop = async {
         tokio::select! {
@@ -446,130 +400,154 @@ async fn serve_apps(o: &Options, link: &Arc<Link>, asked: Vec<(&Asked, App)>, he
         }
     };
     tokio::pin!(stop);
+    let mut line = Vec::new();
     loop {
-        tokio::select! {
-            _ = &mut stop => return Ok(()),
-            ended = serving.next() => {
-                let Some((i, e)) = ended else { return Ok(()) };
-                let e = e.unwrap_or_else(|| connect::signed_out("up"));
-                if e.is(ErrorCode::Unauthenticated) || e.is(ErrorCode::Unauthorized) {
-                    return Err(e);
+        let event = tokio::select! {
+            _ = &mut stop => return going_down(reader, w).await,
+            event = ipc::read_event(&mut reader, &mut line) => event?,
+        };
+        match event {
+            Some(IpcEvent::Notice { text }) => notice(o, &text),
+            Some(IpcEvent::Moved) => (reader, w) = rejoin().await?,
+            // `magicpipes down`, from elsewhere.
+            Some(IpcEvent::Ok { .. }) => return Ok(()),
+            Some(IpcEvent::Error(e)) => {
+                // Ctrl+C reaches the helper too, and the agent may hear of it first.
+                if tokio::time::timeout(Duration::from_millis(300), &mut stop).await.is_ok() {
+                    return Ok(());
                 }
-                left -= 1;
-                if left == 0 {
-                    return Err(e);
-                }
-                // This app only: the tunnel went, or isn't shared with this person any more.
-                if let Some(flag) = open_apps.get_mut(i) {
-                    *flag = false;
-                }
-                let Some(app) = apps.get(i) else { continue };
-                warn(format!("{}: {}. Closed it; the others carry on.", app.label, shown(&e.message)));
-                if let Some(h) = helper {
-                    let still: Vec<&App> = apps.iter().zip(&open_apps).filter(|(_, open)| **open).map(|(a, _)| a).collect();
-                    if app.hostname.is_some() && let Err(e) = set_names_of(h, &still).await {
-                        warn(format!("Couldn't take {}'s name out: {e}", app.label));
-                    }
-                    if app.redirect.is_some() {
-                        let _ = set_redirects_of(h, &still).await;
-                    }
-                    if app.added {
-                        let _ = h.call(Request::RemoveAddress { address: app.spot.address.to_string() }).await;
-                    }
-                }
+                return Err(e);
             }
+            Some(_) => return Err(odd()),
+            None => return Err(ErrorInfo::new(ErrorCode::AgentUnavailable, "the agent stopped, so the apps are disconnected")),
         }
     }
 }
 
-async fn set_redirects(h: &Helper, apps: &[App]) -> Result<bool, String> {
-    set_redirects_of(h, &apps.iter().collect::<Vec<_>>()).await.map(|_| true)
+/// Stopped: closing this side asks the agent to go down; it says when it has.
+async fn going_down(mut reader: BufReader<tokio::net::unix::OwnedReadHalf>, mut w: tokio::net::unix::OwnedWriteHalf) -> Result<(), ErrorInfo> {
+    let _ = w.shutdown().await;
+    let mut line = Vec::new();
+    let _ = tokio::time::timeout(DOWN_WAIT, async {
+        while let Ok(Some(event)) = ipc::read_event(&mut reader, &mut line).await {
+            if matches!(event, IpcEvent::Ok { .. } | IpcEvent::Error(_)) {
+                return;
+            }
+        }
+    })
+    .await;
+    Ok(())
 }
 
-async fn set_redirects_of(h: &Helper, apps: &[&App]) -> Result<(), String> {
-    let entries = apps
-        .iter()
-        .filter_map(|a| a.redirect)
-        .map(|r| RedirectEntry { address: r.address.to_string(), protocol: r.protocol, port: r.port, to: r.to })
-        .collect();
-    h.call(Request::Redirects { entries }).await.map(drop)
+/// Attaches to the new agent that took over, which waits a few seconds for this.
+async fn rejoin() -> Result<(BufReader<tokio::net::unix::OwnedReadHalf>, tokio::net::unix::OwnedWriteHalf), ErrorInfo> {
+    let deadline = tokio::time::Instant::now() + REJOIN_WAIT;
+    loop {
+        let attempt = async {
+            let stream = client::connect().await.ok_or_else(|| ErrorInfo::new(ErrorCode::AgentUnavailable, "no agent took over"))?;
+            let (r, mut w) = stream.into_split();
+            let request = UpRequest { rejoin: true, ..UpRequest::default() };
+            ipc::write_line(&mut w, &IpcRequest::Up(Box::new(request))).await.map_err(unavailable)?;
+            let mut reader = BufReader::new(r);
+            let mut line = Vec::new();
+            loop {
+                match ipc::read_event(&mut reader, &mut line).await? {
+                    Some(IpcEvent::Up { .. }) => return Ok((reader, w)),
+                    Some(IpcEvent::Notice { .. }) => {}
+                    Some(IpcEvent::Error(e)) => return Err(e),
+                    Some(_) => return Err(odd()),
+                    None => return Err(ErrorInfo::new(ErrorCode::AgentUnavailable, "the new agent closed the connection")),
+                }
+            }
+        };
+        match attempt.await {
+            Ok(attached) => return Ok(attached),
+            Err(e) if tokio::time::Instant::now() < deadline && (e.is(ErrorCode::NotFound) || e.is(ErrorCode::AgentUnavailable)) => {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            Err(e) => return Err(e),
+        }
+    }
 }
 
-async fn set_names(h: &Helper, apps: &[App]) -> Result<(), String> {
-    set_names_of(h, &apps.iter().collect::<Vec<_>>()).await
-}
-
-async fn set_names_of(h: &Helper, apps: &[&App]) -> Result<(), String> {
-    let entries = apps.iter().filter_map(|a| a.hostname.as_ref().map(|n| NameEntry { address: a.spot.address.to_string(), name: n.clone() })).collect();
-    h.call(Request::Names { entries }).await.map(drop)
-}
-
-/// What a killed `up` may have left: its block in the hosts file, loopback addresses in the range
-/// (macOS), or, on Linux, its redirect table, which only root can list, so it's assumed left when
-/// the `up` that made one didn't finish.
-fn leftovers(record: &Record) -> bool {
+/// What a killed agent may have left: its helper's block in the hosts file, loopback addresses in
+/// the range (macOS), or, on Linux, its redirect table, which only root can list, so it's assumed
+/// left when the agent that made one didn't go down (`Book::table`).
+fn leftovers(table: bool) -> bool {
     let block = access::read_regular(std::path::Path::new(access::HOSTS), hosts::MAX_HOSTS).is_ok_and(|t| hosts::has_block(&t));
     let addresses = access::loopback_addresses().unwrap_or_default().into_iter().any(rules::is_app_address);
-    let table = record.redirect && access::nft_path().is_some();
-    block || addresses || table
+    block || addresses || (table && access::nft_path().is_some())
 }
 
-/// `magicpipes down`: stops this user's running `up`, and clears what a killed one left.
+/// `magicpipes down`: asks the agent to stop reaching apps, then clears what a killed agent left,
+/// holding the agent (or, with none running, its lock) meanwhile so no `up` starts.
 pub async fn down(json: bool) -> Result<(), ErrorInfo> {
-    let path = state::up_lock_path();
+    state::ensure_home().map_err(config)?;
     let mut stopped = None;
-    if path.exists() {
-        let lock = platform::open_lock(&path).map_err(config)?;
-        if lock.try_lock().is_err() {
-            // It writes its pid just after taking the lock.
-            let mut pid = None;
-            for _ in 0..20 {
-                pid = read_record().pid;
-                if pid.is_some() {
-                    break;
+    let mut held = None;
+    let mut lock = None;
+    match client::request(&IpcRequest::Status, |_, _| {}).await {
+        Ok(status) if status["agent"]["ipc_version"].as_u64().unwrap_or(0) >= u64::from(ipc::UP_VERSION) => {
+            let stream = client::connect().await.ok_or_else(|| ErrorInfo::new(ErrorCode::AgentUnavailable, "the agent stopped"))?;
+            let (r, mut w) = stream.into_split();
+            ipc::write_line(&mut w, &IpcRequest::Down { hold: true }).await.map_err(unavailable)?;
+            let mut reader = BufReader::new(r);
+            let mut line = Vec::new();
+            loop {
+                match ipc::read_event(&mut reader, &mut line).await? {
+                    Some(IpcEvent::Ok { data }) => {
+                        stopped = data["stopped"].as_bool().unwrap_or(false).then(|| data["pid"].clone());
+                        break;
+                    }
+                    Some(IpcEvent::Error(e)) => return Err(e),
+                    Some(IpcEvent::Step { .. } | IpcEvent::Notice { .. }) => {}
+                    Some(_) => return Err(odd()),
+                    None => return Err(ErrorInfo::new(ErrorCode::AgentUnavailable, "the agent closed the connection")),
                 }
-                tokio::time::sleep(Duration::from_millis(50)).await;
             }
-            let pid = pid.ok_or_else(|| ErrorInfo::new(ErrorCode::Busy, "magicpipes up is running, but didn't say its pid"))?;
-            access::terminate_process(pid).map_err(|e| ErrorInfo::new(ErrorCode::Busy, format!("couldn't stop magicpipes up (pid {pid}): {e}")))?;
-            let deadline = tokio::time::Instant::now() + STOP_TIMEOUT;
-            while lock.try_lock().is_err() {
-                if tokio::time::Instant::now() > deadline {
-                    return Err(ErrorInfo::new(ErrorCode::Busy, format!("magicpipes up (pid {pid}) didn't stop within {}s", STOP_TIMEOUT.as_secs())));
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-            stopped = Some(pid);
+            // Open until this is done: the agent takes no `up` meanwhile.
+            held = Some((reader, w));
         }
-        // Held from here, so no `up` starts while what one left is cleared.
-        let cleared = if leftovers(&read_record()) {
-            Helper::start(None).await?.finish().await;
-            write_record(&lock, &Record::default());
-            true
-        } else {
-            false
-        };
-        return said(json, stopped, cleared);
+        // An older agent reaches nothing.
+        Ok(_) => {}
+        Err(e) if e.is(ErrorCode::AgentNotRunning) => {
+            // No agent: its lock keeps one from starting, and an `up` with it, while this clears.
+            let file = platform::open_lock(&state::lock_path()).map_err(config)?;
+            if file.try_lock().is_ok() {
+                lock = Some(file);
+            }
+        }
+        Err(e) => return Err(e),
     }
-    let cleared = if leftovers(&Record::default()) {
+    let table = tokio::task::spawn_blocking(|| Book::load().table).await.unwrap_or(true);
+    let cleared = if tokio::task::spawn_blocking(move || leftovers(table)).await.unwrap_or(false) {
         Helper::start(None).await?.finish().await;
+        let _ = tokio::task::spawn_blocking(|| {
+            let mut book = Book::load();
+            book.table = false;
+            book.save()
+        })
+        .await;
         true
     } else {
         false
     };
+    drop(held);
+    drop(lock);
     said(json, stopped, cleared)
 }
 
-fn said(json: bool, stopped: Option<u32>, cleared: bool) -> Result<(), ErrorInfo> {
+fn said(json: bool, stopped: Option<Value>, cleared: bool) -> Result<(), ErrorInfo> {
     if json {
+        // `pid` is the agent's, which reached the apps.
         println!("{}", json!({ "stopped": stopped.is_some(), "pid": stopped, "cleared": cleared }));
         return Ok(());
     }
-    match (stopped, cleared) {
-        (Some(pid), false) => println!("Disconnected: stopped magicpipes up (pid {pid}); its names and addresses are gone."),
-        (Some(pid), true) => println!("Disconnected: stopped magicpipes up (pid {pid}), and cleared what an earlier one left."),
-        (None, true) => println!("Cleared the names and addresses an earlier magicpipes up left."),
-        (None, false) => println!("magicpipes up isn't running, and nothing was left behind."),
+    match (stopped.is_some(), cleared) {
+        (true, false) => println!("Disconnected: the apps magicpipes up reached are gone, with their names and addresses."),
+        (true, true) => println!("Disconnected: the apps magicpipes up reached are gone, and what an earlier one left is cleared."),
+        (false, true) => println!("Cleared the names and addresses an earlier magicpipes up left."),
+        (false, false) => println!("magicpipes up isn't running, and nothing was left behind."),
     }
     Ok(())
 }

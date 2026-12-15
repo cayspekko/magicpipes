@@ -5,7 +5,7 @@
 //! its own (where the client listens itself: without administrator rights, on Linux behind the
 //! redirect table, and for a TCP or UDP app whose usual port nobody gave). Addresses are unique
 //! across servers, since they share one hosts file and one range. Also, per server, the domain the
-//! person approved for names.
+//! person approved for names; and whether a redirect table may be left, which only root can see.
 //!
 //! The file is only ever a convenience: missing or unreadable, it starts again empty; entries that
 //! don't make sense are dropped; fields it doesn't know are ignored.
@@ -45,6 +45,10 @@ pub struct Server {
 pub struct Book {
     #[serde(default)]
     pub servers: BTreeMap<String, Server>,
+    /// A helper may have left its redirect table (Linux): set when the agent goes up with one, and
+    /// cleared when it goes down, so an agent killed while up leaves it set for `magicpipes down`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub table: bool,
 }
 
 impl Book {
@@ -167,6 +171,18 @@ mod tests {
         let mut again = again;
         assert_eq!(again.spot(S, "db", 2, &none(), |_| false).unwrap(), Spot { used: 2, ..db }, "the same place, and no new port needed");
         assert_eq!(again.servers[S].apps["db"].used, 2);
+    }
+
+    /// Whether a redirect table may be left: absent from files written before, and written only
+    /// when set.
+    #[test]
+    fn a_table_left_is_remembered() {
+        let old = r#"{"servers":{"https://mp.example.com":{"apps":{"db":{"address":"127.77.0.10","port":20000}}}}}"#;
+        let mut book = Book::parse(Some(old));
+        assert!(!book.table && book.servers[S].apps.contains_key("db"));
+        assert!(!serde_json::to_string(&book).unwrap().contains("table"));
+        book.table = true;
+        assert!(Book::parse(Some(&serde_json::to_string(&book).unwrap())).table);
     }
 
     #[test]
