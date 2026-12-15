@@ -412,20 +412,31 @@ if [[ -n "$WINDOWS" ]]; then
   [[ $rc -eq 6 ]] || { echo "expected exit code 6, got $rc"; exit 1; }
   grep -q '"unsupported"' cmd.out
 else
-  # Both through one process, without administrator rights: each at the address and port its
-  # line says. Names and usual ports, which need sudo, are in an ignored end-to-end test.
+  # Both through the agent, without administrator rights: each at the address and port its line
+  # says. Names and usual ports, which need sudo, are in an ignored end-to-end test.
   MAGICPIPES_API_TOKEN=$SMOKE_TOKEN "$MP" up pdb pdns --no-admin --json > up.out 2> up.err < /dev/null &
   UPPID=$!
   for _ in $(seq 1 100); do grep -q '"apps"' up.out && break; sleep 0.2; done
   cat up.out up.err | tee -a transcript.log
-  at() { "$PY" -c 'import json, sys; v = json.loads(open("up.out").readline()); a = [a for a in v["apps"] if a["name"] == sys.argv[1]][0]; print("%s:%s" % (a["address"], a["port"]))' "$1"; }
+  at() { "$PY" -c 'import json, sys; v = json.loads(open(sys.argv[2]).readline()); a = [a for a in v["apps"] if a["name"] == sys.argv[1]][0]; print("%s:%s" % (a["address"], a["port"]))' "$1" "${2:-up.out}"; }
   run "$PY" ports.py tcp "$(at pdb)" "smoke over up"
   run "$PY" ports.py udp "$(at pdns)" "smoke over up"
+  # The agent reaches them, and says so.
+  run "$MP" status --json
+  grep -q '"attached": true' cmd.out
+  run "$MP" list --json
+  grep -q '"up": {' cmd.out
   run "$MP" down --json
   grep -q '"stopped":true' cmd.out
-  # `down` returns once `up` has let go of its lock, as it exits; it ended cleanly.
+  # `down` answers once the agent has gone down; the command then ends cleanly.
   wait "$UPPID"
   UPPID=""
+  # Detached: it returns, and the agent stays up until `down`.
+  MAGICPIPES_API_TOKEN=$SMOKE_TOKEN run "$MP" up pdb --no-admin --detach --json
+  cp cmd.out up-detached.out
+  run "$PY" ports.py tcp "$(at pdb up-detached.out)" "smoke over up --detach"
+  run "$MP" down --json
+  grep -q '"stopped":true' cmd.out
 fi
 run "$MP" remove pdb
 run "$MP" remove pdns

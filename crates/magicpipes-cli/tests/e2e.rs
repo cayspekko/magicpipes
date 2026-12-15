@@ -1450,7 +1450,20 @@ async fn up_works_on_a_machine_never_enrolled() {
     assert_eq!((v["stopped"].as_bool(), v["cleared"].as_bool()), (Some(true), Some(false)), "{v}");
     assert!(tokio::net::TcpStream::connect(db).await.is_err(), "db's listener is closed");
     env.eventually("the agent to exit, with nothing to do", Duration::from_secs(20), || async { (unsafe { libc::kill(pid, 0) }) != 0 }).await;
-    assert!(!other.join("b.sock").exists() && !std::path::Path::new(&sock).exists());
+    assert!(!std::path::Path::new(&sock).exists());
+
+    // Enrolling while it's up: a new agent, with the machine's identity, carries the apps on.
+    let out = env.cli_with(&vars, &["up", "db", "--no-admin", "--detach", "--server", &url, "--ca-cert", &ca, "--api-token", &token, "--json"]).await;
+    let db = app_at(&serde_json::from_slice(&out.stdout).unwrap(), "db");
+    let pid = json(env.cli_with(&vars, &["status", "--json"]).await)["agent"]["pid"].as_i64().unwrap();
+    let out = env.cli_with(&vars, &["login", "--server", &url, "--token", &env.enrollment_token(), "--ca-cert", &ca, "--name", "second"]).await;
+    assert!(String::from_utf8_lossy(&out.stdout).contains("handed over to one with the new identity"), "{out:?}");
+    let status = json(env.cli_with(&vars, &["status", "--json"]).await);
+    assert!(status["logged_in"] == true && status["agent"]["pid"] != pid && status["up"]["apps"] == 1, "{status}");
+    assert_eq!(tcp_roundtrip_at(db, b"enrolled").await, b"enrolled");
+    env.eventually("the agent to connect", Duration::from_secs(20), || async { json(env.cli_with(&vars, &["status", "--json"]).await)["connection"] == "connected" }).await;
+    assert_eq!(json(env.cli_with(&vars, &["down", "--json"]).await)["stopped"], true);
+    assert!(env.cli_with(&vars, &["agent", "stop"]).await.status.success());
 }
 
 /// A connection open through `up` outlasts a new agent taking over, the command attaches to the
