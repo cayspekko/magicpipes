@@ -359,15 +359,7 @@ impl Reach {
         let fds: Vec<Option<OwnedFd>> = (0..c.apps.len()).map(|i| handed.remove(&i.to_string())).collect();
         let helper_fd = handed.remove(FD_HELPER);
         drop(handed);
-        let link = Link::new(&LinkOptions {
-            server: Some(&c.server),
-            ca_pem: c.ca_pem.clone(),
-            api_token: c.api_token.as_deref(),
-            no_browser: true,
-            quiet: true,
-            command: "up",
-            interactive: false,
-        })?;
+        let link = link_for(Some(c.server.clone()), c.ca_pem.clone(), c.api_token.clone()).await?;
         let helper = match (c.admin, helper_fd) {
             (true, Some(fd)) => Some(Helper::adopt(fd).await?),
             (true, None) => return Err(ErrorInfo::new(ErrorCode::AgentProtocol, "the helper's socket wasn't handed over")),
@@ -683,6 +675,24 @@ async fn set_names(h: &Helper, apps: &[App]) -> Result<(), String> {
     h.call(Request::Names { entries }).await.map(drop)
 }
 
+/// The agent's way to the server for `up`: never signing in itself, with the pass the command kept
+/// or the API token it gave. Its files are read off the agent's other threads.
+async fn link_for(server: Option<String>, ca_pem: Option<String>, api_token: Option<String>) -> Result<Link, ErrorInfo> {
+    tokio::task::spawn_blocking(move || {
+        Link::new(&LinkOptions {
+            server: server.as_deref(),
+            ca_pem,
+            api_token: api_token.as_deref(),
+            no_browser: true,
+            quiet: true,
+            command: "up",
+            interactive: false,
+        })
+    })
+    .await
+    .map_err(|e| ErrorInfo::new(ErrorCode::Internal, e.to_string()))?
+}
+
 /// Asks the command for the helper's socket and takes it: one byte with one descriptor, which
 /// must be a local stream socket a helper answers on before it is trusted with anything.
 async fn receive_helper(stream: &mut UnixStream, domain: Option<String>) -> Result<Helper, ErrorInfo> {
@@ -714,16 +724,7 @@ type SetUp = (Arc<Running>, Vec<Listener>, Vec<String>, Vec<String>);
 /// place, the helper, each listener, the redirects and the names.
 async fn set_up(req: UpRequest, stream: &mut UnixStream) -> Result<SetUp, ErrorInfo> {
     let (asked, typed, explicit) = checked(&req.names, req.domain.as_deref())?;
-    let options = LinkOptions {
-        server: req.server.as_deref(),
-        ca_pem: req.ca_pem.clone(),
-        api_token: req.api_token.as_deref(),
-        no_browser: true,
-        quiet: true,
-        command: "up",
-        interactive: false,
-    };
-    let link = Arc::new(Link::new(&options)?);
+    let link = Arc::new(link_for(req.server.clone(), req.ca_pem.clone(), req.api_token.clone()).await?);
     let server = link.server().to_string();
 
     // What each one is, before anything is set up: one the server refuses ends it here, before

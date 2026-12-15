@@ -233,6 +233,8 @@ const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 /// A running helper.
 pub struct Helper {
     conn: Arc<Mutex<Conn>>,
+    /// Another descriptor for the socket, to hand on and to watch without waiting for a call.
+    sock: OwnedFd,
     /// `sudo`, in the command that started it; `None` in the agent, which was handed the socket.
     child: Option<std::process::Child>,
     pub mode: Mode,
@@ -302,8 +304,9 @@ impl Helper {
             args.extend(["--domain", d]);
         }
         let child = access::spawn_as_root(exe, &args, PROMPT, OwnedFd::from(theirs)).map_err(|e| unavailable(format!("can't start the helper through sudo: {e}")))?;
+        let sock = mine.as_fd().try_clone_to_owned().map_err(|e| unavailable(format!("can't set up the helper: {e}")))?;
         let conn = Arc::new(Mutex::new(Conn { stream: mine, pending: Vec::new(), dead: false }));
-        let mut helper = Helper { conn, child: Some(child), mode: Mode::Listen };
+        let mut helper = Helper { conn, sock, child: Some(child), mode: Mode::Listen };
         match helper.call_with(Request::Hello {}, START_TIMEOUT).await {
             Ok((answer, _)) if answer.ok => {
                 helper.mode = answer.mode.unwrap_or(Mode::Listen);
@@ -333,8 +336,9 @@ impl Helper {
         if !access::is_local_stream(fd.as_fd()) {
             return Err(unavailable("what came as the helper's socket isn't a local socket"));
         }
+        let sock = fd.try_clone().map_err(|e| unavailable(format!("can't take the helper's socket: {e}")))?;
         let conn = Arc::new(Mutex::new(Conn { stream: UnixStream::from(fd), pending: Vec::new(), dead: false }));
-        let mut helper = Helper { conn, child: None, mode: Mode::Listen };
+        let mut helper = Helper { conn, sock, child: None, mode: Mode::Listen };
         match helper.call_with(Request::Hello {}, HELLO_TIMEOUT).await {
             Ok((answer, fds)) if answer.ok && fds.is_empty() => {
                 helper.mode = answer.mode.unwrap_or(Mode::Listen);
@@ -348,14 +352,14 @@ impl Helper {
     /// Another descriptor for its socket: to hand to the agent (the command), or to a new agent
     /// taking over (the agent).
     pub fn socket(&self) -> io::Result<OwnedFd> {
-        self.conn.lock().unwrap_or_else(|e| e.into_inner()).stream.as_fd().try_clone_to_owned()
+        self.sock.try_clone()
     }
 
     /// Resolves once the helper's end has closed (it ended, however), or it sent something nobody
     /// asked for. A call in progress reads its own answer meanwhile.
     pub async fn gone(&self) {
-        let Ok(stream) = self.conn.lock().unwrap_or_else(|e| e.into_inner()).stream.try_clone() else { return std::future::pending().await };
-        access::until_closed(&stream, || self.conn.try_lock().ok()).await
+        let Ok(fd) = self.sock.try_clone() else { return std::future::pending().await };
+        access::until_closed(&UnixStream::from(fd), || self.conn.try_lock().ok()).await
     }
 
     async fn call_with(&self, request: Request, timeout: Duration) -> io::Result<(Answer, Vec<OwnedFd>)> {
@@ -377,14 +381,17 @@ impl Helper {
     /// already (Ctrl+C reaches it too) is all the same: either way it undid. Whether it said so.
     pub async fn release(&self) -> bool {
         let undone = matches!(self.call_with(Request::Undo {}, CALL_TIMEOUT).await, Ok((answer, _)) if answer.ok);
-        let _ = self.conn.lock().unwrap_or_else(|e| e.into_inner()).stream.shutdown(std::net::Shutdown::Both);
+        if let Ok(fd) = self.sock.try_clone() {
+            let _ = UnixStream::from(fd).shutdown(std::net::Shutdown::Both);
+        }
         undone
     }
 
     /// The command's part once it has handed the socket on: its own copy closed, so the helper
     /// sees the end of the agent's however the agent ends, and `sudo`, to wait for at the end.
     pub fn into_child(self) -> Option<std::process::Child> {
-        self.child
+        let Helper { child, .. } = self;
+        child
     }
 
     /// [`release`](Self::release), then, where this process started it, waits a while for it to
