@@ -15,10 +15,22 @@ pub const END: &str = "# magicpipes: end";
 /// The largest hosts file the helper will rewrite.
 pub const MAX_HOSTS: u64 = 1 << 20;
 
+/// Whether `line` is one the block holds: an app's address, whitespace, and a name.
+fn ours(line: &[u8]) -> bool {
+    let Ok(line) = std::str::from_utf8(line) else { return false };
+    let mut words = line.split_whitespace();
+    let address = words.next().and_then(|a| a.parse::<Ipv4Addr>().ok()).is_some_and(super::rules::is_app_address);
+    address && words.next().is_some() && words.next().is_none()
+}
+
 /// Where the block is: from the start of its first line to just after its last line's break (or
-/// the end of the text). A begin marker without an end runs to the end of the text.
+/// the end of the text). A begin marker whose end line is gone (an editor or another program took
+/// it out) holds only the lines directly after it that are ours, so lines someone added below it
+/// are never taken out with it.
 fn block(text: &[u8]) -> Option<(usize, usize)> {
     let mut begin = None;
+    // Just after the begin line, or the last of ours that follow it.
+    let mut ours_end = 0;
     let mut pos = 0;
     while pos < text.len() {
         let rest = text.get(pos..).unwrap_or_default();
@@ -27,13 +39,18 @@ fn block(text: &[u8]) -> Option<(usize, usize)> {
         let line = line.strip_suffix(b"\n").unwrap_or(line);
         let line = line.strip_suffix(b"\r").unwrap_or(line);
         match begin {
-            None if line.starts_with(BEGIN_PREFIX) => begin = Some(pos),
+            None if line.starts_with(BEGIN_PREFIX) => {
+                begin = Some(pos);
+                ours_end = next;
+            }
             Some(start) if line == END.as_bytes() => return Some((start, next)),
-            _ => {}
+            Some(start) if !ours(line) => return Some((start, ours_end)),
+            Some(_) => ours_end = next,
+            None => {}
         }
         pos = next;
     }
-    begin.map(|start| (start, text.len()))
+    begin.map(|start| (start, ours_end))
 }
 
 /// Whether `text` has a block.
@@ -128,6 +145,16 @@ mod tests {
         let broken = format!("127.0.0.1 localhost\n{BEGIN}\n127.77.0.10\tdb.t.example.com\n");
         assert!(has_block(broken.as_bytes()));
         assert_eq!(with_block(broken.as_bytes(), &[]), b"127.0.0.1 localhost\n");
+        // Its end line gone, and someone's lines added below it: those stay, byte for byte.
+        let added = format!("127.0.0.1 localhost\n{BEGIN}\n127.77.0.10\tdb.t.example.com\n127.77.0.11 dns.t.example.com\r\n10.0.0.9 printer\n# mine\n127.77.0.12\tx.t.example.com\n");
+        assert_eq!(with_block(added.as_bytes(), &[]), b"127.0.0.1 localhost\n10.0.0.9 printer\n# mine\n127.77.0.12\tx.t.example.com\n");
+        let replaced = with_block(added.as_bytes(), &entries(&[("127.77.0.10", "db.t.example.com")]));
+        assert!(replaced.starts_with(b"127.0.0.1 localhost\n10.0.0.9 printer\n# mine\n127.77.0.12\tx.t.example.com\n"), "{:?}", String::from_utf8_lossy(&replaced));
+        // A line that only looks like ours isn't: another address, or more words.
+        for foreign in ["127.0.0.1 db.t.example.com", "127.77.0.10 a b", "127.77.0.10", "not an entry"] {
+            let text = format!("{BEGIN}\n127.77.0.10 db.t.example.com\n{foreign}\n");
+            assert_eq!(with_block(text.as_bytes(), &[]), format!("{foreign}\n").as_bytes(), "{foreign}");
+        }
         // An older wording of the first line is still ours; a marker inside a line isn't.
         let older = b"a\n# magicpipes: begin (https://example.com)\n127.77.0.10 x.t.example.com\n# magicpipes: end\nb\n";
         assert_eq!(with_block(older, &[]), b"a\nb\n");

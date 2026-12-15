@@ -249,12 +249,14 @@ pub fn check(line: &[u8], domain: Option<&str>) -> Result<Checked, String> {
 ///
 /// Two chains, both on the `output` hook, so they see only what this computer's own programs send:
 ///
-/// * `redirect` (nat, priority -100): `ip daddr A tcp dport P dnat to A:T` leads an app's usual
-///   port to the client's listener above 1024 on the same address.
-/// * `refuse` (filter, priority 0, so after the redirect): on addresses in `127.77.0.0/16`, a new
-///   connection or datagram to any port but the client's own listeners is refused (TCP with a
-///   reset, UDP with ICMP port unreachable). Without it, a program listening on every address,
-///   such as the computer's own sshd, would answer at an app's name.
+/// * `to_apps` (nat, priority -100): `ip daddr A tcp dport P dnat to A:T` leads an app's usual
+///   port to the client's listener above 1024 on the same address. (Not `redirect`: that is a
+///   word of nft's own, and a chain named so is a syntax error.)
+/// * `refuse` (filter, priority 0, so after `to_apps`): on addresses in `127.77.0.0/16`, a new
+///   connection or datagram to any port but the client's own listeners is refused at once: a TCP
+///   connection gets a reset, and sending a UDP datagram fails with "Operation not permitted"
+///   (for a sender on this computer the reject is the send's own error). Without it, a program
+///   listening on every address, such as the computer's own sshd, would answer at an app's name.
 ///
 /// Every value is a number or an address already checked: nothing from a request is copied in as
 /// text.
@@ -264,7 +266,7 @@ pub fn nft_script(redirects: &[Redirect]) -> String {
         return s;
     }
     let _ = writeln!(s, "table ip {NFT_TABLE} {{");
-    let _ = writeln!(s, "\tchain redirect {{\n\t\ttype nat hook output priority -100; policy accept;");
+    let _ = writeln!(s, "\tchain to_apps {{\n\t\ttype nat hook output priority -100; policy accept;");
     for r in redirects {
         let _ = writeln!(s, "\t\tip daddr {} {} dport {} dnat to {}:{}", r.address, r.protocol.as_str(), r.port, r.address, r.to);
     }
@@ -390,7 +392,7 @@ mod tests {
         let want = "table ip magicpipes
 delete table ip magicpipes
 table ip magicpipes {
-\tchain redirect {
+\tchain to_apps {
 \t\ttype nat hook output priority -100; policy accept;
 \t\tip daddr 127.77.0.10 tcp dport 22 dnat to 127.77.0.10:20022
 \t\tip daddr 127.77.0.11 udp dport 53 dnat to 127.77.0.11:20053

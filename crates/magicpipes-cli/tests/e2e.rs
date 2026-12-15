@@ -1358,7 +1358,13 @@ async fn up_gives_apps_names_and_usual_ports_with_administrator_rights() {
         println!("skipped: `sudo -n true` failed, so sudo would ask for a password here");
         return;
     }
-    let hosts_before = std::fs::read("/etc/hosts").unwrap();
+    // The hosts file's bytes, mode and owner.
+    let hosts = || {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::metadata("/etc/hosts").unwrap();
+        (std::fs::read("/etc/hosts").unwrap(), meta.mode() & 0o7777, meta.uid(), meta.gid())
+    };
+    let hosts_before = hosts();
     let left = || async {
         let aliases = if cfg!(target_os = "macos") {
             String::from_utf8_lossy(&std::process::Command::new("/sbin/ifconfig").arg("lo0").output().unwrap().stdout).contains("inet 127.77.")
@@ -1367,7 +1373,25 @@ async fn up_gives_apps_names_and_usual_ports_with_administrator_rights() {
         };
         let table = cfg!(target_os = "linux")
             && String::from_utf8_lossy(&std::process::Command::new("sudo").args(["-n", "nft", "list", "tables"]).output().unwrap().stdout).contains("magicpipes");
-        (std::fs::read("/etc/hosts").unwrap() != hosts_before, aliases, table)
+        (hosts() != hosts_before, aliases, table)
+    };
+    // Another program listening on a port on every address, as sshd does on 22.
+    let wildcard_port = common::free_port();
+    let wildcard = tokio::net::TcpListener::bind(("0.0.0.0", wildcard_port)).await.unwrap();
+    let _wildcard = tokio::spawn(async move {
+        use tokio::io::AsyncWriteExt;
+        while let Ok((mut s, _)) = wildcard.accept().await {
+            let _ = s.write_all(b"wildcard").await;
+        }
+    });
+    let answers = |at: std::net::SocketAddr| async move {
+        use tokio::io::AsyncReadExt;
+        let Ok(Ok(mut s)) = tokio::time::timeout(Duration::from_secs(5), tokio::net::TcpStream::connect(at)).await else { return Vec::new() };
+        let mut got = vec![0u8; 8];
+        match tokio::time::timeout(Duration::from_secs(5), s.read_exact(&mut got)).await {
+            Ok(Ok(_)) => got,
+            _ => Vec::new(),
+        }
     };
     let (env, token, _echo, _dns) = two_private_apps().await;
     let names = ["up", "db:22", "dns:53", "--domain", BASE, "--api-token", &token, "--json"];
@@ -1387,12 +1411,21 @@ async fn up_gives_apps_names_and_usual_ports_with_administrator_rights() {
         assert_eq!(tcp_roundtrip_at(resolved[0], b"by name").await, b"by name");
         let dns_by_name = (format!("dns.{BASE}").as_str(), 53).to_socket_addrs().unwrap().next().unwrap();
         assert_eq!(udp_roundtrip_at(dns_by_name, b"q").await, b"echo:q");
+        // The hosts file was replaced, keeping its mode and owner.
+        let (_, mode, uid, gid) = hosts();
+        assert_eq!((mode, uid, gid), (hosts_before.1, hosts_before.2, hosts_before.3));
         if cfg!(target_os = "linux") {
-            // Every other port in the range is refused, so no name leads to this computer's own
-            // services (sshd on every address).
-            let other = std::net::SocketAddr::new(db.ip(), 2222);
-            assert!(tokio::net::TcpStream::connect(other).await.is_err(), "another port of db's address");
+            // Every other port in the range is refused, so no name leads to a program on this
+            // computer that listens on every address: it answers on 127.0.0.1, not at db's address.
+            let wildcard_at = |ip: std::net::IpAddr| std::net::SocketAddr::new(ip, wildcard_port);
+            assert_eq!(answers(wildcard_at([127, 0, 0, 1].into())).await, b"wildcard", "the control: it listens");
+            assert!(answers(wildcard_at(db.ip())).await.is_empty(), "another program's port on db's address");
+            assert!(tokio::net::TcpStream::connect(wildcard_at(db.ip())).await.is_err(), "refused, not just silent");
+            // Also, where sshd listens on every address: port 22 of an address no app has.
             assert!(tokio::net::TcpStream::connect("127.77.0.200:22").await.is_err(), "port 22 of an address nobody has");
+            let table = std::process::Command::new("sudo").args(["-n", "nft", "list", "table", "ip", "magicpipes"]).output().unwrap();
+            let table = String::from_utf8_lossy(&table.stdout);
+            assert!(table.contains("chain to_apps") && table.contains("chain refuse") && table.contains("dnat to"), "{table}");
         }
         if ending == "down" {
             let v: Value = serde_json::from_slice(&env.cli_ok(&["down", "--json"]).await.stdout).unwrap();

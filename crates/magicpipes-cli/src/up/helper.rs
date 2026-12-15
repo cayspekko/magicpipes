@@ -158,7 +158,9 @@ pub fn main(domain: Option<String>) -> ExitCode {
     let on_signal = state.clone();
     // First, so no other thread exists yet to take these signals.
     if access::on_end_signal(move |_| {
-        on_signal.lock().unwrap_or_else(|e| e.into_inner()).undo();
+        // Held until the process ends, so no request can add anything after the undo.
+        let mut held = on_signal.lock().unwrap_or_else(|e| e.into_inner());
+        held.undo();
         std::process::exit(0);
     })
     .is_err()
@@ -232,17 +234,31 @@ pub struct Helper {
 struct Conn {
     stream: UnixStream,
     pending: Vec<u8>,
+    /// A call failed: the answer it waited for may still arrive and would be taken for the next
+    /// one's, so no more calls are made.
+    dead: bool,
 }
 
 impl Conn {
-    /// Sends one request and reads its answer, with any descriptor passed alongside it.
+    /// Sends one request and reads its answer, with any descriptor passed alongside it. After an
+    /// error (a timeout included), every later call fails at once.
     fn call(&mut self, request: &Request, timeout: Duration) -> io::Result<(Answer, Vec<OwnedFd>)> {
+        if self.dead {
+            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "the helper stopped answering earlier"));
+        }
+        // Refused before anything is sent: the connection is still in step.
         let mut line = serde_json::to_vec(request).map_err(io::Error::other)?;
         if line.len() > rules::MAX_LINE {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "the request would be too long"));
         }
         line.push(b'\n');
-        access::send_with_fd(&self.stream, &line, None)?;
+        let result = self.exchange(&line, timeout);
+        self.dead = result.is_err();
+        result
+    }
+
+    fn exchange(&mut self, line: &[u8], timeout: Duration) -> io::Result<(Answer, Vec<OwnedFd>)> {
+        access::send_with_fd(&self.stream, line, None)?;
         self.stream.set_read_timeout(Some(timeout))?;
         let mut fds = Vec::new();
         let mut chunk = [0u8; 4096];
@@ -279,7 +295,7 @@ impl Helper {
             args.extend(["--domain", d]);
         }
         let child = access::spawn_as_root(exe, &args, PROMPT, OwnedFd::from(theirs)).map_err(|e| unavailable(format!("can't start the helper through sudo: {e}")))?;
-        let conn = Arc::new(Mutex::new(Conn { stream: mine, pending: Vec::new() }));
+        let conn = Arc::new(Mutex::new(Conn { stream: mine, pending: Vec::new(), dead: false }));
         let mut helper = Helper { conn, child, mode: Mode::Listen };
         match helper.call_with(Request::Hello {}, START_TIMEOUT).await {
             Ok((answer, _)) if answer.ok => {
@@ -345,7 +361,7 @@ mod tests {
         let (client, helper_end) = access::socket_pair().unwrap();
         let state = Mutex::new(State { mode: Mode::Listen, added: BTreeSet::new() });
         let served = std::thread::spawn(move || serve(&helper_end, &state, Some("t.example.com")));
-        let mut conn = Conn { stream: client, pending: Vec::new() };
+        let mut conn = Conn { stream: client, pending: Vec::new(), dead: false };
         let (hello, fds) = conn.call(&Request::Hello {}, CALL_TIMEOUT).unwrap();
         assert!(hello.ok && hello.mode == Some(Mode::Listen) && fds.is_empty());
         let (refused, _) = conn.call(&Request::AddAddress { address: "127.0.0.1".into() }, CALL_TIMEOUT).unwrap();
@@ -369,6 +385,19 @@ mod tests {
         assert!(read_answer().ok);
         drop(conn);
         assert_eq!(served.join().unwrap(), 0, "end of file ends it");
+    }
+
+    /// After a call that timed out, a late answer is never taken for the next call's.
+    #[test]
+    fn a_call_that_failed_ends_the_conversation() {
+        let (client, helper_end) = access::socket_pair().unwrap();
+        let mut conn = Conn { stream: client, pending: Vec::new(), dead: false };
+        let e = conn.call(&Request::Hello {}, Duration::from_millis(50)).unwrap_err();
+        assert!(matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut), "{e:?}");
+        // The answer to the first request arrives late.
+        access::send_with_fd(&helper_end, b"{\"ok\":true,\"mode\":\"listen\"}\n", None).unwrap();
+        let e = conn.call(&Request::Undo {}, CALL_TIMEOUT).unwrap_err();
+        assert!(e.to_string().contains("stopped answering"), "{e}");
     }
 
     #[test]
