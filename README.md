@@ -1465,7 +1465,8 @@ psql -h 127.0.0.1 -p 5432 -U me mydb    # in another terminal
 
 `magicpipes up` reaches several private apps from one command, each at an address of its own on
 this computer and, with administrator rights, at its usual port and under a name (macOS and Linux;
-not on Windows yet):
+not on Windows yet). The agent does the reaching, beside publishing your tunnels; `up` starts it if
+it isn't running (on a computer that was never enrolled too) and stays attached to it:
 
 ```console
 $ magicpipes up db:5432 office-pc dns:53 --domain t.example.com
@@ -1496,22 +1497,41 @@ psql -h db.t.example.com -U me mydb     # in another terminal: no port to rememb
 * **Administrator rights** are asked for through `sudo`, each time, and only a small helper holds
   them: it adds the apps' loopback addresses (macOS), opens their ports below 1024 or keeps a
   redirect table of its own (Linux, `nft`), and writes a marked block in `/etc/hosts`. Everything
-  outside the block stays as it was. It undoes all of it when `up` ends, however it ends; whatever
-  a helper that was killed left, the next `up` or `magicpipes down` clears. `--no-names` keeps the
-  addresses and usual ports but writes no names.
+  outside the block stays as it was. `up` starts it and hands it to the agent, which tells it
+  what to do; it undoes all of it when the agent goes down, or when the agent ends however it
+  ends. Whatever a helper that was killed left, the next `up` or `magicpipes down` clears.
+  `--no-names` keeps the addresses and usual ports but writes no names.
 * **Without administrator rights** (`--no-admin`, for containers, CI and scripts): no names, and
   each app at its own port above 1024, on its own address on Linux and on `127.0.0.1` on macOS
   (where other loopback addresses need administrator rights). The list says where each is.
 * **`--json`** prints one line, then keeps running:
   `{"server", "domain", "apps": [{"name", "kind", "address", "port", "hostname", "online"}]}`.
   `domain` is `null` and `hostname` is left out when there are no names.
-* **`magicpipes down`** (from another terminal) stops a running `up` and says so; it also clears
-  what a killed one left, asking for administrator rights only then. With nothing running and
-  nothing left, it says so and succeeds. `--json`: `{"stopped", "pid", "cleared"}`. One `up` runs
-  at a time for each user; a second is refused (`busy`).
+* **Until it's stopped**: the apps stay up while `up` runs. Ctrl+C (or the terminal closing, or
+  `up` being killed) has the agent take them away. They also go when the agent stops
+  (`agent stop`; `up` then ends with `agent_unavailable`), when the sign-in ends, or when no app
+  is left. A new agent taking over (`magicpipes --upgrade`) carries them on: a connection open
+  finishes on the agent before, `up` attaches to the new one, and nothing is interrupted.
+* **`--detach`** returns once the apps are up and leaves the agent reaching them until
+  `magicpipes down`, for scripts (with `--no-admin` for now).
+* **`magicpipes list`** and **`magicpipes status`** show it: `list --json` has the apps where `up`
+  put them under `up` (`{"server", "domain", "since", "apps"}`), and `status --json` says whether
+  it's up under `up` (`{"server", "since", "apps", "attached", "detached", "admin"}`); both are
+  `null` when it isn't. An agent reaching apps isn't idle (`agent stop --if-idle`).
+* **`magicpipes down`** (from another terminal) has the agent take the apps away, and answers once
+  their names, addresses and listeners are gone; it also clears what a killed agent or helper
+  left, asking for administrator rights only then. With nothing up and nothing left, it says so
+  and succeeds. `--json`: `{"stopped", "pid", "cleared"}` (`pid` is the agent's). One `up` runs at
+  a time for each user; a second is refused (`busy`).
+* **Signing in** happens in `up`, as for `connect`: the agent never asks, and uses the pass `up`
+  kept in `~/.magicpipes/connect.json`, or trades the API token `up` was given for passes. On a
+  computer that was never enrolled, give `--server`; there the agent only reaches apps (`add`
+  answers `not_logged_in`, and `status` says `"connection": "not_logged_in"`), and exits a few
+  seconds after nothing is up. An agent older than the `up` command is `agent_outdated`: restart
+  it with `magicpipes --upgrade --restart`.
 * **Access** works as for `connect`, for every connection. An app taken away (its tunnel removed,
   or no longer shared with you) closes on its own, with a line saying so, and the others carry on.
-  When the sign-in ends, `up` cleans up and ends with `unauthenticated`. The 64 connections and UDP
+  When the sign-in ends, the agent takes them away and `up` ends with `unauthenticated`. The 64 connections and UDP
   clients the server allows a person are shared by all the apps.
 * **Its limits:** it is for a personal computer, not a shared one: anyone else who signs in to
   this computer can use the apps' addresses, as yours (as with `connect` and `ssh -L`). Once
@@ -1709,7 +1729,7 @@ others go on serving while it reconnects. `magicpipes status` shows how many are
 
 | | |
 |---|---|
-| `MAGICPIPES_HOME` | State directory (default `~/.magicpipes`, mode 0700): `config.json`, `tunnels.json`, `connect.json`, `addresses.json`, `up.lock`, `agent.sock`, `agent.lock`, `agent-start.lock`, `agent.pid`, `agent.log` |
+| `MAGICPIPES_HOME` | State directory (default `~/.magicpipes`, mode 0700): `config.json`, `tunnels.json`, `connect.json`, `addresses.json`, `agent.sock`, `agent.lock`, `agent-start.lock`, `agent.pid`, `agent.log` |
 | `MAGICPIPES_SOCKET` | IPC endpoint override: Unix socket path (limited to ~104 bytes), or a named pipe name (`\\.\pipe\...`) on Windows. On Unix, put it in a directory only you can write to: the CLI ignores a socket another user owns or serves, and `--upgrade` only ever replaces the binary it was run as |
 | `MAGICPIPES_TOKEN` | Enrollment token for `login`, and for `agent run`'s first start (or `MAGICPIPES_TOKEN_FILE`) |
 | `MAGICPIPES_SERVER`, `MAGICPIPES_CA_CERT`, `MAGICPIPES_AGENT_NAME` | `login`'s `--server`, `--ca-cert` and `--name`; with a token, `agent run` enrolls with them at its first start |

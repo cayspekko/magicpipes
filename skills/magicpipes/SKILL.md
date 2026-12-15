@@ -142,25 +142,30 @@ closes. `not_found` means there's no such tunnel the user can reach;
 on this machine, add `--server <management URL>`. Stop it when done (`kill %1`).
 
 To reach several at once (macOS and Linux), use `up` without administrator rights, which needs no
-password and writes nothing outside `~/.magicpipes`:
+password and writes nothing outside `~/.magicpipes`. With `--detach` it returns once the apps are up
+and the agent keeps reaching them until `magicpipes down`:
 
 ```bash
-magicpipes up db dns --no-admin --json &
+magicpipes up db dns --no-admin --detach --json
 ```
 
-The first line on stdout is `{"server","domain","apps":[{"name","kind","address","port","online"}]}`:
-connect each client to its app's `address` and `port` (each app keeps them between runs). Signing
-in works as for `connect`. An app that is taken away closes alone, with a line on stderr, and the
-others carry on. Stop it with `magicpipes down --json` (`{"stopped","pid","cleared"}`), which also
-works when nothing runs. Only one `up` runs per user: `busy` means one is running already; run
-`magicpipes down` first if it's yours. Don't run `up` without `--no-admin` for the user: it asks for
-their password through `sudo` to give apps names and usual ports, which they should do themselves
-in a terminal. `admin_unavailable` means those rights were refused: suggest `--no-admin`.
+It prints `{"server","domain","apps":[{"name","kind","address","port","online"}]}`: connect each
+client to its app's `address` and `port` (each app keeps them between runs). Without `--detach` it
+prints the same line first and stays attached (run it in the background); stopping it, however,
+takes the apps away. Signing in works as for `connect`; it needs no `magicpipes login` (give
+`--server` then). An app that is taken away closes alone, with a line on stderr, and the others
+carry on. `magicpipes list --json` and `status --json` show it under `up` (`null` when nothing is
+up). Stop it with `magicpipes down --json` (`{"stopped","pid","cleared"}`), which also works when
+nothing runs. Only one `up` runs per user: `busy` means one is running already; run
+`magicpipes down` first if it's yours. `agent_outdated` means the running agent is older: run
+`magicpipes --upgrade --restart`, then try again. Don't run `up` without `--no-admin` for the user:
+it asks for their password through `sudo` to give apps names and usual ports, which they should do
+themselves in a terminal. `admin_unavailable` means those rights were refused: suggest `--no-admin`.
 
 ## Other commands
 
 ```bash
-magicpipes list --json        # {"tunnels":[{"name","public_url","target","status"}...]}
+magicpipes list --json        # {"tunnels":[{"name","public_url","target","status"}...],"up":null}
 magicpipes remove <name|port|socket path> # stop publishing
 magicpipes status --json      # login/agent/connection state
 ```

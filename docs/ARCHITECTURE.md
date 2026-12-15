@@ -1065,10 +1065,42 @@ tunnel, never an address.
 
 Several private apps on the person's computer at once, each at an address of its own and, with
 administrator rights, at its usual port and under a name (docs/PRIVATE-CLIENT.md has the plan, the
-owner's decisions and the trial this follows; this is phase 15a, against today's servers). Nothing
-changes on the server, the agent or the wire: every connection is a `magicpipes connect`
+owner's decisions and the trial this follows; this is phases 15a and 15b, against today's
+servers). Nothing changes on the server or the wire: every connection is a `magicpipes connect`
 connection, through the same `connect::Link` and the same loops (`connect::serve_tcp`,
 `serve_udp`), so access is checked per connection on the server exactly as above.
+
+* **A role of the agent** (15b, `up/reach.rs`): reaching apps is the agent's second role, beside
+  publishing, so one process per user holds both, and `list` and `status` show both (`up` in their
+  answers). The command (`up/mod.rs`) makes sure an agent runs (one started on a machine never
+  enrolled only reaches apps: `add` and `remove` answer `not_logged_in`, and it exits 3 s after
+  nothing is up and no command is connected), signs in (the agent never prompts: it reads the
+  pass the command kept in `connect.json`, or trades the API token the request carries, held in
+  memory and never logged), then sends `up` over IPC and stays attached. The agent asks the server
+  what each app is first, so a refused name costs no password, then, with administrator rights,
+  asks for the helper (`helper` event): the command starts it through `sudo`, where a password can
+  be typed, greets it, and passes its socket with one byte (`SCM_RIGHTS`, read with `recvmsg`
+  after the request line, never through the buffered reader), closing its own copy. The agent
+  takes it only if it's a connected local stream socket and a helper answers `hello` on it. Then
+  it sets up listeners, redirects and names exactly as 15a did, answers with the list (`up` event),
+  and passes on notices (`notice` events) while the command is attached.
+* **Lifetime:** the agent goes down when the command's side of the connection closes (Ctrl+C, the
+  terminal closing, a kill), on `down`, when the agent stops (`agent stop`, signals; the command
+  then ends with `agent_unavailable`), when the sign-in ends, when the helper's socket closes, or
+  when no app is left. Going down closes the listeners and every connection through them, and has
+  a live helper undo; a helper gone already (Ctrl+C reaches it too) undid when it went, which is no
+  error. `--detach` (with `--no-admin` for now) leaves it up until `down`. One `up` per user: a
+  second is `busy`. `down` answers once everything is gone; held open (`down` with `hold`), its
+  connection keeps any `up` from starting while it clears what a killed agent or helper left
+  (with no agent running, it holds `agent.lock` instead). The agent records in `addresses.json`
+  that a redirect table may be left while it is up with one (Linux), so `down` knows to clear it.
+* **Take-over** carries it (`agent/takeover.rs`): the old agent hands the new one each app's
+  listener (`up-0`…) and the helper's socket (`up-helper`) with the lock and the IPC socket, and
+  after go sends the rest on their pipe (`go up`, then one JSON line, at most 1 MiB: apps, server,
+  CA, API token). It stops accepting then, lets connections open through it finish within the
+  same 30 s drain, and tells the attached command `moved`; the command sends `up` with `rejoin`
+  to the new agent, which goes down if nobody does within 10 s. The new agent greets the helper
+  again before using it, and closes whatever it was handed but doesn't use.
 
 * **An address per app, on loopback.** Each app gets one address in `127.77.0.0/16` from `.0.10`
   up (`.0.0` to `.0.9` kept; `.0.1` for a later resolver), and a port of its own from 20000 to
@@ -1123,10 +1155,16 @@ connection, through the same `connect::Link` and the same loops (`connect::serve
 * **Bounds:** 256 apps; 64 connections and UDP flows in all, one semaphore shared by every app (the
   server allows a person 64); a request line of 64 KiB, beyond which the helper undoes and ends;
   256 entries per request; answers read with the same limit; the process's open-file limit raised
-  to 4096 or the hard limit (a terminal on macOS starts programs with 256). One `up` per user,
-  held by `up.lock`, which also has its pid for `magicpipes down`.
+  to 4096 or the hard limit (a terminal on macOS starts programs with 256), at the first `up`.
+  The 64 are the reaching role's own, apart from what the agent publishes. Toward the command: 64
+  notices waiting, beyond which they're dropped, and 10 s for each line, after which a command
+  that stopped reading is taken as gone (the `up` goes down); the helper's socket waited for at
+  most 330 s (`sudo`), a `down` hold at most 10 minutes. Nothing of the role exists before the
+  first `up`, and what it held goes with `down`; no panic on what the command, the helper or the
+  agent before sent.
 * **Access ending:** a connection refused as `not_found` or `forbidden` closes that app only (its
-  listener, name, redirect and address); an ended sign-in ends `up`, after it has cleaned up.
+  listener, name, redirect and address); an ended sign-in takes it down, and the command ends
+  with `unauthenticated`.
 
 ## Wire protocol
 
@@ -1206,7 +1244,14 @@ a connection to the public port that must arrive back at the agent (a warning, n
   rejecting remote clients and using the default pipe ACL (the creating user, SYSTEM and
   Administrators). The agent is started with `DETACHED_PROCESS`. All OS-specific code lives in
   `magicpipes-cli/src/platform.rs`. Operations: add, remove, list, status, shutdown
-  (`if_idle` variant used to clean up an agent a failed `add` started).
+  (`if_idle` variant used to clean up an agent a failed `add` started; an agent reaching apps
+  isn't idle), hand over, and `up` and `down` (IPC 14; an older agent answers `bad_request`,
+  which the command reports as `agent_outdated` after checking `status` first, so it sends such
+  an agent nothing else). `up` is the one request that lasts: see "`magicpipes up`".
+* **Not enrolled:** `magicpipes up` starts an agent on a machine never enrolled. It reaches apps
+  and nothing else, says `"connection": "not_logged_in"`, and exits once nothing is up and no
+  command has been connected for 3 s. `login` while it is up hands over to a new agent with the
+  new identity, which carries the `up` on; otherwise `login` stops the agent as before.
 * Registration is serialized inside the agent, so concurrent `add`s of one port yield one
   tunnel.
 * **Take-over** (`agent/takeover.rs`, Unix): a background agent can hand everything to a new one,
@@ -1216,8 +1261,9 @@ a connection to the public port that must arrive back at the agent (a warning, n
   and no third agent can start in between, and no command ever finds the socket gone. The new agent
   connects as a new run naming the old one (`X-MagicPipes-Replaces`), registers its tunnels, says
   ready; the old one stops accepting commands, says go, waits for its streams (counted in
-  `forward`) for up to 30 s, and exits without removing the socket or the pid file, which are the
-  new agent's. An agent run in the foreground isn't taken over: its service manager or container
+  `forward`, and those open through `magicpipes up`) for up to 30 s, and exits without removing
+  the socket or the pid file, which are the new agent's. With `up` running it carries that too
+  (see "`magicpipes up`"). An agent run in the foreground isn't taken over: its service manager or container
   owns its process.
 * Agent state (`tunnels.json`) is written atomically (temp file plus rename, mode 0600).
 * **In a container** (`agent run` in the foreground; [KUBERNETES.md](KUBERNETES.md)): tunnels can be
