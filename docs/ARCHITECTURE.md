@@ -1100,7 +1100,21 @@ connection, through the same `connect::Link` and the same loops (`connect::serve
   CA, API token). It stops accepting then, lets connections open through it finish within the
   same 30 s drain, and tells the attached command `moved`; the command sends `up` with `rejoin`
   to the new agent, which goes down if nobody does within 10 s. The new agent greets the helper
-  again before using it, and closes whatever it was handed but doesn't use.
+  again before using it, and closes whatever it was handed but doesn't use, on every path.
+  Only an agent that can carry `up` is handed it: one handed `up-…` descriptors says `ready up`
+  instead of `ready`; an agent carrying `up` that hears plain `ready` (a binary from before,
+  through `--upgrade --rollback`) stops it and refuses the take-over, saying to run `magicpipes
+  down` first, and `up` carries on as it was. With nothing up, neither side says anything new, so
+  agents before and after take over from each other as before.
+  - UDP flows open through the old agent are not carried: the next datagram from a client starts
+    a new flow in the new agent.
+  - If the old agent is in the middle of a helper call (an app closing) as the new one greets the
+    helper, either may read the other's answer. The new agent then takes nothing over (its
+    greeting fails, or the old agent's call does), closes what it was handed, and the helper
+    undoes once the old agent's copy of its socket closes too, as that agent exits after its
+    drain; the attached command ends saying the agent stopped. Nothing is left set up.
+  - The agent raises its open-file limit to 4096 at its first `up`; programs it starts afterwards
+    (a new agent taking over, an upgrade's self-test) inherit the raised limit.
 
 * **An address per app, on loopback.** Each app gets one address in `127.77.0.0/16` from `.0.10`
   up (`.0.0` to `.0.9` kept; `.0.1` for a later resolver), and a port of its own from 20000 to
@@ -1156,7 +1170,9 @@ connection, through the same `connect::Link` and the same loops (`connect::serve
   server allows a person 64); a request line of 64 KiB, beyond which the helper undoes and ends;
   256 entries per request; answers read with the same limit; the process's open-file limit raised
   to 4096 or the hard limit (a terminal on macOS starts programs with 256), at the first `up`.
-  The 64 are the reaching role's own, apart from what the agent publishes. Toward the command: 64
+  The 64 are the reaching role's own, apart from what the agent publishes. A helper clears for
+  the whole computer, so two accounts on one computer running `up` at the same time take each
+  other's names and addresses away. Toward the command: 64
   notices waiting, beyond which they're dropped, and 10 s for each line, after which a command
   that stopped reading is taken as gone (the `up` goes down); the helper's socket waited for at
   most 330 s (`sudo`), a `down` hold at most 10 minutes. Nothing of the role exists before the

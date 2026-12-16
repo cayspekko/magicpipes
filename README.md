@@ -1534,7 +1534,9 @@ psql -h db.t.example.com -U me mydb     # in another terminal: no port to rememb
   When the sign-in ends, the agent takes them away and `up` ends with `unauthenticated`. The 64 connections and UDP
   clients the server allows a person are shared by all the apps.
 * **Its limits:** it is for a personal computer, not a shared one: anyone else who signs in to
-  this computer can use the apps' addresses, as yours (as with `connect` and `ssh -L`). Once
+  this computer can use the apps' addresses, as yours (as with `connect` and `ssh -L`). Two
+  accounts on one computer running `up` at the same time take each other's names and addresses
+  away. Once
   disconnected, a name means what it meant before: `db.t.example.com` resolves on the internet to
   the server again. On macOS, a port an app doesn't use answers with this computer's own programs
   that listen on every address (`ssh db.t.example.com` reaches this Mac's own sshd if Remote Login
