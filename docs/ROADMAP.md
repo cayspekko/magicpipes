@@ -954,9 +954,11 @@ Each phase ships on its own with end-to-end tests and a case in the cross-platfo
 | 14c | Security, proposed by the audit ([list](#proposed-features)): a required second factor; API tokens that can't create lasting access; a signed identity for applications; an audit log export; an IP allow-list for HTTP tunnels; Public Suffix List guidance | yes | planned, in that order |
 | 14d | The release pipeline: actions and base images pinned, no restored cache in release builds; then an SBOM, provenance and signed images | none | pinned, not yet proven by a run; the rest planned |
 | 15-0 | The private client, trial: the helper through sudo, a low port handed over, loopback addresses, the hosts block, nothing left after a crash ([plan](PRIVATE-CLIENT.md)) | none | done (thrown away; results in the plan) |
-| 15a | The private client: `magicpipes up <names…>` and `down` on macOS and Linux against today's servers; one listener loop shared with `connect`; the address book, the hosts block and the helper; the redirect table on Linux | none | done (foreground only) |
-| 15b | The app list: `GET /api/v1/connect`, the port and title, `up` with no names, refresh while running, `magicpipes apps`, SSH tunnels through `connect`, the domain approval | yes, small | planned |
-| 15c | Background and service: `up --detach`, `status`, an installed service holding the helper | none | planned |
-| 15d | The private client on Windows | none | planned |
-| 15e | A resolver with per-name rules, where the hosts file isn't enough | none | planned |
-| 15f | Measure a connection each against one session for the client | maybe | planned |
+| 15a | The private client: `magicpipes up <names…>` and `down` on macOS and Linux against today's servers; one listener loop shared with `connect`; the address book, the hosts block and the helper; the redirect table on Linux | none | done |
+| 15b | One process: reaching apps is a role of the agent (IPC `up` and `down`, and their part of `list` and `status`); the command signs in, starts the helper and hands it over; the agent starts on a computer never enrolled; a take-over carries it on; `up --detach` without administrator rights | none | done |
+| 15c | One list, one wording: the Apps list answers a pass, with each app's port and how it's reached; `up` with no names; SSH tunnels through `connect`; the pages and messages name `up`; `magicpipes connect` retired; `up --no-admin` on Windows | yes, small | planned |
+| 15d | Three levels of access: a website reached only through the client, and the words public, protected and private everywhere (its own design first) | yes | planned |
+| 15e | The helper as an installed service: no password each time, and `--detach` with names | none | planned |
+| 15f | Names and usual ports on Windows | none | planned |
+| 15g | A resolver with per-name rules, where the hosts file isn't enough | none | planned |
+| 15h | Measure a connection each against one session for the client | maybe | planned |

@@ -287,8 +287,8 @@ service that holds the same narrow helper, which the desktop app needs anyway (1
 the password prompt needs its terminal. The agent is the one that talks to it, because the agent
 holds the listeners. So the command passes its end of the socket pair to the agent over the IPC
 socket (`SCM_RIGHTS` again), and the agent checks it is a socket and that a helper answers before
-using it. A helper started this way lives as long as the terminal it was started from, so `up`
-stays in that terminal; the installed service is what lets it carry on without one.
+using it. How long `up` lasts is the agent's to decide, not the terminal's ("The trial for 15b"):
+it goes down when the command that asked goes away, when `down` asks, and when the agent stops.
 
 **Without administrator rights** (`magicpipes up --no-admin`, containers, CI, the tests): every app
 on its own port above 1024, on its loopback address where the system allows that and on `127.0.0.1`
@@ -455,8 +455,10 @@ Three limits to state in the README rather than fix:
   listen on every address ("The trial (15-0)").
 
 - **Other accounts on the same computer.** A loopback listener is reachable by every local user,
-  who would connect as the person who ran `up`. `magicpipes connect` and `ssh -L` are the same. The
-  client is for a personal computer, not a shared server.
+  who would connect as the person who ran `up`. `magicpipes connect` and `ssh -L` are the same. And
+  two accounts running `up` at once take each other's names and addresses away, since a helper
+  clears for the whole computer ("The trial for 15b"). The client is for a personal computer, not
+  a shared server.
 - **When disconnected, a name means what it meant before.** `db.t.example.com` then resolves on
   the internet to the server, like every name under its domain, so a program reaches whatever the
   server's own host has on that port, usually nothing. Chosen with decision 1.
@@ -475,8 +477,12 @@ about equal) and why a connection each was chosen over one shared session.
   what it holds today: nothing for this role is allocated before the first `Up`. Measured on static
   Linux and macOS, alternating builds: idle; up with 0, 50 and 250 apps; after load through them;
   and after `down`, when it must be back where it started.
+  **Measured in 15b, and missed by a little on Linux**: an agent that never uses `up` holds 0.2 MB
+  more (the larger program), and after `down` 0.37 MB stays ("Phase 15b: built and checked").
 - Reached apps' traffic shares the agent's threads with the machine's published tunnels. Measured:
   small-request latency on a published tunnel during a download through `up`, and the reverse.
+  **Measured in 15b**: they wait on each other as two tunnels of one agent do, where 15a's own
+  process didn't.
 - Phase 15h asks the question the conversation raises, with numbers: whether an always-on client
   should hold one multiplexed session (yamux, later QUIC) instead of a connection each. It trades
   the TLS handshake per connection for one shared queue. Nothing is changed without the
@@ -577,7 +583,7 @@ fixer and are reviewed, as during the audit.
 |---|---|---|---|
 | 15-0 | **Trial, thrown away.** On macOS and in the Linux VM: the helper started through sudo, a low port opened and handed over, loopback addresses added and removed, the hosts block written and cleared, a crash leaving nothing. | none | **done 2026-12-14** ("The trial (15-0)") |
 | 15a | **`magicpipes up <names…>` and `down`** on macOS and Linux, against today's servers. `connect.rs` split so one listener loop serves both commands; the `access` module (address book, hosts block, helper protocol); OS calls in `platform.rs` only. From the trial: redirect rules on Linux, with the rule that refuses an app address's other ports; the client raises its open-file limit; addresses added as apps appear. Foreground only. | none | unit: address book, hosts block (other content untouched, markers, sizes), every helper request's validation. e2e with `--no-admin`: two apps at once, TCP and UDP, one taken away while the other carries on. An ignored e2e test with sudo, run in the VM (CI doesn't run it yet): names resolve, a low port works, everything is gone after `down` and after a kill. Smoke test: `up --no-admin`. **Done 2026-12-14**, not pushed ("Phase 15a: built and checked") |
-| 15b | **One process.** Reaching apps becomes a role of the agent: IPC `Up` and `Down`, and the part of `List` and `Status`; the command signs in, starts the helper and hands it over; `up.lock` and stopping by pid go; the agent starts on a computer that was never enrolled and leaves when it has nothing to do; a take-over carries the listeners and the helper to the new agent; `--detach` with `--no-admin`. Names are still typed, so this phase is not released on its own. A short trial first, as 15-0 was: the helper's socket handed from a command to another process, and what happens to it when the terminal closes. | none | e2e: `up` and `down` through the agent; the command killed, and the agent goes down; `agent stop` while up leaves nothing; a computer never enrolled; an agent older than the command answers `agent_outdated`. Without a clock: a connection through `up` outlasts a take-over; reaching apps failing leaves a published tunnel serving. The ignored test with sudo, in the VM, again. Measured: "Performance". |
+| 15b | **One process.** Reaching apps becomes a role of the agent: IPC `Up` and `Down`, and the part of `List` and `Status`; the command signs in, starts the helper and hands it over; `up.lock` and stopping by pid go; the agent starts on a computer that was never enrolled and leaves when it has nothing to do; a take-over carries the listeners and the helper to the new agent; `--detach` with `--no-admin`. Names are still typed, so this phase is not released on its own. A short trial first, as 15-0 was: the helper's socket handed from a command to another process, and what happens to it when the terminal closes. | none | e2e: `up` and `down` through the agent; the command killed, and the agent goes down; `agent stop` while up leaves nothing; a computer never enrolled; an agent older than the command answers `agent_outdated`. Without a clock: a connection through `up` outlasts a take-over; reaching apps failing leaves a published tunnel serving. The ignored test with sudo, in the VM, again. Measured: "Performance". **Done 2026-12-16**, not pushed ("Phase 15b: built and checked") |
 | 15c | **One list, one wording.** Server: the Apps list answers a pass, with `port`, `reach` and `domain`; SSH tunnels through `connect`; the pages and messages in "What changes on the server". Client: `up` with nothing typed, the list kept current while up, both halves in `list`, the domain approval; `up --no-admin` on Windows; `:PORT` and `--domain` as a source removed; `connect` retired ("Commands"). | yes, small | e2e: what a pass reads is exactly what a connection is given (yours, shared by tag; another's absent; a web app listed with `reach: false`); an app shared while up appears and one taken away goes; an SSH tunnel is reached with `ssh` through its name; an older server gives `server_outdated`. trust: a server naming another domain, a name outside it, a bad port, an oversized list and terminal controls in a title are all refused. The pages at 1180, 1024 and 320 px, light and dark; the browser sign-in test. |
 | 15d | **Level 3 for websites** ("Three levels of access"): the third value of `Visibility`, a website reached only through the client, and the words public, protected and private everywhere (decision 11): options, pages, `--json`, the README. Its own design first, for the owner to review. | yes: wire, a migration, the data path | with the design; `scripts/bench` on macOS and static Linux |
 | 15e | **The helper as an installed service**, so no password each time, and `--detach` with names. | none | e2e for detach, down and status; the service by hand per system, then in CI where the runner allows |
@@ -780,22 +786,310 @@ the system shares and can give back, and 0.01 to 0.04 MB was memory of its own; 
 measured for a connected one. It is the price of one binary, which the owner asked for. If it
 matters, the place to look is how much of the larger program a running agent touches.
 
+## The trial for 15b: handing the helper over
+
+Started 2026-12-15, after the owner answered "Yes, start 15b". A throwaway script, not in the
+repository: a stand-in for the command starts the helper as built in 15a through `sudo`, greets it,
+and passes its end of the socket pair to a stand-in for the agent (a background program with no
+terminal) over a Unix socket. The agent sets up one app (a redirect or a listener at port 443, and
+a name) and watches what becomes of the helper.
+
+### Linux: done
+
+In the VM (Ubuntu 24.04, kernel 6.8, sudo with `use_pty`, no password asked), each case in a
+terminal of its own with a stand-in for the shell: 40 checks passed, none failed, and after each
+case the hosts file was byte for byte as before with no table and no helper left.
+
+| Case | What happened |
+|---|---|
+| The command hands over and leaves; the agent asks the helper to undo | the helper kept answering the agent with the command gone; undone in 0.08 s |
+| The command leaves; then the terminal closes | **nothing**: the helper and `sudo` went on, the app still answered, and the agent could still take it down |
+| The command stays; the terminal closes | the command and `sudo` both got the hang-up; undone in 0.2 to 1.2 s |
+| The command stays; Ctrl+C | the same, in 0.2 s |
+| The command leaves; the agent is killed | the helper saw its socket close; undone in 0.2 s |
+| The command stays; the agent is killed | the same, in 0.2 s: the command had closed its own copy of the socket |
+
+What it settles:
+
+- **Handing over works.** A socket passed between two unrelated programs carries the helper's
+  conversation, and the listener or redirect it grants, as if the agent had started it.
+- **The plan's assumption about the terminal was wrong.** It said a helper started from a terminal
+  ends with that terminal, "the safe direction". It ends only if the command is still the
+  terminal's foreground job. Once the command has returned, `sudo` and the helper are nobody's job
+  and closing the terminal doesn't reach them. So how long `up` lasts can't be left to the
+  terminal: **the agent decides**. It takes everything down when the command's IPC connection
+  closes (attached), when it is asked to (`down`), and when it stops; and the helper undoes
+  everything when the agent's end of the socket closes, as it already does.
+- **`up --detach` after a password could work**, at least here: the helper outlives the command.
+  It stays refused in 15b all the same, until the macOS half is run, because whether it survives a
+  logout is a property of `sudo` and the system and not of MagicPipes.
+- **The command must close its copy of the socket** once it has handed it over, or a killed agent
+  goes unnoticed by the helper for as long as the command lives.
+- **Ctrl+C reaches the helper as well as the command.** The helper undoes its part on its own at
+  the same moment the command asks the agent to go down. The agent must take "the helper is
+  already gone" as normal there, not as an error to print.
+
+### macOS: done
+
+The owner ran the same script twice in their own terminal on 2026-12-15 (macOS 26.4, sudo 1.9.17)
+and typed their password each time. The script wrote its record to files; nothing was pasted.
+
+| Case | What happened |
+|---|---|
+| The command hands over and leaves | `sudo` asked in the terminal with the helper's input being a socket; the agent stand-in, with no terminal, got the helper, added `127.77.0.12`, was given the listener for port 443 and wrote the name; the name resolved and the app answered; with the command gone the helper still answered the agent |
+| Then the owner closed the terminal window | **nothing**, as on Linux: ten seconds later the helper still answered the agent and the app still answered. The agent then took it down |
+| The command stays; Ctrl+C | the command got the signal and the helper was gone 0.01 s later; no helper, address or block 0.2 s after |
+
+So the two systems agree, and the conclusions above hold on both. `up --detach` after a password
+would work on both; it stays out of 15b, as a thing to decide and not to slip in.
+
+One thing the runs showed that wasn't being tried. The second run was started while the first was
+still up (the script gave no sign of when the first was over). Two helpers were then alive at
+once: the second was refused the listener ("Address already in use"), wrote the hosts block over
+the first's, and a moment later the first's undo removed the block and the address from under the
+second. **A helper clears for the whole computer, not for itself.** One person has one agent and
+one `up`, so this can't happen to them; two accounts on one computer running `up` at the same time
+would take each other's names and addresses away. It goes with the limit already stated for other
+accounts on the same computer ("Security"), and is to be said in the README.
+
+Afterwards the Mac was as before: the hosts file byte for byte the original, no address, no
+listener, no helper. One stand-in of the script's was still running and was stopped; two empty
+folders of its sockets are left in the system's temporary folder.
+
+## macOS with administrator rights, as built in 15a: seen 2026-12-15
+
+The owner ran `magicpipes up uptest:5432 --domain t.test` in their own terminal at 14:07, against a
+throwaway server on the same Mac, and typed their password. Looked at from outside two hours
+later, still running, without touching it: the helper as root under `sudo` (which gave it a
+terminal of its own: two `sudo` processes), `127.77.0.10` on `lo0`, the hosts file root's and
+world-readable with the block and `uptest.t.test` in it, the listener at `127.77.0.10:5432` held
+by `up` as the owner and not by root, the name resolving, and a line sent through coming back
+from the app behind the tunnel.
+
+The owner then stopped it with Ctrl+C in that terminal. Looked at afterwards: no `up`, `sudo` or
+helper process; the hosts file byte for byte what it was before the first trial on this Mac (the
+same SHA-256, 253 bytes, root's, the same mode) and no temporary file beside it; no `127.77`
+address on `lo0`; nothing listening at port 5432; the name no longer resolving; and the address
+book keeping `uptest` at `127.77.0.10` for next time. Not seen: the password prompt itself, which
+was the owner's to read, and how long the clean-up took.
+
+## Phase 15b: built and checked
+
+Built 2026-12-15 and 16, after the owner answered "Yes, start 15b" and the trial above. A fixer wrote
+it; the auditor read every changed line, sent it back once with eleven findings, read the fixes,
+and ran what is below. Nine local commits on `63e481c`, **not pushed**: `6105ade`, `c76afc0`,
+`b06116c`, `ff437dc`, `e24e780`, and after the review `2954387`, `7611f61`, `96eb5d2`, `cd552ae`.
+26 files, 2,856 lines added and 552 removed; the role itself is `up/reach.rs` (1,074 lines with its
+tests). What it is and how it works is in README.md and ARCHITECTURE.md ("`magicpipes up`").
+
+### What was built
+
+- **The agent reaches the apps; the command only asks.** `magicpipes up` signs in if it has to,
+  starts the agent if none runs, and sends it one request. The agent asks the server for the apps,
+  opens their listeners, and serves them with the same loops as before. `up.lock`, the process of
+  its own and stopping it by pid are gone. `list` and `status` show what is up, from the agent.
+- **The password is asked last, and by the command.** The agent first finds out what it can reach,
+  so a name that doesn't exist or a sign-in that has ended fails before anyone is asked for a
+  password. Then it asks the command for the helper; the command starts it through `sudo` in its
+  own terminal and hands its socket over. The agent checks that what it was handed is a local
+  socket with a helper answering on it before it uses it.
+- **The agent decides how long `up` lasts**, as the trial said it must: until the command that
+  stays attached goes (Ctrl+C, the terminal closing, a kill), until `down`, or until the agent
+  stops. With `--detach`, until `down`; and that only with `--no-admin`, which the agent refuses
+  otherwise on its own account and not only the command.
+- **The agent never signs in.** It uses the pass the command's sign-in saved (`connect.json`, as
+  `connect` does), or an API token the command read from its file and gave it in the request. The
+  token is held in memory only, is left out of anything logged, and at a take-over goes to the new
+  agent on the socket the two share, never in a file, an argument or the environment.
+- **`down` holds the place while it clears.** It asks the agent to go down and to start no `up`
+  until it is done, then clears what a killed agent may have left. If it can't be sure nothing is
+  up (the agent didn't go down in time, another `down` is at it, an agent is just starting) it
+  answers `busy` and clears nothing.
+- **A computer that was never enrolled** gets an agent that only reaches apps: it publishes
+  nothing, says so in `status`, and leaves three seconds after it has nothing up and no command
+  connected. `login` while up hands over to an agent with the new identity.
+- **A take-over carries `up`**: the listeners, the helper's socket, and what it was reaching. A new
+  agent says it can carry it (`ready up`); an agent that is up and hears an older program's plain
+  `ready` stops that program and stays, so a rollback to a version before this one is refused with
+  "run `magicpipes down` first" instead of leaving `up` dead. The attached command is told and
+  attaches to the new agent.
+- **An older agent** is asked for its status and nothing more: the command sees its version there
+  and ends with `agent_outdated` (exit 5).
+
+### What the review found
+
+Eleven findings, all by reading; all fixed, with a test where one can be written without a clock.
+
+| | Finding | Now |
+|---|---|---|
+| 1 | A take-over into a program from before 15b (a rollback) would have handed it listeners and a helper it knows nothing of: `up` dead, the helper left holding names. | The `ready up` exchange above. Tested, and tried by hand (below). |
+| 2 | Descriptors handed for `up` stayed open in a new agent that didn't restore it, so the helper never saw its socket close. | Taken into the new agent's start and closed on every path that doesn't use them. |
+| 3 | A `down` arriving as `up` finished setting up could be missed: the apps stayed up after `down` said they were gone. | One cancellation covers setting up and running. **No test hits the exact moment**; the reasoning is in the code. |
+| 4 | `down` answered "stopped" after waiting in vain, and a second `down` could clear the system's part from under an `up` the first was still waiting for. | `busy`, and nothing cleared. Tested with a stopped clock. |
+| 5 | With redirect rules on Linux, the note that a table may be left (which makes the next `down` ask for a password) stayed set after a clean end. | Cleared whenever the helper is let go cleanly. |
+| 6 | Only the command refused `--detach` with administrator rights; a request written by hand got it from the agent. | The agent refuses it. Tested. |
+| 7 | After Ctrl+C, a command that never heard back from the agent ended as if all was well after 60 s. | It says the agent didn't confirm, and to run `magicpipes down`. |
+| 8 | `status` on a computer that isn't enrolled said "Connection: not_logged_in". | "none (this computer isn't enrolled; it only reaches apps)"; the JSON keeps the code. Tested. |
+| 9 | The README didn't say that two accounts on one computer take each other's names away. | Said, there and in ARCHITECTURE.md. |
+| 10 | Not written down: UDP flows aren't carried across a take-over; what happens if a take-over meets a helper call under way; the raised open-file limit is inherited by what the agent starts. | Written in ARCHITECTURE.md. |
+| 11 | A branch that couldn't be reached would have served an app with no listener. | An internal error that closes that app. |
+
+### What was run
+
+**macOS** (this Mac, at `cd552ae`): the lint and dependency checks pass, the whole suite passes
+(739: core 55, server 354 with 3 ignored, CLI 103, end to end 97 with 9 ignored, flood 1, trust
+126 with 11 ignored, bench 1 and 2), and the release smoke test passes. All of it without
+administrator rights: `sudo` was never run on this Mac for the product, so **15b with a password on
+macOS has not been run by anyone** (the trial's stand-ins and 15a's `up` were; see above).
+
+By hand on this Mac, at the same commit, in test folders against the throwaway server:
+
+| What | Result |
+|---|---|
+| A newer command against the 15a agent still running | `up`: `agent_outdated`, exit 5. `down`, `list`, `status`: as before |
+| A computer never enrolled: `up --detach --no-admin`, then `status`, `list`, `add`, a second `up`, a line through the app, `down` | up and listed; `add` refused as not enrolled; the second `up` refused as already running; the line came back; after `down` the agent was gone three seconds later. `agent.log` held five lines and no token |
+| A take-over to the same program while up | carried: the same app at the same port, answering |
+| The agent's program replaced by the 15a build, then a take-over asked | refused: "can't carry magicpipes up on, which is running; run `magicpipes down` first". `up` went on in the same agent; no second agent left |
+| `down`, then the same take-over | went through |
+
+**Linux** (the VM, at the same commit): core 55, CLI 103, end to end 97 (9 ignored), flood 1 and
+trust 126 (11 ignored) pass. The first run of the trust suite failed one test, a sign-in test whose
+server's port "never opened": the Mac under the VM had gone to sleep in the middle of it. Run again
+it passed, all 126. The privileged test passes
+(`up_gives_apps_names_and_usual_ports_with_administrator_rights`: names, ports 22 and 53, `down`,
+the command killed, the agent killed), once at `e24e780` and once at `cd552ae`.
+
+The auditor's own runs there, with a real terminal and root rights, since no test in the
+repository has a terminal:
+
+| `up uptest:5432 --domain t.test`, then | The command | Left behind |
+|---|---|---|
+| Ctrl+C | ended in 0.29 s, exit 0, printed nothing but the `^C` | nothing: the hosts file byte for byte as before, no table, no helper; the agent still publishing its tunnel |
+| the terminal closed | ended in 0.23 s, exit 0 | nothing |
+| the agent killed (`kill -9`) | "the agent stopped, so the apps are disconnected", exit 5, at once | nothing a second later (the helper cleared on its own); the note for `down` was kept, and `down` then cleared it |
+| `down` from another terminal | ended in 0.07 s, exit 0, printed nothing | nothing |
+| the agent taken over, twice | stayed attached, printed nothing | the **same helper process** served all three agents; the name and port 5432 answered after each; then Ctrl+C left nothing |
+
+While up, in every case: the block in the hosts file, the table, `status` showing one app,
+attached, with administrator rights, and a line through `uptest.t.test:5432` coming back.
+
+**What a take-over does to a connection already open** was timed apart: one kept busy (a line
+every half second) and one left idle both ended 30 s after the take-over, the time the old agent
+gives what is under way; a new connection worked at once. That is the same as for a published
+tunnel and is what ARCHITECTURE.md says, but it is worth saying plainly here: **upgrading the agent
+ends a database session through `up` half a minute later**, whatever the upgrade's message says
+about not dropping a connection.
+
+The VM's hosts file has the same SHA-256 as before, and no table is left. The trust suite leaves
+eight of its agents running each time (its hostile homes are deleted before their pid is read; so
+it was before 15b); they were stopped by pid.
+
+### What it costs
+
+Measured 2026-12-16 with `scripts/bench`: the new `up` suite, and `connect` and `memory`; release
+builds of 15a (the code of `809c5a0`) and 15b (`cd552ae`) in turns, three rounds, in the VM (static
+Linux) and on this Mac. The `up` suite has one machine publish a private TCP app and a second
+machine of the same person reach it with `up --no-admin`, while that second machine also publishes
+a website (`web2`), so that both of an agent's jobs can be loaded at once. "What reaches" is the
+second machine's agent, plus the `up` process where that is its own (15a).
+
+| Memory of what reaches (MB) | Linux, 15a | Linux, 15b | macOS, 15a | macOS, 15b |
+|---|---|---|---|---|
+| Before `up` (the agent, publishing one website) | 7.20 | 7.40 | 8.63 | 8.67 |
+| Reaching one app, idle | 13.7 | 7.57 | 15.4 | 9.17 |
+| After the load below | 14.2 | 7.97 | 20.8 | 14.0 |
+| After `down` | (process gone) | 7.93 | (process gone) | 14.1 |
+| 10 s after `down` | | 7.77 | | 12.9 ±14% |
+| Reaching 50 apps | 14.2 | 8.07 | 18.0 | 13.3 ±13% |
+| Reaching 250 apps | 15.0 | 9.10 | 19.5 | 14.8 ±11% |
+
+| Through `up` | Linux, 15a to 15b | macOS, 15a to 15b |
+|---|---|---|
+| Small requests, 16 at once (req/s) | 70,683 ±3% to 69,227 ±5% | 37,590 ±2% to 37,884 ±1% |
+| New connections, 16 at once (req/s) | 6,146 ±11% to 7,295 ±3% | 3,896 ±1% to 4,174 ±1% |
+| One download (MB/s) | 1,437 ±1% to 1,398 ±5% | 1,539 ±2% to 1,542 ±8% |
+| Four downloads (MB/s) | 1,927 ±5% to 1,916 ±3% | 1,863 ±0% to 2,139 ±5% |
+| A 1 GiB upload (ms) | 886 ±6% to 911 ±6% | 605 ±3% to 571 ±10% |
+| **Sharing the agent** | | |
+| A small request to `web2`, nothing else going on (ms, median) | 0.15 ±3% to 0.14 ±0% | 0.10 to 0.10 |
+| The same while two downloads run through `up` | 0.16 ±19% to 0.22 ±11% | **0.38 ±5% to 1.32 ±32%** |
+| Those downloads (MB/s) | 1,367 ±8% to 1,445 ±7% | 1,854 ±1% to 2,051 ±1% |
+| A small request through `up` while two downloads run from `web2` (ms, median) | **0.19 ±11% to 0.31 ±10%** | 2.05 ±21% to 3.51 ±56% |
+| Those downloads (MB/s) | 1,505 ±3% to 1,554 ±6% | 2,826 ±1% to 2,776 ±4% |
+
+**What got better.** Reaching apps holds about 6 MB less on both systems, because the second
+process is gone: on Linux an agent reaching one app holds 0.17 MB more than one that reaches none,
+and 250 apps cost 1.7 MB. New connections through `up` are 19% faster on Linux and 7% on macOS, and
+four downloads 15% faster on macOS.
+
+**What got worse.**
+
+- **The two jobs of one agent now wait on each other.** In 15a `up` had threads of its own; now a
+  download through `up` and a request to a website the same computer publishes share the agent's.
+  On macOS a small request to the website took a median 1.3 ms instead of 0.38 ms while two
+  downloads ran through `up` at 2 GB/s; on Linux a small request through `up` took 0.31 ms instead
+  of 0.19 ms beside downloads from the website. The other two pairs overlap. This is what two
+  tunnels of one agent already do to each other: the same Mac and build, a small request beside two
+  downloads on the *same published tunnel*, gave medians of 0.34, 0.70 and 0.85 ms in three runs
+  (`traffic` suite, `small_during_downloads`). So `up` now behaves as one more tunnel of the agent
+  would, where in 15a it stood apart. It is the price of decision 7. If it comes to matter, the
+  reaching role could be given threads of its own inside the agent; that was not built, since
+  nothing but a loopback at 2 GB/s has shown the cost.
+- **Every agent holds about 0.2 MB more, used or not**: idle, publishing one website, 7.33 to 7.57
+  MB on Linux (7.37 and 7.57 with the builds run in the other order); 30 s after the static-file
+  load 8.03 to 8.30 (8.00 and 8.53). The program is 0.67 MB larger on Linux (14.19 to 14.86 MB) and
+  0.61 MB on macOS. With 15a's share that is about half a megabyte in two phases, on an agent the
+  rules want at about 6 MB: it was 7.05 MB before 15a. On macOS the difference is inside the noise
+  (9.93 and 9.97 MB).
+- **After `down` the agent is not quite back where it started.** On Linux 7.40 MB before, 7.77 MB
+  ten seconds after: 0.37 MB stays. On macOS 8.67 MB before and 12.9 MB after, which is that
+  system's allocator keeping what it was given, as it does for an agent after any load (9.97 MB
+  idle, 17.9 MB after downloads, in the `memory` suite).
+
+**What didn't change.** Small requests, single downloads and uploads through `up` overlap on both
+systems. `connect`, which shares the loops: every pair overlaps on macOS; on Linux its downloads
+were 8 to 10% faster and its upload 9% faster, nothing slower; its process held 6.80 to 6.60 MB on
+Linux and 10.2 to 10.7 MB on macOS. The published path (`memory` suite's loads) showed nothing
+beyond the 0.2 MB above.
+
+One thing that looked like a cost and wasn't: in the `memory` suite on Linux the *server* held 15
+to 21% more after downloads beside the 15b agent, though 15b changes no line of the server. With
+the builds run in the other order the difference changed sides (55.5 MB beside 15b, 63.9 beside
+15a): whichever build runs second in a round shows more. It is the order, not the build.
+
+How good the numbers are: the Mac was in use during its runs (a load of 12 to 13), so its ranges
+are wide; the VM was quiet. The fixer's own single one-second run had shown 8 ms for the first
+bold figure; three rounds of three seconds show 1.3 ms.
+
+Two things about the tools, found on the way and not fixed: `build.sh` writes new programs over
+the old ones in place, and macOS then refuses to start them (they were copied afresh for these
+runs); and while the VM runs, its port forwarding can hold the benchmark's port on the Mac for a
+moment after a run there ends.
+
+### Known gaps
+
+- With a password on macOS: not run (above). On macOS the helper opens the ports and passes them
+  over, where Linux redirects; that path was run only by 15a and the trials.
+- No test for the exact moment of finding 3.
+- A take-over while the old agent is in the middle of a helper call: reasoned in ARCHITECTURE.md,
+  not tried.
+- UDP flows aren't carried across a take-over; the next datagram starts a new one.
+- An `up` from the 15a build is a process the new `down` doesn't know. 15a was never released.
+- The Windows lint check runs in CI, after a push; nothing here has been pushed.
+
 ## Not yet proven
+
+Settled by 15b ("Phase 15b: built and checked"): a take-over with `up` active, with and without
+administrator rights; an agent on a computer that was never enrolled; the agent's memory with the
+role added, used and put down again.
 
 For the revision of 2026-12-15, none of it tried:
 
-- A helper started by one process and used by another: the socket handed over IPC, and what `sudo`
-  does to the helper when the terminal it was started from closes. The plan assumes it ends, which
-  is the safe direction, and so keeps `up` in that terminal.
-- A take-over with `up` active: the agent's take-over carries its lock and its IPC listener today,
-  not listeners for apps or a helper.
-- The agent's memory with the role added, used and put down again. The rule is about 6 MB on Linux.
 - That one list read two ways agrees: the Apps list comes from the registry, a connection is
   admitted from the published table. They are made from the same records by the same rule, and
   15c's test is what shows it for every kind.
 - How a command that holds only a pass learns that a server can list apps, without an agent's
   session to read the protocol version from.
-- An agent on a computer that was never enrolled. Today it stops at once.
 - Level 3 for a website, all of it: no line of it is designed past "Three levels of access".
   That includes what a machine's "private by default" setting, kept with its enrollment, means
   afterwards, and what "private" means for a desktop or an SSH tunnel.
@@ -806,11 +1100,8 @@ From before, still open:
   change is seen.
 - That 64 connections per person is enough once every app shares them; a database pool or two may
   not leave room. The limit is the server's `connect::MAX_PER_PERSON`.
-- macOS with administrator rights, in the product: the trial proved the way of working there with
-  a stand-in for the helper; the built helper has run as root only on Linux. It needs the owner's
-  password, so it is the owner's to run.
-- `sudo` asking for a password, and Ctrl+C in a terminal while `up` runs through it: the VM's
-  `sudo` asks for none, and the checks stopped `up` with signals and `magicpipes down`.
+- 15b with administrator rights on macOS, all of it: `up`, Ctrl+C, `down`, a take-over. On Linux
+  each was run; on macOS only the trial's stand-ins and 15a's `up` with Ctrl+C were.
 - A UDP app at its usual port on macOS where another program holds that port on every address
   (TCP was tried in the trial; the built helper sets no option for UDP, so the app would get its
   own port and no name).
