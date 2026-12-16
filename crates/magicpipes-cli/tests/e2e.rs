@@ -1439,6 +1439,9 @@ async fn up_works_on_a_machine_never_enrolled() {
     let status = json(env.cli_with(&vars, &["status", "--json"]).await);
     assert_eq!((status["logged_in"].as_bool(), status["connection"].as_str()), (Some(false), Some("not_logged_in")), "{status}");
     assert_eq!((status["up"]["apps"].as_u64(), status["up"]["attached"].as_bool(), status["up"]["detached"].as_bool()), (Some(2), Some(false), Some(true)), "{status}");
+    // In words for people; the JSON keeps the code.
+    let text = String::from_utf8_lossy(&env.cli_with(&vars, &["status"]).await.stdout).into_owned();
+    assert!(text.contains("Connection: none (this computer isn't enrolled") && !text.contains("not_logged_in"), "{text}");
     let list = json(env.cli_with(&vars, &["list", "--json"]).await);
     assert_eq!((list["tunnels"].as_array().map(Vec::len), &list["up"]["apps"]), (Some(0), &line["apps"]), "{list}");
     // It publishes nothing.
