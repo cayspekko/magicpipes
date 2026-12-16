@@ -1338,6 +1338,8 @@ async fn status(out: Output) -> Result<(), ErrorInfo> {
             println!("Agent:      running (pid {}, since {})", a["agent"]["pid"], shown_str(&a["agent"]["started_at"]));
             match a["connections"].as_u64() {
                 Some(n) if n > 1 => println!("Connection: {} ({n} connections)", shown_str(&a["connection"])),
+                // An agent `magicpipes up` started on a computer that isn't enrolled.
+                _ if a["connection"] == "not_logged_in" => println!("Connection: none (this computer isn't enrolled; it only reaches apps)"),
                 _ => println!("Connection: {}", shown_str(&a["connection"])),
             }
             if let Some(e) = a["last_error"].as_str() {

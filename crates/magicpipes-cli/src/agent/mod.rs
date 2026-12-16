@@ -227,8 +227,8 @@ async fn serve(
         state::write_private(&state::pid_path(), std::process::id().to_string().as_bytes())?;
         tracing::info!("took over from the agent before");
         // Before the first command is taken: one may be `up` attaching again.
-        if let Some(carried) = carried
-            && let Err(e) = agent.reach.restore(&carried, shutdown.clone()).await
+        if let Some((carried, handed)) = carried
+            && let Err(e) = agent.reach.restore(&carried, handed, shutdown.clone()).await
         {
             tracing::warn!(error = %e, "couldn't take over magicpipes up; it's down");
         }

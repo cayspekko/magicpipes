@@ -424,11 +424,12 @@ async fn attached(o: &Options, mut reader: BufReader<tokio::net::unix::OwnedRead
     }
 }
 
-/// Stopped: closing this side asks the agent to go down; it says when it has.
+/// Stopped: closing this side asks the agent to go down; it says when it has. A helper ended by
+/// the same Ctrl+C makes that an error, which is no news here.
 async fn going_down(mut reader: BufReader<tokio::net::unix::OwnedReadHalf>, mut w: tokio::net::unix::OwnedWriteHalf) -> Result<(), ErrorInfo> {
     let _ = w.shutdown().await;
     let mut line = Vec::new();
-    let _ = tokio::time::timeout(DOWN_WAIT, async {
+    let answered = tokio::time::timeout(DOWN_WAIT, async {
         while let Ok(Some(event)) = ipc::read_event(&mut reader, &mut line).await {
             if matches!(event, IpcEvent::Ok { .. } | IpcEvent::Error(_)) {
                 return;
@@ -436,7 +437,13 @@ async fn going_down(mut reader: BufReader<tokio::net::unix::OwnedReadHalf>, mut 
         }
     })
     .await;
-    Ok(())
+    match answered {
+        Ok(()) => Ok(()),
+        Err(_) => Err(ErrorInfo::new(
+            ErrorCode::AgentUnavailable,
+            format!("the agent didn't confirm within {} s that the apps are gone; run magicpipes down", DOWN_WAIT.as_secs()),
+        )),
+    }
 }
 
 /// Attaches to the new agent that took over, which waits a few seconds for this.
@@ -513,9 +520,11 @@ pub async fn down(json: bool) -> Result<(), ErrorInfo> {
         Err(e) if e.is(ErrorCode::AgentNotRunning) => {
             // No agent: its lock keeps one from starting, and an `up` with it, while this clears.
             let file = platform::open_lock(&state::lock_path()).map_err(config)?;
-            if file.try_lock().is_ok() {
-                lock = Some(file);
+            if file.try_lock().is_err() {
+                // An agent is starting, perhaps with an `up`: clearing now could take its names.
+                return Err(ErrorInfo::new(ErrorCode::Busy, "an agent is starting; nothing was cleared. Run magicpipes down again in a moment"));
             }
+            lock = Some(file);
         }
         Err(e) => return Err(e),
     }

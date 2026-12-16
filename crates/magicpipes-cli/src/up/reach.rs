@@ -223,7 +223,9 @@ impl Reach {
     }
 
     /// `Down`: goes down and answers once it has (names, addresses, redirects and listeners gone).
-    /// With `hold`, takes no `up` until `stream` closes.
+    /// With `hold`, takes no `up` until `stream` closes. It answers an error, so the command clears
+    /// nothing, when it's still up after [`DOWN_WITHIN`], or when it can't hold: a helper clears
+    /// for the whole computer, so one started to clear would take a live `up`'s names away.
     pub async fn down(&self, hold: bool, stream: UnixStream) {
         let stopping = match &*self.slot.lock().unwrap_or_else(|e| e.into_inner()) {
             Slot::Up(r) => {
@@ -238,9 +240,7 @@ impl Reach {
             Slot::Down => false,
         };
         let mut rx = self.down.subscribe();
-        if stopping {
-            let _ = tokio::time::timeout(DOWN_WITHIN, rx.wait_for(|d| *d)).await;
-        }
+        let went = !stopping || tokio::time::timeout(DOWN_WITHIN, rx.wait_for(|d| *d)).await.is_ok();
         let (mut r, mut w) = stream.into_split();
         // Held only if nothing else took it meanwhile.
         let held = hold && {
@@ -254,8 +254,17 @@ impl Reach {
                 _ => false,
             }
         };
-        let data = json!({ "stopped": stopping, "pid": std::process::id() });
-        let _ = tokio::time::timeout(WRITE_WITHIN, ipc::write_line(&mut w, &IpcEvent::Ok { data })).await;
+        let answer = if !went {
+            IpcEvent::Error(ErrorInfo::new(
+                ErrorCode::Busy,
+                format!("magicpipes up didn't finish going down within {} s; nothing was cleared. Run magicpipes down again", DOWN_WITHIN.as_secs()),
+            ))
+        } else if hold && !held {
+            IpcEvent::Error(ErrorInfo::new(ErrorCode::Busy, "another magicpipes down or up is under way; nothing was cleared. Try again in a moment"))
+        } else {
+            IpcEvent::Ok { data: json!({ "stopped": stopping, "pid": std::process::id() }) }
+        };
+        let _ = tokio::time::timeout(WRITE_WITHIN, ipc::write_line(&mut w, &answer)).await;
         if held {
             let mut sink = [0u8; 64];
             let _ = tokio::time::timeout(HOLD_WITHIN, async {
@@ -290,22 +299,37 @@ impl Reach {
             return;
         }
         let detach = req.detach;
+        // The helper, once the command has handed it: let go here if setting up doesn't finish,
+        // however it ends.
+        let mut helper = None;
         let started = tokio::select! {
-            r = set_up(req, &mut stream) => r,
-            _ = token.cancelled() => Err(ErrorInfo::new(ErrorCode::Busy, "magicpipes down stopped it before the apps were up")),
+            r = set_up(req, &mut stream, &mut helper, token.clone()) => r,
+            _ = token.cancelled() => Err(stopped_early()),
             _ = shutdown.cancelled() => Err(stopping()),
         };
         let (r, mut w) = stream.into_split();
         let (running, listeners, before, after) = match started {
             Ok(v) => v,
             Err(e) => {
+                if let Some(h) = &helper {
+                    let_go(h).await;
+                }
+                drop(helper);
                 self.set(Slot::Down);
                 let _ = tokio::time::timeout(WRITE_WITHIN, ipc::write_line(&mut w, &IpcEvent::Error(e))).await;
                 return;
             }
         };
+        // Until the first line that can't be written: the command is gone then, which asks to go
+        // down, as when it closes later. `token` is the `up`'s own: a `down` from now on is seen.
+        let mut writing = true;
         for text in before {
-            let _ = tokio::time::timeout(WRITE_WITHIN, ipc::write_line(&mut w, &IpcEvent::Notice { text })).await;
+            if writing && !token.is_cancelled() {
+                writing = matches!(tokio::time::timeout(WRITE_WITHIN, ipc::write_line(&mut w, &IpcEvent::Notice { text })).await, Ok(Ok(())));
+            }
+        }
+        if !writing {
+            token.cancel();
         }
         let (tx, rx) = mpsc::channel(NOTICES);
         if !detach {
@@ -314,7 +338,19 @@ impl Reach {
         let up = IpcEvent::Up { data: running.listed() };
         self.set(Slot::Up(running.clone()));
         tracing::info!(apps = running.apps.lock().unwrap_or_else(|e| e.into_inner()).len(), admin = running.admin, detach, "reaching apps (up)");
-        let finished = spawn_serving(self.clone(), running.clone(), listeners, shutdown);
+        let finished = spawn_serving(self.clone(), running.clone(), listeners, shutdown.clone());
+        if token.is_cancelled() || shutdown.is_cancelled() {
+            // Asked to go down while it was setting up: it goes down at once, and says why.
+            *running.attached.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            let e = match finished.await {
+                Ok(Outcome::Down(Some(e))) => e,
+                _ => stopped_early(),
+            };
+            if writing {
+                let _ = tokio::time::timeout(WRITE_WITHIN, ipc::write_line(&mut w, &IpcEvent::Error(e))).await;
+            }
+            return;
+        }
         if detach {
             // Up until `down`: the command has its list, and goes.
             let data = running.listed();
@@ -352,9 +388,9 @@ impl Reach {
     /// Takes over the `up` the agent before this one carried (`takeover`): its listeners and
     /// helper, from descriptors handed over, and the rest from `carried`. Waits for the command to
     /// attach again if one was attached, and goes down if it doesn't.
-    pub async fn restore(self: &Arc<Self>, carried: &[u8], shutdown: CancellationToken) -> Result<(), ErrorInfo> {
-        // All of them first: whatever isn't used is closed, so a helper is never left held open.
-        let mut handed: std::collections::HashMap<String, OwnedFd> = magicpipes_core::fds::take_prefixed(FD_PREFIX).into_iter().collect();
+    pub async fn restore(self: &Arc<Self>, carried: &[u8], handed: Vec<(String, OwnedFd)>, shutdown: CancellationToken) -> Result<(), ErrorInfo> {
+        // Whatever isn't used is closed, so a helper is never left held open.
+        let mut handed: std::collections::HashMap<String, OwnedFd> = handed.into_iter().collect();
         let c: Carried = serde_json::from_slice(carried).map_err(|e| ErrorInfo::new(ErrorCode::AgentProtocol, format!("what the agent before carried: {e}")))?;
         let fds: Vec<Option<OwnedFd>> = (0..c.apps.len()).map(|i| handed.remove(&i.to_string())).collect();
         let helper_fd = handed.remove(FD_HELPER);
@@ -375,7 +411,7 @@ impl Reach {
                 Ok(l) => l,
                 Err(e) => {
                     if let Some(h) = &helper {
-                        h.release().await;
+                        let_go(h).await;
                     }
                     return Err(e);
                 }
@@ -564,16 +600,7 @@ fn spawn_serving(reach: Arc<Reach>, running: Arc<Running>, listeners: Vec<Listen
             Outcome::Down(why) => {
                 running.ended.cancel();
                 if let Some(h) = &running.helper {
-                    // A helper gone already undid when it went.
-                    h.release().await;
-                    if h.mode == Mode::Redirect {
-                        let _ = tokio::task::spawn_blocking(|| {
-                            let mut book = Book::load();
-                            book.table = false;
-                            book.save()
-                        })
-                        .await;
-                    }
+                    let_go(h).await;
                 }
                 tracing::info!(why = why.as_ref().map(|e| e.message.as_str()).unwrap_or("asked to"), "stopped reaching apps (down)");
             }
@@ -625,7 +652,9 @@ async fn serve(r: &Arc<Running>, listeners: Vec<Listener>, shutdown: &Cancellati
             }
             ended = serving.next() => {
                 let Some((i, e)) = ended else { return Outcome::Down(None) };
-                let e = e.unwrap_or_else(|| connect::signed_out("up"));
+                // `serve_tcp` and `serve_udp` never return, and hold the sender of the refusal
+                // channel, so this has no other cause than a bug: that app closes, not the sign-in.
+                let e = e.unwrap_or_else(|| ErrorInfo::new(ErrorCode::Internal, "its listener stopped unexpectedly"));
                 if e.is(ErrorCode::Unauthenticated) || e.is(ErrorCode::Unauthorized) {
                     return Outcome::Down(Some(e));
                 }
@@ -654,6 +683,25 @@ async fn serve(r: &Arc<Running>, listeners: Vec<Listener>, shutdown: &Cancellati
                 }
             }
         }
+    }
+}
+
+fn stopped_early() -> ErrorInfo {
+    ErrorInfo::new(ErrorCode::Busy, "magicpipes down stopped it before the apps were up")
+}
+
+/// Has the helper undo, and, while this agent lives to say so, notes that no redirect table is
+/// left (`Book::table`), so the next `down` doesn't ask for a password for nothing.
+async fn let_go(h: &Helper) {
+    // A helper gone already undid when it went.
+    h.release().await;
+    if h.mode == Mode::Redirect {
+        let _ = tokio::task::spawn_blocking(|| {
+            let mut book = Book::load();
+            book.table = false;
+            book.save()
+        })
+        .await;
     }
 }
 
@@ -721,8 +769,13 @@ async fn receive_helper(stream: &mut UnixStream, domain: Option<String>) -> Resu
 type SetUp = (Arc<Running>, Vec<Listener>, Vec<String>, Vec<String>);
 
 /// Everything up to serving, as `magicpipes up` did it itself before: what each app is, its
-/// place, the helper, each listener, the redirects and the names.
-async fn set_up(req: UpRequest, stream: &mut UnixStream) -> Result<SetUp, ErrorInfo> {
+/// place, the helper, each listener, the redirects and the names. The helper is kept in `held`
+/// until the `up` takes it, so the caller lets it go if this fails or is dropped. `down` is the
+/// `up`'s own token, cancelled by a `down` while it sets up too.
+async fn set_up(req: UpRequest, stream: &mut UnixStream, held: &mut Option<Helper>, down: CancellationToken) -> Result<SetUp, ErrorInfo> {
+    if req.helper && req.detach {
+        return Err(ErrorInfo::new(ErrorCode::InvalidRequest, "--detach works only with --no-admin for now"));
+    }
     let (asked, typed, explicit) = checked(&req.names, req.domain.as_deref())?;
     let link = Arc::new(link_for(req.server.clone(), req.ca_pem.clone(), req.api_token.clone()).await?);
     let server = link.server().to_string();
@@ -764,11 +817,11 @@ async fn set_up(req: UpRequest, stream: &mut UnixStream) -> Result<SetUp, ErrorI
     let (domain, spots, saved) = placed;
     before.extend(saved);
 
-    let helper = match req.helper {
-        true => Some(receive_helper(stream, if req.no_names { None } else { domain.clone() }).await?),
-        false => None,
-    };
-    if helper.as_ref().is_some_and(|h| h.mode == Mode::Redirect) {
+    if req.helper {
+        *held = Some(receive_helper(stream, if req.no_names { None } else { domain.clone() }).await?);
+    }
+    let helper = held.as_ref();
+    if helper.is_some_and(|h| h.mode == Mode::Redirect) {
         // Set first: if this agent is killed, `down` knows to clear the table, which only root sees.
         let _ = tokio::task::spawn_blocking(|| {
             let mut book = Book::load();
@@ -777,19 +830,10 @@ async fn set_up(req: UpRequest, stream: &mut UnixStream) -> Result<SetUp, ErrorI
         })
         .await;
     }
-    let set = open_apps(&asked, &found, &spots, helper.as_ref(), &mut before).await;
-    let (mut apps, listeners) = match set {
-        Ok(v) => v,
-        Err(e) => {
-            if let Some(h) = &helper {
-                h.release().await;
-            }
-            return Err(e);
-        }
-    };
+    let (mut apps, listeners) = open_apps(&asked, &found, &spots, helper, &mut before).await?;
 
     let names_wanted = helper.is_some() && !req.no_names && domain.is_some();
-    if let Some(h) = &helper {
+    if let Some(h) = helper {
         if h.mode == Mode::Redirect && let Err(e) = set_redirects(h, &apps).await {
             before.push(format!("The redirect table couldn't be set ({e}); apps are at their own ports, without names."));
             for app in &mut apps {
@@ -815,6 +859,7 @@ async fn set_up(req: UpRequest, stream: &mut UnixStream) -> Result<SetUp, ErrorI
         after.push("Without --no-admin, apps also get names and their usual ports.".to_string());
     }
     let shown_domain = apps.iter().any(|a| a.hostname.is_some()).then_some(domain).flatten();
+    let helper = held.take();
     let entries = apps.into_iter().zip(&listeners).map(|(app, l)| Entry { app, open: true, handed: l.handed().ok() }).collect();
     let running = Arc::new(Running {
         server,
@@ -827,7 +872,7 @@ async fn set_up(req: UpRequest, stream: &mut UnixStream) -> Result<SetUp, ErrorI
         apps: Mutex::new(entries),
         open: Arc::new(Semaphore::new(connect::MAX_OPEN)),
         ended: CancellationToken::new(),
-        down: CancellationToken::new(),
+        down,
         why: Mutex::default(),
         moved: CancellationToken::new(),
         attached: Arc::default(),
@@ -970,5 +1015,60 @@ mod tests {
         reach.stop().await;
         reach.moved();
         assert!(reach.is_down());
+    }
+
+    /// The answer a `down` command reads from `Reach::down`.
+    async fn answer_to_down(reach: &Reach, hold: bool) -> Value {
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let mut reader = tokio::io::BufReader::new(ours);
+        let mut line = Vec::new();
+        let (_, event) = tokio::join!(reach.down(hold, theirs), ipc::read_event(&mut reader, &mut line));
+        serde_json::to_value(event.unwrap().unwrap()).unwrap()
+    }
+
+    /// F4: `down` lets its command clear only when nothing is up and nobody else clears: a second
+    /// `down` while one holds answers `busy`. The control, a `down` with nothing up, holds and
+    /// answers `stopped: false`.
+    #[tokio::test]
+    async fn a_second_down_clears_nothing_while_one_holds() {
+        let reach = Arc::new(Reach::default());
+        // The control: held until its command lets go.
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let holding = tokio::spawn({
+            let reach = reach.clone();
+            async move { reach.down(true, theirs).await }
+        });
+        let mut reader = tokio::io::BufReader::new(ours);
+        let mut line = Vec::new();
+        let first = serde_json::to_value(ipc::read_event(&mut reader, &mut line).await.unwrap().unwrap()).unwrap();
+        assert_eq!((first["event"].as_str(), first["data"]["stopped"].as_bool()), (Some("ok"), Some(false)), "{first}");
+        assert!(!reach.is_down(), "held");
+
+        let second = answer_to_down(&reach, true).await;
+        assert_eq!((second["event"].as_str(), second["code"].as_str()), (Some("error"), Some("busy")), "{second}");
+        drop(reader);
+        holding.await.unwrap();
+        assert!(reach.is_down(), "let go once its command closed");
+    }
+
+    /// F4: an `up` that doesn't go down when asked: `down` gives up after a while and says so, so
+    /// its command doesn't clear the live `up`'s names.
+    #[tokio::test(start_paused = true)]
+    async fn a_down_that_waited_in_vain_clears_nothing() {
+        let reach = Reach::default();
+        reach.set(Slot::Starting(CancellationToken::new()));
+        let stuck = answer_to_down(&reach, true).await;
+        assert_eq!((stuck["event"].as_str(), stuck["code"].as_str()), (Some("error"), Some("busy")), "{stuck}");
+        assert!(stuck["message"].as_str().unwrap().contains("nothing was cleared"), "{stuck}");
+    }
+
+    /// F6: the agent itself refuses the helper with `--detach`, before anything is asked.
+    #[tokio::test]
+    async fn the_agent_refuses_a_helper_with_detach() {
+        let (mut ours, _theirs) = UnixStream::pair().unwrap();
+        let req = UpRequest { names: vec!["db".into()], helper: true, detach: true, ..UpRequest::default() };
+        let mut held = None;
+        let e = set_up(req, &mut ours, &mut held, CancellationToken::new()).await.err().unwrap();
+        assert!(e.is(ErrorCode::InvalidRequest) && held.is_none(), "{e:?}");
     }
 }
