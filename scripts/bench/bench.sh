@@ -2,7 +2,7 @@
 # One run of one benchmark suite against one build, on this machine. Prints one line per
 # measurement. `compare.sh` is usually what you want; see README.md here.
 #
-# Usage: bench.sh <traffic|control|memory|wan|unix|ssh|connect> <build dir>
+# Usage: bench.sh <traffic|control|memory|wan|unix|ssh|connect|up> <build dir>
 #
 # A build dir holds magicpipes and magicpipesd; `build.sh` makes them. Settings, all optional:
 #   BENCH_TOOLS            folder with mp-bench-load and mp-bench-app (default: <build dir>/../tools)
@@ -10,11 +10,12 @@
 #   BENCH_TRAFFIC_THREADS  the server's traffic threads in the control suite (default: 2)
 #   BENCH_WAN_MB           MiB per download in the wan suite (default: 64; take less on a slow link)
 #   BENCH_KEEP             set to keep the run's folder, with the server's log
+#   BENCH_UP_APPS          the two numbers of apps the up suite reaches at once (default: "50 250")
 # A file named one-port in the build dir puts the management host on the tunnels' port
 # (management.listen = public.https_listen), to measure that beside the same build on two ports.
 set -uo pipefail
 
-USAGE="usage: bench.sh <traffic|control|memory|wan|unix|ssh|connect> <build dir>"
+USAGE="usage: bench.sh <traffic|control|memory|wan|unix|ssh|connect|up> <build dir>"
 SUITE=${1:?$USAGE}
 BIN=$(cd "${2:?$USAGE}" && pwd) || exit 2
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -45,13 +46,14 @@ CA=$RUN/server/dev-ca/ca.crt
 export MAGICPIPES_HOME=$RUN/home MAGICPIPES_PROBE_ADDR=127.0.0.1 MAGICPIPES_NO_BROWSER=1
 mkdir -p "$MAGICPIPES_HOME"
 
-SERVER="" APP_PID="" IPERF_PID="" AGENT="" SSHD_PID="" CONNECT_PID=""
+SERVER="" APP_PID="" IPERF_PID="" AGENT="" SSHD_PID="" CONNECT_PID="" R_AGENT="" UP_PID="" BULK_PID=""
 cleanup() {
   trap - EXIT
   [ -f home/agent.pid ] && AGENT=$(cat home/agent.pid)
+  [ -f r/agent.pid ] && R_AGENT=$(cat r/agent.pid)
   # Only what this run started: a real agent on this machine has another home.
   # shellcheck disable=SC2086
-  kill $AGENT $SERVER $APP_PID $IPERF_PID $SSHD_PID $CONNECT_PID 2>/dev/null
+  kill $UP_PID $BULK_PID $R_AGENT $AGENT $SERVER $APP_PID $IPERF_PID $SSHD_PID $CONNECT_PID 2>/dev/null
   if [ -n "$SERVER" ]; then
     grep -E "panicked| ERROR " server.log | head -5 >&2
   fi
@@ -416,10 +418,10 @@ suite_wan() {
 # A person with an API token (in `token.txt`, read by `connect`), and their machine enrolled, for
 # the connect suite.
 connect_person() {
-  local admin url=https://localhost:$MGMT jar=cookies.txt email=bench@example.com password=correct-horse-battery-staple csrf id token
+  local admin url=https://localhost:$MGMT jar=cookies.txt email=bench@example.com password=correct-horse-battery-staple csrf token
   local curl="curl -sS --cacert $CA"
   admin=$(cat server/admin-token)
-  id=$($curl -H "Authorization: Bearer $admin" -H 'content-type: application/json' -d "{\"email\":\"$email\",\"password\":\"$password\"}" "$url/api/v1/users" |
+  PERSON=$($curl -H "Authorization: Bearer $admin" -H 'content-type: application/json' -d "{\"email\":\"$email\",\"password\":\"$password\"}" "$url/api/v1/users" |
     sed -E 's/.*"id":"(us_[^"]+)".*/\1/')
   $curl -c "$jar" -o /dev/null --data-urlencode "email=$email" --data-urlencode "password=$password" "$url/login"
   csrf=$($curl -b "$jar" "$url/password" | sed -nE 's/.*name="csrf" value="([^"]+)".*/\1/p' | head -1)
@@ -427,9 +429,14 @@ connect_person() {
   csrf=$($curl -b "$jar" "$url/account" | sed -nE 's/.*name="csrf" value="([^"]+)".*/\1/p' | head -1)
   $curl -b "$jar" --data-urlencode "csrf=$csrf" --data-urlencode "name=bench" "$url/account/tokens" | sed -nE 's/.*<pre class="term">([^<]+)<\/pre>.*/\1/p' > token.txt
   [ -s token.txt ] || fail "no API token"
-  token=$($curl -H "Authorization: Bearer $admin" -H 'content-type: application/json' -d "{\"owner_user_id\":\"$id\"}" "$url/api/v1/enrollments" |
-    sed -E 's/.*"enrollment_token":"([^"]+)".*/\1/')
+  token=$(enrollment "$PERSON")
   "$BIN/magicpipes" login --server "$url" --token "$token" --ca-cert "$CA" --name bench > login.out 2>&1 || fail "login failed" login.out
+}
+
+# enrollment <user id>: a single-use token to enroll a machine of theirs.
+enrollment() {
+  curl -sS --cacert "$CA" -H "Authorization: Bearer $(cat server/admin-token)" -H 'content-type: application/json' \
+    -d "{\"owner_user_id\":\"$1\"}" "https://localhost:$MGMT/api/v1/enrollments" | sed -E 's/.*"enrollment_token":"([^"]+)".*/\1/'
 }
 
 # measure_tcp <name> <key> <port> <load arguments...>: plain TCP to a local port.
@@ -470,6 +477,121 @@ suite_connect() {
   printf 'test=memory_connect key=mb mb=%s\n' "$(mb "$CONNECT_PID")"
 }
 
+# R, a second machine of the same person, in a home of its own.
+r() { MAGICPIPES_HOME=$RUN/r MAGICPIPES_SOCKET=$RUN/r/a.sock "$BIN/magicpipes" "$@"; }
+
+# start_up <names...>: `magicpipes up` on R, attached, in the background; returns once it lists
+# the apps. Works where `up` is its own process and where the agent reaches the apps.
+start_up() {
+  # Not through `r`, so that $! is magicpipes itself, whose memory counts where it's not the agent.
+  MAGICPIPES_HOME=$RUN/r MAGICPIPES_SOCKET=$RUN/r/a.sock "$BIN/magicpipes" up "$@" --no-admin --api-token-file token.txt --json > up.out 2> up.err < /dev/null &
+  UP_PID=$!
+  disown "$UP_PID"
+  for _ in $(seq 1 1200); do grep -q '"apps"' up.out && break; sleep 0.1; done
+  grep -q '"apps"' up.out || fail "up didn't list its apps" up.err
+}
+
+stop_up() {
+  r down > down.out 2>&1 || fail "down failed" down.out
+  while kill -0 "$UP_PID" 2>/dev/null; do sleep 0.1; done
+  UP_PID=""
+}
+
+# Where up put an app: "address port".
+up_at() {
+  python3 -c 'import json, sys; v = json.loads(open("up.out").readline()); a = [a for a in v["apps"] if a["name"] == sys.argv[1]][0]; print(a["address"], a["port"])' "$1"
+}
+
+# What reaches on R, in MB: its agent, and `up` when that's a process of its own.
+reach_mb() {
+  local pids=$R_AGENT
+  [ -n "$UP_PID" ] && [ -z "$AGENT_REACHES" ] && pids="$pids $UP_PID"
+  # shellcheck disable=SC2086
+  printf 'test=memory_reach_%s key=mb mb=%s\n' "$1" "$(ps -o rss= -p "$(echo $pids | tr ' ' ',')" | awk '{s += $1} END {printf "%.1f", s / 1024}')"
+}
+
+# What `magicpipes up` costs, as its own process (15a) or a role of the agent (15b): requests
+# through it, what it does to another tunnel of the same agent and the reverse, and what reaching
+# holds in memory, with one app, after load, after down, and with many apps.
+suite_up() {
+  "$BIN/magicpipes" up --help > /dev/null 2>&1 || fail "this build has no up"
+  local apps=${BENCH_UP_APPS:-50 250} most=0 n
+  for n in $apps; do [ "$n" -gt "$most" ] && most=$n; done
+  # One machine publishes them all, one person has them all: past the server's usual limits.
+  printf '[agents]\nmax_tunnels_per_agent = %s\n[users]\nmax_tunnels_per_user = %s\n' "$((most + 10))" "$((most + 20))" >> server.toml
+  export MAGICPIPES_SOCKET=$RUN/home/a.sock
+  start_server
+  connect_person
+  start_app
+  add "$APP" --tcp --name db
+  grep -q '"visibility": "private"' add.out || fail "the tunnel isn't private" add.out
+  AGENT=$(cat home/agent.pid)
+  mkdir -p r
+  chmod 700 r
+  r login --server "https://localhost:$MGMT" --token "$(enrollment "$PERSON")" --ca-cert "$CA" --name reach > login.out 2>&1 || fail "R's login failed" login.out
+  r add "$APP" --public --name web2 --json > add.out 2>&1 || fail "R's add failed" add.out
+  R_AGENT=$(cat r/agent.pid)
+  sleep 1
+  AGENT_REACHES=""
+  reach_mb before_up
+
+  start_up db
+  local host port
+  read -r host port < <(up_at db)
+  r status --json > status.out 2>&1
+  python3 -c 'import json, sys; sys.exit(0 if json.load(open("status.out")).get("up") else 1)' && AGENT_REACHES=1
+  sleep 1
+  reach_mb up_idle
+
+  measure_tcp up_small_c16 rps "$port" --host "$host" --conc 16
+  measure_tcp up_new_connections_c16 rps "$port" --host "$host" --conc 16 --close
+  measure_tcp up_download_1 mb_s "$port" --host "$host" --conc 1 --path /big/2048
+  measure_tcp up_download_4 mb_s "$port" --host "$host" --conc 4 --path /big/2048
+  measure_tcp up_upload_1gib p50 "$port" --host "$host" --conc 1 --reqs 1 --post 1073741824
+
+  # The threads up shares with the agent's other tunnels, both ways.
+  measure web2_small_alone p50 web2.t.test --conc 1
+  "$LOAD" --host "$host" --port "$port" --secs "$((SECS + 2))" --conc 2 --path /big/2048 > bulk.out &
+  BULK_PID=$!
+  sleep 1
+  measure web2_small_beside_up_downloads p50 web2.t.test --conc 1
+  wait "$BULK_PID"
+  printf 'test=up_downloads_beside_web2_small key=mb_s '
+  cat bulk.out
+  sleep 1
+  "$LOAD" --port "$HTTPS" --sni web2.t.test --ca "$CA" --secs "$((SECS + 2))" --conc 2 --path /big/2048 > bulk.out &
+  BULK_PID=$!
+  sleep 1
+  measure_tcp up_small_beside_web2_downloads p50 "$port" --host "$host" --conc 1
+  wait "$BULK_PID"
+  BULK_PID=""
+  printf 'test=web2_downloads_beside_up_small key=mb_s '
+  cat bulk.out
+  sleep 1
+  reach_mb after_load
+
+  stop_up
+  if [ -n "$AGENT_REACHES" ]; then
+    reach_mb after_down
+    sleep 10
+    reach_mb 10s_after_down
+  fi
+
+  # Many apps: the same application, behind as many private tunnels.
+  local names=(db) i
+  for i in $(seq 1 $((most - 1))); do
+    printf -v n 'db%03d' "$i"
+    add "$APP" --tcp --name "$n"
+    names+=("$n")
+  done
+  for n in $apps; do
+    start_up "${names[@]:0:$n}"
+    sleep 1
+    reach_mb "${n}_apps"
+    stop_up
+  done
+}
+
 case $SUITE in
   traffic) suite_traffic ;;
   control) suite_control ;;
@@ -478,5 +600,6 @@ case $SUITE in
   unix) suite_unix ;;
   ssh) suite_ssh ;;
   connect) suite_connect ;;
+  up) suite_up ;;
   *) echo "$USAGE" >&2; exit 2 ;;
 esac

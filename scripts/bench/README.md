@@ -36,6 +36,7 @@ Choose one with `compare.sh --suite <name>`, or run one build alone with `bench.
 | `unix` | What does a Unix socket target cost, beside a port in the same build? Needs a build with `--unix` |
 | `ssh` | What does the SSH gateway cost, beside sshd directly and a raw port? Needs a build with `--ssh`, and OpenSSH's server and client |
 | `connect` | What does `magicpipes connect` cost, beside a raw port, to the same application? Needs a build with `connect` |
+| `up` | What does `magicpipes up` cost: requests through it, what it and another tunnel of the same machine do to each other, and the memory of what reaches (the agent, plus `up` where that is its own process) idle, after load, after `down` and with many apps (`BENCH_UP_APPS`, default `50 250`). Needs a build with `up` |
 
 To measure the management host on the tunnels' port (one listener, chosen by SNI), copy a build
 and put a file named `one-port` in the copy: `cp -R target/bench/new target/bench/new-1p && touch

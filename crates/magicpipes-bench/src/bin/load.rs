@@ -26,9 +26,12 @@ const BUFFER: usize = 256 * 1024;
 
 #[derive(Parser)]
 struct Args {
-    /// Port on 127.0.0.1.
+    /// Port on `--host`.
     #[arg(long)]
     port: u16,
+    /// The address to connect to: `magicpipes up` puts an app at one of its own on Linux.
+    #[arg(long, default_value = "127.0.0.1")]
+    host: std::net::IpAddr,
     /// Connect through TLS, to this name, which is also the request's Host. Without it, plain TCP.
     #[arg(long, requires = "ca")]
     sni: Option<String>,
@@ -205,8 +208,8 @@ async fn request(io: &mut Box<dyn Io>, head: &[u8], post: u64, buf: &mut [u8], r
 
 type Tls = Option<(TlsConnector, ServerName<'static>)>;
 
-async fn connect(port: u16, tls: &Tls) -> io::Result<Box<dyn Io>> {
-    let tcp = TcpStream::connect(("127.0.0.1", port)).await?;
+async fn connect(host: std::net::IpAddr, port: u16, tls: &Tls) -> io::Result<Box<dyn Io>> {
+    let tcp = TcpStream::connect((host, port)).await?;
     tcp.set_nodelay(true)?;
     Ok(match tls {
         Some((connector, name)) => Box::new(connector.connect(name.clone(), tcp).await?),
@@ -256,7 +259,7 @@ async fn client(args: Arc<Args>, tls: Arc<Tls>, head: Vec<u8>, started: Instant,
         let began = Instant::now();
         let mut conn = match kept.take() {
             Some(conn) => conn,
-            None => match tokio::time::timeout(CONNECT_TIMEOUT, connect(args.port, &tls)).await {
+            None => match tokio::time::timeout(CONNECT_TIMEOUT, connect(args.host, args.port, &tls)).await {
                 Ok(Ok(conn)) => conn,
                 _ => {
                     results.connect_failed += 1;
