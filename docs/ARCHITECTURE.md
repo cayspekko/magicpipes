@@ -1156,9 +1156,18 @@ connect-pass connection (above), through `connect::Link` and its loops (`connect
 * **Take-over** carries it (`agent/takeover.rs`): the old agent hands the new one each app's
   listener (`up-0`…) and the helper's socket (`up-helper`) with the lock and the IPC socket, and
   after go sends the rest on their pipe (`go up`, then one JSON line, at most 1 MiB: apps, server,
-  CA, API token). It stops accepting then, lets connections open through it finish within the
-  same 30 s drain, and tells the attached command `moved`; the command sends `up` with `rejoin`
-  to the new agent, which goes down if nobody does within 10 s. The new agent greets the helper
+  CA, API token, and, optional so agents either side ignore what they don't know: whom the list
+  is for, the pass traded for the token with its expiry, and whether the token was refused). It
+  stops accepting then, lets connections open through it finish within the same 30 s drain, and
+  tells the attached command `moved`; the command sends `up` with `rejoin` to the new agent,
+  which goes down if nobody does within 10 s. The old agent's drain also waits until the command
+  has been told `moved` (at most the 10 s a line to the command may take, so a command that
+  doesn't read holds nothing up for longer); before, with no connection open, it could exit
+  first, and the command read the end of its connection instead. Once handed on, the old agent's
+  `up` can only end as moved: its own shutdown never takes it down, and it never lets go of the
+  helper, which is the new agent's. A command whose agent's connection ends without a last line
+  still asks for 2 s whether a new agent holds its `up`; with no agent there (killed, nothing
+  took over) it says at once that the agent stopped. The new agent greets the helper
   again before using it, and closes whatever it was handed but doesn't use, on every path.
   Only an agent that can carry `up` is handed it: one handed `up-…` descriptors says `ready up`
   instead of `ready`; an agent carrying `up` that hears plain `ready` (a binary from before,
