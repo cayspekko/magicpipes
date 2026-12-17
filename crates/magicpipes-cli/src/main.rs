@@ -1486,8 +1486,6 @@ async fn logs(lines: usize, follow: bool) -> std::io::Result<()> {
 mod tests {
     use super::*;
 
-    /// Every line names its app: by its name under the domain, or, where an app has only an
-    /// address, by its name first, in a column as wide as the longest.
     /// A server's error message is passed on, but never at length.
     #[test]
     fn a_servers_message_is_said_briefly() {
@@ -1496,6 +1494,8 @@ mod tests {
         assert_eq!((e.code.as_str(), e.message.chars().count()), ("unauthenticated", 300));
     }
 
+    /// Every line names its app: by its name under the domain, or, where an app has only an
+    /// address, by its name first, in a column as wide as the longest.
     #[test]
     fn every_app_line_names_its_app() {
         let long = "warehouse-reporting-replica-eu-central-1";

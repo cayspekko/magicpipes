@@ -1382,7 +1382,12 @@ async fn udp_roundtrip_at(at: std::net::SocketAddr, msg: &[u8]) -> Vec<u8> {
 /// A person, Ann, with a machine that serves a private TCP tunnel `db` and a private UDP tunnel
 /// `dns`, and an API token of hers.
 async fn two_private_apps() -> (Env, String, common::App, common::App) {
-    let env = Env::new(Tls::DevCa).await;
+    two_private_apps_with("").await
+}
+
+/// `two_private_apps`, on a server with `config` added to its configuration.
+async fn two_private_apps_with(config: &str) -> (Env, String, common::App, common::App) {
+    let env = Env::with_config(Tls::DevCa, config).await;
     let admin = env.admin_token();
     let (_, v) = env.api_json("POST", "/api/v1/users", Some(&admin), serde_json::json!({ "email": "ann@example.com", "password": "correct horse battery" })).await;
     let ann_id = v["user"]["id"].as_str().unwrap().to_string();
@@ -1758,10 +1763,14 @@ async fn up_asks_an_older_agent_nothing() {
 }
 
 /// The privileged path, for a machine where `sudo` needs no password (the Linux VM, a CI runner):
-/// the command starts the helper and hands it to the agent; names in the hosts file, ports below
-/// 1024, and nothing left after `down`, after the command is killed, or after the agent is killed
-/// (then the helper undoes when its socket closes, and `down` clears the redirect table only root
-/// can see). Elsewhere it returns at once, saying why.
+/// the command starts the helper and hands it to the agent. Each app gets a name in the hosts file,
+/// at the port the server says: a TCP and a UDP app at their own apps' ports, and an SSH tunnel at
+/// 22, below 1024, which bytes reach by name even where sshd listens on every address (the redirect
+/// wins). Each name resolves through the system's resolver and is connected to at the port its
+/// line gives. Another program's port on an app's address, and port 22 of an address no app has,
+/// are refused. Nothing is left after `down`, after the command is killed, or after the agent is
+/// killed (then the helper undoes when its socket closes, and `down` clears the redirect table only
+/// root can see). Elsewhere it returns at once, saying why.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs sudo without a password; changes /etc/hosts while it runs"]
 async fn up_gives_apps_names_and_usual_ports_with_administrator_rights() {
@@ -1805,7 +1814,27 @@ async fn up_gives_apps_names_and_usual_ports_with_administrator_rights() {
             _ => Vec::new(),
         }
     };
-    let (env, token, _echo, _dns) = two_private_apps().await;
+    // A server with an SSH gateway, for an SSH tunnel in this test only: a stand-in that greets as
+    // SSH servers do, then echoes.
+    let gateway = common::free_port();
+    let (env, token, _echo, _dns) = two_private_apps_with(&format!("[ssh]\nlisten = \"127.0.0.1:{gateway}\"\n")).await;
+    let (ssh_port, _ssh) = vnc_stand_in(Arc::new(std::sync::atomic::AtomicBool::new(false))).await;
+    let t = add_json(&env, &[&ssh_port.to_string(), "--ssh", "--name", "shell"]).await;
+    assert_eq!((t["status"].as_str(), t["kind"].as_str()), (Some("ready"), Some("ssh")), "{t}");
+    // Bytes through `at`: the stand-in's greeting first (sshd's own would name its version), then
+    // the echo.
+    let through_ssh = |at: std::net::SocketAddr| async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let Ok(Ok(mut s)) = tokio::time::timeout(Duration::from_secs(5), tokio::net::TcpStream::connect(at)).await else { return Vec::new() };
+        let mut got = vec![0u8; 17 + 7];
+        if tokio::time::timeout(Duration::from_secs(5), s.read_exact(&mut got[..17])).await.is_err() || s.write_all(b"by name").await.is_err() {
+            return Vec::new();
+        }
+        match tokio::time::timeout(Duration::from_secs(5), s.read_exact(&mut got[17..])).await {
+            Ok(Ok(_)) => got,
+            _ => Vec::new(),
+        }
+    };
     let names = ["up", "--domain", BASE, "--api-token", &token, "--json"];
     for ending in ["down", "kill -9", "kill -9 the agent"] {
         let mut up = env.cli_spawn(&names);
@@ -1815,15 +1844,24 @@ async fn up_gives_apps_names_and_usual_ports_with_administrator_rights() {
         // At the ports the server says: those of the apps the tunnels lead to.
         assert_eq!((db.port(), dns.port()), (_echo.port, _dns.port), "{line}");
         assert!(db.ip().to_string().starts_with("127.77.") && dns.ip().to_string().starts_with("127.77."), "{line}");
-        let host = format!("db.{BASE}");
-        assert_eq!(line["apps"][0]["hostname"].as_str(), Some(host.as_str()), "{line}");
-        // Through the system's resolver, the hosts file included.
+        let shell = app_at(&line, "shell");
+        assert_eq!(shell.port(), 22, "an SSH tunnel at its usual port: {line}");
+        let hostname = |name: &str| line["apps"].as_array().and_then(|a| a.iter().find(|a| a["name"] == name)).and_then(|a| a["hostname"].as_str()).map(str::to_string);
+        for name in ["db", "dns", "shell"] {
+            assert_eq!(hostname(name), Some(format!("{name}.{BASE}")), "{line}");
+        }
+        // Through the system's resolver, the hosts file included, at the port the line gives.
         use std::net::ToSocketAddrs;
-        let resolved: Vec<std::net::SocketAddr> = (host.as_str(), 22).to_socket_addrs().unwrap().collect();
+        let resolve = |name: &str, port: u16| -> Vec<std::net::SocketAddr> { (format!("{name}.{BASE}").as_str(), port).to_socket_addrs().unwrap().collect() };
+        let resolved = resolve("db", db.port());
         assert!(resolved.contains(&db), "{resolved:?}");
-        assert_eq!(tcp_roundtrip_at(resolved[0], b"by name").await, b"by name");
-        let dns_by_name = (format!("dns.{BASE}").as_str(), 53).to_socket_addrs().unwrap().next().unwrap();
-        assert_eq!(udp_roundtrip_at(dns_by_name, b"q").await, b"echo:q");
+        assert_eq!(tcp_roundtrip_at(db, b"by name").await, b"by name");
+        let resolved = resolve("dns", dns.port());
+        assert!(resolved.contains(&dns), "{resolved:?}");
+        assert_eq!(udp_roundtrip_at(dns, b"q").await, b"echo:q");
+        let resolved = resolve("shell", 22);
+        assert!(resolved.contains(&shell), "{resolved:?}");
+        assert_eq!(through_ssh(shell).await, b"SSH-2.0-OpenSSH\r\nby name", "bytes go through at shell:22, to the tunnel");
         // The hosts file was replaced, keeping its mode and owner.
         let (_, mode, uid, gid) = hosts();
         assert_eq!((mode, uid, gid), (hosts_before.1, hosts_before.2, hosts_before.3));
