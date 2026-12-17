@@ -148,11 +148,6 @@ impl App {
     }
 }
 
-fn shown_at(app: &Value) -> String {
-    let at = app["hostname"].as_str().or(app["address"].as_str()).unwrap_or("?");
-    format!("{}:{}", shown(at), app["port"])
-}
-
 fn config(e: impl std::fmt::Display) -> ErrorInfo {
     ErrorInfo::new(ErrorCode::ConfigError, e.to_string())
 }
@@ -198,7 +193,7 @@ pub async fn run(o: Options) -> Result<(), ErrorInfo> {
     let link = Link::new(&options)?;
     // What there is to reach, and under which domain: an older server, a name it doesn't list or
     // a domain not approved ends it here, before anyone is asked for a password.
-    let listed = list::parse(&link.apps(list::MAX_LIST_BYTES).await?)?;
+    let listed = list::parse(&link.apps(list::MAX_LIST_BYTES).await?, link.server())?;
     list::narrow(&listed, &typed, true)?;
     if let Some(f) = flag.as_deref().filter(|f| *f != listed.domain) {
         return Err(ErrorInfo::new(ErrorCode::DomainNotApproved, format!("the server says its apps' names are under {}, not {f}; nothing was changed", listed.domain)));
@@ -240,25 +235,17 @@ pub async fn run(o: Options) -> Result<(), ErrorInfo> {
 /// The domain the person approves for the server's names: `--domain` (`given`, already compared),
 /// the one approved before, or the answer to a question asked here. Kept by the agent once up.
 async fn approve(server: &str, domain: &str, given: bool) -> Result<String, ErrorInfo> {
-    if given {
-        return Ok(domain.to_string());
-    }
     let server = server.to_string();
-    let kept = tokio::task::spawn_blocking(move || Book::load().servers.remove(&server).and_then(|s| s.domain)).await.ok().flatten();
-    if kept.as_deref() == Some(domain) {
-        return Ok(domain.to_string());
-    }
-    let before = kept.map(|k| format!("This server's names were under {k}; it now says {domain}. ")).unwrap_or_default();
-    let refused = || {
-        ErrorInfo::new(
-            ErrorCode::DomainNotApproved,
-            format!("{before}Names under {domain} weren't approved for this computer. To approve them, run magicpipes up --domain {domain}; to go without names, --no-names."),
-        )
+    let kept = match given {
+        true => None,
+        false => tokio::task::spawn_blocking(move || Book::load().servers.remove(&server).and_then(|s| s.domain)).await.ok().flatten(),
     };
-    if !std::io::stdin().is_terminal() {
-        return Err(refused());
-    }
-    eprint!("{}", shown(&format!("{before}Names under {domain} will lead to this server's apps on this computer. Continue? [y/N] ")));
+    let ask = match approval(domain, given, kept.as_deref(), std::io::stdin().is_terminal()) {
+        Approval::Approved => return Ok(domain.to_string()),
+        Approval::Refused(e) => return Err(e),
+        Approval::Ask(question) => question,
+    };
+    eprint!("{}", shown(&ask));
     let answer = tokio::task::spawn_blocking(|| {
         let mut line = String::new();
         let _ = std::io::stdin().lock().take(MAX_ANSWER).read_line(&mut line);
@@ -268,8 +255,39 @@ async fn approve(server: &str, domain: &str, given: bool) -> Result<String, Erro
     .unwrap_or_default();
     match answer.trim().to_ascii_lowercase().as_str() {
         "y" | "yes" => Ok(domain.to_string()),
-        _ => Err(refused()),
+        _ => Err(not_approved(domain, kept.as_deref())),
     }
+}
+
+/// What approving the server's `domain` comes to, before anyone is asked.
+#[derive(Debug)]
+enum Approval {
+    Approved,
+    /// The question to ask at the terminal.
+    Ask(String),
+    Refused(ErrorInfo),
+}
+
+/// `--domain` naming the server's domain (`given`) is the person's approval, the only one that
+/// changes what's kept; the domain kept for the server is approved already; anything else is asked
+/// at a terminal and refused without one.
+fn approval(domain: &str, given: bool, kept: Option<&str>, terminal: bool) -> Approval {
+    if given || kept == Some(domain) {
+        return Approval::Approved;
+    }
+    if !terminal {
+        return Approval::Refused(not_approved(domain, kept));
+    }
+    let before = kept.map(|k| format!("This server's names were under {k}; it now says {domain}. ")).unwrap_or_default();
+    Approval::Ask(format!("{before}Names under {domain} will lead to this server's apps on this computer. Continue? [y/N] "))
+}
+
+fn not_approved(domain: &str, kept: Option<&str>) -> ErrorInfo {
+    let before = kept.map(|k| format!("This server's names were under {k}; it now says {domain}. ")).unwrap_or_default();
+    ErrorInfo::new(
+        ErrorCode::DomainNotApproved,
+        format!("{before}Names under {domain} weren't approved for this computer. To approve them, run magicpipes up --domain {domain}; to go without names, --no-names."),
+    )
 }
 
 fn notice(o: &Options, text: &str) {
@@ -356,14 +374,10 @@ fn print_list(o: &Options, data: &Value) {
     }
     let apps = data["apps"].as_array().cloned().unwrap_or_default();
     let count = if apps.len() == 1 { "1 app".to_string() } else { format!("{} apps", apps.len()) };
-    println!("Connected to {}, as you. {count}:\n", shown(data["server"].as_str().unwrap_or_default()));
-    let width = apps.iter().map(|a| shown_at(a).chars().count()).max().unwrap_or(0);
-    for app in &apps {
-        let state = if app["online"] == false { "offline" } else { "" };
-        let kind = shown(app["kind"].as_str().unwrap_or_default()).to_uppercase();
-        let title = app["title"].as_str().map(shown).unwrap_or_default();
-        let line = format!("  {:<width$}  {kind:<4}  {title}  {state}", shown_at(app));
-        println!("{}", line.trim_end());
+    let whom = data["as"].as_str().map_or_else(|| "you".to_string(), |a| shown(a).into_owned());
+    println!("Connected to {}, as {whom}. {count}:\n", shown(data["server"].as_str().unwrap_or_default()));
+    for line in crate::app_lines(&apps) {
+        println!("{line}");
     }
     if o.detach {
         println!("\nRun magicpipes down to disconnect.");
@@ -567,7 +581,7 @@ fn said(json: bool, stopped: Option<Value>, cleared: bool) -> Result<(), ErrorIn
 }
 
 /// How long `list` waits for the server's list of apps before showing what it has without it.
-const LIST_WAIT: Duration = Duration::from_secs(5);
+const LIST_WAIT: Duration = Duration::from_secs(2);
 
 /// For `list` while not up: what the person may open, as the server lists it for the pass this
 /// computer keeps (the enrolled server's, or the only one kept), each app at the name `up` gives it.
@@ -584,7 +598,7 @@ pub async fn may_open() -> Option<Value> {
     let options = LinkOptions { server: Some(&server), ca_pem: None, api_token: None, no_browser: true, quiet: true, command: "up", interactive: false };
     let link = Link::new(&options).ok()?;
     let v = tokio::time::timeout(LIST_WAIT, link.apps(list::MAX_LIST_BYTES)).await.ok()?.ok()?;
-    let listed = list::parse(&v).ok()?;
+    let listed = list::parse(&v, link.server()).ok()?;
     let apps: Vec<Value> = listed
         .apps
         .iter()
@@ -599,15 +613,40 @@ pub async fn may_open() -> Option<Value> {
             v
         })
         .collect();
-    Some(json!({ "server": link.server(), "domain": listed.domain, "apps": apps }))
-}
-
-/// When the sign-in `up` uses for `server` ends (Unix seconds), if this computer keeps one.
-pub fn signed_in_until(server: &str) -> Option<i64> {
-    state::ConnectPasses::load().passes.remove(server).map(|p| p.expires_at)
+    let mut out = json!({ "server": link.server(), "domain": listed.domain, "apps": apps });
+    if let Some(a) = &listed.as_whom {
+        out["as"] = json!(a);
+    }
+    Some(out)
 }
 
 /// `magicpipes up-helper`, the hidden command `up` runs through `sudo`.
 pub fn helper_main(domain: Option<String>) -> std::process::ExitCode {
     helper::main(domain)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The control the names rest on: nothing the server says becomes a name without the person's
+    /// yes. Approved only by `--domain` naming the server's domain or by what's kept for it; asked
+    /// at a terminal, refused without one; a domain that changed says what it was.
+    #[test]
+    fn a_domain_is_approved_only_by_the_person() {
+        assert!(matches!(approval("t.test", false, Some("t.test"), false), Approval::Approved), "kept for the server");
+        assert!(matches!(approval("evil.example", true, Some("t.test"), false), Approval::Approved), "--domain naming it: the person's approval");
+        match approval("t.test", false, None, false) {
+            Approval::Refused(e) => assert!(e.is(ErrorCode::DomainNotApproved) && e.message.contains("--domain t.test"), "{e:?}"),
+            other => panic!("nothing kept, no terminal: {other:?}"),
+        }
+        match approval("evil.example", false, Some("t.test"), false) {
+            Approval::Refused(e) => assert!(e.is(ErrorCode::DomainNotApproved) && e.message.contains("were under t.test"), "{e:?}"),
+            other => panic!("another domain, no terminal: {other:?}"),
+        }
+        match approval("evil.example", false, Some("t.test"), true) {
+            Approval::Ask(q) => assert!(q.contains("were under t.test") && q.contains("evil.example") && q.ends_with("[y/N] "), "{q}"),
+            other => panic!("another domain at a terminal: {other:?}"),
+        }
+    }
 }

@@ -1292,7 +1292,8 @@ async fn list(out: Output) -> Result<(), ErrorInfo> {
             println!();
         }
         let signed_out = if up["signed_in"] == false { "; your sign-in has ended, so run magicpipes up again" } else { "" };
-        println!("Reaching from {} (magicpipes up){signed_out}:", shown_str(&up["server"]));
+        let whom = up["as"].as_str().map(|a| format!(" as {}", shown(a))).unwrap_or_default();
+        println!("Reaching from {}{whom} (magicpipes up){signed_out}:", shown_str(&up["server"]));
         print_apps(apps);
     } else if let Some(apps) = may_open["apps"].as_array().filter(|a| !a.is_empty()) {
         if !tunnels.is_empty() {
@@ -1314,17 +1315,34 @@ async fn list(out: Output) -> Result<(), ErrorInfo> {
 /// Apps as `list` shows them: where each is, its kind, its title, and whether it's offline. Not up,
 /// an app is at its name and the port it will have.
 fn print_apps(apps: &[Value]) {
-    let at = |a: &Value| match a["port"].as_u64() {
-        Some(p) => format!("{}:{p}", shown(a["hostname"].as_str().or(a["address"].as_str()).unwrap_or("?"))),
-        None => shown(a["hostname"].as_str().or(a["address"].as_str()).unwrap_or("?")).into_owned(),
-    };
-    let width = apps.iter().map(|a| at(a).chars().count()).max().unwrap_or(0);
-    for a in apps {
-        let state = if a["online"] == false { "offline" } else { "" };
-        let title = a["title"].as_str().map(shown).unwrap_or_default();
-        let line = format!("  {:<width$}  {:<4}  {title}  {state}", at(a), shown_str(&a["kind"]).to_uppercase());
-        println!("{}", line.trim_end());
+    for line in app_lines(apps) {
+        println!("{line}");
     }
+}
+
+/// One line per app, as `up` and `list` show them: where it is, its kind, its title, and whether
+/// it's offline. An app at a name is named by it; where any app has only an address, every line
+/// starts with the app's name. Columns are as wide as their longest value; text from the server
+/// goes through `shown()`.
+pub(crate) fn app_lines(apps: &[Value]) -> Vec<String> {
+    let at = |a: &Value| {
+        let host = shown(a["hostname"].as_str().or(a["address"].as_str()).unwrap_or("?")).into_owned();
+        match a["port"].as_u64() {
+            Some(p) => format!("{host}:{p}"),
+            None => host,
+        }
+    };
+    let named = apps.iter().any(|a| a["hostname"].as_str().is_none());
+    let name = |a: &Value| if named { shown_str(&a["name"]).into_owned() } else { String::new() };
+    let (nw, aw) = (apps.iter().map(|a| name(a).chars().count()).max().unwrap_or(0), apps.iter().map(|a| at(a).chars().count()).max().unwrap_or(0));
+    apps.iter()
+        .map(|a| {
+            let state = if a["online"] == false { "offline" } else { "" };
+            let title = a["title"].as_str().map(shown).unwrap_or_default();
+            let first = if named { format!("{:<nw$}  ", name(a)) } else { String::new() };
+            format!("  {first}{:<aw$}  {:<4}  {title}  {state}", at(a), shown_str(&a["kind"]).to_uppercase()).trim_end().to_string()
+        })
+        .collect()
 }
 
 async fn status(out: Output) -> Result<(), ErrorInfo> {
@@ -1334,8 +1352,7 @@ async fn status(out: Output) -> Result<(), ErrorInfo> {
         Err(e) if e.is(ErrorCode::AgentNotRunning) => None,
         Err(e) => return Err(e),
     };
-    #[allow(unused_mut)]
-    let mut data = json!({
+    let data = json!({
         "logged_in": cfg.is_some(),
         "server": cfg.as_ref().map(|c| c.server.clone()),
         "agent_id": cfg.as_ref().map(|c| c.agent_id.clone()),
@@ -1349,12 +1366,6 @@ async fn status(out: Output) -> Result<(), ErrorInfo> {
         // Reaching apps (`magicpipes up`), or null.
         "up": agent.as_ref().map(|a| a["up"].clone()).unwrap_or(Value::Null),
     });
-    // When the sign-in `up` uses ends.
-    #[cfg(unix)]
-    if let Some(server) = data["up"]["server"].as_str().map(str::to_string) {
-        let until = tokio::task::spawn_blocking(move || up::signed_in_until(&server)).await.ok().flatten();
-        data["up"]["signed_in_until"] = until.map_or(Value::Null, |t| json!(magicpipes_core::rfc3339(t)));
-    }
     if out.json {
         print_json(&data);
         return Ok(());
@@ -1386,14 +1397,13 @@ async fn status(out: Output) -> Result<(), ErrorInfo> {
             n => format!("{} apps", n.unwrap_or(0)),
         };
         let how = if up["attached"] == true { "magicpipes up is attached" } else { "until magicpipes down" };
-        println!("Up:         {apps} from {}, since {} ({how})", shown_str(&up["server"]), shown_str(&up["since"]));
+        let whom = up["as"].as_str().map(|a| format!(", as {}", shown(a))).unwrap_or_default();
+        println!("Up:         {apps} from {}{whom}, since {} ({how})", shown_str(&up["server"]), shown_str(&up["since"]));
         match (up["signed_in"].as_bool(), up["signed_in_until"].as_str()) {
             (Some(false), _) => println!("Sign-in:    ended; connections are refused until you run magicpipes up again"),
             (_, Some(until)) => println!("Sign-in:    until {}", shown(until)),
             _ => {}
         }
-    } else {
-        println!("Up:         no; magicpipes up reaches the apps you may open");
     }
     Ok(())
 }
@@ -1475,6 +1485,24 @@ async fn logs(lines: usize, follow: bool) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every line names its app: by its name under the domain, or, where an app has only an
+    /// address, by its name first, in a column as wide as the longest.
+    #[test]
+    fn every_app_line_names_its_app() {
+        let long = "warehouse-reporting-replica-eu-central-1";
+        let apps = [
+            json!({ "name": "db", "kind": "tcp", "address": "127.0.0.1", "port": 21311, "title": "Orders database", "online": true }),
+            json!({ "name": long, "kind": "ssh", "address": "127.0.0.1", "port": 21312, "online": false }),
+        ];
+        let lines = app_lines(&apps);
+        assert_eq!(lines[0], format!("  db{}  127.0.0.1:21311  TCP   Orders database", " ".repeat(long.len() - 2)));
+        assert!(lines[1].starts_with(&format!("  {long}  127.0.0.1:21312  SSH")) && lines[1].ends_with("offline"), "{}", lines[1]);
+        let named = [json!({ "name": "db", "kind": "tcp", "hostname": "db.t.example.com", "port": 5432 })];
+        assert_eq!(app_lines(&named), ["  db.t.example.com:5432  TCP"], "a name says it already");
+        let hostile = [json!({ "name": "db\u{1b}[2J", "kind": "tcp", "address": "127.0.0.1", "port": 1, "title": "t\u{7}" })];
+        assert!(!app_lines(&hostile)[0].contains('\u{1b}') && !app_lines(&hostile)[0].contains('\u{7}'));
+    }
 
     #[test]
     fn a_servers_text_reaches_the_terminal_without_controls() {

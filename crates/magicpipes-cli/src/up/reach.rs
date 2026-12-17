@@ -143,6 +143,8 @@ struct Running {
     signed_out: AtomicBool,
     /// A domain or list the server gave that wasn't followed, so it's said once.
     refused: Mutex<Option<String>>,
+    /// Whom the server says the list is for (its last answer's `as`).
+    as_whom: Mutex<Option<String>>,
     /// Where each app's listener reports a refusal that may end it ([`connect::ends_serving`]).
     fatal: mpsc::Sender<Refusal>,
     fatal_rx: Mutex<Option<mpsc::Receiver<Refusal>>>,
@@ -203,6 +205,7 @@ impl Running {
             refresh: Notify::new(),
             signed_out: AtomicBool::new(false),
             refused: Mutex::default(),
+            as_whom: Mutex::default(),
             fatal,
             fatal_rx: Mutex::new(Some(fatal_rx)),
         })
@@ -219,7 +222,11 @@ impl Running {
 
     fn listed(&self) -> Value {
         let apps: Vec<Value> = self.apps.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|e| e.app.json()).collect();
-        json!({ "server": self.server, "domain": self.domain, "signed_in": !self.signed_out.load(Ordering::SeqCst), "apps": apps })
+        let mut v = json!({ "server": self.server, "domain": self.domain, "signed_in": !self.signed_out.load(Ordering::SeqCst), "apps": apps });
+        if let Some(a) = self.as_whom.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            v["as"] = json!(a);
+        }
+        v
     }
 
     /// Serves one app's listener on its own task until `stop`, or the `up` ends.
@@ -245,7 +252,11 @@ impl Running {
     fn signed_out(&self) {
         if !self.signed_out.swap(true, Ordering::SeqCst) {
             tracing::info!("magicpipes up: the sign-in ended; connections are refused until a new one");
-            let text = "Your sign-in has ended, so connections are refused until you sign in again with magicpipes up.".to_string();
+            let text = if self.link.token_was_refused() {
+                "The server refused the API token, so connections are refused; run magicpipes up again with a valid one.".to_string()
+            } else {
+                "Your sign-in has ended, so connections are refused until you sign in again with magicpipes up.".to_string()
+            };
             if let Some(tx) = self.attached.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
                 let _ = tx.try_send(IpcEvent::Notice { text, sign_in: self.link.carried().1.is_none() });
             }
@@ -309,15 +320,23 @@ impl Reach {
             Some(r) => {
                 let apps = r.apps.lock().unwrap_or_else(|e| e.into_inner()).len();
                 let attached = r.attached.lock().unwrap_or_else(|e| e.into_inner()).is_some();
-                json!({
+                let signed_in = !r.signed_out.load(Ordering::SeqCst);
+                // The pass in use, as this agent holds it: an API token's, or the sign-in's.
+                let until = r.link.pass_ends().filter(|_| signed_in).map(magicpipes_core::rfc3339);
+                let mut v = json!({
                     "server": r.server,
                     "since": magicpipes_core::rfc3339(r.since),
                     "apps": apps,
-                    "signed_in": !r.signed_out.load(Ordering::SeqCst),
+                    "signed_in": signed_in,
+                    "signed_in_until": until,
                     "attached": attached,
                     "detached": r.detach,
                     "admin": r.admin,
-                })
+                });
+                if let Some(a) = r.as_whom.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                    v["as"] = json!(a);
+                }
+                v
             }
             None => Value::Null,
         }
@@ -745,7 +764,7 @@ fn spawn_serving(reach: Arc<Reach>, running: Arc<Running>, listeners: Vec<Listen
 type Fetched = Pin<Box<dyn Future<Output = Result<list::List, ErrorInfo>> + Send>>;
 
 fn fetch(link: Arc<Link>) -> Fetched {
-    Box::pin(async move { list::parse(&link.apps(list::MAX_LIST_BYTES).await?) })
+    Box::pin(async move { list::parse(&link.apps(list::MAX_LIST_BYTES).await?, link.server()) })
 }
 
 /// Keeps the apps as the server lists them until it goes down or moves, or the helper goes away.
@@ -809,6 +828,7 @@ async fn follow(r: &Arc<Running>, got: Result<list::List, ErrorInfo>) {
     if r.signed_out.swap(false, Ordering::SeqCst) {
         r.notice("Signed in again: connections go through.".into());
     }
+    *r.as_whom.lock().unwrap_or_else(|e| e.into_inner()) = listed.as_whom.clone();
     if let Some(approved) = r.domain.as_deref().filter(|d| *d != listed.domain) {
         return r.refuse(format!(
             "The server now says its apps' names are under {}, not {approved}, which you approved; the list isn't followed until you approve it (magicpipes down, then magicpipes up).",
@@ -1007,7 +1027,7 @@ async fn set_up(req: UpRequest, stream: &mut UnixStream, held: &mut Option<Helpe
 
     // What the person may reach, before anything is set up: a refusal ends it here, before anyone
     // is asked for a password.
-    let listed = list::parse(&link.apps(list::MAX_LIST_BYTES).await?)?;
+    let listed = list::parse(&link.apps(list::MAX_LIST_BYTES).await?, link.server())?;
     let chosen = list::narrow(&listed, &typed, true)?;
     let domain = req.domain.clone().filter(|_| req.helper && !req.no_names);
     if let Some(d) = domain.as_deref().filter(|d| *d != listed.domain) {
@@ -1070,7 +1090,9 @@ async fn set_up(req: UpRequest, stream: &mut UnixStream, held: &mut Option<Helpe
     let (listeners, handed): (Vec<Listener>, Vec<Option<OwnedFd>>) = listeners.into_iter().unzip();
     let entries = apps.into_iter().zip(handed).map(|(app, handed)| Entry { app, stop: CancellationToken::new(), handed }).collect();
     let start = Start { server, domain, names: req.names, since: magicpipes_core::unix_now(), detach: req.detach, link, helper, down, awaiting: false };
-    Ok((Running::new(start, entries), listeners, before, after))
+    let running = Running::new(start, entries);
+    *running.as_whom.lock().unwrap_or_else(|e| e.into_inner()) = listed.as_whom;
+    Ok((running, listeners, before, after))
 }
 
 /// Each app's listener, and another descriptor for it to hand on: where an ordinary user may listen

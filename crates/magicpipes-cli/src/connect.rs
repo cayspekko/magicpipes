@@ -18,6 +18,7 @@ use std::collections::HashMap;
 use std::io::IsTerminal;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -162,6 +163,13 @@ pub(crate) struct Link {
     /// The last signed-in pass the server refused, never presented again: each refusal counts
     /// against this address's failed attempts, so a dead pass is dropped, not retried.
     refused: std::sync::Mutex<Option<String>>,
+    /// When the pass in use expires (Unix seconds), 0 with none: what `status` says.
+    expires: AtomicI64,
+    /// A pass traded for the API token was refused and another traded, not yet seen to work: a
+    /// second refusal means the token itself is no good.
+    retraded: AtomicBool,
+    /// The server refused the API token: it's never presented again by this link.
+    token_refused: AtomicBool,
 }
 
 impl Link {
@@ -189,8 +197,10 @@ impl Link {
         // An API token stands for its own person, whoever signed in on this computer.
         let pass = if api_token.is_none() { saved.map(|s| (s.pass, s.expires_at, unix_now())) } else { None };
         let (no_browser, quiet, command, interactive) = (o.no_browser, o.quiet, o.command, o.interactive);
+        let expires = AtomicI64::new(pass.as_ref().map_or(0, |(_, e, _)| *e));
         let (pass, refused) = (tokio::sync::Mutex::new(pass), std::sync::Mutex::new(None));
-        Ok(Self { server, tls, ca_pem, api_token, no_browser, quiet, command, interactive, pass, refused })
+        let (retraded, token_refused) = (AtomicBool::new(false), AtomicBool::new(false));
+        Ok(Self { server, tls, ca_pem, api_token, no_browser, quiet, command, interactive, pass, refused, expires, retraded, token_refused })
     }
 
     /// The server's management URL.
@@ -205,6 +215,29 @@ impl Link {
         (self.ca_pem.as_deref(), self.api_token.as_deref())
     }
 
+    /// When the pass in use ends (Unix seconds), if there is one.
+    #[cfg(unix)]
+    pub(crate) fn pass_ends(&self) -> Option<i64> {
+        Some(self.expires.load(Ordering::Relaxed)).filter(|e| *e > 0)
+    }
+
+    /// Whether the server refused the API token this link was given.
+    #[cfg(unix)]
+    pub(crate) fn token_was_refused(&self) -> bool {
+        self.token_refused.load(Ordering::SeqCst)
+    }
+
+    /// Keeps `pass` (or none) as the one in use.
+    fn keep(&self, current: &mut Option<(String, i64, i64)>, pass: Option<(String, i64, i64)>) {
+        self.expires.store(pass.as_ref().map_or(0, |(_, e, _)| *e), Ordering::Relaxed);
+        *current = pass;
+    }
+
+    /// A pass was seen to work: a refusal after this one is a new one's.
+    fn worked(&self) {
+        self.retraded.store(false, Ordering::SeqCst);
+    }
+
     /// Signs in again after the agent found the pass refused (`up`).
     #[cfg(unix)]
     pub(crate) async fn sign_in_again(&self) -> Result<(), ErrorInfo> {
@@ -215,6 +248,9 @@ impl Link {
     /// The pass to present: the current one while it lasts; with an API token, a new one once
     /// this one has been held a while or is about to end (`token_pass_serves`).
     async fn pass(&self) -> Result<String, ErrorInfo> {
+        if self.api_token.is_some() && self.token_refused.load(Ordering::SeqCst) {
+            return Err(token_refused());
+        }
         let mut current = self.pass.lock().await;
         let now = unix_now();
         let (left, held) = current.as_ref().map_or((0, 0), |(_, expires, since)| (expires - now, now - since));
@@ -224,11 +260,17 @@ impl Link {
             (_, Some(token)) => {
                 let (status, v) =
                     https::call(&self.server, Method::POST, "/api/v1/passes", &self.tls, Some(token), None).await.map_err(|e| crate::unreachable_server(&e))?;
+                if status == StatusCode::UNAUTHORIZED {
+                    // Never presented again: each refusal counts against this address.
+                    self.token_refused.store(true, Ordering::SeqCst);
+                    self.keep(&mut current, None);
+                    return Err(token_refused());
+                }
                 if !status.is_success() {
                     return Err(error_from(status, &v, "the server refused the API token"));
                 }
                 let pass = v["pass"].as_str().ok_or_else(|| ErrorInfo::new(ErrorCode::Protocol, "unexpected answer to the API token"))?.to_string();
-                *current = Some((pass.clone(), v["expires_at"].as_i64().unwrap_or(0), now));
+                self.keep(&mut current, Some((pass.clone(), v["expires_at"].as_i64().unwrap_or(0), now)));
                 Ok(pass)
             }
             (_, None) => Err(signed_out(self.command)),
@@ -258,26 +300,48 @@ impl Link {
         if let Err(e) = saved.save() {
             eprintln!("Warning: couldn't keep the sign-in for next time: {e:#}");
         }
-        *self.pass.lock().await = Some((pass, expires_at, unix_now()));
+        let mut current = self.pass.lock().await;
+        self.keep(&mut current, Some((pass, expires_at, unix_now())));
+        self.worked();
         Ok(())
     }
 
-    /// Drops a signed-in pass the server refused, so that no connection presents it again; with an
-    /// API token, a new pass is traded for it instead.
+    /// Drops a pass the server refused, so that no connection presents it again. With an API token,
+    /// one new pass is traded for it; if that one is refused too before it worked, the token is
+    /// taken as refused. A signed-in pass is also taken out of `connect.json`, if it's still the one
+    /// kept there, so neither a later run nor a new agent presents it again.
     async fn drop_refused(&self, pass: &str) {
+        let dropped = {
+            let mut current = self.pass.lock().await;
+            let matches = current.as_ref().is_some_and(|(p, ..)| p == pass);
+            if matches {
+                self.keep(&mut current, None);
+            }
+            matches
+        };
         if self.api_token.is_some() {
+            if dropped && self.retraded.swap(true, Ordering::SeqCst) {
+                self.token_refused.store(true, Ordering::SeqCst);
+            }
             return;
         }
-        let mut current = self.pass.lock().await;
-        if current.as_ref().is_some_and(|(p, ..)| p == pass) {
-            *current = None;
-        }
         *self.refused.lock().unwrap_or_else(|e| e.into_inner()) = Some(pass.to_string());
+        let (server, pass) = (self.server.clone(), pass.to_string());
+        let _ = tokio::task::spawn_blocking(move || {
+            let mut saved = ConnectPasses::load();
+            if saved.passes.get(&server).is_some_and(|s| s.pass == pass) {
+                saved.passes.remove(&server);
+                let _ = saved.save();
+            }
+        })
+        .await;
     }
 
     /// Forgets a pass the server no longer takes.
     async fn forget(&self) {
-        *self.pass.lock().await = None;
+        let mut current = self.pass.lock().await;
+        self.keep(&mut current, None);
+        drop(current);
         let mut saved = ConnectPasses::load();
         if saved.passes.remove(&self.server).is_some() {
             let _ = saved.save();
@@ -311,6 +375,7 @@ impl Link {
                 return Err(ErrorInfo::new(ErrorCode::ServerOutdated, "this server is too old to list your apps for magicpipes up; it needs a newer magicpipesd"));
             }
             if status.is_success() {
+                self.worked();
                 return Ok(v);
             }
             if status == StatusCode::UNAUTHORIZED {
@@ -339,7 +404,7 @@ impl Link {
         let refused = self.refused.lock().unwrap_or_else(|e| e.into_inner()).clone();
         match saved {
             Some(s) if current.as_ref().is_none_or(|(p, ..)| *p != s.pass) && refused.as_deref() != Some(s.pass.as_str()) && s.expires_at > unix_now() => {
-                *current = Some((s.pass, s.expires_at, unix_now()));
+                self.keep(&mut current, Some((s.pass, s.expires_at, unix_now())));
                 true
             }
             _ => false,
@@ -363,6 +428,7 @@ impl Link {
             let resp = https::send(stream, req).await.map_err(|e| crate::unreachable_server(&e))?;
             if resp.status() == StatusCode::SWITCHING_PROTOCOLS {
                 let upgraded = hyper::upgrade::on(resp).await.map_err(|e| ErrorInfo::new(ErrorCode::Protocol, format!("the connection didn't switch over: {e}")))?;
+                self.worked();
                 return Ok(TokioIo::new(upgraded));
             }
             let status = resp.status();
@@ -381,6 +447,10 @@ impl Link {
 /// The CA certificate at `--ca-cert`, if given.
 pub(crate) fn read_ca(path: Option<&std::path::Path>) -> Result<Option<String>, ErrorInfo> {
     path.map(|p| std::fs::read_to_string(p).map_err(|e| ErrorInfo::new(ErrorCode::ConfigError, format!("reading {}: {e}", p.display())))).transpose()
+}
+
+fn token_refused() -> ErrorInfo {
+    ErrorInfo::new(ErrorCode::Unauthenticated, "the server refused the API token; run magicpipes up again with a valid one")
 }
 
 pub(crate) fn signed_out(command: &str) -> ErrorInfo {
