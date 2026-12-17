@@ -438,7 +438,28 @@ async fn attached(o: &Options, link: &Link, mut reader: BufReader<tokio::net::un
                 return Err(e);
             }
             Some(_) => return Err(odd()),
-            None => return Err(ErrorInfo::new(ErrorCode::AgentUnavailable, "the agent stopped, so the apps are disconnected")),
+            // No last line: a new agent may hold the `up`, waiting for this command.
+            None => match rejoin_after_eof().await {
+                Some(attached) => (reader, w) = attached,
+                None => return Err(ErrorInfo::new(ErrorCode::AgentUnavailable, "the agent stopped, so the apps are disconnected")),
+            },
+        }
+    }
+}
+
+/// How long the command keeps asking an agent that answers but holds no `up` for it yet (one
+/// taking over, still setting up) after its agent's connection ended without a word.
+const EOF_REJOIN: Duration = Duration::from_secs(2);
+
+/// After the agent's connection ended without a last line: attaches to a new agent that took the
+/// `up` over, if one did. With no agent there (it was killed, nothing took over), gives up at once.
+async fn rejoin_after_eof() -> Option<(BufReader<tokio::net::unix::OwnedReadHalf>, tokio::net::unix::OwnedWriteHalf)> {
+    let deadline = tokio::time::Instant::now() + EOF_REJOIN;
+    loop {
+        match tokio::time::timeout_at(deadline, rejoin_once()).await {
+            Ok(Ok(attached)) => return Some(attached),
+            Ok(Err(e)) if e.is(ErrorCode::NotFound) && tokio::time::Instant::now() < deadline => tokio::time::sleep(Duration::from_millis(100)).await,
+            _ => return None,
         }
     }
 }
@@ -465,28 +486,30 @@ async fn going_down(mut reader: BufReader<tokio::net::unix::OwnedReadHalf>, mut 
     }
 }
 
+/// One attempt at attaching to an agent that took over and waits for this command.
+async fn rejoin_once() -> Result<(BufReader<tokio::net::unix::OwnedReadHalf>, tokio::net::unix::OwnedWriteHalf), ErrorInfo> {
+    let stream = client::connect().await.ok_or_else(|| ErrorInfo::new(ErrorCode::AgentUnavailable, "no agent took over"))?;
+    let (r, mut w) = stream.into_split();
+    let request = UpRequest { rejoin: true, ..UpRequest::default() };
+    ipc::write_line(&mut w, &IpcRequest::Up(Box::new(request))).await.map_err(unavailable)?;
+    let mut reader = BufReader::new(r);
+    let mut line = Vec::new();
+    loop {
+        match ipc::read_event(&mut reader, &mut line).await? {
+            Some(IpcEvent::Up { .. }) => return Ok((reader, w)),
+            Some(IpcEvent::Notice { .. }) => {}
+            Some(IpcEvent::Error(e)) => return Err(e),
+            Some(_) => return Err(odd()),
+            None => return Err(ErrorInfo::new(ErrorCode::AgentUnavailable, "the new agent closed the connection")),
+        }
+    }
+}
+
 /// Attaches to the new agent that took over, which waits a few seconds for this.
 async fn rejoin() -> Result<(BufReader<tokio::net::unix::OwnedReadHalf>, tokio::net::unix::OwnedWriteHalf), ErrorInfo> {
     let deadline = tokio::time::Instant::now() + REJOIN_WAIT;
     loop {
-        let attempt = async {
-            let stream = client::connect().await.ok_or_else(|| ErrorInfo::new(ErrorCode::AgentUnavailable, "no agent took over"))?;
-            let (r, mut w) = stream.into_split();
-            let request = UpRequest { rejoin: true, ..UpRequest::default() };
-            ipc::write_line(&mut w, &IpcRequest::Up(Box::new(request))).await.map_err(unavailable)?;
-            let mut reader = BufReader::new(r);
-            let mut line = Vec::new();
-            loop {
-                match ipc::read_event(&mut reader, &mut line).await? {
-                    Some(IpcEvent::Up { .. }) => return Ok((reader, w)),
-                    Some(IpcEvent::Notice { .. }) => {}
-                    Some(IpcEvent::Error(e)) => return Err(e),
-                    Some(_) => return Err(odd()),
-                    None => return Err(ErrorInfo::new(ErrorCode::AgentUnavailable, "the new agent closed the connection")),
-                }
-            }
-        };
-        match attempt.await {
+        match rejoin_once().await {
             Ok(attached) => return Ok(attached),
             Err(e) if tokio::time::Instant::now() < deadline && (e.is(ErrorCode::NotFound) || e.is(ErrorCode::AgentUnavailable)) => {
                 tokio::time::sleep(Duration::from_millis(100)).await;

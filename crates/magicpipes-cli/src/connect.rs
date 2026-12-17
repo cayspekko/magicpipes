@@ -219,6 +219,34 @@ impl Link {
         (self.ca_pem.as_deref(), self.api_token.as_deref())
     }
 
+    /// What a new agent taking over needs so as not to start again: the pass traded for the API
+    /// token (when it expires, when it was got), and whether the server refused the token, which
+    /// is then never presented again there either. A pass from signing in isn't carried: it is
+    /// kept in connect.json, which the new agent reads. Nothing while a pass is being renewed.
+    #[cfg(unix)]
+    pub(crate) fn carried_pass(&self) -> (Option<(String, i64, i64)>, bool) {
+        let pass = match &self.api_token {
+            Some(_) => self.pass.try_lock().ok().and_then(|p| p.clone()),
+            None => None,
+        };
+        (pass, self.token_refused.load(Ordering::SeqCst))
+    }
+
+    /// Takes what [`carried_pass`](Self::carried_pass) gave, on a link of the same API token.
+    #[cfg(unix)]
+    pub(crate) fn adopt_pass(&self, pass: Option<(String, i64, i64)>, token_refused: bool) {
+        if self.api_token.is_none() {
+            return;
+        }
+        if token_refused {
+            self.token_refused.store(true, Ordering::SeqCst);
+        } else if let Some(pass) = pass.filter(|(p, e, _)| !p.is_empty() && *e > unix_now())
+            && let Ok(mut current) = self.pass.try_lock()
+        {
+            self.keep(&mut current, Some(pass));
+        }
+    }
+
     /// When the pass in use ends (Unix seconds), if there is one.
     #[cfg(unix)]
     pub(crate) fn pass_ends(&self) -> Option<i64> {

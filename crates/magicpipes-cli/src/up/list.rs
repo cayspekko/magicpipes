@@ -18,7 +18,7 @@ pub const MAX_LIST_BYTES: usize = 1 << 20;
 /// The most of a title kept, in characters (the server allows 40).
 const MAX_TITLE: usize = 80;
 /// The most of whom the list is for kept, in characters (an email address is at most 254).
-const MAX_AS: usize = 254;
+pub(crate) const MAX_AS: usize = 254;
 /// The most of a name the server sent that a refusal quotes, in characters.
 const MAX_QUOTED: usize = 64;
 

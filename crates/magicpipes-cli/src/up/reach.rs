@@ -95,7 +95,7 @@ pub struct Reach {
     /// Whether it's down, for whoever waits for that.
     down: watch::Sender<bool>,
     /// Connections still open through an `up` handed to a new agent, which this one lets finish.
-    draining: Mutex<Option<Arc<Semaphore>>>,
+    draining: Mutex<Option<(Arc<Semaphore>, CancellationToken)>>,
 }
 
 impl Default for Reach {
@@ -131,6 +131,9 @@ struct Running {
     why: Mutex<Option<ErrorInfo>>,
     /// Asks it to stop accepting, its connections left to finish: a new agent took over.
     moved: CancellationToken,
+    /// Once moved: the attached command was told so (or there was none to tell). The agent before
+    /// doesn't exit until then, or the command would read the end of its connection instead.
+    told: CancellationToken,
     /// The attached command's lines.
     attached: Arc<Mutex<Option<mpsc::Sender<IpcEvent>>>>,
     /// A new agent that took over waits for the command to attach again, and how serving ends,
@@ -199,6 +202,7 @@ impl Running {
             down: s.down,
             why: Mutex::default(),
             moved: CancellationToken::new(),
+            told: CancellationToken::new(),
             attached: Arc::default(),
             awaiting: AtomicBool::new(s.awaiting),
             finished: Mutex::default(),
@@ -342,9 +346,13 @@ impl Reach {
         }
     }
 
-    /// Connections still open through an `up` handed on, for the old agent's drain.
+    /// What the old agent's drain waits for after handing `up` on: the connections still open
+    /// through it, and one more until the attached command has been told it moved (within
+    /// [`WRITE_WITHIN`], so a command that doesn't read holds nothing up for longer).
     pub fn draining(&self) -> usize {
-        self.draining.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |s| connect::MAX_OPEN.saturating_sub(s.available_permits()))
+        self.draining.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |(open, told)| {
+            connect::MAX_OPEN.saturating_sub(open.available_permits()) + usize::from(!told.is_cancelled())
+        })
     }
 
     /// Goes down, whatever it's doing, and waits a while for that (the agent stopping).
@@ -535,6 +543,7 @@ impl Reach {
         let helper_fd = handed.remove(FD_HELPER);
         drop(handed);
         let link = link_for(Some(c.server.clone()), c.ca_pem.clone(), c.api_token.clone()).await?;
+        link.adopt_pass(c.pass.clone(), c.token_refused);
         let helper = match (c.admin, helper_fd) {
             (true, Some(fd)) => Some(Helper::adopt(fd).await?),
             (true, None) => return Err(ErrorInfo::new(ErrorCode::AgentProtocol, "the helper's socket wasn't handed over")),
@@ -571,6 +580,9 @@ impl Reach {
             awaiting: c.attached,
         };
         let running = Running::new(start, entries);
+        *running.as_whom.lock().unwrap_or_else(|e| e.into_inner()) = c.as_whom.map(|a| a.chars().take(list::MAX_AS).collect());
+        // A refused token stays refused here too: connections are refused, as they were.
+        running.signed_out.store(c.token_refused, Ordering::SeqCst);
         self.set(Slot::Up(running.clone()));
         let finished = spawn_serving(self.clone(), running.clone(), listeners, shutdown);
         if c.attached {
@@ -609,6 +621,7 @@ impl Reach {
             fds.push((format!("{FD_PREFIX}{FD_HELPER}"), h.socket().map_err(failed)?));
         }
         let (ca_pem, api_token) = running.link.carried();
+        let (pass, token_refused) = running.link.carried_pass();
         let c = Carried {
             server: running.server.clone(),
             ca_pem: ca_pem.map(str::to_string),
@@ -620,6 +633,9 @@ impl Reach {
             attached: running.attached.lock().unwrap_or_else(|e| e.into_inner()).is_some(),
             names: running.names.clone(),
             apps,
+            as_whom: running.as_whom.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+            pass,
+            token_refused,
         };
         let text = serde_json::to_vec(&c).map_err(|e| failed(std::io::Error::other(e)))?;
         if text.len() > MAX_CARRIED {
@@ -632,7 +648,7 @@ impl Reach {
     /// attached command to attach to the new agent. The helper is the new agent's now.
     pub fn moved(&self) {
         if let Some(r) = self.running() {
-            *self.draining.lock().unwrap_or_else(|e| e.into_inner()) = Some(r.open.clone());
+            *self.draining.lock().unwrap_or_else(|e| e.into_inner()) = Some((r.open.clone(), r.told.clone()));
             r.moved.cancel();
         }
     }
@@ -665,6 +681,17 @@ struct Carried {
     names: Vec<String>,
     /// The apps open, in the order of their listeners' descriptors.
     apps: Vec<App>,
+    /// Whom the list is for, as the server last said. Optional, like the next two: an agent of
+    /// IPC 15 without them ignores them, or, given none, says no `as` and no `signed_in_until`
+    /// until it next reads the list or trades a pass, as before.
+    #[serde(default, rename = "as", skip_serializing_if = "Option::is_none")]
+    as_whom: Option<String>,
+    /// The pass traded for the API token, when it expires and when it was got.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pass: Option<(String, i64, i64)>,
+    /// The server refused the API token: the new agent never presents it either.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    token_refused: bool,
 }
 
 /// How serving ended.
@@ -703,6 +730,7 @@ async fn attach(running: Arc<Running>, up: IpcEvent, mut rx: mpsc::Receiver<IpcE
                 if writing {
                     let _ = tokio::time::timeout(WRITE_WITHIN, ipc::write_line(&mut w, &last)).await;
                 }
+                running.told.cancel();
                 return;
             }
             Some(event) = rx.recv(), if writing => {
@@ -738,7 +766,13 @@ fn spawn_serving(reach: Arc<Reach>, running: Arc<Running>, listeners: Vec<Listen
         }
     }
     tokio::spawn(async move {
-        let outcome = serve(&running, &shutdown).await;
+        // Once handed on, it can only end as moved: the agent stopping afterwards (or anything
+        // else that fires at the same moment) never makes it go down here, and the helper, the new
+        // agent's now, is never let go.
+        let outcome = match serve(&running, &shutdown).await {
+            _ if running.moved.is_cancelled() => Outcome::Moved,
+            outcome => outcome,
+        };
         // Its listeners, and their other descriptors too, so nothing accepts into them any more.
         for e in running.apps.lock().unwrap_or_else(|e| e.into_inner()).iter_mut() {
             e.stop.cancel();
@@ -755,7 +789,13 @@ fn spawn_serving(reach: Arc<Reach>, running: Arc<Running>, listeners: Vec<Listen
             }
         }
         reach.set(Slot::Down);
-        let _ = tx.send(outcome);
+        // Nobody to tell it moved: no command attached, or none reading what this ends with.
+        if running.attached.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
+            running.told.cancel();
+        }
+        if tx.send(outcome).is_err() {
+            running.told.cancel();
+        }
     });
     rx
 }
@@ -785,9 +825,11 @@ async fn serve(r: &Arc<Running>, shutdown: &CancellationToken) -> Outcome {
         // As soon as allowed: one read at a time, at most every REFRESH_MIN.
         let soon = |due: tokio::time::Instant, last: tokio::time::Instant| due.min((last + REFRESH_MIN).max(tokio::time::Instant::now()));
         tokio::select! {
+            // Moved first, whatever else is ready at the same time.
+            biased;
+            _ = r.moved.cancelled() => return Outcome::Moved,
             _ = r.down.cancelled() => return Outcome::Down(r.why.lock().unwrap_or_else(|e| e.into_inner()).take()),
             _ = shutdown.cancelled() => return Outcome::Down(Some(stopping())),
-            _ = r.moved.cancelled() => return Outcome::Moved,
             _ = &mut gone => {
                 return Outcome::Down(Some(ErrorInfo::new(ErrorCode::AdminUnavailable, "the helper with administrator rights ended, so the apps are disconnected")));
             }
@@ -1207,14 +1249,20 @@ mod tests {
             attached: true,
             names: vec!["db".into()],
             apps: vec![app],
+            as_whom: Some("ann@example.com".into()),
+            pass: Some(("mpp_x".into(), 9, 3)),
+            token_refused: false,
         };
         let text = serde_json::to_vec(&c).unwrap();
         let back: Carried = serde_json::from_slice(&text).unwrap();
         assert_eq!((back.apps.len(), back.attached, back.api_token.as_deref(), back.names.len()), (1, true, Some("tok_x"), 1));
+        assert_eq!((back.as_whom.as_deref(), back.pass.clone(), back.token_refused), (Some("ann@example.com"), Some(("mpp_x".into(), 9, 3)), false));
+        assert!(serde_json::to_value(&back).unwrap().get("token_refused").is_none(), "left out when false");
         assert_eq!((back.apps[0].usual, back.apps[0].title.as_deref()), (Some(5432), Some("Postgres")));
         assert_eq!(back.apps[0].json(), c.apps[0].json());
         let least: Carried = serde_json::from_str(r#"{"server":"https://mp.example.com","since":1,"apps":[]}"#).unwrap();
         assert!(!least.admin && !least.attached && least.apps.is_empty() && least.names.is_empty());
+        assert!(least.as_whom.is_none() && least.pass.is_none() && !least.token_refused, "an IPC-15 agent carries none of these");
         // An app as an agent at IPC 14 carried it, without a title or the server's port.
         let old = r#"{"label":"db","kind":"tcp","online":true,"protocol":"tcp","spot":{"address":"127.77.0.10","port":20000},"address":"127.77.0.10","port":20000,"hostname":null,"redirect":null,"added":false,"nameable":false}"#;
         let app: App = serde_json::from_str(old).unwrap();
