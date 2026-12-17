@@ -113,13 +113,17 @@ pub async fn approve_in_browser(server: &str, tls: &Arc<ClientConfig>, s: SignIn
 }
 
 /// The server's error, or what its status means when it sent none (an older server).
+/// The server's message is cut to `MAX_MESSAGE` characters: it is said, not quoted at length.
 pub(crate) fn error_from(status: StatusCode, v: &Value, otherwise: &str) -> ErrorInfo {
     match (v["error"]["code"].as_str(), v["error"]["message"].as_str()) {
-        (Some(code), message) => ErrorInfo::wire(code, message.unwrap_or(otherwise).to_string()),
+        (Some(code), message) => ErrorInfo::wire(code, message.unwrap_or(otherwise).chars().take(MAX_MESSAGE).collect::<String>()),
         (None, _) if matches!(status.as_u16(), 404 | 405) => outdated(),
         (None, _) => ErrorInfo::new(ErrorCode::Protocol, format!("{otherwise} (HTTP {status})")),
     }
 }
+
+/// The longest message from the server that is passed on, in characters.
+const MAX_MESSAGE: usize = 300;
 
 fn outdated() -> ErrorInfo {
     ErrorInfo::new(ErrorCode::ServerOutdated, "this server doesn't let people reach private apps from their computers; it needs a newer magicpipesd")
@@ -261,10 +265,11 @@ impl Link {
                 let (status, v) =
                     https::call(&self.server, Method::POST, "/api/v1/passes", &self.tls, Some(token), None).await.map_err(|e| crate::unreachable_server(&e))?;
                 if status == StatusCode::UNAUTHORIZED {
-                    // Never presented again: each refusal counts against this address.
+                    // Never presented again: each refusal counts against this address. The first time,
+                    // the server's own reason is said.
                     self.token_refused.store(true, Ordering::SeqCst);
                     self.keep(&mut current, None);
-                    return Err(token_refused());
+                    return Err(error_from(status, &v, "the server refused the API token"));
                 }
                 if !status.is_success() {
                     return Err(error_from(status, &v, "the server refused the API token"));

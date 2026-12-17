@@ -1488,6 +1488,14 @@ mod tests {
 
     /// Every line names its app: by its name under the domain, or, where an app has only an
     /// address, by its name first, in a column as wide as the longest.
+    /// A server's error message is passed on, but never at length.
+    #[test]
+    fn a_servers_message_is_said_briefly() {
+        let v = json!({ "error": { "code": "unauthenticated", "message": "x".repeat(100 * 1024) } });
+        let e = connect::error_from(http::StatusCode::UNAUTHORIZED, &v, "refused");
+        assert_eq!((e.code.as_str(), e.message.chars().count()), ("unauthenticated", 300));
+    }
+
     #[test]
     fn every_app_line_names_its_app() {
         let long = "warehouse-reporting-replica-eu-central-1";
