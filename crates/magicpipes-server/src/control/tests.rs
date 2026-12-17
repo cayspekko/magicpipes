@@ -798,6 +798,7 @@ async fn an_api_tokens_connect_pass_lasts_eight_hours_and_never_past_its_token()
     assert_eq!((person.user_id.as_str(), person.expires_at), (ann.id.as_str(), expires_at));
     // The apps list takes it as Ann, the way a connection does; a cookie or a made-up pass is nobody.
     assert!(matches!(f.cp.pass_principal(&pass), Some(Principal::User { id, .. }) if id == ann.id));
+    assert_eq!(f.cp.data_plane().email_of(&ann.id), Some(ann.email.clone()), "whom the list is for");
     assert!(f.cp.pass_principal(&format!("{pass}x")).is_none() && f.cp.pass_principal(&token).is_none());
 
     // The token ends in ten minutes: so does its pass.

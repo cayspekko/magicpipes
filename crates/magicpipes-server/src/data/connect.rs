@@ -127,6 +127,11 @@ impl DataPlane {
         Some(person)
     }
 
+    /// The email of the user `id`, as the published table has it (the Apps list says whom it's for).
+    pub fn email_of(&self, id: &str) -> Option<String> {
+        self.table().users.get(id).map(|u| u.email.clone())
+    }
+
     /// The tunnel named `asked`, if `person`, connecting from `client`, may reach it. Every other
     /// answer is `None`, so nobody learns of tunnels they can't use.
     pub fn connect_find(&self, person: &Person, asked: &str, client: IpAddr) -> Option<Found> {

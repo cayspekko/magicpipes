@@ -165,7 +165,16 @@ pub async fn list_apps(State(app): State<AppState>, parts: Parts) -> Response {
     let token = bearer_token(&parts.headers);
     let who = token.and_then(|t| app.control.bearer(t).or_else(|| app.control.pass_principal(t))).ok_or(());
     let mut resp = match app.check_credential(who, parts.extensions.get::<ClientIp>().map(|c| c.0)) {
-        Ok(who) => Json(json!({ "domain": app.control.config().base_domain, "apps": app.control.apps(&who) })).into_response(),
+        Ok(who) => {
+            let mut v = json!({ "domain": app.control.config().base_domain, "apps": app.control.apps(&who) });
+            // Whom the list is for (15c, `up`'s status), from the published table; none for the admin token.
+            if let Principal::User { id, .. } = &who
+                && let Some(email) = app.control.data_plane().email_of(id)
+            {
+                v["as"] = json!(email);
+            }
+            Json(v).into_response()
+        }
         Err(Rejected::RateLimited) => rate_limited().into_response(),
         Err(Rejected::Invalid(())) => {
             api_err(ErrorCode::Unauthorized, "a valid bearer token (admin token, API token or connect pass) is required").into_response()
