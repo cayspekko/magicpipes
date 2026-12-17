@@ -1382,6 +1382,10 @@ computer reaches another's app, a download ran at 1,341 MB/s in the same VM (fir
   first time the code runs on Windows. The third is the owner's Windows machine. **Until the first
   two pass, this branch must not be released**: 0.3.0 reaches private apps from Windows with
   `connect`, and here `connect` is gone.
+
+  **2026-12-17:** pushed at the owner's word ("Push it") as `7075306`. CI passed on it, the
+  Windows lint included (`Clippy (windows-2022)`), so the Windows part now compiles and lints on
+  Windows. It still has not run there: the dry run and the owner's machine are as above.
 - **Finding 20** is open, and is the owner's to decide.
 - With a password on macOS: `up` in its 15b or 15c form has been run by nobody. The owner ran 15a's.
 - The first-time question and `--domain`: unit tests of the decision, and the auditor's runs in a

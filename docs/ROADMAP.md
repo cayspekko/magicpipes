@@ -830,7 +830,10 @@ outstanding**, and what the audit proposed.
 - Windows (Medium): a served file swapped for a link (SEC-050), and the agent's pipe answered by
   another local user (SEC-051). Nothing on Windows was tested in the audit. The README says to
   run the agent on Windows only where every local user is trusted. To fix and test on a Windows
-  machine.
+  machine. Since phase 15c the pipe carries a secret for the first time: an API token given to
+  `magicpipes up` goes to whatever answers as the agent (finding 20 in
+  [PRIVATE-CLIENT.md](PRIVATE-CLIENT.md); the README says so). The exception for SEC-051
+  (EXC-11) was accepted on 2026-12-07, before that; whether it covers this is the owner's to say.
 - Cookies between tunnels under one base domain (SEC-014, SEC-084; accepted as EXC-13). What
   ends it: the base domain on the Public Suffix List, or the management host on a domain of its
   own.
@@ -956,7 +959,8 @@ Each phase ships on its own with end-to-end tests and a case in the cross-platfo
 | 15-0 | The private client, trial: the helper through sudo, a low port handed over, loopback addresses, the hosts block, nothing left after a crash ([plan](PRIVATE-CLIENT.md)) | none | done (thrown away; results in the plan) |
 | 15a | The private client: `magicpipes up <names…>` and `down` on macOS and Linux against today's servers; one listener loop shared with `connect`; the address book, the hosts block and the helper; the redirect table on Linux | none | done |
 | 15b | One process: reaching apps is a role of the agent (IPC `up` and `down`, and their part of `list` and `status`); the command signs in, starts the helper and hands it over; the agent starts on a computer never enrolled; a take-over carries it on; `up --detach` without administrator rights | none | done |
-| 15c | One list, one wording: the Apps list answers a pass, with each app's port and how it's reached; `up` with no names; SSH tunnels through `connect`; the pages and messages name `up`; `magicpipes connect` retired; `up --no-admin` on Windows | yes, small | built; checked on macOS and Linux; the Windows part not yet compiled or run on Windows |
+| 15c | One list, one wording: the Apps list answers a pass, with each app's port and how it's reached; `up` with no names; SSH tunnels through `connect`; the pages and messages name `up`; `magicpipes connect` retired; `up --no-admin` on Windows | yes, small | built; checked on macOS and Linux; the Windows part compiles and passes the lint on Windows (CI, 2026-12-17) and has not run there: the next row |
+| 15c, Windows | The Windows part of 15c, run on Windows: the smoke test with `up --no-admin`, attached and detached, and `down` on a Windows runner (the release workflow's dry run, which publishes nothing), then by hand on a Windows machine. No release before this: 0.3.0 reaches private apps from Windows with `connect`, which 15c retires. With it, for the owner: whether an API token may go to the agent's pipe as it is ([findings still open](#outstanding)) | none | outstanding |
 | 15d | Three levels of access: a website reached only through the client, and the words public, protected and private everywhere (its own design first) | yes | planned |
 | 15e | The helper as an installed service: no password each time, and `--detach` with names | none | planned |
 | 15f | Names and usual ports on Windows | none | planned |
