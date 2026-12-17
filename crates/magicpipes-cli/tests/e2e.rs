@@ -1661,6 +1661,42 @@ async fn up_carries_on_when_a_new_agent_takes_over() {
     env.cli_ok(&["agent", "stop"]).await;
 }
 
+/// An attached `up` with no connection open through it survives agent take-overs, six in a row:
+/// the old agent, with nothing to drain, stays until the command has been told to attach to the
+/// new one, so after each the command still runs, is attached to the new agent, and the app answers
+/// at the same place. Whom it's for and until when carry over too. (A single take-over passed by
+/// luck about a third of the time before; `up_carries_on_when_a_new_agent_takes_over` holds a
+/// connection open, which kept the old agent draining long enough.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn up_stays_attached_through_take_overs_with_nothing_open() {
+    let (env, token, _echo, _dns) = two_private_apps().await;
+    let mut up = env.cli_spawn(&["up", "db", "--no-admin", "--api-token", &token, "--json"]);
+    let line = up_line(&mut up).await;
+    let db = app_at(&line, "db");
+    for round in 1..=6 {
+        let before = env.agent_pid().unwrap();
+        let said = env.cli_json(&["--upgrade", "--restart", "--json"]).await;
+        let after = said["pid"].as_i64().unwrap_or_else(|| panic!("round {round}: {said}")) as i32;
+        assert_ne!(after, before, "round {round}: {said}");
+        env.eventually("the old agent to exit", Duration::from_secs(40), || async { (unsafe { libc::kill(before, 0) }) != 0 }).await;
+        assert!(up.try_wait().unwrap().is_none(), "round {round}: the command ended\n{}", env.agent_log());
+        env.eventually("the command to attach to the new agent", Duration::from_secs(15), || async {
+            let status = env.cli_json(&["status", "--json"]).await;
+            status["agent"]["pid"] == after && status["up"]["attached"] == true
+        })
+        .await;
+        let status = env.cli_json(&["status", "--json"]).await;
+        assert_eq!(status["up"]["as"].as_str(), Some("ann@example.com"), "round {round}: {status}");
+        assert!(status["up"]["signed_in_until"].as_str().is_some(), "round {round}: {status}");
+        assert_eq!(tcp_roundtrip_at(db, b"same place").await, b"same place", "round {round}");
+    }
+    assert!(!env.agent_log().contains("didn't attach again"), "{}", env.agent_log());
+    unsafe { libc::kill(up.id().unwrap() as i32, libc::SIGINT) };
+    let out = tokio::time::timeout(Duration::from_secs(15), up.wait_with_output()).await.unwrap().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    env.cli_ok(&["agent", "stop"]).await;
+}
+
 /// What a command can make the reaching role do never touches what the agent publishes: a request
 /// with something else than the helper's socket where that goes is refused, as is one that sends
 /// more than its request; the agent carries on, and `up` works after.
@@ -1890,7 +1926,8 @@ async fn up_gives_apps_names_and_usual_ports_with_administrator_rights() {
         } else if ending == "kill -9" {
             std::process::Command::new("kill").args(["-9", &up.id().unwrap().to_string()]).status().unwrap();
             env.eventually("the agent to go down after its command was killed", Duration::from_secs(10), || async { left().await == (false, false, false) }).await;
-            assert_eq!(env.cli_json(&["status", "--json"]).await["up"], Value::Null);
+            // The slot is set down a moment after the helper has undone everything.
+            env.eventually("status to say nothing is up", Duration::from_secs(5), || async { env.cli_json(&["status", "--json"]).await["up"] == Value::Null }).await;
             // And `down` afterwards is fine.
             env.cli_ok(&["down"]).await;
             assert_eq!(left().await, (false, false, false));
