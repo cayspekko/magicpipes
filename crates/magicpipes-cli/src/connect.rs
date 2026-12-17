@@ -172,10 +172,6 @@ pub(crate) struct LinkOptions<'a> {
 pub(crate) struct Found {
     pub kind: Kind,
     pub online: bool,
-    /// The tunnel's bare name, as the server answers it (servers have always said it; `None` if
-    /// one didn't). Only `up` reads it, which isn't on Windows yet.
-    #[cfg_attr(not(unix), allow(dead_code))]
-    pub name: Option<String>,
 }
 
 /// The server, and the pass this computer connects with.
@@ -231,17 +227,6 @@ impl Link {
     #[cfg(unix)]
     pub(crate) fn carried(&self) -> (Option<&str>, Option<&str>) {
         (self.ca_pem.as_deref(), self.api_token.as_deref())
-    }
-
-    /// Signs in if there is no pass that will last a while and no API token to trade (`up`, in the
-    /// command, before the agent uses the pass).
-    #[cfg(unix)]
-    pub(crate) async fn sign_in_if_needed(&self) -> Result<(), ErrorInfo> {
-        let lasting = self.pass.lock().await.as_ref().is_some_and(|(_, expires, _)| expires - unix_now() > RENEW_BEFORE_SECS);
-        if self.api_token.is_none() && !lasting {
-            self.sign_in().await?;
-        }
-        Ok(())
     }
 
     /// Signs in again after the agent found the pass refused (`up`).
@@ -327,8 +312,7 @@ impl Link {
                 // An RDP tunnel is TCP to a Remote Desktop client.
                 let kind = serde_json::from_value::<Kind>(v["kind"].clone()).ok().filter(|k| k.has_port() || k.is_desktop());
                 let kind = kind.ok_or_else(|| ErrorInfo::new(ErrorCode::Protocol, "unexpected answer about the tunnel"))?;
-                let name = v["name"].as_str().map(str::to_string);
-                return Ok(Found { kind, online: v["online"].as_bool().unwrap_or(true), name });
+                return Ok(Found { kind, online: v["online"].as_bool().unwrap_or(true) });
             }
             // Signed out everywhere, or a pass from before the server's key changed.
             if status == StatusCode::UNAUTHORIZED && self.api_token.is_none() && !signed_in {
@@ -336,6 +320,58 @@ impl Link {
                 continue;
             }
             return Err(error_from(status, &v, "the server refused"));
+        }
+    }
+
+    /// The apps the person may open, as the server lists them for a pass (protocol 15), read up to
+    /// `limit` bytes. A server that doesn't say it can is `server_outdated`, whatever it answered:
+    /// an older one refuses the pass, which isn't a reason to sign in again. A refused pass is
+    /// signed in again in a command, and read again from `connect.json` in the agent, where a
+    /// command may have kept a new one.
+    #[cfg(unix)]
+    pub(crate) async fn apps(&self, limit: usize) -> Result<Value, ErrorInfo> {
+        let mut again = true;
+        loop {
+            let lasting = self.pass.lock().await.as_ref().is_some_and(|(_, expires, _)| expires - unix_now() > RENEW_BEFORE_SECS);
+            if self.api_token.is_none() && !lasting && self.interactive {
+                self.sign_in().await?;
+                again = false;
+            }
+            let pass = self.pass().await?;
+            let (status, protocol, v) =
+                https::exchange(&self.server, Method::GET, proto::APPS_PATH, &self.tls, Some(&pass), None, limit).await.map_err(|e| crate::unreachable_server(&e))?;
+            if protocol.is_none_or(|p| p < proto::APPS_PROTOCOL) {
+                return Err(ErrorInfo::new(ErrorCode::ServerOutdated, "this server is too old to list your apps for magicpipes up; it needs a newer magicpipesd"));
+            }
+            if status.is_success() {
+                return Ok(v);
+            }
+            if status == StatusCode::UNAUTHORIZED && self.api_token.is_none() && again {
+                again = false;
+                if self.interactive {
+                    self.forget().await;
+                } else if !self.reload().await {
+                    return Err(signed_out(self.command));
+                }
+                continue;
+            }
+            return Err(error_from(status, &v, "the server refused to list your apps"));
+        }
+    }
+
+    /// The agent's way to a new sign-in: the pass a command kept in `connect.json`, if it's another
+    /// than the one refused. Read off the agent's other threads.
+    #[cfg(unix)]
+    async fn reload(&self) -> bool {
+        let server = self.server.clone();
+        let saved = tokio::task::spawn_blocking(move || ConnectPasses::load().passes.remove(&server)).await.ok().flatten();
+        let mut current = self.pass.lock().await;
+        match saved {
+            Some(s) if current.as_ref().is_none_or(|(p, ..)| *p != s.pass) && s.expires_at > unix_now() => {
+                *current = Some((s.pass, s.expires_at, unix_now()));
+                true
+            }
+            _ => false,
         }
     }
 
@@ -385,11 +421,11 @@ pub(crate) fn ends_serving(e: &ErrorInfo) -> bool {
 
 /// What one connection or flow that couldn't open means: a line about it, or the end, when no
 /// connection can open any more.
-fn failed(e: ErrorInfo, what: &str, fatal: &mpsc::Sender<ErrorInfo>, say: &Say) {
+fn failed(e: ErrorInfo, what: &str, s: &Serving) {
     if ends_serving(&e) {
-        let _ = fatal.try_send(e);
+        let _ = s.fatal.try_send((s.name.clone(), e));
     } else {
-        say.line(|| format!("{what}: {}", e.message));
+        s.say.line(|| format!("{what}: {}", e.message));
     }
 }
 
@@ -419,8 +455,8 @@ pub(crate) struct Serving {
     pub name: Arc<str>,
     /// Connections and UDP flows open, shared by every tunnel one command serves ([`MAX_OPEN`]).
     pub open: Arc<Semaphore>,
-    /// Where a refusal that ends serving goes ([`ends_serving`]).
-    pub fatal: mpsc::Sender<ErrorInfo>,
+    /// Where a refusal that may end serving goes, with the tunnel's name ([`ends_serving`]).
+    pub fatal: mpsc::Sender<(Arc<str>, ErrorInfo)>,
     /// Named in lines about failed connections when one command serves several tunnels.
     pub named: bool,
     pub say: Say,
@@ -484,7 +520,7 @@ pub async fn run(o: Options) -> Result<(), ErrorInfo> {
         _ = serving => Ok(()),
         _ = platform::interrupt() => Ok(()),
         _ = platform::terminate() => Ok(()),
-        e = ended.recv() => Err(e.unwrap_or_else(|| signed_out("connect"))),
+        e = ended.recv() => Err(e.map(|(_, e)| e).unwrap_or_else(|| signed_out("connect"))),
     }
 }
 
@@ -513,7 +549,7 @@ pub(crate) async fn serve_tcp(s: Serving, listener: TcpListener) {
                     Ok(mut remote) => {
                         let _ = tokio::io::copy_bidirectional_with_sizes(&mut local, &mut remote, COPY_BUFFER, COPY_BUFFER).await;
                     }
-                    Err(e) => failed(e, &s.what("connection", peer), &s.fatal, &s.say),
+                    Err(e) => failed(e, &s.what("connection", peer), &s),
                 }
             };
             tokio::select! {
@@ -556,7 +592,7 @@ pub(crate) async fn serve_udp(s: Serving, socket: UdpSocket) {
             let carry = async {
                 match s.link.open(&s.name).await {
                     Ok(remote) => udp_flow(remote, &socket, peer, rx).await,
-                    Err(e) => failed(e, &s.what("datagrams", peer), &s.fatal, &s.say),
+                    Err(e) => failed(e, &s.what("datagrams", peer), &s),
                 }
             };
             tokio::select! {

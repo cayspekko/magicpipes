@@ -32,12 +32,14 @@ pub const MAX_ANSWER: usize = 4 << 20;
 /// send plain HTTP to an app that only speaks HTTPS. 12: `hand_over`, a new agent taking over
 /// without a gap; an older agent answers `bad_request`. 13: `allow_cross_site`, which an older agent
 /// would ignore and leave the server refusing what the tunnel's owner allowed. 14: `up` and
-/// `down`, and the `up` part of `list` and `status`; an older agent answers `bad_request`.
-pub const IPC_VERSION: u32 = 14;
+/// `down`, and the `up` part of `list` and `status`; an older agent answers `bad_request`. 15: `up`
+/// reaches the server's list (names only narrow it, and `domain` is the one the person approved),
+/// keeps it current, and stays up when the sign-in ends (`Notice::sign_in`).
+pub const IPC_VERSION: u32 = 15;
 
-/// The first [`IPC_VERSION`] whose agent can reach apps (`Up`, `Down`).
+/// The first [`IPC_VERSION`] whose agent reaches apps as this command asks (`Up`, `Down`).
 #[cfg_attr(not(unix), allow(dead_code))]
-pub const UP_VERSION: u32 = 14;
+pub const UP_VERSION: u32 = 15;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -68,7 +70,8 @@ pub enum IpcRequest {
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[cfg_attr(not(unix), allow(dead_code))]
 pub struct UpRequest {
-    /// The apps as typed: `db`, `db:5432`, `db.t.example.com:5432`.
+    /// The apps as typed, which narrow the server's list: `db` or `db.t.example.com`. None: every
+    /// app the person may reach.
     #[serde(default)]
     pub names: Vec<String>,
     /// The server's management URL; else the one this machine is enrolled with.
@@ -80,7 +83,8 @@ pub struct UpRequest {
     /// An API token to trade for passes, instead of the pass in `connect.json`.
     #[serde(default)]
     pub api_token: Option<String>,
-    /// The domain names are made under, as approved and given to the helper.
+    /// The domain names are made under, as the person approved it for the server; given to the
+    /// helper. The server must say the same, now and at every refresh.
     #[serde(default)]
     pub domain: Option<String>,
     /// A helper's socket comes with this request, when the agent asks for it.
@@ -267,9 +271,15 @@ pub enum IpcEvent {
     #[cfg_attr(not(unix), allow(dead_code))]
     Up { data: Value },
     /// `Up`: a line for the person, such as an app closing. Text from the server is in it, so a
-    /// terminal shows it through `shown`.
+    /// terminal shows it through `shown`. With `sign_in` (IPC 15), the sign-in ended: an attached
+    /// command signs in again and then sends a line (`refresh`), which has the agent read the new
+    /// pass. An older command ignores the field and only shows the line.
     #[cfg_attr(not(unix), allow(dead_code))]
-    Notice { text: String },
+    Notice {
+        text: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        sign_in: bool,
+    },
     /// `Up`: a new agent took over and serves the apps now; rejoin it (`UpRequest::rejoin`).
     #[cfg_attr(not(unix), allow(dead_code))]
     Moved,
@@ -397,9 +407,9 @@ mod tests {
     #[test]
     fn old_peers_still_parse_up_and_down() {
         // What this version sends.
-        let up = IpcRequest::Up(Box::new(UpRequest { names: vec!["db:5432".into()], api_token: Some("tok_secret".into()), helper: true, ..UpRequest::default() }));
+        let up = IpcRequest::Up(Box::new(UpRequest { names: vec!["db".into()], api_token: Some("tok_secret".into()), helper: true, ..UpRequest::default() }));
         let text = serde_json::to_string(&up).unwrap();
-        assert!(text.starts_with(r#"{"op":"up","names":["db:5432"]"#), "{text}");
+        assert!(text.starts_with(r#"{"op":"up","names":["db"]"#), "{text}");
         assert!(!format!("{up:?}").contains("tok_secret"), "the token never reaches a log");
         assert_eq!(serde_json::to_string(&IpcRequest::Down { hold: false }).unwrap(), r#"{"op":"down","hold":false}"#);
         // What it reads: the fewest fields, and fields from a later version.
@@ -429,12 +439,16 @@ mod tests {
             (IpcEvent::Helper { domain: None }, r#"{"event":"helper"}"#),
             (IpcEvent::Helper { domain: Some("t.example.com".into()) }, r#"{"event":"helper","domain":"t.example.com"}"#),
             (IpcEvent::Moved, r#"{"event":"moved"}"#),
-            (IpcEvent::Notice { text: "db: closed".into() }, r#"{"event":"notice","text":"db: closed"}"#),
+            (IpcEvent::Notice { text: "db: closed".into(), sign_in: false }, r#"{"event":"notice","text":"db: closed"}"#),
+            (IpcEvent::Notice { text: "signed out".into(), sign_in: true }, r#"{"event":"notice","text":"signed out","sign_in":true}"#),
             (IpcEvent::Up { data: serde_json::json!({ "apps": [] }) }, r#"{"event":"up","data":{"apps":[]}}"#),
         ] {
             assert_eq!(serde_json::to_string(&event).unwrap(), line);
             serde_json::from_str::<IpcEvent>(line).unwrap();
         }
+        // An agent at 14 sends notices without `sign_in`, and a command at 14 reads one with it as
+        // a notice (unknown fields are ignored).
+        assert!(matches!(serde_json::from_str::<IpcEvent>(r#"{"event":"notice","text":"x"}"#).unwrap(), IpcEvent::Notice { sign_in: false, .. }));
         // An older agent's answers still parse.
         assert!(matches!(serde_json::from_str::<IpcEvent>(r#"{"event":"ok","data":{"agent_running":true,"tunnels":[]}}"#).unwrap(), IpcEvent::Ok { .. }));
     }

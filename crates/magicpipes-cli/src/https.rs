@@ -140,6 +140,20 @@ pub async fn call_reading(
     body: Option<&serde_json::Value>,
     limit: usize,
 ) -> anyhow::Result<(http::StatusCode, serde_json::Value)> {
+    exchange(server, method, path, tls, bearer, body, limit).await.map(|(status, _, v)| (status, v))
+}
+
+/// As [`call_reading`], with the protocol version the server's answer says it speaks
+/// ([`proto::PROTOCOL_HEADER`](magicpipes_core::proto::PROTOCOL_HEADER)), if it says one.
+pub async fn exchange(
+    server: &str,
+    method: http::Method,
+    path: &str,
+    tls: &Arc<ClientConfig>,
+    bearer: Option<&str>,
+    body: Option<&serde_json::Value>,
+    limit: usize,
+) -> anyhow::Result<(http::StatusCode, Option<u32>, serde_json::Value)> {
     let (host, port) = parse_server(server)?;
     let stream = connect(&host, port, tls, None).await?;
     let mut req = Request::builder().method(method).uri(path).header(http::header::HOST, host_header(&host, port)).header(http::header::USER_AGENT, USER_AGENT);
@@ -153,7 +167,8 @@ pub async fn call_reading(
     let exchange = async {
         let resp = send(stream, req).await?;
         let status = resp.status();
-        anyhow::Ok((status, read_json_at_most(resp, limit).await?))
+        let protocol = resp.headers().get(magicpipes_core::proto::PROTOCOL_HEADER).and_then(|v| v.to_str().ok()).and_then(|v| v.trim().parse().ok());
+        anyhow::Ok((status, protocol, read_json_at_most(resp, limit).await?))
     };
     tokio::time::timeout(Duration::from_secs(30), exchange).await.map_err(|_| anyhow!("request timed out"))?
 }

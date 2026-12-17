@@ -1,19 +1,26 @@
 //! The agent's side of `magicpipes up`: reaching apps from this computer, the agent's second role
 //! beside publishing (docs/PRIVATE-CLIENT.md, "One design").
 //!
-//! Nothing here exists until the first `up`: then the agent sets up each app's listener, the
-//! helper's names and redirects, and serves, until it goes down. It goes down when the command
-//! attached to it closes its connection (Ctrl+C, or killed), on `down`, when the agent stops, when
-//! the sign-in ends, when the helper goes away, or when no app is left; going down closes the
-//! listeners and the connections through them, and has a live helper undo everything.
+//! Nothing here exists until the first `up`: then the agent reads the server's list of the apps the
+//! person may reach ([`list`]), sets up each app's listener, the helper's names and redirects, and
+//! serves, until it goes down. It reads the list again every [`REFRESH_EVERY`], and sooner when a
+//! connection is refused as not found or a command signed in again, one read at a time and no more
+//! often than every [`REFRESH_MIN`]: an app that appears gets its place, listener and name, and one
+//! that goes loses them. That work is the role's own, never on a connection's way.
+//!
+//! It goes down when the command attached to it closes its connection (Ctrl+C, or killed), on
+//! `down`, when the agent stops, or when the helper goes away; going down closes the listeners and
+//! the connections through them, and has a live helper undo everything. When the sign-in ends it
+//! stays: connections are refused, the person is told once, and an attached command signs in again.
 //!
 //! A new agent taking over (`takeover`) is handed the listeners, the helper's socket and the rest
 //! ([`Carried`]): connections open through the old one finish there, new ones are the new one's,
 //! and the attached command attaches again to the new one, which goes down if it doesn't.
 //!
-//! What a command can make the agent hold is bounded: one `up` at a time, [`rules::MAX_APPS`]
-//! apps, [`connect::MAX_OPEN`] connections of its own (apart from what the agent publishes), and
-//! [`NOTICES`] lines waiting for a command, beyond which lines are dropped rather than waited for.
+//! What a command or the server can make the agent hold is bounded: one `up` at a time,
+//! [`rules::MAX_APPS`] apps, a list of at most [`list::MAX_LIST_BYTES`], [`connect::MAX_OPEN`]
+//! connections of its own (apart from what the agent publishes), [`FATAL`] refusals and [`NOTICES`]
+//! lines waiting, beyond which they are dropped rather than waited for.
 
 use std::collections::HashSet;
 use std::future::Future;
@@ -24,8 +31,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use futures_util::StreamExt;
-use futures_util::stream::FuturesUnordered;
 use magicpipes_core::error::ErrorCode;
 use magicpipes_core::proto::Kind;
 use serde::{Deserialize, Serialize};
@@ -34,13 +39,14 @@ use tokio::io::AsyncReadExt;
 use tokio::net::UnixStream;
 use tokio::io::Interest;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
-use tokio::sync::{Semaphore, mpsc, oneshot, watch};
+use tokio::sync::{Notify, Semaphore, mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
 use super::book::{Book, Spot};
 use super::helper::Helper;
+use super::list::{self, Listed, Typed};
 use super::rules::{Mode, NameEntry, Protocol, Redirect, RedirectEntry, Request};
-use super::{App, Asked, Listener, checked, port_free, usual_port};
+use super::{App, Listener, port_free};
 use crate::connect::{self, Link, LinkOptions, Say, Serving};
 use crate::ipc::{self, ErrorInfo, IpcEvent, UpRequest};
 use crate::platform::access;
@@ -53,6 +59,12 @@ const HELPER_WITHIN: Duration = Duration::from_secs(330);
 const WRITE_WITHIN: Duration = Duration::from_secs(10);
 /// Lines waiting for the attached command; more are dropped.
 const NOTICES: usize = 64;
+/// Refusals from connections waiting to be looked at; more are dropped, as they say the same.
+const FATAL: usize = 16;
+/// How often the list is read again while up.
+pub const REFRESH_EVERY: Duration = Duration::from_secs(30);
+/// The least time between two reads of the list, however often one is asked for.
+pub const REFRESH_MIN: Duration = Duration::from_secs(10);
 /// How long a new agent that took over waits for the command to attach to it again.
 const REJOIN_WITHIN: Duration = Duration::from_secs(10);
 /// How long `down` may hold the agent while it clears what a killed one left, `sudo` included.
@@ -92,11 +104,18 @@ impl Default for Reach {
     }
 }
 
+/// A refusal from one app's connection: its name, and the error.
+type Refusal = (Arc<str>, ErrorInfo);
+
 /// An `up` that's up.
 struct Running {
     server: String,
-    /// The domain names are under, if any app has one.
+    /// The domain the person approved for names, when names are made: the server must keep saying
+    /// it, or the list isn't followed.
     domain: Option<String>,
+    /// The names typed, which narrow the list (as typed, for a new agent taking over).
+    names: Vec<String>,
+    filter: Vec<Typed>,
     since: i64,
     admin: bool,
     detach: bool,
@@ -118,11 +137,21 @@ struct Running {
     /// for when it does.
     awaiting: AtomicBool,
     finished: Mutex<Option<Finished>>,
+    /// Asks for the list to be read again soon.
+    refresh: Notify,
+    /// The sign-in ended: connections are refused until a new pass is read.
+    signed_out: AtomicBool,
+    /// A domain or list the server gave that wasn't followed, so it's said once.
+    refused: Mutex<Option<String>>,
+    /// Where each app's listener reports a refusal that may end it ([`connect::ends_serving`]).
+    fatal: mpsc::Sender<Refusal>,
+    fatal_rx: Mutex<Option<mpsc::Receiver<Refusal>>>,
 }
 
 struct Entry {
     app: App,
-    open: bool,
+    /// Ends its listener (the connections through it end with the `up`).
+    stop: CancellationToken,
     /// Another descriptor for its listener, while it's open, to hand to a new agent taking over.
     handed: Option<OwnedFd>,
 }
@@ -134,21 +163,111 @@ fn busy() -> ErrorInfo {
     ErrorInfo::new(ErrorCode::Busy, "magicpipes up is already running; run magicpipes down first")
 }
 
+/// What a new `Running` starts with, apart from its apps.
+struct Start {
+    server: String,
+    domain: Option<String>,
+    names: Vec<String>,
+    since: i64,
+    detach: bool,
+    link: Arc<Link>,
+    helper: Option<Helper>,
+    down: CancellationToken,
+    awaiting: bool,
+}
+
 impl Running {
+    fn new(s: Start, entries: Vec<Entry>) -> Arc<Self> {
+        let (fatal, fatal_rx) = mpsc::channel(FATAL);
+        // Checked when they were typed; anything a new agent can't read again narrows nothing.
+        let filter = list::typed(&s.names).unwrap_or_default();
+        Arc::new(Running {
+            server: s.server,
+            domain: s.domain,
+            names: s.names,
+            filter,
+            since: s.since,
+            admin: s.helper.is_some(),
+            detach: s.detach,
+            link: s.link,
+            helper: s.helper,
+            apps: Mutex::new(entries),
+            open: Arc::new(Semaphore::new(connect::MAX_OPEN)),
+            ended: CancellationToken::new(),
+            down: s.down,
+            why: Mutex::default(),
+            moved: CancellationToken::new(),
+            attached: Arc::default(),
+            awaiting: AtomicBool::new(s.awaiting),
+            finished: Mutex::default(),
+            refresh: Notify::new(),
+            signed_out: AtomicBool::new(false),
+            refused: Mutex::default(),
+            fatal,
+            fatal_rx: Mutex::new(Some(fatal_rx)),
+        })
+    }
+
     fn notice(&self, text: String) {
         notify(&self.attached, text);
     }
 
+    /// Whether names are made: with the helper, under the domain the person approved.
+    fn names_wanted(&self) -> bool {
+        self.helper.is_some() && self.domain.is_some()
+    }
+
     fn listed(&self) -> Value {
-        let apps: Vec<Value> = self.apps.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|e| e.open).map(|e| e.app.json()).collect();
-        json!({ "server": self.server, "domain": self.domain, "apps": apps })
+        let apps: Vec<Value> = self.apps.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|e| e.app.json()).collect();
+        json!({ "server": self.server, "domain": self.domain, "signed_in": !self.signed_out.load(Ordering::SeqCst), "apps": apps })
+    }
+
+    /// Serves one app's listener on its own task until `stop`, or the `up` ends.
+    fn serve_app(self: &Arc<Self>, label: &str, listener: Listener, stop: CancellationToken) {
+        let attached = self.attached.clone();
+        let say = Say::To(Arc::new(move |text| notify(&attached, text)));
+        let s = Serving { link: self.link.clone(), name: label.into(), open: self.open.clone(), fatal: self.fatal.clone(), named: true, say, ended: self.ended.clone() };
+        tokio::spawn(async move {
+            let serve = async move {
+                match listener {
+                    Listener::Tcp(l) => connect::serve_tcp(s, l).await,
+                    Listener::Udp(u) => connect::serve_udp(s, u).await,
+                }
+            };
+            tokio::select! {
+                _ = serve => {}
+                _ = stop.cancelled() => {}
+            }
+        });
+    }
+
+    /// The sign-in ended: said once, and an attached command offers to sign in again.
+    fn signed_out(&self) {
+        if !self.signed_out.swap(true, Ordering::SeqCst) {
+            tracing::info!("magicpipes up: the sign-in ended; connections are refused until a new one");
+            let text = "Your sign-in has ended, so connections are refused until you sign in again with magicpipes up.".to_string();
+            if let Some(tx) = self.attached.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                let _ = tx.try_send(IpcEvent::Notice { text, sign_in: self.link.carried().1.is_none() });
+            }
+        }
+    }
+
+    /// Something the server gave that isn't followed, said once until it changes.
+    fn refuse(&self, why: String) {
+        let mut said = self.refused.lock().unwrap_or_else(|e| e.into_inner());
+        if said.as_deref() != Some(why.as_str()) {
+            tracing::warn!(%why, "magicpipes up: the server's list wasn't followed");
+            *said = Some(why.clone());
+            drop(said);
+            self.notice(why);
+        }
     }
 }
 
 /// A line for the attached command, if one is, and if it keeps up; else dropped.
 fn notify(attached: &Mutex<Option<mpsc::Sender<IpcEvent>>>, text: String) {
     if let Some(tx) = attached.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-        let _ = tx.try_send(IpcEvent::Notice { text });
+        let _ = tx.try_send(IpcEvent::Notice { text, sign_in: false });
     }
 }
 
@@ -183,17 +302,18 @@ impl Reach {
         }
     }
 
-    /// The `up` part of `status`: whether up, from which server, since when, how many apps, and
-    /// whether a command is attached; or `null`.
+    /// The `up` part of `status`: whether up, from which server, since when, how many apps, whether
+    /// the sign-in still holds, and whether a command is attached; or `null`.
     pub fn status(&self) -> Value {
         match self.running() {
             Some(r) => {
-                let apps = r.apps.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|e| e.open).count();
+                let apps = r.apps.lock().unwrap_or_else(|e| e.into_inner()).len();
                 let attached = r.attached.lock().unwrap_or_else(|e| e.into_inner()).is_some();
                 json!({
                     "server": r.server,
                     "since": magicpipes_core::rfc3339(r.since),
                     "apps": apps,
+                    "signed_in": !r.signed_out.load(Ordering::SeqCst),
                     "attached": attached,
                     "detached": r.detach,
                     "admin": r.admin,
@@ -325,7 +445,7 @@ impl Reach {
         let mut writing = true;
         for text in before {
             if writing && !token.is_cancelled() {
-                writing = matches!(tokio::time::timeout(WRITE_WITHIN, ipc::write_line(&mut w, &IpcEvent::Notice { text })).await, Ok(Ok(())));
+                writing = matches!(tokio::time::timeout(WRITE_WITHIN, ipc::write_line(&mut w, &IpcEvent::Notice { text, sign_in: false })).await, Ok(Ok(())));
             }
         }
         if !writing {
@@ -356,7 +476,7 @@ impl Reach {
             let data = running.listed();
             let _ = tokio::time::timeout(WRITE_WITHIN, ipc::write_line(&mut w, &up)).await;
             for text in after {
-                let _ = tokio::time::timeout(WRITE_WITHIN, ipc::write_line(&mut w, &IpcEvent::Notice { text })).await;
+                let _ = tokio::time::timeout(WRITE_WITHIN, ipc::write_line(&mut w, &IpcEvent::Notice { text, sign_in: false })).await;
             }
             let _ = tokio::time::timeout(WRITE_WITHIN, ipc::write_line(&mut w, &IpcEvent::Ok { data })).await;
             drop(finished);
@@ -403,7 +523,7 @@ impl Reach {
         };
         let mut entries = Vec::with_capacity(c.apps.len());
         let mut listeners = Vec::with_capacity(c.apps.len());
-        for (app, fd) in c.apps.into_iter().zip(fds) {
+        for (app, fd) in c.apps.into_iter().zip(fds).take(super::rules::MAX_APPS) {
             let listener = fd.ok_or_else(|| ErrorInfo::new(ErrorCode::AgentProtocol, "a listener wasn't handed over")).and_then(|fd| {
                 Listener::from_fd(fd, app.protocol).map_err(|e| ErrorInfo::new(ErrorCode::AgentProtocol, e.to_string()))
             });
@@ -416,28 +536,22 @@ impl Reach {
                     return Err(e);
                 }
             };
-            entries.push(Entry { handed: listener.handed().ok(), app, open: true });
+            entries.push(Entry { handed: listener.handed().ok(), app, stop: CancellationToken::new() });
             listeners.push(listener);
         }
         access::raise_open_files(OPEN_FILES);
-        let running = Arc::new(Running {
+        let start = Start {
             server: c.server,
             domain: c.domain,
+            names: c.names,
             since: c.since,
-            admin: c.admin,
             detach: c.detach,
             link: Arc::new(link),
             helper,
-            apps: Mutex::new(entries),
-            open: Arc::new(Semaphore::new(connect::MAX_OPEN)),
-            ended: CancellationToken::new(),
             down: CancellationToken::new(),
-            why: Mutex::default(),
-            moved: CancellationToken::new(),
-            attached: Arc::default(),
-            awaiting: AtomicBool::new(c.attached),
-            finished: Mutex::default(),
-        });
+            awaiting: c.attached,
+        };
+        let running = Running::new(start, entries);
         self.set(Slot::Up(running.clone()));
         let finished = spawn_serving(self.clone(), running.clone(), listeners, shutdown);
         if c.attached {
@@ -467,7 +581,7 @@ impl Reach {
         let failed = |e: std::io::Error| ErrorInfo::new(ErrorCode::UpgradeFailed, format!("handing over magicpipes up: {e}"));
         let mut fds = Vec::new();
         let mut apps = Vec::new();
-        for e in running.apps.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|e| e.open) {
+        for e in running.apps.lock().unwrap_or_else(|e| e.into_inner()).iter() {
             let Some(fd) = &e.handed else { continue };
             fds.push((format!("{FD_PREFIX}{}", apps.len()), fd.try_clone().map_err(failed)?));
             apps.push(e.app.clone());
@@ -485,6 +599,7 @@ impl Reach {
             admin: running.helper.is_some(),
             detach: running.detach,
             attached: running.attached.lock().unwrap_or_else(|e| e.into_inner()).is_some(),
+            names: running.names.clone(),
             apps,
         };
         let text = serde_json::to_vec(&c).map_err(|e| failed(std::io::Error::other(e)))?;
@@ -526,6 +641,9 @@ struct Carried {
     /// A command was attached, which will attach again.
     #[serde(default)]
     attached: bool,
+    /// The names typed, which narrow the list.
+    #[serde(default)]
+    names: Vec<String>,
     /// The apps open, in the order of their listeners' descriptors.
     apps: Vec<App>,
 }
@@ -575,24 +693,36 @@ async fn attach(running: Arc<Running>, up: IpcEvent, mut rx: mpsc::Receiver<IpcE
                 }
             }
             n = r.read(&mut sink), if reading => {
-                // The command sends nothing more: its side closing asks to go down.
-                if !matches!(n, Ok(n) if n > 0) {
-                    reading = false;
-                    running.down.cancel();
+                // Its side closing asks to go down; a line from it says it signed in again.
+                match n {
+                    Ok(n) if n > 0 => running.refresh.notify_one(),
+                    _ => {
+                        reading = false;
+                        running.down.cancel();
+                    }
                 }
             }
         }
     }
 }
 
-/// Serves the apps on their own task until it goes down or moves, then lets go of what it held:
-/// on going down, the connections open through it, and what the helper did.
+/// Serves the apps until it goes down or moves, then lets go of what it held: on going down, the
+/// connections open through it, and what the helper did.
 fn spawn_serving(reach: Arc<Reach>, running: Arc<Running>, listeners: Vec<Listener>, shutdown: CancellationToken) -> Finished {
     let (tx, rx) = oneshot::channel();
+    {
+        let entries = running.apps.lock().unwrap_or_else(|e| e.into_inner());
+        let started: Vec<(String, CancellationToken)> = entries.iter().map(|e| (e.app.label.clone(), e.stop.clone())).collect();
+        drop(entries);
+        for ((label, stop), listener) in started.into_iter().zip(listeners) {
+            running.serve_app(&label, listener, stop);
+        }
+    }
     tokio::spawn(async move {
-        let outcome = serve(&running, listeners, &shutdown).await;
-        // Its listeners' other descriptors too, so nothing accepts into them any more.
+        let outcome = serve(&running, &shutdown).await;
+        // Its listeners, and their other descriptors too, so nothing accepts into them any more.
         for e in running.apps.lock().unwrap_or_else(|e| e.into_inner()).iter_mut() {
+            e.stop.cancel();
             e.handed = None;
         }
         match &outcome {
@@ -611,30 +741,16 @@ fn spawn_serving(reach: Arc<Reach>, running: Arc<Running>, listeners: Vec<Listen
     rx
 }
 
-/// Each app's listener, served until it goes down or moves, a refusal ends the sign-in, the
-/// helper goes away, or no app is left.
-async fn serve(r: &Arc<Running>, listeners: Vec<Listener>, shutdown: &CancellationToken) -> Outcome {
-    type Ends = Pin<Box<dyn Future<Output = (usize, Option<ErrorInfo>)> + Send>>;
-    let mut serving: FuturesUnordered<Ends> = FuturesUnordered::new();
-    let attached = r.attached.clone();
-    let say = Say::To(Arc::new(move |text| notify(&attached, text)));
-    let labels: Vec<String> = r.apps.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|e| e.app.label.clone()).collect();
-    for (i, (label, listener)) in labels.into_iter().zip(listeners).enumerate() {
-        let (fatal, mut ended) = mpsc::channel(1);
-        let s = Serving { link: r.link.clone(), name: label.into(), open: r.open.clone(), fatal, named: true, say: say.clone(), ended: r.ended.clone() };
-        serving.push(Box::pin(async move {
-            let serve = async move {
-                match listener {
-                    Listener::Tcp(l) => connect::serve_tcp(s, l).await,
-                    Listener::Udp(u) => connect::serve_udp(s, u).await,
-                }
-            };
-            tokio::select! {
-                _ = serve => (i, None),
-                e = ended.recv() => (i, e),
-            }
-        }));
-    }
+/// What a read of the list gives.
+type Fetched = Pin<Box<dyn Future<Output = Result<list::List, ErrorInfo>> + Send>>;
+
+fn fetch(link: Arc<Link>) -> Fetched {
+    Box::pin(async move { list::parse(&link.apps(list::MAX_LIST_BYTES).await?) })
+}
+
+/// Keeps the apps as the server lists them until it goes down or moves, or the helper goes away.
+async fn serve(r: &Arc<Running>, shutdown: &CancellationToken) -> Outcome {
+    let mut fatal = r.fatal_rx.lock().unwrap_or_else(|e| e.into_inner()).take();
     let gone = async {
         match &r.helper {
             Some(h) => h.gone().await,
@@ -642,7 +758,13 @@ async fn serve(r: &Arc<Running>, listeners: Vec<Listener>, shutdown: &Cancellati
         }
     };
     tokio::pin!(gone);
+    // Just read, by setting up or by the agent before.
+    let mut last = tokio::time::Instant::now();
+    let mut due = last + REFRESH_EVERY;
+    let mut fetching: Option<Fetched> = None;
     loop {
+        // As soon as allowed: one read at a time, at most every REFRESH_MIN.
+        let soon = |due: tokio::time::Instant, last: tokio::time::Instant| due.min((last + REFRESH_MIN).max(tokio::time::Instant::now()));
         tokio::select! {
             _ = r.down.cancelled() => return Outcome::Down(r.why.lock().unwrap_or_else(|e| e.into_inner()).take()),
             _ = shutdown.cancelled() => return Outcome::Down(Some(stopping())),
@@ -650,39 +772,118 @@ async fn serve(r: &Arc<Running>, listeners: Vec<Listener>, shutdown: &Cancellati
             _ = &mut gone => {
                 return Outcome::Down(Some(ErrorInfo::new(ErrorCode::AdminUnavailable, "the helper with administrator rights ended, so the apps are disconnected")));
             }
-            ended = serving.next() => {
-                let Some((i, e)) = ended else { return Outcome::Down(None) };
-                // `serve_tcp` and `serve_udp` never return, and hold the sender of the refusal
-                // channel, so this has no other cause than a bug: that app closes, not the sign-in.
-                let e = e.unwrap_or_else(|| ErrorInfo::new(ErrorCode::Internal, "its listener stopped unexpectedly"));
+            Some((_, e)) = async { match fatal.as_mut() { Some(rx) => rx.recv().await, None => std::future::pending().await } } => {
                 if e.is(ErrorCode::Unauthenticated) || e.is(ErrorCode::Unauthorized) {
-                    return Outcome::Down(Some(e));
-                }
-                // This app only: the tunnel went, or isn't shared with this person any more.
-                let (app, still) = {
-                    let mut apps = r.apps.lock().unwrap_or_else(|e| e.into_inner());
-                    let Some(entry) = apps.get_mut(i) else { continue };
-                    (entry.open, entry.handed) = (false, None);
-                    let app = entry.app.clone();
-                    (app, apps.iter().filter(|e| e.open).map(|e| e.app.clone()).collect::<Vec<App>>())
-                };
-                if still.is_empty() {
-                    return Outcome::Down(Some(e));
-                }
-                r.notice(format!("{}: {}. Closed it; the others carry on.", app.label, e.message));
-                if let Some(h) = &r.helper {
-                    if app.hostname.is_some() && let Err(e) = set_names(h, &still).await {
-                        r.notice(format!("Couldn't take {}'s name out: {e}", app.label));
-                    }
-                    if app.redirect.is_some() {
-                        let _ = set_redirects(h, &still).await;
-                    }
-                    if app.added {
-                        let _ = h.call(Request::RemoveAddress { address: app.spot.address.to_string() }).await;
-                    }
+                    r.signed_out();
+                } else {
+                    // Gone, or not shared any more: the list says which.
+                    due = soon(due, last);
                 }
             }
+            _ = r.refresh.notified() => due = soon(due, last),
+            _ = tokio::time::sleep_until(due), if fetching.is_none() => fetching = Some(fetch(r.link.clone())),
+            got = async { match fetching.as_mut() { Some(f) => f.await, None => std::future::pending().await } } => {
+                fetching = None;
+                last = tokio::time::Instant::now();
+                due = last + REFRESH_EVERY;
+                follow(r, got).await;
+            }
         }
+    }
+}
+
+/// What a read of the list changes.
+async fn follow(r: &Arc<Running>, got: Result<list::List, ErrorInfo>) {
+    let listed = match got {
+        Ok(l) => l,
+        Err(e) if e.is(ErrorCode::Unauthenticated) || e.is(ErrorCode::Unauthorized) => return r.signed_out(),
+        Err(e) => {
+            // Unreachable for now, or refused: the apps stay as they are, and it's tried again.
+            tracing::debug!(error = %e.message, "magicpipes up: reading the list of apps");
+            if e.is(ErrorCode::Protocol) || e.is(ErrorCode::ServerOutdated) {
+                r.refuse(format!("The list of apps couldn't be followed: {}", e.message));
+            }
+            return;
+        }
+    };
+    if r.signed_out.swap(false, Ordering::SeqCst) {
+        r.notice("Signed in again: connections go through.".into());
+    }
+    if let Some(approved) = r.domain.as_deref().filter(|d| *d != listed.domain) {
+        return r.refuse(format!(
+            "The server now says its apps' names are under {}, not {approved}, which you approved; the list isn't followed until you approve it (magicpipes down, then magicpipes up).",
+            listed.domain
+        ));
+    }
+    let chosen = match list::narrow(&listed, &r.filter, false) {
+        Ok(c) => c,
+        Err(e) => return r.refuse(format!("The list of apps isn't followed: {}.", e.message)),
+    };
+    *r.refused.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    changes(r, chosen).await;
+}
+
+/// Closes the apps that went (or changed), and opens those that came.
+async fn changes(r: &Arc<Running>, chosen: Vec<Listed>) {
+    let (gone, new, keep) = {
+        let mut apps = r.apps.lock().unwrap_or_else(|e| e.into_inner());
+        let mut gone = Vec::new();
+        apps.retain_mut(|e| match chosen.iter().find(|c| c.name == e.app.label) {
+            Some(c) if c.kind == e.app.kind && c.port == e.app.usual => {
+                (e.app.online, e.app.title) = (c.online, c.title.clone());
+                true
+            }
+            _ => {
+                e.stop.cancel();
+                gone.push(e.app.clone());
+                false
+            }
+        });
+        let have: HashSet<&str> = apps.iter().map(|e| e.app.label.as_str()).collect();
+        let new: Vec<Listed> = chosen.iter().filter(|c| !have.contains(c.name.as_str())).cloned().collect();
+        (gone, new, apps.iter().map(|e| e.app.label.clone()).collect::<Vec<_>>())
+    };
+    if gone.is_empty() && new.is_empty() {
+        return;
+    }
+    for app in &gone {
+        r.notice(format!("{} went: it isn't shared with you any more, or it changed. Closed it.", app.label));
+        if app.added
+            && let Some(h) = &r.helper
+        {
+            let _ = h.call(Request::RemoveAddress { address: app.spot.address.to_string() }).await;
+        }
+    }
+    let mut warn = Vec::new();
+    if !new.is_empty() {
+        match place(&r.server, &new, &keep, None).await {
+            Ok((spots, _)) => {
+                let opened = open_apps(&new, &spots, r.helper.as_ref(), &mut warn).await;
+                let mut apps = r.apps.lock().unwrap_or_else(|e| e.into_inner());
+                for (mut app, listener) in opened {
+                    if r.names_wanted() && app.nameable {
+                        app.hostname = r.domain.as_ref().map(|d| format!("{}.{d}", app.label));
+                    }
+                    let stop = CancellationToken::new();
+                    r.serve_app(&app.label, listener.0, stop.clone());
+                    r.notice(format!("{} is here now: {}.", app.label, app.at()));
+                    apps.push(Entry { app, stop, handed: listener.1 });
+                }
+            }
+            Err(e) => warn.push(e.message),
+        }
+    }
+    if let Some(h) = &r.helper {
+        let all: Vec<App> = r.apps.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|e| e.app.clone()).collect();
+        if h.mode == Mode::Redirect && let Err(e) = set_redirects(h, &all).await {
+            warn.push(format!("The redirect table couldn't be changed: {e}"));
+        }
+        if r.names_wanted() && let Err(e) = set_names(h, &all).await {
+            warn.push(format!("The names couldn't be changed: {e}"));
+        }
+    }
+    for w in warn {
+        r.notice(w);
     }
 }
 
@@ -768,57 +969,63 @@ async fn receive_helper(stream: &mut UnixStream, domain: Option<String>) -> Resu
 /// the list, and those to show after it.
 type SetUp = (Arc<Running>, Vec<Listener>, Vec<String>, Vec<String>);
 
-/// Everything up to serving, as `magicpipes up` did it itself before: what each app is, its
-/// place, the helper, each listener, the redirects and the names. The helper is kept in `held`
-/// until the `up` takes it, so the caller lets it go if this fails or is dropped. `down` is the
-/// `up`'s own token, cancelled by a `down` while it sets up too.
+/// Each app's place, kept for next time (one job for the file and the ports looked at), and, when
+/// `approve` says so, the domain the person approved for the server's names. `keep` are this run's
+/// apps already placed, which a full book doesn't give up.
+async fn place(server: &str, apps: &[Listed], keep: &[String], approve: Option<String>) -> Result<(Vec<Spot>, Option<String>), ErrorInfo> {
+    let server = server.to_string();
+    let labels: Vec<String> = apps.iter().map(|a| a.name.clone()).collect();
+    let keep: HashSet<(String, String)> = labels.iter().chain(keep).map(|l| (server.clone(), l.clone())).collect();
+    tokio::task::spawn_blocking(move || {
+        let mut book = Book::load();
+        if let Some(d) = &approve {
+            book.pin_domain(&server, Some(d), true).map_err(|e| ErrorInfo::new(ErrorCode::DomainNotApproved, e))?;
+        }
+        let now = magicpipes_core::unix_now();
+        let mut spots = Vec::with_capacity(labels.len());
+        for label in &labels {
+            spots.push(book.spot(&server, label, now, &keep, port_free).map_err(|e| ErrorInfo::new(ErrorCode::LimitReached, format!("{label}: {e}")))?);
+        }
+        let saved = book.save().err().map(|e| format!("Warning: couldn't keep the apps' addresses for next time: {e:#}"));
+        Ok::<_, ErrorInfo>((spots, saved))
+    })
+    .await
+    .map_err(|e| ErrorInfo::new(ErrorCode::Internal, e.to_string()))?
+}
+
+/// Everything up to serving: the server's list, each app's place, the helper, each listener, the
+/// redirects and the names. The helper is kept in `held` until the `up` takes it, so the caller
+/// lets it go if this fails or is dropped. `down` is the `up`'s own token, cancelled by a `down`
+/// while it sets up too.
 async fn set_up(req: UpRequest, stream: &mut UnixStream, held: &mut Option<Helper>, down: CancellationToken) -> Result<SetUp, ErrorInfo> {
     if req.helper && req.detach {
         return Err(ErrorInfo::new(ErrorCode::InvalidRequest, "--detach works only with --no-admin for now"));
     }
-    let (asked, typed, explicit) = checked(&req.names, req.domain.as_deref())?;
+    let typed = list::typed(&req.names)?;
     let link = Arc::new(link_for(req.server.clone(), req.ca_pem.clone(), req.api_token.clone()).await?);
     let server = link.server().to_string();
 
-    // What each one is, before anything is set up: one the server refuses ends it here, before
-    // anyone is asked for a password.
-    let mut found = Vec::with_capacity(asked.len());
-    for a in &asked {
-        let f = link.find(&a.query()).await.map_err(|e| match connect::ends_serving(&e) && !e.is(ErrorCode::Unauthenticated) {
-            true => ErrorInfo::wire(&e.code, format!("{}: {}", a.label, e.message)),
-            false => e,
-        })?;
-        if f.name.as_deref().is_some_and(|n| n != a.label) {
-            return Err(ErrorInfo::new(ErrorCode::Protocol, format!("the server answered about another tunnel than {}", a.label)));
-        }
-        found.push(f);
+    // What the person may reach, before anything is set up: a refusal ends it here, before anyone
+    // is asked for a password.
+    let listed = list::parse(&link.apps(list::MAX_LIST_BYTES).await?)?;
+    let chosen = list::narrow(&listed, &typed, true)?;
+    let domain = req.domain.clone().filter(|_| req.helper && !req.no_names);
+    if let Some(d) = domain.as_deref().filter(|d| *d != listed.domain) {
+        return Err(ErrorInfo::new(ErrorCode::DomainNotApproved, format!("the server says its apps' names are under {}, not {d}, which was approved", listed.domain)));
     }
     access::raise_open_files(OPEN_FILES);
-
-    // Their places, kept for next time: one job for the file and the ports looked at.
     let mut before = Vec::new();
-    let placed = {
-        let (server, labels) = (server.clone(), asked.iter().map(|a| a.label.clone()).collect::<Vec<_>>());
-        tokio::task::spawn_blocking(move || {
-            let mut book = Book::load();
-            let domain = book.pin_domain(&server, typed.as_deref(), explicit).map_err(|e| ErrorInfo::new(ErrorCode::InvalidName, e))?;
-            let keep: HashSet<(String, String)> = labels.iter().map(|l| (server.clone(), l.clone())).collect();
-            let now = magicpipes_core::unix_now();
-            let mut spots = Vec::with_capacity(labels.len());
-            for label in &labels {
-                spots.push(book.spot(&server, label, now, &keep, port_free).map_err(|e| ErrorInfo::new(ErrorCode::LimitReached, format!("{label}: {e}")))?);
-            }
-            let saved = book.save().err().map(|e| format!("Warning: couldn't keep the apps' addresses for next time: {e:#}"));
-            Ok::<_, ErrorInfo>((domain, spots, saved))
-        })
-        .await
-        .map_err(|e| ErrorInfo::new(ErrorCode::Internal, e.to_string()))??
-    };
-    let (domain, spots, saved) = placed;
+    let (spots, saved) = place(&server, &chosen, &[], domain.clone()).await?;
     before.extend(saved);
+    if chosen.is_empty() {
+        before.push("No apps to reach yet. When one is shared with you, it appears here.".into());
+    }
+    if listed.unknown > 0 {
+        before.push(format!("{} of your apps are of a kind this version of magicpipes can't reach; upgrade it to reach them.", listed.unknown));
+    }
 
     if req.helper {
-        *held = Some(receive_helper(stream, if req.no_names { None } else { domain.clone() }).await?);
+        *held = Some(receive_helper(stream, domain.clone()).await?);
     }
     let helper = held.as_ref();
     if helper.is_some_and(|h| h.mode == Mode::Redirect) {
@@ -830,9 +1037,12 @@ async fn set_up(req: UpRequest, stream: &mut UnixStream, held: &mut Option<Helpe
         })
         .await;
     }
-    let (mut apps, listeners) = open_apps(&asked, &found, &spots, helper, &mut before).await?;
+    let opened = open_apps(&chosen, &spots, helper, &mut before).await;
+    if opened.is_empty() && !chosen.is_empty() {
+        return Err(ErrorInfo::new(ErrorCode::InvalidPort, "none of the apps could be given a listener here"));
+    }
+    let (mut apps, listeners): (Vec<App>, Vec<(Listener, Option<OwnedFd>)>) = opened.into_iter().unzip();
 
-    let names_wanted = helper.is_some() && !req.no_names && domain.is_some();
     if let Some(h) = helper {
         if h.mode == Mode::Redirect && let Err(e) = set_redirects(h, &apps).await {
             before.push(format!("The redirect table couldn't be set ({e}); apps are at their own ports, without names."));
@@ -840,7 +1050,7 @@ async fn set_up(req: UpRequest, stream: &mut UnixStream, held: &mut Option<Helpe
                 (app.redirect, app.port, app.nameable) = (None, app.spot.port, false);
             }
         }
-        if let Some(d) = domain.as_deref().filter(|_| names_wanted) {
+        if let Some(d) = domain.as_deref() {
             for app in apps.iter_mut().filter(|a| a.nameable) {
                 app.hostname = Some(format!("{}.{d}", app.label));
             }
@@ -853,59 +1063,40 @@ async fn set_up(req: UpRequest, stream: &mut UnixStream, held: &mut Option<Helpe
         }
     }
     let mut after = Vec::new();
-    if helper.is_some() && !req.no_names && domain.is_none() {
-        after.push("No names: say which domain they're under with --domain, or type a name in full (db.t.example.com).".to_string());
-    } else if helper.is_none() {
+    if helper.is_none() {
         after.push("Without --no-admin, apps also get names and their usual ports.".to_string());
     }
-    let shown_domain = apps.iter().any(|a| a.hostname.is_some()).then_some(domain).flatten();
     let helper = held.take();
-    let entries = apps.into_iter().zip(&listeners).map(|(app, l)| Entry { app, open: true, handed: l.handed().ok() }).collect();
-    let running = Arc::new(Running {
-        server,
-        domain: shown_domain,
-        since: magicpipes_core::unix_now(),
-        admin: helper.is_some(),
-        detach: req.detach,
-        link,
-        helper,
-        apps: Mutex::new(entries),
-        open: Arc::new(Semaphore::new(connect::MAX_OPEN)),
-        ended: CancellationToken::new(),
-        down,
-        why: Mutex::default(),
-        moved: CancellationToken::new(),
-        attached: Arc::default(),
-        awaiting: AtomicBool::new(false),
-        finished: Mutex::default(),
-    });
-    Ok((running, listeners, before, after))
+    let (listeners, handed): (Vec<Listener>, Vec<Option<OwnedFd>>) = listeners.into_iter().unzip();
+    let entries = apps.into_iter().zip(handed).map(|(app, handed)| Entry { app, stop: CancellationToken::new(), handed }).collect();
+    let start = Start { server, domain, names: req.names, since: magicpipes_core::unix_now(), detach: req.detach, link, helper, down, awaiting: false };
+    Ok((Running::new(start, entries), listeners, before, after))
 }
 
-/// Each app's listener: where an ordinary user may listen without the helper; with it, at its
-/// address and usual port (macOS, which the helper opens) or redirected there (Linux, `nft`).
-/// An app that can't be given one is left out, saying why; with none left, it's an error.
-async fn open_apps(asked: &[Asked], found: &[connect::Found], spots: &[Spot], helper: Option<&Helper>, warn: &mut Vec<String>) -> Result<(Vec<App>, Vec<Listener>), ErrorInfo> {
-    let mut apps: Vec<App> = Vec::with_capacity(asked.len());
-    let mut listeners = Vec::with_capacity(asked.len());
-    for ((a, f), spot) in asked.iter().zip(found).zip(spots) {
-        let protocol = if f.kind == Kind::Udp { Protocol::Udp } else { Protocol::Tcp };
+/// Each app's listener, and another descriptor for it to hand on: where an ordinary user may listen
+/// without the helper; with it, at its address and usual port (macOS, which the helper opens) or
+/// redirected there (Linux, `nft`). An app that can't be given one is left out, saying why.
+async fn open_apps(chosen: &[Listed], spots: &[Spot], helper: Option<&Helper>, warn: &mut Vec<String>) -> Vec<(App, (Listener, Option<OwnedFd>))> {
+    let mut opened = Vec::with_capacity(chosen.len());
+    for (a, spot) in chosen.iter().zip(spots) {
+        let protocol = if a.kind == Kind::Udp { Protocol::Udp } else { Protocol::Tcp };
         let mut app = App {
-            label: a.label.clone(),
-            kind: f.kind,
-            online: f.online,
+            label: a.name.clone(),
+            title: a.title.clone(),
+            kind: a.kind,
+            online: a.online,
             protocol,
             spot: *spot,
             address: spot.address,
             port: spot.port,
+            usual: a.port,
             hostname: None,
             redirect: None,
             added: false,
             nameable: false,
         };
-        let usual = usual_port(app.kind, a.port);
         let own = SocketAddrV4::new(app.spot.address, app.spot.port);
-        let opened = match helper.map(|h| (h, h.mode)) {
+        let listener = match helper.map(|h| (h, h.mode)) {
             None => {
                 // Where an ordinary user may listen: the app's own address, or 127.0.0.1 on macOS.
                 let at = if access::ADDRESSES_NEED_ADMIN { SocketAddrV4::new(Ipv4Addr::LOCALHOST, app.spot.port) } else { own };
@@ -916,7 +1107,7 @@ async fn open_apps(asked: &[Asked], found: &[connect::Found], spots: &[Spot], he
                 Err(e) => Err(format!("couldn't add the address {}: {e}", app.spot.address)),
                 Ok(_) => {
                     app.added = true;
-                    let port = usual.unwrap_or(app.spot.port);
+                    let port = a.port.unwrap_or(app.spot.port);
                     let request = Request::Listen { address: app.spot.address.to_string(), port, protocol: app.protocol };
                     match h.call(request).await.and_then(|mut fds| fds.pop().ok_or_else(|| "no socket came with the answer".to_string())) {
                         Ok(fd) => {
@@ -935,17 +1126,17 @@ async fn open_apps(asked: &[Asked], found: &[connect::Found], spots: &[Spot], he
             Some((_, Mode::Redirect)) => {
                 let listener = Listener::bind(own, app.protocol).await.map_err(|e| format!("can't listen on {own}: {e}"));
                 if listener.is_ok() {
-                    let port = usual.unwrap_or(app.spot.port);
+                    let port = a.port.unwrap_or(app.spot.port);
                     app.redirect = Some(Redirect { address: app.spot.address, protocol: app.protocol, port, to: app.spot.port });
                     (app.port, app.nameable) = (port, true);
                 }
                 listener
             }
         };
-        match opened {
+        match listener {
             Ok(l) => {
-                listeners.push(l);
-                apps.push(app);
+                let handed = l.handed().ok();
+                opened.push((app, (l, handed)));
             }
             Err(e) => {
                 warn.push(format!("{}: {e}; left out.", app.label));
@@ -957,12 +1148,8 @@ async fn open_apps(asked: &[Asked], found: &[connect::Found], spots: &[Spot], he
             }
         }
     }
-    if apps.is_empty() {
-        return Err(ErrorInfo::new(ErrorCode::InvalidPort, "none of the apps could be given a listener here"));
-    }
-    Ok((apps, listeners))
+    opened
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -974,6 +1161,8 @@ mod tests {
         let spot = Spot { address: Ipv4Addr::new(127, 77, 0, 10), port: 20000, used: 1 };
         let app = App {
             label: "db".into(),
+            title: Some("Postgres".into()),
+            usual: Some(5432),
             kind: Kind::Tcp,
             online: true,
             protocol: Protocol::Tcp,
@@ -994,14 +1183,20 @@ mod tests {
             admin: true,
             detach: false,
             attached: true,
+            names: vec!["db".into()],
             apps: vec![app],
         };
         let text = serde_json::to_vec(&c).unwrap();
         let back: Carried = serde_json::from_slice(&text).unwrap();
-        assert_eq!((back.apps.len(), back.attached, back.api_token.as_deref()), (1, true, Some("tok_x")));
+        assert_eq!((back.apps.len(), back.attached, back.api_token.as_deref(), back.names.len()), (1, true, Some("tok_x"), 1));
+        assert_eq!((back.apps[0].usual, back.apps[0].title.as_deref()), (Some(5432), Some("Postgres")));
         assert_eq!(back.apps[0].json(), c.apps[0].json());
         let least: Carried = serde_json::from_str(r#"{"server":"https://mp.example.com","since":1,"apps":[]}"#).unwrap();
-        assert!(!least.admin && !least.attached && least.apps.is_empty());
+        assert!(!least.admin && !least.attached && least.apps.is_empty() && least.names.is_empty());
+        // An app as an agent at IPC 14 carried it, without a title or the server's port.
+        let old = r#"{"label":"db","kind":"tcp","online":true,"protocol":"tcp","spot":{"address":"127.77.0.10","port":20000},"address":"127.77.0.10","port":20000,"hostname":null,"redirect":null,"added":false,"nameable":false}"#;
+        let app: App = serde_json::from_str(old).unwrap();
+        assert_eq!((app.title, app.usual), (None, None));
     }
 
     /// An agent that isn't reaching apps lists nothing for `up`, carries nothing to a new agent,

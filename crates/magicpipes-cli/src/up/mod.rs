@@ -1,33 +1,37 @@
-//! `magicpipes up <names…>` and `magicpipes down`: private apps on this computer at addresses and
-//! names of their own, through the server, as yourself (docs/PRIVATE-CLIENT.md, phases 15a and 15b).
+//! `magicpipes up` and `magicpipes down`: the apps you may open on this computer, at addresses and
+//! names of their own, through the server, as yourself (docs/PRIVATE-CLIENT.md, phases 15a to 15c).
 //!
-//! Each app gets an address of its own in `127.77.0.0/16`, kept between runs ([`book`]), and a
-//! listener there served exactly as `magicpipes connect` serves its one (`connect::serve_tcp`,
-//! `connect::serve_udp`): a connection through the server per local connection, all apps sharing
-//! the 64 the server allows a person. With administrator rights, which only the [`helper`] holds,
-//! an app is also at its usual port (22, 3389, 5432) and has a name under the domain the person
-//! typed, in a marked block of the hosts file ([`hosts`]). Without them (`--no-admin`), each app is
-//! at a port of its own above 1024, on its address where the system allows that (Linux) and on
-//! `127.0.0.1` where it doesn't (macOS).
+//! What there is to reach is the server's to say: its Apps list, read with the person's connect
+//! pass ([`list`]), gives each app's name, kind and usual port and the domain the names are under.
+//! Names typed on the command line only narrow it. Each app gets an address of its own in
+//! `127.77.0.0/16`, kept between runs ([`book`]), and a listener there served as every private app
+//! is (`connect::serve_tcp`, `connect::serve_udp`): a connection through the server per local
+//! connection, all apps sharing the 64 the server allows a person. With administrator rights,
+//! which only the [`helper`] holds, an app is also at its usual port (22, 3389, 5432) and has a name
+//! under the domain, in a marked block of the hosts file ([`hosts`]). Without them (`--no-admin`),
+//! each app is at a port of its own above 1024, on its address where the system allows that
+//! (Linux) and on `127.0.0.1` where it doesn't (macOS).
 //!
-//! The agent does the reaching ([`reach`]), as one of its two roles: the command makes sure an
-//! agent runs (on a machine not enrolled too), signs in, starts the helper through `sudo` when the
-//! agent asks for it and hands the agent its socket, then stays attached, printing what changes,
+//! Names lead to this server only under a domain the person approved for it: the first `up` that
+//! makes names shows the server's domain and asks (or takes `--domain` as a script's answer), the
+//! answer is kept per server, and a server that later says another is refused until approved again.
+//!
+//! The agent does the reaching ([`reach`]), as one of its two roles, and keeps the list current:
+//! the command makes sure an agent runs (on a machine not enrolled too), signs in, asks about the
+//! domain, starts the helper through `sudo` when the agent asks for it and hands the agent its
+//! socket, then stays attached, printing what changes and signing in again when the sign-in ends,
 //! until stopped. The agent goes down when the command's connection closes, however it ends.
-//!
-//! Against today's servers the names are given: a server that can list a person's apps comes in a
-//! later phase. The domain is only ever what the person typed, so nothing the server says can add a
-//! name.
 
 mod book;
 mod helper;
 mod hosts;
+mod list;
 mod reach;
 mod rules;
 
 pub use reach::{FD_PREFIX, MAX_CARRIED, Reach};
 
-use std::collections::HashSet;
+use std::io::{BufRead, IsTerminal, Read};
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::os::fd::AsFd;
 use std::path::PathBuf;
@@ -52,6 +56,8 @@ use crate::{client, shown, state};
 const DOWN_WAIT: Duration = Duration::from_secs(60);
 /// How long the command tries to attach again to a new agent that took over.
 const REJOIN_WAIT: Duration = Duration::from_secs(8);
+/// The most of an answer to the domain question that is read.
+const MAX_ANSWER: u64 = 256;
 
 pub struct Options {
     pub names: Vec<String>,
@@ -65,92 +71,6 @@ pub struct Options {
     pub no_admin: bool,
     pub no_names: bool,
     pub detach: bool,
-}
-
-/// An app as typed: `db`, `db:5432`, `db.t.example.com` or `db.t.example.com:5432`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Asked {
-    /// The tunnel's name.
-    label: String,
-    /// The domain, when typed in full.
-    domain: Option<String>,
-    /// The port it's to be at, when given.
-    port: Option<u16>,
-}
-
-impl Asked {
-    /// What the server is asked about: the name as typed, so that a name typed in full under
-    /// another domain than the server's isn't found.
-    fn query(&self) -> String {
-        match &self.domain {
-            Some(d) => format!("{}.{d}", self.label),
-            None => self.label.clone(),
-        }
-    }
-}
-
-fn parse_app(typed: &str) -> Result<Asked, String> {
-    let bad = || format!("'{typed}' isn't an app's name, with :PORT after it if you like");
-    let (name, port) = match typed.trim().rsplit_once(':') {
-        Some((name, port)) => (name, Some(port.parse::<u16>().ok().filter(|p| *p > 0).ok_or_else(bad)?)),
-        None => (typed.trim(), None),
-    };
-    let name = name.trim_end_matches('.').to_ascii_lowercase();
-    let (label, domain) = match name.split_once('.') {
-        Some((label, domain)) if rules::valid_domain(domain) => (label.to_string(), Some(domain.to_string())),
-        Some(_) => return Err(bad()),
-        None => (name, None),
-    };
-    match magicpipes_core::names::validate(&label) {
-        Ok(normal) if normal == label => Ok(Asked { label, domain, port }),
-        _ => Err(bad()),
-    }
-}
-
-/// The one domain this run's names are under, from `--domain` and the names typed in full.
-fn typed_domain(asked: &[Asked], flag: Option<&str>) -> Result<Option<String>, String> {
-    let mut domains: Vec<&str> = flag.into_iter().chain(asked.iter().filter_map(|a| a.domain.as_deref())).collect();
-    domains.dedup();
-    match domains.as_slice() {
-        [] => Ok(None),
-        [one] => Ok(Some(one.to_string())),
-        [first, second, ..] => Err(format!("all the names of one run are under one domain, not both {first} and {second}")),
-    }
-}
-
-/// The apps asked for, and the domain typed, checked: by the command before anything happens, and
-/// again by the agent, which takes nothing on trust.
-fn checked(names: &[String], domain: Option<&str>) -> Result<(Vec<Asked>, Option<String>, bool), ErrorInfo> {
-    if names.is_empty() {
-        return Err(ErrorInfo::new(
-            ErrorCode::InvalidRequest,
-            "name the apps to connect to, such as: magicpipes up db:5432 office-pc. (Connecting to every app you may open needs a newer server.)",
-        ));
-    }
-    if names.len() > rules::MAX_APPS {
-        return Err(ErrorInfo::new(ErrorCode::LimitReached, format!("at most {} apps at once", rules::MAX_APPS)));
-    }
-    let asked: Vec<Asked> = names.iter().map(|n| parse_app(n)).collect::<Result<_, _>>().map_err(|e| ErrorInfo::new(ErrorCode::InvalidName, e))?;
-    let mut labels = HashSet::new();
-    if let Some(twice) = asked.iter().find(|a| !labels.insert(a.label.clone())) {
-        return Err(ErrorInfo::new(ErrorCode::InvalidName, format!("{} is named twice", twice.label)));
-    }
-    let flag = domain.map(|d| d.trim().trim_end_matches('.').to_ascii_lowercase());
-    if let Some(d) = flag.as_deref().filter(|d| !rules::valid_domain(d)) {
-        return Err(ErrorInfo::new(ErrorCode::InvalidName, format!("--domain {d} isn't a domain names can be made under")));
-    }
-    let typed = typed_domain(&asked, flag.as_deref()).map_err(|e| ErrorInfo::new(ErrorCode::InvalidName, e))?;
-    Ok((asked, typed, flag.is_some()))
-}
-
-/// The port an app is at with administrator rights: the one given, or a desktop's usual one. A
-/// TCP or UDP app without one is at its own port, since today's servers don't say its usual one.
-fn usual_port(kind: Kind, given: Option<u16>) -> Option<u16> {
-    given.or(match kind {
-        Kind::Rdp => Some(3389),
-        Kind::Vnc => Some(5900),
-        _ => None,
-    })
 }
 
 enum Listener {
@@ -187,6 +107,9 @@ impl Listener {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct App {
     label: String,
+    /// Its title in Apps, when it has one other than its name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    title: Option<String>,
     kind: Kind,
     online: bool,
     protocol: Protocol,
@@ -194,6 +117,9 @@ struct App {
     /// Where it's reached now.
     address: Ipv4Addr,
     port: u16,
+    /// The port the server says a client gives it (none for a Unix socket).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    usual: Option<u16>,
     /// Its name, once written to the hosts file.
     hostname: Option<String>,
     /// Its redirect, on Linux with administrator rights.
@@ -210,7 +136,15 @@ impl App {
         if let Some(h) = &self.hostname {
             v["hostname"] = json!(h);
         }
+        if let Some(t) = &self.title {
+            v["title"] = json!(t);
+        }
         v
+    }
+
+    /// Where to point a client: its name, or its address, and its port.
+    fn at(&self) -> String {
+        format!("{}:{}", self.hostname.as_deref().map_or_else(|| self.address.to_string(), str::to_string), self.port)
     }
 }
 
@@ -235,7 +169,11 @@ enum Failed {
 }
 
 pub async fn run(o: Options) -> Result<(), ErrorInfo> {
-    checked(&o.names, o.domain.as_deref())?;
+    let typed = list::typed(&o.names)?;
+    let flag = o.domain.as_deref().map(|d| d.trim().trim_end_matches('.').to_ascii_lowercase());
+    if let Some(d) = flag.as_deref().filter(|d| !rules::valid_domain(d)) {
+        return Err(ErrorInfo::new(ErrorCode::InvalidName, format!("--domain {} isn't a domain names can be made under", shown(d))));
+    }
     if o.detach && !o.no_admin {
         return Err(ErrorInfo::new(
             ErrorCode::InvalidRequest,
@@ -258,13 +196,23 @@ pub async fn run(o: Options) -> Result<(), ErrorInfo> {
         interactive: true,
     };
     let link = Link::new(&options)?;
-    link.sign_in_if_needed().await?;
+    // What there is to reach, and under which domain: an older server, a name it doesn't list or
+    // a domain not approved ends it here, before anyone is asked for a password.
+    let listed = list::parse(&link.apps(list::MAX_LIST_BYTES).await?)?;
+    list::narrow(&listed, &typed, true)?;
+    if let Some(f) = flag.as_deref().filter(|f| *f != listed.domain) {
+        return Err(ErrorInfo::new(ErrorCode::DomainNotApproved, format!("the server says its apps' names are under {}, not {f}; nothing was changed", listed.domain)));
+    }
+    let domain = match !o.no_admin && !o.no_names {
+        true => Some(approve(link.server(), &listed.domain, flag.is_some()).await?),
+        false => None,
+    };
     let request = UpRequest {
         names: o.names.clone(),
         server: Some(link.server().to_string()),
         ca_pem,
         api_token: o.api_token.clone(),
-        domain: o.domain.clone(),
+        domain,
         helper: !o.no_admin,
         no_names: o.no_names,
         detach: o.detach,
@@ -275,7 +223,7 @@ pub async fn run(o: Options) -> Result<(), ErrorInfo> {
         // An agent with nothing to do may have stopped while this signed in (on a machine not
         // enrolled, it does after a few seconds).
         client::ensure_agent_for(false).await?;
-        match go_up(&o, &request).await {
+        match go_up(&o, &request, &link).await {
             Ok(()) => return Ok(()),
             // The server no longer takes the pass the agent read: once more, signed in again.
             Err(Failed::Before(e)) if again && e.is(ErrorCode::Unauthenticated) && o.api_token.is_none() => {
@@ -286,6 +234,41 @@ pub async fn run(o: Options) -> Result<(), ErrorInfo> {
             Err(Failed::Before(e)) if again && e.is(ErrorCode::AgentUnavailable) => again = false,
             Err(Failed::Before(e) | Failed::After(e)) => return Err(e),
         }
+    }
+}
+
+/// The domain the person approves for the server's names: `--domain` (`given`, already compared),
+/// the one approved before, or the answer to a question asked here. Kept by the agent once up.
+async fn approve(server: &str, domain: &str, given: bool) -> Result<String, ErrorInfo> {
+    if given {
+        return Ok(domain.to_string());
+    }
+    let server = server.to_string();
+    let kept = tokio::task::spawn_blocking(move || Book::load().servers.remove(&server).and_then(|s| s.domain)).await.ok().flatten();
+    if kept.as_deref() == Some(domain) {
+        return Ok(domain.to_string());
+    }
+    let before = kept.map(|k| format!("This server's names were under {k}; it now says {domain}. ")).unwrap_or_default();
+    let refused = || {
+        ErrorInfo::new(
+            ErrorCode::DomainNotApproved,
+            format!("{before}Names under {domain} weren't approved for this computer. To approve them, run magicpipes up --domain {domain}; to go without names, --no-names."),
+        )
+    };
+    if !std::io::stdin().is_terminal() {
+        return Err(refused());
+    }
+    eprint!("{}", shown(&format!("{before}Names under {domain} will lead to this server's apps on this computer. Continue? [y/N] ")));
+    let answer = tokio::task::spawn_blocking(|| {
+        let mut line = String::new();
+        let _ = std::io::stdin().lock().take(MAX_ANSWER).read_line(&mut line);
+        line
+    })
+    .await
+    .unwrap_or_default();
+    match answer.trim().to_ascii_lowercase().as_str() {
+        "y" | "yes" => Ok(domain.to_string()),
+        _ => Err(refused()),
     }
 }
 
@@ -305,7 +288,7 @@ fn odd() -> ErrorInfo {
 
 /// 3 and 4: asks the agent to go up, starting the helper when it asks; then 5: prints where the
 /// apps are and stays attached until stopped.
-async fn go_up(o: &Options, request: &UpRequest) -> Result<(), Failed> {
+async fn go_up(o: &Options, request: &UpRequest, link: &Link) -> Result<(), Failed> {
     let stream = client::connect().await.ok_or_else(|| Failed::Before(ErrorInfo::new(ErrorCode::AgentUnavailable, "the agent stopped")))?;
     let (r, mut w) = stream.into_split();
     ipc::write_line(&mut w, &IpcRequest::Up(Box::new(request.clone()))).await.map_err(|e| Failed::Before(unavailable(e)))?;
@@ -325,7 +308,7 @@ async fn go_up(o: &Options, request: &UpRequest) -> Result<(), Failed> {
                     // Its own copy closed: from now on the agent's is the only one.
                     sudo = Some(h.into_child());
                 }
-                Some(IpcEvent::Notice { text }) => notice(o, &text),
+                Some(IpcEvent::Notice { text, .. }) => notice(o, &text),
                 Some(IpcEvent::Up { data }) => break data,
                 Some(IpcEvent::Error(e)) => return Err(Failed::Before(e)),
                 Some(_) => return Err(Failed::Before(odd())),
@@ -337,14 +320,14 @@ async fn go_up(o: &Options, request: &UpRequest) -> Result<(), Failed> {
             // Up until `magicpipes down`: the agent says so, and this returns.
             loop {
                 match ipc::read_event(&mut reader, &mut line).await.map_err(Failed::After)? {
-                    Some(IpcEvent::Notice { text }) => notice(o, &text),
+                    Some(IpcEvent::Notice { text, .. }) => notice(o, &text),
                     Some(IpcEvent::Ok { .. }) => return Ok(()),
                     Some(IpcEvent::Error(e)) => return Err(Failed::After(e)),
                     _ => return Err(Failed::After(odd())),
                 }
             }
         }
-        attached(o, reader, w).await.map_err(Failed::After)
+        attached(o, link, reader, w).await.map_err(Failed::After)
     }
     .await;
     helper::wait_for(sudo.flatten()).await;
@@ -378,7 +361,8 @@ fn print_list(o: &Options, data: &Value) {
     for app in &apps {
         let state = if app["online"] == false { "offline" } else { "" };
         let kind = shown(app["kind"].as_str().unwrap_or_default()).to_uppercase();
-        let line = format!("  {:<width$}  {kind:<4}  {state}", shown_at(app));
+        let title = app["title"].as_str().map(shown).unwrap_or_default();
+        let line = format!("  {:<width$}  {kind:<4}  {title}  {state}", shown_at(app));
         println!("{}", line.trim_end());
     }
     if o.detach {
@@ -388,9 +372,13 @@ fn print_list(o: &Options, data: &Value) {
     }
 }
 
+/// Signing in again, while attached.
+type SigningIn<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), ErrorInfo>> + 'a>>;
+
 /// Attached: prints what the agent says until stopped, or until the agent goes down. A new agent
-/// taking over is attached to again.
-async fn attached(o: &Options, mut reader: BufReader<tokio::net::unix::OwnedReadHalf>, mut w: tokio::net::unix::OwnedWriteHalf) -> Result<(), ErrorInfo> {
+/// taking over is attached to again. When the sign-in ends, signs in again here, where there is a
+/// terminal and a browser, and tells the agent, which reads the new pass.
+async fn attached(o: &Options, link: &Link, mut reader: BufReader<tokio::net::unix::OwnedReadHalf>, mut w: tokio::net::unix::OwnedWriteHalf) -> Result<(), ErrorInfo> {
     // Watched once for the whole run, so no signal falls between two turns of the loop.
     let stop = async {
         tokio::select! {
@@ -401,13 +389,30 @@ async fn attached(o: &Options, mut reader: BufReader<tokio::net::unix::OwnedRead
     };
     tokio::pin!(stop);
     let mut line = Vec::new();
+    let mut signing: Option<SigningIn<'_>> = None;
     loop {
         let event = tokio::select! {
             _ = &mut stop => return going_down(reader, w).await,
             event = ipc::read_event(&mut reader, &mut line) => event?,
+            signed = async { match signing.as_mut() { Some(f) => f.await, None => std::future::pending().await } } => {
+                signing = None;
+                match signed {
+                    Ok(()) => {
+                        notice(o, "Signed in again.");
+                        let _ = w.write_all(b"refresh\n").await;
+                    }
+                    Err(e) => notice(o, &format!("Signing in again didn't work ({}); the apps stay, and connections are refused until you sign in.", e.message)),
+                }
+                continue;
+            }
         };
         match event {
-            Some(IpcEvent::Notice { text }) => notice(o, &text),
+            Some(IpcEvent::Notice { text, sign_in }) => {
+                notice(o, &text);
+                if sign_in && signing.is_none() && o.api_token.is_none() {
+                    signing = Some(Box::pin(link.sign_in_again()));
+                }
+            }
             Some(IpcEvent::Moved) => (reader, w) = rejoin().await?,
             // `magicpipes down`, from elsewhere.
             Some(IpcEvent::Ok { .. }) => return Ok(()),
@@ -561,45 +566,48 @@ fn said(json: bool, stopped: Option<Value>, cleared: bool) -> Result<(), ErrorIn
     Ok(())
 }
 
+/// How long `list` waits for the server's list of apps before showing what it has without it.
+const LIST_WAIT: Duration = Duration::from_secs(5);
+
+/// For `list` while not up: what the person may open, as the server lists it for the pass this
+/// computer keeps (the enrolled server's, or the only one kept), each app at the name `up` gives it.
+/// `None` without a pass that still holds, or a server that can't list apps.
+pub async fn may_open() -> Option<Value> {
+    let server = tokio::task::spawn_blocking(|| {
+        let enrolled = state::AgentConfig::load().ok().flatten().map(|c| c.server);
+        let passes = state::ConnectPasses::load().passes;
+        enrolled.or_else(|| (passes.len() == 1).then(|| passes.into_keys().next()).flatten())
+    })
+    .await
+    .ok()
+    .flatten()?;
+    let options = LinkOptions { server: Some(&server), ca_pem: None, api_token: None, no_browser: true, quiet: true, command: "up", interactive: false };
+    let link = Link::new(&options).ok()?;
+    let v = tokio::time::timeout(LIST_WAIT, link.apps(list::MAX_LIST_BYTES)).await.ok()?.ok()?;
+    let listed = list::parse(&v).ok()?;
+    let apps: Vec<Value> = listed
+        .apps
+        .iter()
+        .map(|a| {
+            let mut v = json!({ "name": a.name, "kind": a.kind, "hostname": format!("{}.{}", a.name, listed.domain), "online": a.online });
+            if let Some(p) = a.port {
+                v["port"] = json!(p);
+            }
+            if let Some(t) = &a.title {
+                v["title"] = json!(t);
+            }
+            v
+        })
+        .collect();
+    Some(json!({ "server": link.server(), "domain": listed.domain, "apps": apps }))
+}
+
+/// When the sign-in `up` uses for `server` ends (Unix seconds), if this computer keeps one.
+pub fn signed_in_until(server: &str) -> Option<i64> {
+    state::ConnectPasses::load().passes.remove(server).map(|p| p.expires_at)
+}
+
 /// `magicpipes up-helper`, the hidden command `up` runs through `sudo`.
 pub fn helper_main(domain: Option<String>) -> std::process::ExitCode {
     helper::main(domain)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn apps_as_typed() {
-        let a = |label: &str, domain: Option<&str>, port: Option<u16>| Asked { label: label.into(), domain: domain.map(str::to_string), port };
-        assert_eq!(parse_app("db"), Ok(a("db", None, None)));
-        assert_eq!(parse_app("db:5432"), Ok(a("db", None, Some(5432))));
-        assert_eq!(parse_app(" DB.T.Example.com.:22 "), Ok(a("db", Some("t.example.com"), Some(22))));
-        assert_eq!(parse_app("office-pc.t.example.com").unwrap().query(), "office-pc.t.example.com");
-        assert_eq!(parse_app("db:5432").unwrap().query(), "db");
-        for bad in ["", ":22", "db:", "db:0", "db:65536", "db:x", "db:22:23", "a b", "db.com", "db.t.example.com.:", "db/x", "-db", "www", "db.1.2.3", "db\n.t.example.com", "a.b..c"] {
-            assert!(parse_app(bad).is_err(), "{bad:?}");
-        }
-    }
-
-    #[test]
-    fn one_domain_per_run() {
-        let parse = |names: &[&str]| names.iter().map(|n| parse_app(n).unwrap()).collect::<Vec<_>>();
-        assert_eq!(typed_domain(&parse(&["db", "pc"]), None), Ok(None));
-        assert_eq!(typed_domain(&parse(&["db.t.example.com", "pc"]), None), Ok(Some("t.example.com".into())));
-        assert_eq!(typed_domain(&parse(&["db.t.example.com", "pc.t.example.com"]), Some("t.example.com")), Ok(Some("t.example.com".into())));
-        assert_eq!(typed_domain(&parse(&["db"]), Some("t.example.com")), Ok(Some("t.example.com".into())));
-        assert!(typed_domain(&parse(&["db.t.example.com", "pc.u.example.com"]), None).is_err());
-        assert!(typed_domain(&parse(&["db.t.example.com"]), Some("u.example.com")).is_err());
-    }
-
-    #[test]
-    fn usual_ports() {
-        assert_eq!(usual_port(Kind::Rdp, None), Some(3389));
-        assert_eq!(usual_port(Kind::Vnc, None), Some(5900));
-        assert_eq!(usual_port(Kind::Rdp, Some(13389)), Some(13389));
-        assert_eq!(usual_port(Kind::Tcp, None), None, "today's server doesn't say a TCP tunnel's port");
-        assert_eq!(usual_port(Kind::Udp, Some(53)), Some(53));
-    }
 }

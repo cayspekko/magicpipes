@@ -1257,13 +1257,20 @@ async fn list(out: Output) -> Result<(), ErrorInfo> {
         }
         Err(e) => return Err(e),
     };
+    // While not up: what `magicpipes up` would reach, as the server lists it.
+    let mut data = data;
+    #[cfg(unix)]
+    if data["up"].is_null() {
+        data["apps"] = up::may_open().await.unwrap_or(Value::Null);
+    }
     if out.json {
         print_json(&data);
         return Ok(());
     }
     let tunnels = data["tunnels"].as_array().cloned().unwrap_or_default();
     let up = &data["up"];
-    if tunnels.is_empty() && !up.is_null() {
+    let may_open = &data["apps"];
+    if tunnels.is_empty() && (!up.is_null() || !may_open.is_null()) {
         // Reaching apps only: no word about publishing.
     } else if tunnels.is_empty() {
         println!("No tunnels. Create one with: magicpipes add <port>");
@@ -1286,13 +1293,15 @@ async fn list(out: Output) -> Result<(), ErrorInfo> {
         if !tunnels.is_empty() {
             println!();
         }
-        println!("Reaching from {} (magicpipes up):", shown_str(&up["server"]));
-        let at = |a: &Value| format!("{}:{}", shown(a["hostname"].as_str().or(a["address"].as_str()).unwrap_or("?")), a["port"]);
-        let width = apps.iter().map(|a| at(a).chars().count()).max().unwrap_or(0);
-        for a in apps {
-            let line = format!("  {:<width$}  {:<4}  {}", at(a), shown_str(&a["kind"]).to_uppercase(), if a["online"] == false { "offline" } else { "" });
-            println!("{}", line.trim_end());
+        let signed_out = if up["signed_in"] == false { "; your sign-in has ended, so run magicpipes up again" } else { "" };
+        println!("Reaching from {} (magicpipes up){signed_out}:", shown_str(&up["server"]));
+        print_apps(apps);
+    } else if let Some(apps) = may_open["apps"].as_array().filter(|a| !a.is_empty()) {
+        if !tunnels.is_empty() {
+            println!();
         }
+        println!("You may open, with magicpipes up ({}):", shown_str(&may_open["server"]));
+        print_apps(apps);
     }
     if data["agent_running"] == false {
         if matches!(AgentConfig::load(), Ok(Some(_))) {
@@ -1304,6 +1313,22 @@ async fn list(out: Output) -> Result<(), ErrorInfo> {
     Ok(())
 }
 
+/// Apps as `list` shows them: where each is, its kind, its title, and whether it's offline. Not up,
+/// an app is at its name and the port it will have.
+fn print_apps(apps: &[Value]) {
+    let at = |a: &Value| match a["port"].as_u64() {
+        Some(p) => format!("{}:{p}", shown(a["hostname"].as_str().or(a["address"].as_str()).unwrap_or("?"))),
+        None => shown(a["hostname"].as_str().or(a["address"].as_str()).unwrap_or("?")).into_owned(),
+    };
+    let width = apps.iter().map(|a| at(a).chars().count()).max().unwrap_or(0);
+    for a in apps {
+        let state = if a["online"] == false { "offline" } else { "" };
+        let title = a["title"].as_str().map(shown).unwrap_or_default();
+        let line = format!("  {:<width$}  {:<4}  {title}  {state}", at(a), shown_str(&a["kind"]).to_uppercase());
+        println!("{}", line.trim_end());
+    }
+}
+
 async fn status(out: Output) -> Result<(), ErrorInfo> {
     let cfg = AgentConfig::load().ok().flatten();
     let agent = match client::request(&IpcRequest::Status, |_, _| {}).await {
@@ -1311,7 +1336,8 @@ async fn status(out: Output) -> Result<(), ErrorInfo> {
         Err(e) if e.is(ErrorCode::AgentNotRunning) => None,
         Err(e) => return Err(e),
     };
-    let data = json!({
+    #[allow(unused_mut)]
+    let mut data = json!({
         "logged_in": cfg.is_some(),
         "server": cfg.as_ref().map(|c| c.server.clone()),
         "agent_id": cfg.as_ref().map(|c| c.agent_id.clone()),
@@ -1325,6 +1351,12 @@ async fn status(out: Output) -> Result<(), ErrorInfo> {
         // Reaching apps (`magicpipes up`), or null.
         "up": agent.as_ref().map(|a| a["up"].clone()).unwrap_or(Value::Null),
     });
+    // When the sign-in `up` uses ends.
+    #[cfg(unix)]
+    if let Some(server) = data["up"]["server"].as_str().map(str::to_string) {
+        let until = tokio::task::spawn_blocking(move || up::signed_in_until(&server)).await.ok().flatten();
+        data["up"]["signed_in_until"] = until.map_or(Value::Null, |t| json!(magicpipes_core::rfc3339(t)));
+    }
     if out.json {
         print_json(&data);
         return Ok(());
@@ -1357,6 +1389,13 @@ async fn status(out: Output) -> Result<(), ErrorInfo> {
         };
         let how = if up["attached"] == true { "magicpipes up is attached" } else { "until magicpipes down" };
         println!("Up:         {apps} from {}, since {} ({how})", shown_str(&up["server"]), shown_str(&up["since"]));
+        match (up["signed_in"].as_bool(), up["signed_in_until"].as_str()) {
+            (Some(false), _) => println!("Sign-in:    ended; connections are refused until you run magicpipes up again"),
+            (_, Some(until)) => println!("Sign-in:    until {}", shown(until)),
+            _ => {}
+        }
+    } else {
+        println!("Up:         no; magicpipes up reaches the apps you may open");
     }
     Ok(())
 }

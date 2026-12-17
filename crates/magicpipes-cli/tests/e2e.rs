@@ -1326,10 +1326,11 @@ async fn up_reaches_several_private_apps_at_once() {
     let out = env.cli(&["agent", "stop", "--if-idle"]).await;
     assert!(!out.status.success() && env.agent_pid() == Some(agent_pid as i32), "{out:?}");
 
-    // The tunnel `db` goes: its next connection is refused, its listener closes, and `dns` carries on.
+    // The tunnel `db` goes: its next connection is refused, which has the agent read the list again
+    // (at most every 10 s), and its listener closes; `dns` carries on.
     env.cli_ok(&["remove", "db"]).await;
     assert!(tcp_roundtrip_at(db, b"gone?").await.is_empty());
-    env.eventually("db's listener to close", Duration::from_secs(10), || async { tokio::net::TcpStream::connect(db).await.is_err() }).await;
+    env.eventually("db's listener to close", Duration::from_secs(25), || async { tokio::net::TcpStream::connect(db).await.is_err() }).await;
     assert_eq!(udp_roundtrip_at(dns, b"still").await, b"echo:still");
     assert_eq!(env.cli_json(&["status", "--json"]).await["up"]["apps"], 1);
 
@@ -1343,7 +1344,7 @@ async fn up_reaches_several_private_apps_at_once() {
     assert!(ended.success(), "{ended:?}");
     let mut stderr = String::new();
     up.stderr.take().unwrap().read_to_string(&mut stderr).await.unwrap();
-    assert!(stderr.contains("db: ") && stderr.contains("Closed it; the others carry on."), "{stderr}");
+    assert!(stderr.contains("db went: it isn't shared with you any more") && stderr.contains("Closed it."), "{stderr}");
     assert!(stderr.contains("Without --no-admin, apps also get names"), "{stderr}");
     assert!(!stderr.contains("dns: "), "{stderr}");
     let out = env.cli_ok(&["down"]).await;
@@ -1372,11 +1373,14 @@ async fn up_reaches_several_private_apps_at_once() {
     assert_eq!(env.cli_json(&["status", "--json"]).await["up"], Value::Null);
     assert!(udp_roundtrip_at(dns, b"gone?").await.is_empty());
 
-    // A name the server refuses ends it before anything is set up, naming it.
+    // A name the server doesn't list ends it before anything is set up, naming it; so does one
+    // with a port, which is the server's to say.
     let out = env.cli(&["up", "dns", "nope", "--no-admin", "--api-token", &token, "--json"]).await;
     let e = last_json(&out);
     assert_eq!((out.status.code(), e["error"]["code"].as_str()), (Some(6), Some("not_found")), "{e}");
-    assert!(e["error"]["message"].as_str().unwrap().starts_with("nope: "), "{e}");
+    assert!(e["error"]["message"].as_str().unwrap().contains("no app named nope"), "{e}");
+    let out = env.cli(&["up", "dns:53", "--no-admin", "--api-token", &token, "--json"]).await;
+    assert_eq!(last_json(&out)["error"]["code"].as_str(), Some("invalid_name"), "{out:?}");
     assert_eq!(env.cli_json(&["status", "--json"]).await["up"], Value::Null);
     env.cli_ok(&["agent", "stop"]).await;
 }
@@ -1667,13 +1671,14 @@ async fn up_gives_apps_names_and_usual_ports_with_administrator_rights() {
         }
     };
     let (env, token, _echo, _dns) = two_private_apps().await;
-    let names = ["up", "db:22", "dns:53", "--domain", BASE, "--api-token", &token, "--json"];
+    let names = ["up", "--domain", BASE, "--api-token", &token, "--json"];
     for ending in ["down", "kill -9", "kill -9 the agent"] {
         let mut up = env.cli_spawn(&names);
         let line = up_line(&mut up).await;
         assert_eq!(line["domain"].as_str(), Some(BASE), "{line}");
         let (db, dns) = (app_at(&line, "db"), app_at(&line, "dns"));
-        assert_eq!((db.port(), dns.port()), (22, 53), "{line}");
+        // At the ports the server says: those of the apps the tunnels lead to.
+        assert_eq!((db.port(), dns.port()), (_echo.port, _dns.port), "{line}");
         assert!(db.ip().to_string().starts_with("127.77.") && dns.ip().to_string().starts_with("127.77."), "{line}");
         let host = format!("db.{BASE}");
         assert_eq!(line["apps"][0]["hostname"].as_str(), Some(host.as_str()), "{line}");
