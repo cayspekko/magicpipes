@@ -392,40 +392,41 @@ grep -q 'magicpipes up pdb' cmd.out
 
 step "private tcp and udp at once through magicpipes up"
 if [[ -n "$WINDOWS" ]]; then
-  # It says so, rather than doing something else.
+  # Names and usual ports aren't on Windows yet: it says so, naming --no-admin, rather than going
+  # without them.
   rc=0
-  run "$MP" up pdb --no-admin --json || rc=$?
+  MAGICPIPES_API_TOKEN=$SMOKE_TOKEN run "$MP" up pdb --json || rc=$?
   [[ $rc -eq 6 ]] || { echo "expected exit code 6, got $rc"; exit 1; }
   grep -q '"unsupported"' cmd.out
-else
-  # With nothing typed, every app the person may open: both, through the agent, without
-  # administrator rights, each at the address and port its line says. Names and usual ports, which
-  # need sudo, are in an ignored end-to-end test.
-  MAGICPIPES_API_TOKEN=$SMOKE_TOKEN "$MP" up --no-admin --json > up.out 2> up.err < /dev/null &
-  UPPID=$!
-  for _ in $(seq 1 100); do grep -q '"apps"' up.out && break; sleep 0.2; done
-  cat up.out up.err | tee -a transcript.log
-  at() { "$PY" -c 'import json, sys; v = json.loads(open(sys.argv[2]).readline()); a = [a for a in v["apps"] if a["name"] == sys.argv[1]][0]; print("%s:%s" % (a["address"], a["port"]))' "$1" "${2:-up.out}"; }
-  run "$PY" ports.py tcp "$(at pdb)" "smoke over up"
-  run "$PY" ports.py udp "$(at pdns)" "smoke over up"
-  # The agent reaches them, and says so.
-  run "$MP" status --json
-  grep -q '"attached": true' cmd.out
-  run "$MP" list --json
-  grep -q '"up": {' cmd.out
-  grep -q '"signed_in": true' cmd.out
-  run "$MP" down --json
-  grep -q '"stopped":true' cmd.out
-  # `down` answers once the agent has gone down; the command then ends cleanly.
-  wait "$UPPID"
-  UPPID=""
-  # Detached: it returns, and the agent stays up until `down`.
-  MAGICPIPES_API_TOKEN=$SMOKE_TOKEN run "$MP" up pdb --no-admin --detach --json
-  cp cmd.out up-detached.out
-  run "$PY" ports.py tcp "$(at pdb up-detached.out)" "smoke over up --detach"
-  run "$MP" down --json
-  grep -q '"stopped":true' cmd.out
+  grep -q -e '--no-admin' cmd.out
 fi
+# With nothing typed, every app the person may open: both, through the agent, without
+# administrator rights, each at the address and port its line says. Names and usual ports, which
+# need sudo, are in an ignored end-to-end test.
+MAGICPIPES_API_TOKEN=$SMOKE_TOKEN "$MP" up --no-admin --json > up.out 2> up.err < /dev/null &
+UPPID=$!
+for _ in $(seq 1 100); do grep -q '"apps"' up.out && break; sleep 0.2; done
+cat up.out up.err | tee -a transcript.log
+at() { "$PY" -c 'import json, sys; v = json.loads(open(sys.argv[2]).readline()); a = [a for a in v["apps"] if a["name"] == sys.argv[1]][0]; print("%s:%s" % (a["address"], a["port"]))' "$1" "${2:-up.out}"; }
+run "$PY" ports.py tcp "$(at pdb)" "smoke over up"
+run "$PY" ports.py udp "$(at pdns)" "smoke over up"
+# The agent reaches them, and says so.
+run "$MP" status --json
+grep -q '"attached": true' cmd.out
+run "$MP" list --json
+grep -q '"up": {' cmd.out
+grep -q '"signed_in": true' cmd.out
+run "$MP" down --json
+grep -q '"stopped":true' cmd.out
+# `down` answers once the agent has gone down; the command then ends cleanly.
+wait "$UPPID"
+UPPID=""
+# Detached: it returns, and the agent stays up until `down`.
+MAGICPIPES_API_TOKEN=$SMOKE_TOKEN run "$MP" up pdb --no-admin --detach --json
+cp cmd.out up-detached.out
+run "$PY" ports.py tcp "$(at pdb up-detached.out)" "smoke over up --detach"
+run "$MP" down --json
+grep -q '"stopped":true' cmd.out
 run "$MP" remove pdb
 run "$MP" remove pdns
 
@@ -480,12 +481,10 @@ assert status == 200 and len(client) > least, (status, len(client))
 print(f"the desktop page's client: {len(client)} bytes of {file} from {at}")
 PYEOF
 run "$PY" desktop.py localhost "$MGMT" "$CA" smoke@example.com "another horse battery staple" smoke-pc iron-remote-desktop-rdp.js 1000000
-if [[ -z "$WINDOWS" ]]; then
-  MAGICPIPES_API_TOKEN=$SMOKE_TOKEN run "$MP" up smoke-pc --no-admin --detach --json
-  cp cmd.out up-smoke-pc.out
-  run "$PY" ports.py tcp "$(at smoke-pc up-smoke-pc.out)" "smoke over a desktop"
-  run "$MP" down --json
-fi
+MAGICPIPES_API_TOKEN=$SMOKE_TOKEN run "$MP" up smoke-pc --no-admin --detach --json
+cp cmd.out up-smoke-pc.out
+run "$PY" ports.py tcp "$(at smoke-pc up-smoke-pc.out)" "smoke over a desktop"
+run "$MP" down --json
 run "$MP" remove smoke-pc --json
 
 step "vnc desktop"
@@ -495,12 +494,10 @@ grep -q '"kind": "vnc"' cmd.out
 grep -q '"visibility": "private"' cmd.out
 grep -q "\"public_url\": \"$MGMT_URL/desktop/smoke-vnc\"" cmd.out
 run "$PY" desktop.py localhost "$MGMT" "$CA" smoke@example.com "another horse battery staple" smoke-vnc novnc/core/rfb.js 50000
-if [[ -z "$WINDOWS" ]]; then
-  MAGICPIPES_API_TOKEN=$SMOKE_TOKEN run "$MP" up smoke-vnc --no-admin --detach --json
-  cp cmd.out up-smoke-vnc.out
-  run "$PY" ports.py tcp "$(at smoke-vnc up-smoke-vnc.out)" "smoke over vnc"
-  run "$MP" down --json
-fi
+MAGICPIPES_API_TOKEN=$SMOKE_TOKEN run "$MP" up smoke-vnc --no-admin --detach --json
+cp cmd.out up-smoke-vnc.out
+run "$PY" ports.py tcp "$(at smoke-vnc up-smoke-vnc.out)" "smoke over vnc"
+run "$MP" down --json
 run "$MP" remove smoke-vnc --json
 
 step "an app that only speaks HTTPS"
