@@ -1481,23 +1481,28 @@ ssh nas.t.example.com                   # an SSH machine, with your key on your 
   `127.0.0.1` on macOS (where other loopback addresses need administrator rights). The list says
   where each is.
 * **`--json`** prints one line, then keeps running:
-  `{"server", "domain", "signed_in", "apps": [{"name", "kind", "address", "port", "hostname",
-  "online", "title"}]}`. `domain` is `null` and `hostname` is left out when there are no names;
-  `title` is there when the tunnel has one.
+  `{"server", "domain", "signed_in", "as", "apps": [{"name", "kind", "address", "port",
+  "hostname", "online", "title"}]}`. `domain` is `null` and `hostname` is left out when there are
+  no names; `title` is there when the tunnel has one; `as` is the account's email (left out when
+  signed in with the admin token). Without names, every line of the text output starts with the
+  app's name.
 * **Signing in.** The first time, `up` shows an address and a code, and opens the address in a
   browser if it can: approve it there, or on any other device where you're signed in. That lasts as
   long as a browser session (`session_max_age_secs`, 12 hours by default), kept in
   `~/.magicpipes/connect.json`. `--no-browser` only shows them. The agent never asks; it uses the
   pass `up` kept. When the sign-in ends (it expired, or "Sign out everywhere"), the apps stay where
   they are but connections are refused, with one line saying so, and an attached `up` shows the
-  sign-in address again; once approved, the same addresses work again.
+  sign-in address again; once approved, the same addresses work again. A sign-in the server
+  refuses is presented once, never again: it is dropped from `connect.json`, so `list` doesn't
+  present it on every run either.
 * **For scripts**, an API token from your account page signs in with no browser:
   `MAGICPIPES_API_TOKEN`, or `--api-token-file`. Each connection is opened with a pass that lasts
   8 hours (less if the token itself expires sooner) and ends with it, so a connection a script
   holds is cut after 8 hours at the latest, and the agent gets a new pass for the connections it
   opens after 15 minutes. Deleting the token stops new passes at once, but a pass already given
   works until it ends, up to 8 hours later: to stop someone now, sign them out everywhere, reset
-  their password or disable the account.
+  their password or disable the account. A token the server refuses isn't presented again: the
+  apps stay, connections are refused, and `up` must be run again with a valid one.
 * **Any computer:** it needn't be enrolled. Without `magicpipes login`, name the server with
   `--server` (and `--ca-cert` for a private CA); there the agent only reaches apps (`add` answers
   `not_logged_in`, and `status` says `"connection": "not_logged_in"`), and exits a few seconds
@@ -1517,11 +1522,13 @@ ssh nas.t.example.com                   # an SSH machine, with your key on your 
   `magicpipes down`, for scripts (with `--no-admin` for now).
 * **`magicpipes list`** and **`magicpipes status`** show both halves: what you publish and what you
   reach. `list --json` has the apps where `up` put them under `up` (`{"server", "domain",
-  "signed_in", "since", "apps"}`); while nothing is up, `up` is `null` and `apps` lists what `up`
+  "signed_in", "as", "since", "apps"}`); while nothing is up, `up` is `null` and `apps` lists what `up`
   would reach, as the server says (`{"server", "domain", "apps": [{"name", "kind", "hostname",
   "online", "port", "title"}]}`, or `null` when it couldn't ask). `status --json` says whether it's
   up under `up` (`{"server", "since", "apps", "attached", "detached", "admin", "signed_in",
-  "signed_in_until"}`, or `null`). An agent reaching apps isn't idle (`agent stop --if-idle`).
+  "signed_in_until", "as"}`, or `null`): `signed_in_until` is when the pass in use ends (`null`
+  when signed out), and `as` whom the list is for. The text of `status` says nothing about `up`
+  while nothing is up. An agent reaching apps isn't idle (`agent stop --if-idle`).
 * **`magicpipes down`** (from another terminal) has the agent take the apps away, and answers once
   their names, addresses and listeners are gone; it also clears what a killed agent or helper
   left, asking for administrator rights only then. With nothing up and nothing left, it says so
@@ -1768,7 +1775,7 @@ answer `403 forbidden` to members.
 | POST | `/api/v1/enroll` | Exchange an enrollment token for agent credentials (used by `login`) |
 | GET | `/api/v1/me` | `{"kind": "admin_token"}` or `{"kind": "user", "user": {...}}` |
 | GET | `/api/v1/shared` | Tunnels you can reach but don't manage (`name`, `public_url`, `kind`, `visibility`, `owner_email`) |
-| GET | `/api/v1/apps` | `{"domain", "apps": [...]}`: everything you may open, as Apps shows it: `name`, `title`, `description`, `kind`, `category` (`web`, `files`, `terminal`, `desktop`, `port`), `url` (what opens it in a browser) or `command` (what to copy: for a private TCP or UDP tunnel, its address), `needs_link`, `status` (`ok`, `offline`, `app_unreachable`, `port_closed`), `mine`, `visibility`, `owner_email`, `reach` (whether `magicpipes up` reaches it) and `port` (where it does, when the app has one). `domain` is the base domain the names are under. Takes an API token or a connect pass (used by `up`), and answers with `X-MagicPipes-Protocol` |
+| GET | `/api/v1/apps` | `{"domain", "as", "apps": [...]}`: everything you may open, as Apps shows it: `name`, `title`, `description`, `kind`, `category` (`web`, `files`, `terminal`, `desktop`, `port`), `url` (what opens it in a browser) or `command` (what to copy: for a private TCP or UDP tunnel, its address), `needs_link`, `status` (`ok`, `offline`, `app_unreachable`, `port_closed`), `mine`, `visibility`, `owner_email`, `reach` (whether `magicpipes up` reaches it) and `port` (where it does, when the app has one). `domain` is the base domain the names are under; `as` is whom the list is for (the account's email; left out for the admin token). Takes an API token or a connect pass (used by `up`), and answers with `X-MagicPipes-Protocol` |
 | PATCH | `/api/v1/agents/{id}` | `{"tags"?, "replicas"?}`; a service agent's tags (administrators); `replicas`: several runs of the machine may serve at once, each the tunnels it registered (whoever manages it). Turning it off keeps the newest run |
 | GET | `/api/v1/tags` | `{"tags": [{"name", "description", "access", "created_at"}]}` (administrators; personal tags not listed) |
 | POST | `/api/v1/tags` | 201; body `{"name", "description"?, "access"?}` (`access` defaults to true; `user:` names are reserved) |

@@ -135,8 +135,8 @@ keeps reaching them until `magicpipes down`:
 magicpipes up db dns --no-admin --detach --json
 ```
 
-It prints `{"server","domain","signed_in","apps":[{"name","kind","address","port","online","title"}]}`
-(`title` only when the tunnel has one): connect each client to its app's `address` and `port` (each
+It prints `{"server","domain","signed_in","as","apps":[{"name","kind","address","port","online","title"}]}`
+(`title` only when the tunnel has one; `as` is the account it reaches them as): connect each client to its app's `address` and `port` (each
 app keeps them between runs). Without `--detach` it prints the same line first and stays attached
 (run it in the background); stopping it, however, takes the apps away. A name with a port
 (`db:5432`) is `invalid_name`: ports are the server's to say. `not_found` means no app by that name
@@ -152,7 +152,9 @@ attached `up` prints a new approval address: give it to the user.
 
 `magicpipes list --json` and `status --json` show it under `up` (`null` when nothing is up); when
 nothing is up, `list --json` shows under `apps` what `up` would reach (`null` if it couldn't ask),
-and while it's up, `status --json` has `up.signed_in_until` (RFC 3339, when the kept sign-in ends; `null` if none is kept). Stop it with
+and while it's up, `status --json` has `up.signed_in_until` (RFC 3339, when the pass in use ends;
+`null` when signed out) and `up.as`. A refused API token is never presented again: connections are
+refused and `signed_in` is `false` until you run `up` again with a valid one. Stop it with
 `magicpipes down --json` (`{"stopped","pid","cleared"}`), which also works when nothing runs. Only one
 `up` runs per user: `busy` means one is running already; run `magicpipes down` first if it's yours.
 `agent_outdated` means the running agent is older: run `magicpipes --upgrade --restart`, then try

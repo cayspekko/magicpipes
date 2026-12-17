@@ -1031,7 +1031,8 @@ would pass on, end to end to the machine's sshd.
   with `control.apps` for that person. Each app gains `reach` (whether `up` reaches it: a TCP or UDP
   tunnel with no public port, SSH, RDP, VNC; never a web app) and `port` (its usual one: SSH 22, RDP
   3389, VNC 5900, a TCP or UDP tunnel the app's own port), and the answer gains `domain`, the base
-  domain. Every answer carries `X-MagicPipes-Protocol`, which is how `up` tells this server (15)
+  domain, and `as`, the person's email from the published table (an optional field, so older agents
+  ignore it; absent for the admin token). Every answer carries `X-MagicPipes-Protocol`, which is how `up` tells this server (15)
   from an older one, whose refusal of a pass says nothing: an answer without it, or below 15, is
   `server_outdated`. There's one list and one shape, so what a pass reads is what Apps shows and
   what a connection is given.
@@ -1106,15 +1107,26 @@ connect-pass connection (above), through `connect::Link` and its loops (`connect
   a connection is refused as gone or not shared, one read at a time and at most every 10 s, on its
   control threads; connections never wait for it. An app that appears gets its place in the book,
   its listener (through the helper where it has one), redirect and name; one that goes (or changes
-  kind or port) loses them and its open connections, with a notice. A list that can't be followed
-  leaves the apps as they are, said once.
+  kind or port) loses its listener, redirect and name, with a notice. Connections already open
+  through it aren't cut by the agent: the server closes those it no longer admits (a tag taken
+  away, the tunnel removed, the person signed out), and one to an app that only changed kind or
+  port runs until either end closes it. A list that can't be followed (a bad name, too many apps,
+  another domain, a server that no longer says protocol 15) leaves the apps as they are, and is said
+  once until the reason changes.
 * **A sign-in ending** (15c): the listeners stay and connections are refused locally. The first
   refused pass is dropped (`Link::drop_refused`) and never presented again, since every refusal
-  counts against the address's failed attempts and a few would lock the person's new pass out too.
+  counts against the address's failed attempts and a few would lock the person's new pass out too;
+  it is also taken out of `connect.json` if the file still holds it (off the traffic threads), so
+  `list`, which scripts run in loops, doesn't present it on every run. With an API token, a refused
+  pass is traded once for a new one; if that one is refused too, or the token itself is refused
+  (`/api/v1/passes` answers 401), the token is never presented again by that agent: connections are
+  refused locally, `signed_in` is `false`, and one line says to run `up` again with a valid token.
   The agent tells an attached command (`notice` with `sign_in`), which signs in again in its
   terminal and sends a line on its connection; the agent reads the new pass from `connect.json` (one
   other than the one refused) and the same addresses work again. `list` and `status` say
-  `signed_in`; `status` says when the kept sign-in ends.
+  `signed_in`, and as whom (`as`: the account's email, which the Apps list carries for a pass or an
+  API token, not for the admin token); `status` says when the pass in use ends
+  (`signed_in_until`, from the agent; `null` when signed out).
 
 * **A role of the agent** (15b, `up/reach.rs`): reaching apps is the agent's second role, beside
   publishing, so one process per user holds both, and `list` and `status` show both (`up` in their
@@ -1153,6 +1165,9 @@ connect-pass connection (above), through `connect::Link` and its loops (`connect
   through `--upgrade --rollback`) stops it and refuses the take-over, saying to run `magicpipes
   down` first, and `up` carries on as it was. With nothing up, neither side says anything new, so
   agents before and after take over from each other as before.
+  - An agent of IPC 14 (a 15b build, never released) carries `up` without the names it was asked
+    for, so the new agent follows the whole list: every app shared with the person, not only those
+    named. Released agents are all IPC 15.
   - UDP flows open through the old agent are not carried: the next datagram from a client starts
     a new flow in the new agent.
   - If the old agent is in the middle of a helper call (an app closing) as the new one greets the
