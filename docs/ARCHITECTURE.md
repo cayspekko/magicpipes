@@ -798,7 +798,9 @@ a certificate or an HTTP route.
   checks the kind echoed in `TunnelInfo` (absent = `http`) and fails with `server_outdated`.
   Old agents never send `kind` and keep getting HTTP tunnels.
 * **Private port tunnels** get no port: a raw port can't ask anyone to sign in. They are in the
-  table by name (`by_connect`), and people reach them with `magicpipes connect` (below). A port
+  table by name (`by_connect`), and people reach them with `magicpipes up` (below). Their
+  `public_url` is that address, `<hostname>:<the app's port>` (just the hostname for a Unix socket),
+  where `up` puts them; before 15c it was the command `magicpipes connect <name>`. A port
   tunnel follows the machine's default visibility like any other, except that an allow-list means a
   public port. `--allow-any` is an empty list on the wire, the same as none, so a current agent says
   `public` with it; the server takes a missing visibility with no list from a current agent to mean
@@ -948,12 +950,12 @@ request. The server opens an ordinary `ServerOpen::Data` stream to the agent, pa
 reads the machine's answer, completes TLS with the machine itself (a page can't), and answers with the
 X.224 reply and the machine's certificates. From then on the page's RDP travels unencrypted inside the
 WebSocket and the server re-encrypts it. So, as with browser terminals, the server reads browser
-sessions; `magicpipes connect` with a native client stays end to end. ROADMAP.md has why the stock
+sessions; `magicpipes up` with a native client stays end to end. ROADMAP.md has why the stock
 client and not a fork that would keep the server to ciphertext.
 
 * **The agent changes nothing** beyond accepting the kind (protocol 7, IPC 9): it dials the target its
   user configured, as for a TCP tunnel. RDP tunnels are always private and have no port on the server;
-  they're in `by_connect`, so `magicpipes connect` reaches them like a private TCP tunnel.
+  they're in `by_connect`, so `magicpipes up` reaches them like a private TCP tunnel.
 * **Where to go** comes from the tunnel. The client's `destination` and `proxy_auth` are ignored
   (the session cookie is the authentication), and a preconnection blob (Hyper-V's console) is refused.
 * **The machine's certificate** is checked against the first one seen: the SHA-256 of its public key
@@ -991,7 +993,7 @@ back. Unlike RDP there's no step the server must do, and the agent changes nothi
 (protocol 8, IPC 10).
 
 * **Trust:** the server passes the RFB bytes on as they are. Most VNC servers don't encrypt, so the
-  server can read VNC sessions, through `magicpipes connect` too; that's in the README. There's no
+  server can read VNC sessions, through `magicpipes up` too; that's in the README. There's no
   certificate to keep. noVNC handles the VNC server's own sign-in (VNC password, VeNCrypt, Apple's,
   RealVNC's RA2ne) in the page.
 * **One check:** the relay reads the machine's 12-byte greeting (`RFB 003.008\n`) before passing
@@ -1008,15 +1010,31 @@ back. Unlike RDP there's no step the server must do, and the agent changes nothi
 * **Tests:** `vnc_desktops` runs a stand-in that greets as a VNC server (or, switched, as something
   else) and echoes.
 
-## `magicpipes connect` (`data/connect.rs`)
+## Reaching private apps from a computer (`data/connect.rs`)
 
-How a person reaches a private TCP or UDP tunnel from their own computer. The CLI listens there and,
+How a person reaches a private TCP or UDP tunnel, an SSH machine or a remote desktop from their own
+computer (`magicpipes up`, below; `magicpipes connect`, which reached one at a time, is retired since
+15c, and its pieces are `up`'s now). The CLI listens there and,
 for each local connection (TCP) or local client (UDP), makes an HTTPS connection to the management
 host: `GET /api/v1/connect/<name>`, upgraded to `magicpipes-connect/1`, with a connect pass as the
 bearer token. The server opens an ordinary `ServerOpen::Data` (or `Datagram`) stream to the agent and
 joins the two; for UDP the CLI writes and reads the agent's own framing (a `u16` length per datagram).
 So the agent changes nothing, older agents serve these tunnels too, and the server still names a
-tunnel, never an address.
+tunnel, never an address. A name not in `by_connect` is looked up in the SSH table (`by_ssh`) with
+the same check as the gateway's (`access.admits` for the person, from the client's address), so an
+SSH machine is reached as `ssh nas.<domain>` with no `-J`; the bytes are the same SSH the gateway
+would pass on, end to end to the machine's sshd.
+
+* **The list of what one may reach** is `GET /api/v1/apps`, the list the Apps page shows: it takes a
+  connect pass as well as an API token or the admin token, checked exactly as a connection's pass is
+  (`ControlPlane::pass_principal`, against the published table), and answers on the control threads
+  with `control.apps` for that person. Each app gains `reach` (whether `up` reaches it: a TCP or UDP
+  tunnel with no public port, SSH, RDP, VNC; never a web app) and `port` (its usual one: SSH 22, RDP
+  3389, VNC 5900, a TCP or UDP tunnel the app's own port), and the answer gains `domain`, the base
+  domain. Every answer carries `X-MagicPipes-Protocol`, which is how `up` tells this server (15)
+  from an older one, whose refusal of a pass says nothing: an answer without it, or below 15, is
+  `server_outdated`. There's one list and one shape, so what a pass reads is what Apps shows and
+  what a connection is given.
 
 * **A connection per connection.** Each has its own TCP flow control and its own handshake, and one
   person's bulk transfer doesn't queue behind another's. The cost is a TLS handshake for each new
@@ -1040,7 +1058,7 @@ tunnel, never an address.
   an older server would ignore the field and offer to enroll a machine.
 * **Refusals are "not found"**, whether the tunnel is missing, someone else's or not shared with you.
   An offline machine is `agent_offline`, a service its agent can't reach `local_unreachable`, both as
-  HTTP errors before the `101`, so `connect` can say which.
+  HTTP errors before the `101`, so `up` can say which.
 * **Bounds:** 64 open connections and UDP flows per person (`connect::MAX_PER_PERSON`), and in all
   they share `[ports] max_connections` with public ports; agent streams through `open_data` under the
   client's and the session's budgets, like other public traffic. A UDP flow ends after
@@ -1053,8 +1071,9 @@ tunnel, never an address.
   terminals and desktops report the same way). Dropped reports are counted, and every 10 s the
   count goes to the log (a warning) and the audit log (`audit.dropped`), so a loss is never silent
   (SEC-070).
-* **What it costs** (`scripts/bench --suite connect`: the same HTTP application through a public TCP
-  port and through `connect`, three runs). Static Linux in a VM, port against `connect`: small requests
+* **What it cost** as `magicpipes connect` (`scripts/bench --suite connect`: the same HTTP
+  application through a public TCP port and through `connect`, three runs; the suite now goes through
+  `up --no-admin` in builds without `connect`). Static Linux in a VM, port against `connect`: small requests
   16 at a time, 102,600 a second against 75,300; new connections 23,000 against 6,750, since each makes
   its own TLS connection; one download 1,130 MB/s against 1,165, four at once 1,350 against 1,155; a
   1 GiB upload 1,130 ms against 1,010. macOS: 52,400 and 39,600; 11,300 and 3,850; 2,170 and 1,820
@@ -1063,12 +1082,39 @@ tunnel, never an address.
 
 ## `magicpipes up` (`magicpipes-cli/src/up/`)
 
-Several private apps on the person's computer at once, each at an address of its own and, with
-administrator rights, at its usual port and under a name (docs/PRIVATE-CLIENT.md has the plan, the
-owner's decisions and the trial this follows; this is phases 15a and 15b, against today's
-servers). Nothing changes on the server or the wire: every connection is a `magicpipes connect`
-connection, through the same `connect::Link` and the same loops (`connect::serve_tcp`,
+The private apps a person may open, on their computer at once, each at an address of its own and,
+with administrator rights, at its usual port and under a name (docs/PRIVATE-CLIENT.md has the plan,
+the owner's decisions and the trial this follows; this is phases 15a to 15c). Every connection is a
+connect-pass connection (above), through `connect::Link` and its loops (`connect::serve_tcp`,
 `serve_udp`), so access is checked per connection on the server exactly as above.
+
+* **One list** (15c, `up/list.rs`): with nothing typed, `up` reaches every app the server's list
+  marks `reach`, at the `port` it gives; names only narrow it. The list is hostile input: at most
+  1 MiB read, a valid domain, every name one tunnel label (and valid under the domain), ports 1 to
+  65535, no duplicates, a web app marked `reach` refused, kinds this build doesn't know skipped and
+  counted, titles cut to 80 characters and shown only through `shown()`; after narrowing, more than
+  256 apps is refused, not cut. The list gives ports and a domain, never a host or a command: the
+  agent still dials only the server, and what the list says only decides where on loopback the
+  person's own listeners are.
+* **The domain is approved by the person** (15c): the first `up` that makes names shows the domain
+  the list names and asks (`--domain` is a script's answer). The agent keeps the answer per server
+  in `addresses.json` (`Book::pin_domain`), and gives the helper only that domain, as an argument.
+  A server that later names another domain is refused (`domain_not_approved`) until that one is
+  approved; while up, a list naming another domain isn't followed. So the server proposes the
+  domain, and nothing it says becomes a name on the computer without the person's yes.
+* **The list is kept current** (15c, `up/reach.rs`): the agent reads it again every 30 s and when
+  a connection is refused as gone or not shared, one read at a time and at most every 10 s, on its
+  control threads; connections never wait for it. An app that appears gets its place in the book,
+  its listener (through the helper where it has one), redirect and name; one that goes (or changes
+  kind or port) loses them and its open connections, with a notice. A list that can't be followed
+  leaves the apps as they are, said once.
+* **A sign-in ending** (15c): the listeners stay and connections are refused locally. The first
+  refused pass is dropped (`Link::drop_refused`) and never presented again, since every refusal
+  counts against the address's failed attempts and a few would lock the person's new pass out too.
+  The agent tells an attached command (`notice` with `sign_in`), which signs in again in its
+  terminal and sends a line on its connection; the agent reads the new pass from `connect.json` (one
+  other than the one refused) and the same addresses work again. `list` and `status` say
+  `signed_in`; `status` says when the kept sign-in ends.
 
 * **A role of the agent** (15b, `up/reach.rs`): reaching apps is the agent's second role, beside
   publishing, so one process per user holds both, and `list` and `status` show both (`up` in their
@@ -1076,8 +1122,9 @@ connection, through the same `connect::Link` and the same loops (`connect::serve
   enrolled only reaches apps: `add` and `remove` answer `not_logged_in`, and it exits 3 s after
   nothing is up and no command is connected), signs in (the agent never prompts: it reads the
   pass the command kept in `connect.json`, or trades the API token the request carries, held in
-  memory and never logged), then sends `up` over IPC and stays attached. The agent asks the server
-  what each app is first, so a refused name costs no password, then, with administrator rights,
+  memory and never logged), reads the list and has the domain approved, then sends `up` over IPC
+  and stays attached. The agent reads the list again first, so a refused name costs no password,
+  then, with administrator rights,
   asks for the helper (`helper` event): the command starts it through `sudo`, where a password can
   be typed, greets it, and passes its socket with one byte (`SCM_RIGHTS`, read with `recvmsg`
   after the request line, never through the buffered reader), closing its own copy. The agent
@@ -1086,8 +1133,8 @@ connection, through the same `connect::Link` and the same loops (`connect::serve
   and passes on notices (`notice` events) while the command is attached.
 * **Lifetime:** the agent goes down when the command's side of the connection closes (Ctrl+C, the
   terminal closing, a kill), on `down`, when the agent stops (`agent stop`, signals; the command
-  then ends with `agent_unavailable`), when the sign-in ends, when the helper's socket closes, or
-  when no app is left. Going down closes the listeners and every connection through them, and has
+  then ends with `agent_unavailable`), or when the helper's socket closes. With no app left, or the
+  sign-in ended, it stays up: an app shared later appears, and a new sign-in carries on. Going down closes the listeners and every connection through them, and has
   a live helper undo; a helper gone already (Ctrl+C reaches it too) undid when it went, which is no
   error. `--detach` (with `--no-admin` for now) leaves it up until `down`. One `up` per user: a
   second is `busy`. `down` answers once everything is gone; held open (`down` with `hold`), its
@@ -1135,9 +1182,9 @@ connection, through the same `connect::Link` and the same loops (`connect::serve
   by absolute path with an empty environment. It undoes everything when told to, when its socket
   closes (the client ended, however), and on SIGINT, SIGTERM and SIGHUP; first thing, it clears
   what a killed helper may have left (the block, every address in the range, its table).
-* **Names only from the person.** The domain is what they typed (`--domain`, or a name typed in
-  full), kept per server; another domain later needs `--domain` again. Nothing the server says can
-  add a name, and the helper is given the domain as an argument, not in a request.
+* **Names only under an approved domain.** The domain is the server's, approved by the person (above),
+  kept per server; another domain later needs approving again. The helper is given the approved
+  domain as an argument, not in a request, and refuses any name that isn't one label under it.
 * **macOS:** an ordinary user can't listen on `127.77.x` until the address is added, so the helper
   adds each as its app appears (about 8 ms each) and opens the app's port there, low or not. An
   app's own listener there takes its connections even where another program listens on that port
@@ -1178,21 +1225,23 @@ connection, through the same `connect::Link` and the same loops (`connect::serve
   most 330 s (`sudo`), a `down` hold at most 10 minutes. Nothing of the role exists before the
   first `up`, and what it held goes with `down`; no panic on what the command, the helper or the
   agent before sent.
-* **Access ending:** a connection refused as `not_found` or `forbidden` closes that app only (its
-  listener, name, redirect and address); an ended sign-in takes it down, and the command ends
-  with `unauthenticated`.
+* **Access ending:** a connection refused as `not_found` or `forbidden` has the list read again, and
+  an app no longer on it closes alone (its listener, name, redirect and address); an ended sign-in
+  refuses connections until a new one (above).
 
 ## Wire protocol
 
 Defined in `magicpipes-core/src/proto.rs`. It is a yamux session over the upgraded connection.
 
 * **Handshake**: the agent's upgrade request and the server's `101` carry
-  `X-MagicPipes-Protocol: <version>` (`PROTOCOL_VERSION`, now 14: 2 added the handshake and
+  `X-MagicPipes-Protocol: <version>` (`PROTOCOL_VERSION`, now 15: 2 added the handshake and
   answers to unknown messages, 3 visibility and tags, 4 custom hostnames, 5 SSH tunnels, 6 private TCP
   and UDP tunnels, 7 RDP tunnels, 8 VNC tunnels, 9 several connections per agent, 10 why an app
   couldn't be reached, 11 replicas, 12 upgrades: see "Upgrades without downtime", 13 the CA that issues a
-  tunnel's certificate: see "Certificate authorities", 14 the port of public addresses, below). A
-  peer without the header is
+  tunnel's certificate: see "Certificate authorities", 14 the port of public addresses, below, 15
+  the Apps list for a connect pass, with `domain`, `reach` and `port`, which `GET /api/v1/apps`
+  says by carrying the header on every answer: see "Reaching private apps"). A peer without the
+  header is
   version 1. Each side knows the other's version before sending anything, so a new feature can
   be skipped or refused with `server_outdated` / `agent_outdated` instead of misbehaving. Bump
   the version when a peer must know about a new request, stream type or field before using it,
@@ -1620,7 +1669,7 @@ place of that minute, so a test can ask past it without waiting.
   once the PROXY header has named it, the member once the route is known) and given back when
   it ends: two brief locks per connection, none per byte. What they leave: four members who
   each fill their quarter, or 40 addresses at 256 each, still fill the pool at the defaults;
-  `magicpipes connect` connections take places from the same pool under their own limit of 64
+  connect-pass connections (`magicpipes up`) take places from the same pool under their own limit of 64
   per person, not under a member's share.
 * No open proxy: `CONNECT` is refused, absolute-form URIs must match `Host`, and the TLS SNI must
   equal the `Host` header (421 otherwise). Unknown hostnames get no certificate at all, since

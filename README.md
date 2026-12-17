@@ -303,7 +303,7 @@ emergencies.
 
 **The session key.** `<data_dir>/session-key` (0600, made at first start) signs what people carry
 between the management host and tunnels: every tunnel cookie, sign-in code and `magicpipes
-connect` pass, the attempts of single sign-on and sign-in codes, and what the server keeps
+up` connect pass, the attempts of single sign-on and sign-in codes, and what the server keeps
 encrypted (providers' tokens for sessions, the keys of sign-in codes) is sealed under a key
 derived from it. Whoever has a copy can make any of those for anyone, on any tunnel, so keep it
 with the database's backups and as carefully as the admin token. To make a new one, stop the
@@ -467,7 +467,7 @@ The issuer can't be edited, because accounts are tied to it. To change it, remov
 add it again. Removing a provider keeps its people's accounts; the page warns if any of them would
 lose their only way in. It ends at once what the provider vouched for: sessions made through it,
 the tunnel cookies and connect passes of the people who held one (they sign in to tunnels again
-and approve `magicpipes connect` again; their other sessions stay), and the tags its rules gave.
+and approve `magicpipes up` again; their other sessions stay), and the tags its rules gave.
 The same happens to one session when a re-check finds its provider no longer vouches for it.
 
 **Who gets in.** Having an account at the provider isn't enough. Someone who has signed in here
@@ -984,7 +984,8 @@ exact name, or those under a wildcard that have no registration of their own.
 * The readiness check of a private tunnel goes through the server to the local application
   (the public address would ask for a sign-in).
 * A private TCP or UDP tunnel has no public port, since a raw port can't ask anyone to sign in:
-  people reach it with `magicpipes connect` (see [TCP and UDP ports](#tcp-and-udp-ports)).
+  people reach it at its address while `magicpipes up` runs on their computer (see
+  [Private ones](#private-ones-with-magicpipes-up)).
 * The UI lists tunnels shared with you under **Shared with you**; `GET /api/v1/shared` too.
 
 ### Apps
@@ -998,7 +999,7 @@ ones. Each tile opens its app in a new tab:
 | Web app, `--serve`, a read-only `--shell` | its address |
 | SSH | the browser terminal, where the server's SSH authority is on; otherwise the `ssh -J` command to copy |
 | RDP, VNC | the desktop in the browser |
-| TCP, UDP | nothing to open: the address, or `magicpipes connect <name>` for a private one, to copy |
+| TCP, UDP | nothing to open: the address to copy, which for a private one works while `magicpipes up` runs on your computer |
 
 A writable terminal (`--shell --write`) opens only from the full link its machine prints, which the
 server never has, so its tile says where to get it. A tile says **Offline** when its machine isn't
@@ -1019,7 +1020,7 @@ magicpipes add --shell -- htop      # a terminal in the browser (read-only unles
 magicpipes add 5432 --tcp --allow-cidr 203.0.113.0/24   # a raw TCP port, for one network
 magicpipes add 53 --udp --allow-any # a UDP port, open to anyone
 magicpipes add 5432 --tcp --tag dev # a private TCP tunnel, no public port: for you and dev
-magicpipes connect db --local 5432  # on another computer: reach it at 127.0.0.1:5432
+magicpipes up db                    # on another computer: reach it at db.t.example.com:5432
 
 magicpipes list                     # tunnels on this machine and their status
 magicpipes status                   # login, agent and connection status
@@ -1304,7 +1305,7 @@ Tunnel ready
   Local:   rdp://127.0.0.1:3389
 
 Tunnel active in background. Private: only you, people with team:dev can open it, after signing in here and then to Windows.
-Remote Desktop clients reach it with: magicpipes connect office-pc
+Remote Desktop clients reach it at office-pc.t.example.com:3389 while magicpipes up runs on their computer.
 ```
 
 **Open desktop**, in the Tunnels list and on the tunnel's page, asks for the Windows account and
@@ -1318,15 +1319,16 @@ have buttons of their own, since the browser keeps them.
   password.
 * **The server can read browser sessions**, as with terminals in the browser: it does the TLS step
   with the machine for the browser, so the session is readable on the server. A Remote Desktop
-  client (`mstsc`, Windows App) through `magicpipes connect` stays end to end.
+  client (`mstsc`, Windows App) through `magicpipes up` stays end to end.
 * **The machine's certificate is kept** the first time a desktop opens, and a different one is
   refused, since that would mean something is in between. After reinstalling Windows or changing
   its certificate, the tunnel's owner forgets the old one on the tunnel's page.
 * **It's always private.** `--public` is refused. For a port anyone can reach, use `--tcp`.
 * **Access follows your account:** losing the tag, being disabled or signing out everywhere closes
   the desktop. Each person may have 8 open.
-* **With a Remote Desktop client**, run `magicpipes connect office-pc --local 13389` and connect the
-  client to `127.0.0.1:13389` (see [Private ones](#private-ones-with-magicpipes-connect)).
+* **With a Remote Desktop client**, run `magicpipes up` and connect the client to
+  `office-pc.t.example.com` (see [Private ones](#private-ones-with-magicpipes-up)). With
+  `--no-admin`, use the address and port `up` shows instead.
 * Opened desktops appear in the audit log as `rdp.desktop`, once a minute per person and machine at most.
 
 #### VNC
@@ -1341,12 +1343,12 @@ $ magicpipes add 5900 --vnc --name studio --tag team:dev
   Local:   vnc://127.0.0.1:5900
 
 Tunnel active in background. Private: only you, people with team:dev can open it, after signing in here, then to the VNC server if it asks.
-VNC viewers reach it with: magicpipes connect studio
+VNC viewers reach it at studio.t.example.com:5900 while magicpipes up runs on their computer.
 ```
 
 * **Press Connect first.** If the VNC server asks for a password, or a user name and password, the
   page asks for them then and passes them on. MagicPipes never keeps them.
-* **The server can read VNC sessions**, in the browser and through `magicpipes connect` alike: most
+* **The server can read VNC sessions**, in the browser and through `magicpipes up` alike: most
   VNC servers don't encrypt, and the server passes their bytes on as they are. Between your browser
   and the server, and the server and the agent, it's all inside TLS.
 * **No certificate is kept,** since VNC servers rarely have one. Classic VNC passwords are at most 8
@@ -1354,8 +1356,8 @@ VNC viewers reach it with: magicpipes connect studio
   (VeNCrypt) is better.
 * **It's always private,** and access follows your account as for RDP. Desktops of both kinds count
   toward the 8 each person may have open. Opened desktops appear in the audit log as `vnc.desktop`.
-* **With a VNC viewer** (TigerVNC, RealVNC, macOS Screen Sharing), run
-  `magicpipes connect studio --local 5901` and connect it to `127.0.0.1:5901`.
+* **With a VNC viewer** (TigerVNC, RealVNC, macOS Screen Sharing), run `magicpipes up` and connect
+  it to `studio.t.example.com`.
 
 ### TCP and UDP ports
 
@@ -1408,73 +1410,40 @@ psql -h example.com -p 65507 -U me mydb
   inside for anything private). Each agent connection carries at most 256 TCP connections and
   UDP clients at once.
 
-#### Private ones, with `magicpipes connect`
+#### Private ones, with `magicpipes up`
 
 A raw port can't ask anyone to sign in, so a private TCP or UDP tunnel gets no port on the server.
-The people it's shared with run `magicpipes connect` on their own computer instead: it listens
-there, and passes each connection through the server, as them. On a machine whose tunnels are
-private by default (enrolled once the server had user accounts), that's what `add --tcp` and
-`add --udp` make; elsewhere, add `--private` or `--tag`.
+On a machine whose tunnels are private by default (enrolled once the server had user accounts),
+that's what `add --tcp` and `add --udp` make; elsewhere, add `--private` or `--tag`. Its address is
+its name at the app's own port, and the people it's shared with reach it there while `magicpipes
+up` runs on their computer:
 
 ```console
 $ magicpipes add 5432 --tcp --name db --tag dev
 ...
-  Reach:  magicpipes connect db
+  Reach:  db.t.example.com:5432
   Local:  tcp://127.0.0.1:5432
 
-Tunnel active in background. Private: only you, people with dev can reach it, by running that command.
+Tunnel active in background. Private: only you, people with dev can reach it, at that address while magicpipes up runs on their computer.
 ```
+
+`magicpipes up` reaches every app you may open from your computer, each at an address of its own
+and, with administrator rights, at its usual port and under its name (macOS and Linux; not on
+Windows yet): the private TCP and UDP tunnels, SSH machines and remote desktops shared with you,
+whoever published them. The server says which those are, their ports, and the domain their names
+are under, which is the list the Apps page shows. The agent does the reaching, beside publishing
+your tunnels; `up` starts it if it isn't running (on a computer that was never enrolled too) and
+stays attached to it:
 
 ```console
-$ magicpipes connect db --local 5432
-Forwarding 127.0.0.1:5432 to db (TCP), as you, through https://example.com:8443.
-Press Ctrl+C to stop.
-```
-
-```bash
-psql -h 127.0.0.1 -p 5432 -U me mydb    # in another terminal
-```
-
-* **Signing in.** The first time, `connect` shows an address and a code, and opens the address in a
-  browser if it can: approve it there, or on any other device where you're signed in. That lasts as
-  long as a browser session (`session_max_age_secs`, 12 hours by default), kept in
-  `~/.magicpipes/connect.json`, and then it asks again. A connection still open then ends, as
-  one does when you lose access. `--no-browser` only shows them.
-* **For scripts**, an API token from your account page signs in with no browser:
-  `MAGICPIPES_API_TOKEN`, or `--api-token-file`. Each connection is opened with a pass that lasts
-  8 hours (less if the token itself expires sooner) and ends with it, so a connection a script
-  holds is cut after 8 hours at the latest, and `connect` gets a new pass for the connections it
-  opens after 15 minutes. Deleting the token stops new passes at once, but a pass already given
-  works until it ends, up to 8 hours later: to stop someone now, sign them out everywhere, reset
-  their password or disable the account.
-* **Any computer:** it needn't be enrolled. Without `magicpipes login`, name the server with
-  `--server` (and `--ca-cert` for a private CA).
-* `--local` takes a port or `address:port`; without it, a free port on 127.0.0.1 is chosen and
-  shown. With `--json`, the first line on stdout is `{"tunnel", "kind", "local", "server",
-  "online"}`, and it keeps running until stopped.
-* **Access is checked for every connection**, and open ones close when it goes: a tag taken away,
-  the user disabled, "Sign out everywhere", the tunnel removed. `connect` then exits with the
-  reason (`not_found`, `unauthenticated`). A tunnel you can't reach is `not_found`, whether or not
-  it exists.
-* Each person can have 64 connections and UDP clients open through `connect` at once. UDP clients
-  are forgotten after a minute without datagrams.
-* The audit log records approvals (`connect.approve`) and use (`tunnel.connect`, once a minute at
-  most per person and tunnel).
-
-#### Several at once, by name, with `magicpipes up`
-
-`magicpipes up` reaches several private apps from one command, each at an address of its own on
-this computer and, with administrator rights, at its usual port and under a name (macOS and Linux;
-not on Windows yet). The agent does the reaching, beside publishing your tunnels; `up` starts it if
-it isn't running (on a computer that was never enrolled too) and stays attached to it:
-
-```console
-$ magicpipes up db:5432 office-pc dns:53 --domain t.example.com
+$ magicpipes up
+Names under t.example.com will lead to this server's apps on this computer. Continue? [y/N] y
 magicpipes up needs administrator rights for names and addresses. Password for you:
-Connected to https://example.com:8443, as you. 3 apps:
+Connected to https://example.com:8443, as you. 4 apps:
 
-  db.t.example.com:5432         TCP
-  office-pc.t.example.com:3389  RDP   offline
+  db.t.example.com:5432         TCP   Orders database
+  nas.t.example.com:22          SSH
+  office-pc.t.example.com:3389  RDP                    offline
   dns.t.example.com:53          UDP
 
 Press Ctrl+C to disconnect.
@@ -1482,16 +1451,22 @@ Press Ctrl+C to disconnect.
 
 ```bash
 psql -h db.t.example.com -U me mydb     # in another terminal: no port to remember
+ssh nas.t.example.com                   # an SSH machine, with your key on your account
 ```
 
-* **The apps are named**, each a tunnel's name, with `:PORT` for the port it should be at. Remote
-  desktops default to 3389 (RDP) and 5900 (VNC); a TCP or UDP app without a port gets one of its
-  own above 1024, shown in the list (today's servers don't tell `up` which port the app uses). A
-  name the server doesn't know, or doesn't let you reach, stops `up` before anything is set up.
-* **Names come only from you**: `--domain`, or a name typed in full (`db.t.example.com:5432`). It is
-  kept for the server, so later runs need only the short names; another domain later needs
-  `--domain` again. Without a domain, apps get addresses and ports but no names. All names of one
-  run are under one domain.
+* **Names only narrow the list**: `magicpipes up db office-pc` reaches just those (a name, or the
+  name under the domain). A name you can't reach stops `up` before anything is set up
+  (`not_found`), and so does one with a port (`invalid_name`): ports are the server's to say. Web
+  apps open in a browser instead, from the Apps page. At most 256 apps at once.
+* **The domain is approved once.** The first `up` that makes names shows the domain the server
+  says its names are under and asks; the answer is kept for that server (`--domain` gives it
+  without asking, for scripts). If the server later names another domain, `up` refuses
+  (`domain_not_approved`) until you approve that one. Names are only ever made under the approved
+  domain, and every name is one label under it.
+* **The list is kept current.** While `up` runs, the agent reads it again every 30 seconds, and at
+  once (at most every 10 seconds) when a connection is refused: an app shared with you appears,
+  with its address, name and listener, and one taken away closes, each with a line saying so, while
+  the others carry on.
 * **Addresses are kept**: each app has its own address in `127.77.0.0/16`, the same every time
   (`~/.magicpipes/addresses.json`), so `known_hosts` entries and saved connections keep working.
 * **Administrator rights** are asked for through `sudo`, each time, and only a small helper holds
@@ -1501,49 +1476,71 @@ psql -h db.t.example.com -U me mydb     # in another terminal: no port to rememb
   what to do; it undoes all of it when the agent goes down, or when the agent ends however it
   ends. Whatever a helper that was killed left, the next `up` or `magicpipes down` clears.
   `--no-names` keeps the addresses and usual ports but writes no names.
-* **Without administrator rights** (`--no-admin`, for containers, CI and scripts): no names, and
-  each app at its own port above 1024, on its own address on Linux and on `127.0.0.1` on macOS
-  (where other loopback addresses need administrator rights). The list says where each is.
+* **Without administrator rights** (`--no-admin`, for containers, CI and scripts): no names, no
+  domain to approve, and each app at its own port above 1024, on its own address on Linux and on
+  `127.0.0.1` on macOS (where other loopback addresses need administrator rights). The list says
+  where each is.
 * **`--json`** prints one line, then keeps running:
-  `{"server", "domain", "apps": [{"name", "kind", "address", "port", "hostname", "online"}]}`.
-  `domain` is `null` and `hostname` is left out when there are no names.
-* **Until it's stopped**: the apps stay up while `up` runs. Ctrl+C (or the terminal closing, or
-  `up` being killed) has the agent take them away. They also go when the agent stops
-  (`agent stop`; `up` then ends with `agent_unavailable`), when the sign-in ends, or when no app
-  is left. A new agent taking over (`magicpipes --upgrade`) carries them on: a connection open
-  finishes on the agent before, `up` attaches to the new one, and nothing is interrupted.
+  `{"server", "domain", "signed_in", "apps": [{"name", "kind", "address", "port", "hostname",
+  "online", "title"}]}`. `domain` is `null` and `hostname` is left out when there are no names;
+  `title` is there when the tunnel has one.
+* **Signing in.** The first time, `up` shows an address and a code, and opens the address in a
+  browser if it can: approve it there, or on any other device where you're signed in. That lasts as
+  long as a browser session (`session_max_age_secs`, 12 hours by default), kept in
+  `~/.magicpipes/connect.json`. `--no-browser` only shows them. The agent never asks; it uses the
+  pass `up` kept. When the sign-in ends (it expired, or "Sign out everywhere"), the apps stay where
+  they are but connections are refused, with one line saying so, and an attached `up` shows the
+  sign-in address again; once approved, the same addresses work again.
+* **For scripts**, an API token from your account page signs in with no browser:
+  `MAGICPIPES_API_TOKEN`, or `--api-token-file`. Each connection is opened with a pass that lasts
+  8 hours (less if the token itself expires sooner) and ends with it, so a connection a script
+  holds is cut after 8 hours at the latest, and the agent gets a new pass for the connections it
+  opens after 15 minutes. Deleting the token stops new passes at once, but a pass already given
+  works until it ends, up to 8 hours later: to stop someone now, sign them out everywhere, reset
+  their password or disable the account.
+* **Any computer:** it needn't be enrolled. Without `magicpipes login`, name the server with
+  `--server` (and `--ca-cert` for a private CA); there the agent only reaches apps (`add` answers
+  `not_logged_in`, and `status` says `"connection": "not_logged_in"`), and exits a few seconds
+  after nothing is up. An agent older than the `up` command is `agent_outdated`: restart it with
+  `magicpipes --upgrade --restart`. A server too old to list apps for `up` is `server_outdated`.
+* **Access is checked for every connection**, and open ones close when it goes: a tag taken away,
+  the user disabled, "Sign out everywhere", the tunnel removed. A tunnel you can't reach is
+  `not_found`, whether or not it exists. Each person can have 64 connections and UDP clients open
+  at once, shared by all the apps; UDP clients are forgotten after a minute without datagrams.
+* **Until it's stopped**: the apps stay up while `up` runs, also with none left (one shared with
+  you later appears). Ctrl+C (or the terminal closing, or `up` being killed) has the agent take
+  them away. They also go when the agent stops (`agent stop`; `up` then ends with
+  `agent_unavailable`). A new agent taking over (`magicpipes --upgrade`) carries them on: a
+  connection open finishes on the agent before, `up` attaches to the new one, and nothing is
+  interrupted.
 * **`--detach`** returns once the apps are up and leaves the agent reaching them until
   `magicpipes down`, for scripts (with `--no-admin` for now).
-* **`magicpipes list`** and **`magicpipes status`** show it: `list --json` has the apps where `up`
-  put them under `up` (`{"server", "domain", "since", "apps"}`), and `status --json` says whether
-  it's up under `up` (`{"server", "since", "apps", "attached", "detached", "admin"}`); both are
-  `null` when it isn't. An agent reaching apps isn't idle (`agent stop --if-idle`).
+* **`magicpipes list`** and **`magicpipes status`** show both halves: what you publish and what you
+  reach. `list --json` has the apps where `up` put them under `up` (`{"server", "domain",
+  "signed_in", "since", "apps"}`); while nothing is up, `up` is `null` and `apps` lists what `up`
+  would reach, as the server says (`{"server", "domain", "apps": [{"name", "kind", "hostname",
+  "online", "port", "title"}]}`, or `null` when it couldn't ask). `status --json` says whether it's
+  up under `up` (`{"server", "since", "apps", "attached", "detached", "admin", "signed_in",
+  "signed_in_until"}`, or `null`). An agent reaching apps isn't idle (`agent stop --if-idle`).
 * **`magicpipes down`** (from another terminal) has the agent take the apps away, and answers once
   their names, addresses and listeners are gone; it also clears what a killed agent or helper
   left, asking for administrator rights only then. With nothing up and nothing left, it says so
   and succeeds. `--json`: `{"stopped", "pid", "cleared"}` (`pid` is the agent's). One `up` runs at
   a time for each user; a second is refused (`busy`).
-* **Signing in** happens in `up`, as for `connect`: the agent never asks, and uses the pass `up`
-  kept in `~/.magicpipes/connect.json`, or trades the API token `up` was given for passes. On a
-  computer that was never enrolled, give `--server`; there the agent only reaches apps (`add`
-  answers `not_logged_in`, and `status` says `"connection": "not_logged_in"`), and exits a few
-  seconds after nothing is up. An agent older than the `up` command is `agent_outdated`: restart
-  it with `magicpipes --upgrade --restart`.
-* **Access** works as for `connect`, for every connection. An app taken away (its tunnel removed,
-  or no longer shared with you) closes on its own, with a line saying so, and the others carry on.
-  When the sign-in ends, the agent takes them away and `up` ends with `unauthenticated`. The 64 connections and UDP
-  clients the server allows a person are shared by all the apps.
 * **Its limits:** it is for a personal computer, not a shared one: anyone else who signs in to
-  this computer can use the apps' addresses, as yours (as with `connect` and `ssh -L`). Two
-  accounts on one computer running `up` at the same time take each other's names and addresses
-  away. Once
+  this computer can use the apps' addresses, as yours (as with `ssh -L`). Two accounts on one
+  computer running `up` at the same time take each other's names and addresses away. Once
   disconnected, a name means what it meant before: `db.t.example.com` resolves on the internet to
   the server again. On macOS, a port an app doesn't use answers with this computer's own programs
   that listen on every address (`ssh db.t.example.com` reaches this Mac's own sshd if Remote Login
   is on); on Linux, the redirect table refuses those ports at once (a TCP connection is reset, and
-  sending a UDP datagram fails). Programs that ask a DNS server
-  directly (`dig`, `nslookup`) don't see the names. Administrator rights refused, or a helper that
-  couldn't start, is `admin_unavailable`.
+  sending a UDP datagram fails). Programs that ask a DNS server directly (`dig`, `nslookup`) don't
+  see the names. Administrator rights refused, or a helper that couldn't start, is
+  `admin_unavailable`.
+* The audit log records approvals (`connect.approve`) and use (`tunnel.connect`, once a minute at
+  most per person and tunnel).
+* **`magicpipes connect`**, which reached one app at a time before, is retired: it says to use
+  `magicpipes up <name>` (with `--no-admin` for a port of its own, as `connect --local` gave).
 
 ### `add` semantics
 
@@ -1607,7 +1604,7 @@ On failure:
 | 0 | | Success (for `add`: verified ready) |
 | 1 | `internal`, `invalid_request`, `bad_request`, `protocol`, `busy`, `rate_limited`, `invalid_server`, ... | Unexpected error, or a request that can't be served as it is |
 | 2 | | Invalid command-line usage |
-| 3 | `not_logged_in`, `unauthorized`, `invalid_enrollment_token`, `config_error`, `forbidden`, `unauthenticated`, `admin_unavailable` | Enrollment, credentials or local configuration; for `magicpipes up`, administrator rights refused or not set up |
+| 3 | `not_logged_in`, `unauthorized`, `invalid_enrollment_token`, `config_error`, `forbidden`, `unauthenticated`, `admin_unavailable`, `domain_not_approved` | Enrollment, credentials or local configuration; for `magicpipes up`, administrator rights refused or not set up, or the server's domain not approved on this computer |
 | 4 | `local_unreachable`, `invalid_port`, `invalid_host`, `invalid_directory`, `invalid_command`, `invalid_socket`, `spawn_failed` | Nothing listening locally, `--serve` directory missing, `--unix` path not a socket or refused, or `--shell` program not found |
 | 5 | `server_unreachable`, `agent_unavailable`, `agent_start_failed`, `agent_not_running`, `agent_protocol`, `agent_outdated`, `mail_failed` | Cannot reach server or agent, or the running agent (or, for the server, the machine's magicpipes) is too old for the request |
 | 6 | `name_conflict`, `name_taken`, `email_taken`, `tag_unknown`, `public_not_allowed`, `invalid_name`, `limit_reached`, `not_found`, `port_unavailable`, `kind_mismatch`, `ports_disabled`, `ssh_disabled`, `ssh_key_taken`, `server_outdated`, `unsupported`, `invalid_cidr`, `mail_not_configured` | Naming/registry, the server cannot give out that port, or the server needs a newer version |
@@ -1740,7 +1737,7 @@ others go on serving while it reconnects. `magicpipes status` shows how many are
 | `MAGICPIPES_HEALTH_LISTEN` | `agent run` answers `/livez` and `/readyz` here: a port, or `address:port` |
 | `MAGICPIPES_INGRESS_CLASS`, `MAGICPIPES_INGRESS_NAMESPACE` | `agent run` serves the cluster's Ingress objects of this class (in this namespace) as tunnels ([Kubernetes](docs/KUBERNETES.md#ingress)) |
 | `MAGICPIPES_KUBE_DIR` | Where the Kubernetes service account's `token` and `ca.crt` are (default `/var/run/secrets/kubernetes.io/serviceaccount`) |
-| `MAGICPIPES_API_TOKEN` | API token for `connect` and `up`, instead of signing in in a browser |
+| `MAGICPIPES_API_TOKEN` | API token for `up`, instead of signing in in a browser |
 | `MAGICPIPES_LOG` | Agent log filter, e.g. `debug` |
 | `MAGICPIPES_CONNECTIONS` | Connections the agent holds to the server, 1 to 8 (default 4, or `connections` in `config.json`) |
 | `MAGICPIPES_RELEASE_SOURCE` | Where `--upgrade` reads releases from (`release.json` and its signature) instead of the project's latest GitHub release |
@@ -1752,7 +1749,7 @@ others go on serving while it reconnects. `magicpipes status` shows how many are
 
 All endpoints except `enroll`, the CLI's sign-ins (`device`, `passes/device`) and the agent
 endpoint require `Authorization: Bearer <token>`: an admin token, or a user's API token, which can
-do what its user can do; `connect` takes a connect pass instead. Endpoints for administrators
+do what its user can do; `connect` takes a connect pass instead, and `apps` takes either. Endpoints for administrators
 answer `403 forbidden` to members.
 
 | Method | Path | |
@@ -1771,7 +1768,7 @@ answer `403 forbidden` to members.
 | POST | `/api/v1/enroll` | Exchange an enrollment token for agent credentials (used by `login`) |
 | GET | `/api/v1/me` | `{"kind": "admin_token"}` or `{"kind": "user", "user": {...}}` |
 | GET | `/api/v1/shared` | Tunnels you can reach but don't manage (`name`, `public_url`, `kind`, `visibility`, `owner_email`) |
-| GET | `/api/v1/apps` | `{"apps": [...]}`: everything you may open, as Apps shows it: `name`, `title`, `description`, `kind`, `category` (`web`, `files`, `terminal`, `desktop`, `port`), `url` (what opens it in a browser) or `command` (what to run), `needs_link`, `status` (`ok`, `offline`, `app_unreachable`, `port_closed`), `mine`, `visibility`, `owner_email` |
+| GET | `/api/v1/apps` | `{"domain", "apps": [...]}`: everything you may open, as Apps shows it: `name`, `title`, `description`, `kind`, `category` (`web`, `files`, `terminal`, `desktop`, `port`), `url` (what opens it in a browser) or `command` (what to copy: for a private TCP or UDP tunnel, its address), `needs_link`, `status` (`ok`, `offline`, `app_unreachable`, `port_closed`), `mine`, `visibility`, `owner_email`, `reach` (whether `magicpipes up` reaches it) and `port` (where it does, when the app has one). `domain` is the base domain the names are under. Takes an API token or a connect pass (used by `up`), and answers with `X-MagicPipes-Protocol` |
 | PATCH | `/api/v1/agents/{id}` | `{"tags"?, "replicas"?}`; a service agent's tags (administrators); `replicas`: several runs of the machine may serve at once, each the tunnels it registered (whoever manages it). Turning it off keeps the newest run |
 | GET | `/api/v1/tags` | `{"tags": [{"name", "description", "access", "created_at"}]}` (administrators; personal tags not listed) |
 | POST | `/api/v1/tags` | 201; body `{"name", "description"?, "access"?}` (`access` defaults to true; `user:` names are reserved) |
@@ -1788,11 +1785,11 @@ answer `403 forbidden` to members.
 | DELETE | `/api/v1/held-names/{name}` | 204; releases a kept name, so anyone may take it and it may be public (administrators) |
 | GET | `/api/v1/authorities` | `{"authorities": [{"domain", "made_here", "not_after", "fingerprint", "pem"}]}`: the server's own certificate authorities (`[[tls.authorities]]`), for devices to trust; any signed-in caller |
 | POST | `/api/v1/device` | Starts a browser-approved `magicpipes login` (used by the CLI) |
-| POST | `/api/v1/device/poll` | Its result: `pending`, `approved` (with `enrollment_token`, or for `connect` a `pass` and `expires_at`), `denied` or `expired` |
-| POST | `/api/v1/passes` | 201 `{"pass", "expires_at"}`: a connect pass for 8 hours, or until your API token expires if that is sooner, for the token's user (used by `connect`) |
-| POST | `/api/v1/passes/device` | Starts a browser-approved sign-in for `magicpipes connect`; body `{"machine"}` |
+| POST | `/api/v1/device/poll` | Its result: `pending`, `approved` (with `enrollment_token`, or for `up` a `pass` and `expires_at`), `denied` or `expired` |
+| POST | `/api/v1/passes` | 201 `{"pass", "expires_at"}`: a connect pass for 8 hours, or until your API token expires if that is sooner, for the token's user (used by `up`) |
+| POST | `/api/v1/passes/device` | Starts a browser-approved sign-in for `magicpipes up`; body `{"machine"}` |
 | POST | `/api/v1/probes` | `{"kept": n}`; body `{"results": [{"tunnel", "ok", "said"?}]}`, at most 200: what `magicpipes probe` found from outside. Results for tunnels you don't manage are left out |
-| GET | `/api/v1/connect/{name}` | With a connect pass: `{"name", "kind", "online"}` for a private TCP or UDP tunnel or a remote desktop you can reach, else 404; with `Upgrade: magicpipes-connect/1`, a connection to it (used by `connect`) |
+| GET | `/api/v1/connect/{name}` | With a connect pass: `{"name", "kind", "online"}` for a private TCP or UDP tunnel, an SSH machine or a remote desktop you can reach, else 404; with `Upgrade: magicpipes-connect/1`, a connection to it (used by `up`) |
 | GET | `/api/v1/users` | `{"users": [...]}`: every account for administrators, your own for members |
 | POST | `/api/v1/users` | 201 `{"user", "password"?}`; body `{"email", "display_name"?, "role"?, "password"?, "sign_in"?}`. Without `password` one is generated and returned once. `"sign_in": "sso"` makes an account with no password, which the first single sign-on through a provider with `link_by_email` (or the proxy) opens; `400 invalid_request` with a `password`, or where no provider would open it. `409 email_taken` if the email has an account |
 | GET | `/api/v1/users/{id}` | One user |
@@ -1975,7 +1972,7 @@ scrape_configs:
 | `magicpipes_tunnel_failures_total{cause}` | Those that failed before the app answered: `agent_offline`, `local_unreachable`, `upstream_timeout`. An app's own errors, such as a 500, aren't counted |
 | `magicpipes_tunnel_refused_total` | Turned away with `agent_busy`: the machine or the client had no streams left |
 | `magicpipes_tunnel_response_seconds` | Histogram of the time to the response's headers, or for a port connection to the machine's go-ahead |
-| `magicpipes_tunnel_bytes_total{direction}` | `to_app` and `from_app`: HTTP bodies, and everything through a port, WebSocket, the SSH gateway or `connect`. Browser terminals and desktops aren't counted yet |
+| `magicpipes_tunnel_bytes_total{direction}` | `to_app` and `from_app`: HTTP bodies, and everything through a port, WebSocket, the SSH gateway or `up`. Browser terminals and desktops aren't counted yet |
 | `magicpipes_tunnel_last_request_time_seconds` | Its last request or connection, in Unix time |
 | `magicpipes_certificate_ready{hostname}`, `magicpipes_certificate_expiry_time_seconds` | Each HTTP tunnel's certificate, and the management host's |
 | `magicpipes_ports{state}` | `total` in the `[ports]` range, and `used` |
