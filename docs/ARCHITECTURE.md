@@ -1144,7 +1144,9 @@ connect-pass connection (above), through `connect::Link` and its loops (`connect
   it sets up listeners, redirects and names exactly as 15a did, answers with the list (`up` event),
   and passes on notices (`notice` events) while the command is attached.
 * **Lifetime:** the agent goes down when the command's side of the connection closes (Ctrl+C, the
-  terminal closing, a kill), on `down`, when the agent stops (`agent stop`, signals; the command
+  terminal closing, a kill) or it says `down` (sent before it closes, since a Windows pipe has no
+  half-close: tokio's `shutdown` there only flushes; any other line is `refresh`, and an agent of
+  IPC 15 takes `down` as one, then sees the side close), on `down`, when the agent stops (`agent stop`, signals; the command
   then ends with `agent_unavailable`), or when the helper's socket closes. With no app left, or the
   sign-in ended, it stays up: an app shared later appears, and a new sign-in carries on. Going down closes the listeners and every connection through them, and has
   a live helper undo; a helper gone already (Ctrl+C reaches it too) undid when it went, which is no
@@ -1231,7 +1233,22 @@ connect-pass connection (above), through `connect::Link` and its loops (`connect
   alone can list nftables tables, so `down` assumes a table may be left when the `up` that made
   one didn't finish, and runs the helper to make sure.
 * **Without administrator rights** (`--no-admin`: containers, CI, the tests): no helper and no
-  names; each app at its own port, on its address (Linux) or `127.0.0.1` (macOS).
+  names; each app at its own port, on its address (Linux) or `127.0.0.1` (macOS, Windows).
+* **Windows: `--no-admin` only, the same code.** The `--no-admin` path has no `cfg` in it: the
+  command, the agent's role, the list, the book and the IPC events are one code on every system,
+  over `platform::split_client` / `split_conn` (a Unix socket's halves; a named pipe's through
+  `tokio::io::split`, which works because mio keeps a read and a write of a pipe's own in flight,
+  and a broken pipe reads as end of file, as a closed socket does). Only what needs Unix is behind
+  `cfg(up_unix)`: the helper (`up/helper.rs`, with `up/no_helper.rs`, an uninhabited `Helper`,
+  standing in elsewhere), the hosts block, redirects, passed sockets, and carrying `up` to a new
+  agent (`up/reach/carry.rs`; `no_carry.rs` elsewhere). `build.rs` sets `up_unix` on Unix, and
+  leaves it unset when `MAGICPIPES_CHECK_UP_WITHOUT_UNIX` is set, so the Windows shape is linted
+  and tested on macOS and Linux, where no Windows target is installed; nothing ships built that
+  way. `up` without `--no-admin` is `unsupported` there, naming `--no-admin`, rather than going
+  without names. Windows has no take-over, so an agent restarted or upgraded there stops: the
+  apps go with it, an attached `up` ends with `agent_unavailable` (exit 5), a `--detach` one is
+  gone (`status` shows no `up`), and `--upgrade` and `login` say to run `up` again. Nothing is
+  left listening: the listeners are the agent's.
 * **The hosts file** is rewritten only between `# magicpipes: begin` and `# magicpipes: end`
   (`up/hosts.rs`, a pure function): everything else stays byte for byte, and taking the block out
   gives back the exact bytes. The helper refuses a hosts file that isn't a regular file or is over
@@ -1841,8 +1858,8 @@ place of that minute, so a test can ask past it without waiting.
   creates the pipe name first could receive the CLI's requests; an explicit owner-only ACL and
   a server-owner check are still to do.
 * Windows support is newer and less tested than Unix: it is covered by the CI smoke test on a
-  Windows runner (login, `add`, a public request, `agent stop`), not by the full end-to-end
-  suite, which is Unix-only. Files in `%USERPROFILE%\.magicpipes` rely on the profile's
+  Windows runner (login, `add`, a public request, `up --no-admin` attached and detached, `down`,
+  `agent stop`), not by the full end-to-end suite, which is Unix-only. Files in `%USERPROFILE%\.magicpipes` rely on the profile's
   default ACL rather than explicit permissions.
 * One server node, one agent per tunnel; no load balancing. Upgrades hand over without downtime
   (above), but a crash or a plain restart is still an outage until it's back.

@@ -1428,8 +1428,8 @@ Tunnel active in background. Private: only you, people with dev can reach it, at
 ```
 
 `magicpipes up` reaches every app you may open from your computer, each at an address of its own
-and, with administrator rights, at its usual port and under its name (macOS and Linux; not on
-Windows yet): the private TCP and UDP tunnels, SSH machines and remote desktops shared with you,
+and, with administrator rights, at its usual port and under its name (macOS and Linux; on Windows,
+only `--no-admin` for now): the private TCP and UDP tunnels, SSH machines and remote desktops shared with you,
 whoever published them. The server says which those are, their ports, and the domain their names
 are under, which is the list the Apps page shows. The agent does the reaching, beside publishing
 your tunnels; `up` starts it if it isn't running (on a computer that was never enrolled too) and
@@ -1478,8 +1478,11 @@ ssh nas.t.example.com                   # an SSH machine, with your key on your 
   `--no-names` keeps the addresses and usual ports but writes no names.
 * **Without administrator rights** (`--no-admin`, for containers, CI and scripts): no names, no
   domain to approve, and each app at its own port above 1024, on its own address on Linux and on
-  `127.0.0.1` on macOS (where other loopback addresses need administrator rights). The list says
-  where each is.
+  `127.0.0.1` on macOS (where other loopback addresses need administrator rights) and Windows. The
+  list says where each is.
+* **On Windows** `up` works only with `--no-admin`, attached or `--detach`, and `down` with it:
+  names and usual ports aren't there yet, and `up` without `--no-admin` says so (`unsupported`)
+  rather than going without them.
 * **`--json`** prints one line, then keeps running:
   `{"server", "domain", "signed_in", "as", "apps": [{"name", "kind", "address", "port",
   "hostname", "online", "title"}]}`. `domain` is `null` and `hostname` is left out when there are
@@ -1517,7 +1520,9 @@ ssh nas.t.example.com                   # an SSH machine, with your key on your 
   them away. They also go when the agent stops (`agent stop`; `up` then ends with
   `agent_unavailable`). A new agent taking over (`magicpipes --upgrade`) carries them on: a
   connection open finishes on the agent before, `up` attaches to the new one, and nothing is
-  interrupted.
+  interrupted. Where there's no take-over (Windows, or an agent run in the foreground), upgrading
+  means restarting the agent, which takes them away like `agent stop`, attached or `--detach`, and
+  says so: run `up` again afterwards.
 * **`--detach`** returns once the apps are up and leaves the agent reaching them until
   `magicpipes down`, for scripts (with `--no-admin` for now).
 * **`magicpipes list`** and **`magicpipes status`** show both halves: what you publish and what you
@@ -1702,7 +1707,7 @@ finishes what it's serving first: visitors notice nothing. `--upgrade --restart`
 alone (after installing a binary yourself), and `--upgrade --rollback` puts back the binary the last
 upgrade replaced. An agent started with `agent run` (a service, a container) isn't taken over: put
 the new binary in place, then restart it, or pull the new image. The take-over needs Linux or macOS;
-on Windows, `magicpipes agent stop` and start it again.
+on Windows, `magicpipes agent stop` and start it again (which disconnects `magicpipes up`).
 
 **Upgrades the server asks for.** `magicpipes --upgrade --allow-remote` lets whoever manages the
 machine on the server ask it to upgrade, from its page in the UI or the API: the agent then reads

@@ -70,7 +70,7 @@ present a URL. Act on the code:
 | 5 | `server_unreachable`, `agent_start_failed` | Check `magicpipes status`; see `magicpipes agent logs`. |
 | 5 | `agent_outdated` | The background agent is older than the CLI: run `magicpipes agent stop`, then the command again (the agent restarts). If the message says to upgrade magicpipes, the machine's install is too old for its server. |
 | 6 | `name_conflict`, `name_taken`, `invalid_name` | Choose another `--name`, or `magicpipes remove <name>` first. `name_taken` is also the answer for a name someone else's tunnel had until it was removed in the last 30 days: choose another name. |
-| 6 | `server_outdated`, `unsupported` | The server is too old for this request (for a private `--tcp`/`--udp` tunnel, or `up`). Tell the user it needs a newer `magicpipesd`. With `--unix`, `unsupported` means this machine is on Windows: use a port; from `up` and `down` too: reaching private apps isn't on Windows yet. From `connect`, which is retired: use `up` as its message says. |
+| 6 | `server_outdated`, `unsupported` | The server is too old for this request (for a private `--tcp`/`--udp` tunnel, or `up`). Tell the user it needs a newer `magicpipesd`. With `--unix`, `unsupported` means this machine is on Windows: use a port; from `up` without `--no-admin` too: run it with `--no-admin`. From `connect`, which is retired: use `up` as its message says. |
 | 3 | `domain_not_approved` | From `up`: the server's apps' names are under a domain the user hasn't approved on this computer. Show the user the domain in the message and ask; only if they agree, run the same `up` with `--domain <that domain>`. Or use `--no-admin` or `--no-names`, which make no names. |
 | 6 | `public_not_allowed` | This machine may only publish private tunnels, or the tunnel exists already as a private one, which an `add` never makes public, or its name was a private tunnel's until lately. Retry without `--public`, or use another `--name`. Removing the tunnel and adding it again with `--public` does not work: the name stays private for 30 days unless an administrator releases it, so tell the user that. |
 | 6 | `tag_unknown` | The tag doesn't exist. Ask the user which tag to use. |
@@ -125,7 +125,7 @@ first"): a re-add's `--allow-cidr` may only narrow it, and `--allow-any` or a wi
 `magicpipes remove` and a new `add` (with `--remote-port` to keep the port, if it's still free). `invalid_request` without either means this machine's default is public: ask the
 user which they want.
 
-To reach private apps from this computer (macOS and Linux), use `up` without administrator rights,
+To reach private apps from this computer (macOS, Linux and Windows), use `up` without administrator rights,
 which needs no password and writes nothing outside `~/.magicpipes`. With nothing typed it reaches
 every app the server says the user may open (TCP, UDP, SSH, RDP and VNC tunnels; web apps open in a
 browser instead); names narrow that. With `--detach` it returns once the apps are up and the agent
@@ -158,7 +158,9 @@ refused and `signed_in` is `false` until you run `up` again with a valid one. St
 `magicpipes down --json` (`{"stopped","pid","cleared"}`), which also works when nothing runs. Only one
 `up` runs per user: `busy` means one is running already; run `magicpipes down` first if it's yours.
 `agent_outdated` means the running agent is older: run `magicpipes --upgrade --restart`, then try
-again. Don't run `up` without `--no-admin` for the user: it asks for their password through `sudo`
+again. On Windows (and with an agent run in the foreground) a restart or upgrade stops the agent,
+which takes the apps away: an attached `up` ends with `agent_unavailable` (exit 5), a `--detach`
+one is gone; run `up` again afterwards. Don't run `up` without `--no-admin` for the user: it asks for their password through `sudo`
 to give apps names and usual ports, and the first time asks them to approve the server's domain,
 which they should do themselves in a terminal. `admin_unavailable` means those rights were refused:
 suggest `--no-admin`. `magicpipes connect` is retired: it only says to use `up`.
