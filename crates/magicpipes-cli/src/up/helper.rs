@@ -28,8 +28,10 @@ use std::time::Duration;
 
 use magicpipes_core::error::ErrorCode;
 
+use super::book::Book;
 use super::hosts;
-use super::rules::{self, Answer, Checked, Mode, Request};
+use super::rules::{self, Answer, Checked, Mode, Protocol, Request};
+use super::Listener;
 use crate::ipc::ErrorInfo;
 use crate::platform::access;
 
@@ -69,7 +71,7 @@ impl State {
             Checked::Listen(addr, protocol) => {
                 if self.mode == Mode::Redirect {
                     Answer::refused("here the client listens itself, behind the redirect table")
-                } else if access::ADDRESSES_NEED_ADMIN && !self.added.contains(addr.ip()) {
+                } else if crate::platform::APP_ADDRESSES_NEED_ADMIN && !self.added.contains(addr.ip()) {
                     Answer::refused(format!("{} hasn't been added", addr.ip()))
                 } else {
                     match access::listen_socket(addr, protocol == rules::Protocol::Udp) {
@@ -401,6 +403,105 @@ impl Helper {
         wait_for(self.child).await;
         undone
     }
+}
+
+// What the rest of `up` asks of a helper: the same on every system (`no_helper` is this without one),
+// so the code that reaches apps without administrator rights has no `cfg` in it.
+impl Helper {
+    /// How it gives apps their usual ports.
+    pub fn mode(&self) -> Mode {
+        self.mode
+    }
+
+    /// Sends `request`, whose answer says only whether it was done.
+    pub async fn ask(&self, request: Request) -> Result<(), String> {
+        self.call(request).await.map(drop)
+    }
+
+    /// A listener the helper opens at `address` and `port` (macOS, [`Mode::Listen`]): an error if
+    /// the helper couldn't, and inside, whether the socket it passed could be taken.
+    pub async fn listen(&self, address: Ipv4Addr, port: u16, protocol: Protocol) -> Result<io::Result<Listener>, String> {
+        let fd = self.call(Request::Listen { address: address.to_string(), port, protocol }).await?.pop().ok_or_else(|| "no socket came with the answer".to_string())?;
+        Ok(Listener::from_fd(fd, protocol))
+    }
+
+    /// In the agent: asks the command attached on `stream` for the helper's socket and takes it, one
+    /// byte with one descriptor, which must be a local stream socket a helper answers on before it
+    /// is trusted with anything. The command may take [`HELPER_WITHIN`] to start it.
+    pub async fn receive(stream: &mut tokio::net::UnixStream, domain: Option<String>) -> Result<Helper, ErrorInfo> {
+        let gone = |e: io::Error| unavailable(format!("the command didn't hand over the helper: {e}"));
+        crate::ipc::write_line(stream, &crate::ipc::IpcEvent::Helper { domain }).await.map_err(gone)?;
+        let received = async {
+            loop {
+                stream.readable().await?;
+                let (mut byte, mut fds) = ([0u8; 1], Vec::new());
+                match stream.try_io(tokio::io::Interest::READABLE, || access::recv_fds_on(stream.as_fd(), &mut byte, &mut fds)) {
+                    Ok(0) => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "it closed the connection")),
+                    // Any other descriptor is dropped, which closes it.
+                    Ok(_) if fds.len() == 1 => return fds.pop().ok_or_else(|| io::Error::other("no descriptor")),
+                    Ok(_) => return Err(io::Error::new(io::ErrorKind::InvalidData, "not exactly one descriptor came")),
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+        };
+        let fd = tokio::time::timeout(HELPER_WITHIN, received).await.map_err(|_| gone(io::ErrorKind::TimedOut.into()))?.map_err(gone)?;
+        Helper::adopt(fd).await
+    }
+}
+
+/// How long the command may take to start the helper once the agent asks: `sudo` may ask for a
+/// password.
+const HELPER_WITHIN: Duration = Duration::from_secs(330);
+
+/// In the command, when the agent asks: starts the helper, allowed to write names under `domain`,
+/// and hands its socket to the agent on `w`, closing this process's copy. Returns `sudo`, to wait
+/// for at the end.
+pub async fn hand_to_agent(w: &crate::platform::IpcClientWrite, domain: Option<&str>) -> Result<Option<std::process::Child>, ErrorInfo> {
+    let h = Helper::start(domain).await?;
+    let fd = h.socket().map_err(super::unavailable)?;
+    send_fd(w, fd).await.map_err(super::unavailable)?;
+    Ok(h.into_child())
+}
+
+/// Sends the helper's socket: one byte, with the descriptor alongside it (`SCM_RIGHTS`).
+async fn send_fd(w: &tokio::net::unix::OwnedWriteHalf, fd: OwnedFd) -> io::Result<()> {
+    let stream: &tokio::net::UnixStream = w.as_ref();
+    loop {
+        stream.writable().await?;
+        match stream.try_io(tokio::io::Interest::WRITABLE, || access::send_fd_on(stream.as_fd(), b"h", fd.as_fd())) {
+            Ok(1) => return Ok(()),
+            Ok(_) => return Err(io::Error::new(io::ErrorKind::WriteZero, "the socket took nothing")),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// `magicpipes down`, after the agent went down (or with none running): clears what a killed agent
+/// or helper left, starting a helper only if something was. Whether anything was cleared.
+pub async fn clear_what_was_left() -> Result<bool, ErrorInfo> {
+    let table = tokio::task::spawn_blocking(|| Book::load().table).await.unwrap_or(true);
+    if !tokio::task::spawn_blocking(move || leftovers(table)).await.unwrap_or(false) {
+        return Ok(false);
+    }
+    Helper::start(None).await?.finish().await;
+    let _ = tokio::task::spawn_blocking(|| {
+        let mut book = Book::load();
+        book.table = false;
+        book.save()
+    })
+    .await;
+    Ok(true)
+}
+
+/// What a killed agent may have left: its helper's block in the hosts file, loopback addresses in
+/// the range (macOS), or, on Linux, its redirect table, which only root can list, so it's assumed
+/// left when the agent that made one didn't go down (`Book::table`).
+fn leftovers(table: bool) -> bool {
+    let block = access::read_regular(Path::new(access::HOSTS), hosts::MAX_HOSTS).is_ok_and(|t| hosts::has_block(&t));
+    let addresses = access::loopback_addresses().unwrap_or_default().into_iter().any(rules::is_app_address);
+    block || addresses || (table && access::nft_path().is_some())
 }
 
 /// Waits a while for `sudo` and the helper to end, after the agent let it go.

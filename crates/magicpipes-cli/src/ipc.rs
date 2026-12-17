@@ -38,7 +38,6 @@ pub const MAX_ANSWER: usize = 4 << 20;
 pub const IPC_VERSION: u32 = 15;
 
 /// The first [`IPC_VERSION`] whose agent reaches apps as this command asks (`Up`, `Down`).
-#[cfg_attr(not(unix), allow(dead_code))]
 pub const UP_VERSION: u32 = 15;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -53,12 +52,11 @@ pub enum IpcRequest {
     /// Hand over to the binary at the agent's path: a new agent takes over without a gap.
     HandOver,
     /// Reach apps (`magicpipes up`). Lasts while the command is attached, or until `Down` with
-    /// `detach`. (`up` and `down` are Unix only for now.)
-    #[cfg_attr(not(unix), allow(dead_code))]
+    /// `detach`. An attached command asks the agent to go down by closing its side, after a line
+    /// `down`, since a Windows pipe can't close one side alone; any other line is `refresh`.
     Up(Box<UpRequest>),
     /// Stop reaching them (`magicpipes down`). With `hold`, no `Up` is taken after the answer
     /// until this connection closes, so the command can clear what a killed helper left.
-    #[cfg_attr(not(unix), allow(dead_code))]
     Down {
         #[serde(default)]
         hold: bool,
@@ -68,7 +66,6 @@ pub enum IpcRequest {
 /// What `magicpipes up` asks of the agent. The command has signed in already: the agent never
 /// prompts, and reads the pass from `connect.json` (or trades `api_token` for one).
 #[derive(Clone, Default, Serialize, Deserialize)]
-#[cfg_attr(not(unix), allow(dead_code))]
 pub struct UpRequest {
     /// The apps as typed, which narrow the server's list: `db` or `db.t.example.com`. None: every
     /// app the person may reach.
@@ -262,26 +259,22 @@ pub enum IpcEvent {
     /// `Up`: start the helper, allowed to write names under `domain`, and send its socket now, as
     /// one byte with the descriptor. Asked once the server has said what each app is, so a name it
     /// refuses costs no password.
-    #[cfg_attr(not(unix), allow(dead_code))]
     Helper {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         domain: Option<String>,
     },
     /// `Up`: up, and where the apps are (what `up --json` prints).
-    #[cfg_attr(not(unix), allow(dead_code))]
     Up { data: Value },
     /// `Up`: a line for the person, such as an app closing. Text from the server is in it, so a
     /// terminal shows it through `shown`. With `sign_in` (IPC 15), the sign-in ended: an attached
     /// command signs in again and then sends a line (`refresh`), which has the agent read the new
     /// pass. An older command ignores the field and only shows the line.
-    #[cfg_attr(not(unix), allow(dead_code))]
     Notice {
         text: String,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         sign_in: bool,
     },
     /// `Up`: a new agent took over and serves the apps now; rejoin it (`UpRequest::rejoin`).
-    #[cfg_attr(not(unix), allow(dead_code))]
     Moved,
 }
 
@@ -357,7 +350,6 @@ pub async fn call(
 }
 
 /// Reads one event line from the agent, at most [`MAX_ANSWER`] bytes; `None` at end of file.
-#[cfg_attr(not(unix), allow(dead_code))]
 pub async fn read_event(reader: &mut (impl AsyncBufRead + Unpin), line: &mut Vec<u8>) -> Result<Option<IpcEvent>, ErrorInfo> {
     line.clear();
     match (&mut *reader).take(MAX_ANSWER as u64 + 1).read_until(b'\n', line).await {

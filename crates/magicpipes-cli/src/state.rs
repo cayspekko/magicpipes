@@ -70,7 +70,6 @@ pub fn tunnels_path() -> PathBuf {
 fn connect_path() -> PathBuf {
     home().join("connect.json")
 }
-#[cfg(unix)]
 pub fn addresses_path() -> PathBuf {
     home().join("addresses.json")
 }

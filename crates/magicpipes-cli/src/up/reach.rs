@@ -25,7 +25,6 @@
 use std::collections::HashSet;
 use std::future::Future;
 use std::net::{Ipv4Addr, SocketAddrV4};
-use std::os::fd::{AsFd, OwnedFd};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -33,12 +32,8 @@ use std::time::Duration;
 
 use magicpipes_core::error::ErrorCode;
 use magicpipes_core::proto::Kind;
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::io::AsyncReadExt;
-use tokio::net::UnixStream;
-use tokio::io::Interest;
-use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 use tokio::sync::{Notify, Semaphore, mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
@@ -49,12 +44,17 @@ use super::rules::{Mode, NameEntry, Protocol, Redirect, RedirectEntry, Request};
 use super::{App, Listener, port_free};
 use crate::connect::{self, Link, LinkOptions, Say, Serving};
 use crate::ipc::{self, ErrorInfo, IpcEvent, UpRequest};
-use crate::platform::access;
+use crate::platform::{self, IpcConn, IpcConnRead, IpcConnWrite};
+
+// Carrying an `up` to a new agent taking over, which only Unix has.
+#[cfg_attr(not(up_unix), path = "reach/no_carry.rs")]
+mod carry;
+use carry::Handed;
+#[cfg(unix)]
+pub use carry::{FD_PREFIX, MAX_CARRIED};
 
 /// The open-file limit the agent asks for at its first `up`: a listener per app, plus connections.
 const OPEN_FILES: u64 = 4096;
-/// How long the command may take to start the helper once asked: `sudo` may ask for a password.
-const HELPER_WITHIN: Duration = Duration::from_secs(330);
 /// How long one line to the attached command may take before the command is taken as gone.
 const WRITE_WITHIN: Duration = Duration::from_secs(10);
 /// Lines waiting for the attached command; more are dropped.
@@ -65,18 +65,10 @@ const FATAL: usize = 16;
 pub const REFRESH_EVERY: Duration = Duration::from_secs(30);
 /// The least time between two reads of the list, however often one is asked for.
 pub const REFRESH_MIN: Duration = Duration::from_secs(10);
-/// How long a new agent that took over waits for the command to attach to it again.
-const REJOIN_WITHIN: Duration = Duration::from_secs(10);
 /// How long `down` may hold the agent while it clears what a killed one left, `sudo` included.
 const HOLD_WITHIN: Duration = Duration::from_secs(600);
 /// How long the agent waits for going down when it stops.
 const DOWN_WITHIN: Duration = Duration::from_secs(45);
-/// The most a carried state may be, on the take-over channel.
-pub const MAX_CARRIED: usize = 1 << 20;
-/// How the listeners (`up-0`, `up-1`…) and the helper's socket (`up-helper`) are named when
-/// handed to a new agent.
-pub const FD_PREFIX: &str = "up-";
-const FD_HELPER: &str = "helper";
 
 #[derive(Default)]
 enum Slot {
@@ -95,12 +87,18 @@ pub struct Reach {
     /// Whether it's down, for whoever waits for that.
     down: watch::Sender<bool>,
     /// Connections still open through an `up` handed to a new agent, which this one lets finish.
+    #[cfg(up_unix)]
     draining: Mutex<Option<(Arc<Semaphore>, CancellationToken)>>,
 }
 
 impl Default for Reach {
     fn default() -> Self {
-        Self { slot: Mutex::default(), down: watch::Sender::new(true), draining: Mutex::default() }
+        Self {
+            slot: Mutex::default(),
+            down: watch::Sender::new(true),
+            #[cfg(up_unix)]
+            draining: Mutex::default(),
+        }
     }
 }
 
@@ -114,6 +112,7 @@ struct Running {
     /// it, or the list isn't followed.
     domain: Option<String>,
     /// The names typed, which narrow the list (as typed, for a new agent taking over).
+    #[cfg(up_unix)]
     names: Vec<String>,
     filter: Vec<Typed>,
     since: i64,
@@ -158,7 +157,7 @@ struct Entry {
     /// Ends its listener (the connections through it end with the `up`).
     stop: CancellationToken,
     /// Another descriptor for its listener, while it's open, to hand to a new agent taking over.
-    handed: Option<OwnedFd>,
+    handed: Option<Handed>,
 }
 
 /// Why it went down, for the attached command: nothing if it was asked to.
@@ -189,6 +188,7 @@ impl Running {
         Arc::new(Running {
             server: s.server,
             domain: s.domain,
+            #[cfg(up_unix)]
             names: s.names,
             filter,
             since: s.since,
@@ -346,15 +346,6 @@ impl Reach {
         }
     }
 
-    /// What the old agent's drain waits for after handing `up` on: the connections still open
-    /// through it, and one more until the attached command has been told it moved (within
-    /// [`WRITE_WITHIN`], so a command that doesn't read holds nothing up for longer).
-    pub fn draining(&self) -> usize {
-        self.draining.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |(open, told)| {
-            connect::MAX_OPEN.saturating_sub(open.available_permits()) + usize::from(!told.is_cancelled())
-        })
-    }
-
     /// Goes down, whatever it's doing, and waits a while for that (the agent stopping).
     pub async fn stop(&self) {
         match &*self.slot.lock().unwrap_or_else(|e| e.into_inner()) {
@@ -373,7 +364,7 @@ impl Reach {
     /// With `hold`, takes no `up` until `stream` closes. It answers an error, so the command clears
     /// nothing, when it's still up after [`DOWN_WITHIN`], or when it can't hold: a helper clears
     /// for the whole computer, so one started to clear would take a live `up`'s names away.
-    pub async fn down(&self, hold: bool, stream: UnixStream) {
+    pub async fn down(&self, hold: bool, stream: impl AsyncRead + AsyncWrite) {
         let stopping = match &*self.slot.lock().unwrap_or_else(|e| e.into_inner()) {
             Slot::Up(r) => {
                 r.down.cancel();
@@ -388,7 +379,7 @@ impl Reach {
         };
         let mut rx = self.down.subscribe();
         let went = !stopping || tokio::time::timeout(DOWN_WITHIN, rx.wait_for(|d| *d)).await.is_ok();
-        let (mut r, mut w) = stream.into_split();
+        let (mut r, mut w) = tokio::io::split(stream);
         // Held only if nothing else took it meanwhile.
         let held = hold && {
             let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
@@ -424,7 +415,7 @@ impl Reach {
 
     /// `Up`, from a command: goes up and stays attached to it, or attaches again after a take-over.
     /// `stream` is the command's connection, with nothing read from it past the request.
-    pub async fn up(self: &Arc<Self>, req: UpRequest, mut stream: UnixStream, shutdown: CancellationToken) {
+    pub async fn up(self: &Arc<Self>, req: UpRequest, mut stream: IpcConn, shutdown: CancellationToken) {
         if req.rejoin {
             return self.rejoin(stream).await;
         }
@@ -441,7 +432,7 @@ impl Reach {
             }
         };
         if refused {
-            let (_, mut w) = stream.into_split();
+            let (_, mut w) = platform::split_conn(stream);
             let _ = tokio::time::timeout(WRITE_WITHIN, ipc::write_line(&mut w, &IpcEvent::Error(busy()))).await;
             return;
         }
@@ -454,14 +445,13 @@ impl Reach {
             _ = token.cancelled() => Err(stopped_early()),
             _ = shutdown.cancelled() => Err(stopping()),
         };
-        let (r, mut w) = stream.into_split();
+        let (r, mut w) = platform::split_conn(stream);
         let (running, listeners, before, after) = match started {
             Ok(v) => v,
             Err(e) => {
-                if let Some(h) = &helper {
-                    let_go(h).await;
+                if let Some(h) = helper.take() {
+                    let_go(&h).await;
                 }
-                drop(helper);
                 self.set(Slot::Down);
                 let _ = tokio::time::timeout(WRITE_WITHIN, ipc::write_line(&mut w, &IpcEvent::Error(e))).await;
                 return;
@@ -516,8 +506,8 @@ impl Reach {
     }
 
     /// `Up` with `rejoin`: the command attached to the agent before this one, which took over.
-    async fn rejoin(&self, stream: UnixStream) {
-        let (r, mut w) = stream.into_split();
+    async fn rejoin(&self, stream: IpcConn) {
+        let (r, mut w) = platform::split_conn(stream);
         let running = self.running().filter(|r| r.awaiting.swap(false, Ordering::SeqCst));
         let finished = running.as_ref().and_then(|r| r.finished.lock().unwrap_or_else(|e| e.into_inner()).take());
         let (Some(running), Some(finished)) = (running, finished) else {
@@ -531,167 +521,6 @@ impl Reach {
         tracing::info!("the command attached to magicpipes up again");
         attach(running, up, rx, r, w, finished).await;
     }
-
-    /// Takes over the `up` the agent before this one carried (`takeover`): its listeners and
-    /// helper, from descriptors handed over, and the rest from `carried`. Waits for the command to
-    /// attach again if one was attached, and goes down if it doesn't.
-    pub async fn restore(self: &Arc<Self>, carried: &[u8], handed: Vec<(String, OwnedFd)>, shutdown: CancellationToken) -> Result<(), ErrorInfo> {
-        // Whatever isn't used is closed, so a helper is never left held open.
-        let mut handed: std::collections::HashMap<String, OwnedFd> = handed.into_iter().collect();
-        let c: Carried = serde_json::from_slice(carried).map_err(|e| ErrorInfo::new(ErrorCode::AgentProtocol, format!("what the agent before carried: {e}")))?;
-        let fds: Vec<Option<OwnedFd>> = (0..c.apps.len()).map(|i| handed.remove(&i.to_string())).collect();
-        let helper_fd = handed.remove(FD_HELPER);
-        drop(handed);
-        let link = link_for(Some(c.server.clone()), c.ca_pem.clone(), c.api_token.clone()).await?;
-        link.adopt_pass(c.pass.clone(), c.token_refused);
-        let helper = match (c.admin, helper_fd) {
-            (true, Some(fd)) => Some(Helper::adopt(fd).await?),
-            (true, None) => return Err(ErrorInfo::new(ErrorCode::AgentProtocol, "the helper's socket wasn't handed over")),
-            (false, _) => None,
-        };
-        let mut entries = Vec::with_capacity(c.apps.len());
-        let mut listeners = Vec::with_capacity(c.apps.len());
-        for (app, fd) in c.apps.into_iter().zip(fds).take(super::rules::MAX_APPS) {
-            let listener = fd.ok_or_else(|| ErrorInfo::new(ErrorCode::AgentProtocol, "a listener wasn't handed over")).and_then(|fd| {
-                Listener::from_fd(fd, app.protocol).map_err(|e| ErrorInfo::new(ErrorCode::AgentProtocol, e.to_string()))
-            });
-            let listener = match listener {
-                Ok(l) => l,
-                Err(e) => {
-                    if let Some(h) = &helper {
-                        let_go(h).await;
-                    }
-                    return Err(e);
-                }
-            };
-            entries.push(Entry { handed: listener.handed().ok(), app, stop: CancellationToken::new() });
-            listeners.push(listener);
-        }
-        access::raise_open_files(OPEN_FILES);
-        let start = Start {
-            server: c.server,
-            domain: c.domain,
-            names: c.names,
-            since: c.since,
-            detach: c.detach,
-            link: Arc::new(link),
-            helper,
-            down: CancellationToken::new(),
-            awaiting: c.attached,
-        };
-        let running = Running::new(start, entries);
-        *running.as_whom.lock().unwrap_or_else(|e| e.into_inner()) = c.as_whom.map(|a| a.chars().take(list::MAX_AS).collect());
-        // A refused token stays refused here too: connections are refused, as they were.
-        running.signed_out.store(c.token_refused, Ordering::SeqCst);
-        self.set(Slot::Up(running.clone()));
-        let finished = spawn_serving(self.clone(), running.clone(), listeners, shutdown);
-        if c.attached {
-            *running.finished.lock().unwrap_or_else(|e| e.into_inner()) = Some(finished);
-            let waiting = running.clone();
-            tokio::spawn(async move {
-                tokio::time::sleep(REJOIN_WITHIN).await;
-                if waiting.awaiting.swap(false, Ordering::SeqCst) {
-                    tracing::info!("the command attached to magicpipes up didn't attach again; going down");
-                    waiting.down.cancel();
-                }
-            });
-        }
-        tracing::info!(apps = running.apps.lock().unwrap_or_else(|e| e.into_inner()).len(), "took over magicpipes up from the agent before");
-        Ok(())
-    }
-
-    /// For a new agent taking over: what it needs to carry on, and descriptors for the listeners
-    /// and the helper's socket, named as [`restore`](Self::restore) takes them. `None` if down.
-    /// Until [`moved`](Self::moved), this agent carries on as before.
-    pub fn carry(&self) -> Result<Option<Carry>, ErrorInfo> {
-        let running = match &*self.slot.lock().unwrap_or_else(|e| e.into_inner()) {
-            Slot::Down => return Ok(None),
-            Slot::Starting(_) | Slot::Held => return Err(ErrorInfo::new(ErrorCode::Busy, "magicpipes up or down is under way; try again in a moment")),
-            Slot::Up(r) => r.clone(),
-        };
-        let failed = |e: std::io::Error| ErrorInfo::new(ErrorCode::UpgradeFailed, format!("handing over magicpipes up: {e}"));
-        let mut fds = Vec::new();
-        let mut apps = Vec::new();
-        for e in running.apps.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-            let Some(fd) = &e.handed else { continue };
-            fds.push((format!("{FD_PREFIX}{}", apps.len()), fd.try_clone().map_err(failed)?));
-            apps.push(e.app.clone());
-        }
-        if let Some(h) = &running.helper {
-            fds.push((format!("{FD_PREFIX}{FD_HELPER}"), h.socket().map_err(failed)?));
-        }
-        let (ca_pem, api_token) = running.link.carried();
-        let (pass, token_refused) = running.link.carried_pass();
-        let c = Carried {
-            server: running.server.clone(),
-            ca_pem: ca_pem.map(str::to_string),
-            api_token: api_token.map(str::to_string),
-            domain: running.domain.clone(),
-            since: running.since,
-            admin: running.helper.is_some(),
-            detach: running.detach,
-            attached: running.attached.lock().unwrap_or_else(|e| e.into_inner()).is_some(),
-            names: running.names.clone(),
-            apps,
-            as_whom: running.as_whom.lock().unwrap_or_else(|e| e.into_inner()).clone(),
-            pass,
-            token_refused,
-        };
-        let text = serde_json::to_vec(&c).map_err(|e| failed(std::io::Error::other(e)))?;
-        if text.len() > MAX_CARRIED {
-            return Err(failed(std::io::Error::other("too much to carry")));
-        }
-        Ok(Some((text, fds)))
-    }
-
-    /// The new agent took over: stop accepting, leave the connections open to finish, and tell the
-    /// attached command to attach to the new agent. The helper is the new agent's now.
-    pub fn moved(&self) {
-        if let Some(r) = self.running() {
-            *self.draining.lock().unwrap_or_else(|e| e.into_inner()) = Some((r.open.clone(), r.told.clone()));
-            r.moved.cancel();
-        }
-    }
-}
-
-/// What [`Reach::carry`] gives: the rest, as one line, and the descriptors, by name.
-pub type Carry = (Vec<u8>, Vec<(String, OwnedFd)>);
-
-/// What the agent before hands a new one taking over, on their own channel (never logged: it may
-/// hold an API token).
-#[derive(Serialize, Deserialize)]
-struct Carried {
-    server: String,
-    #[serde(default)]
-    ca_pem: Option<String>,
-    #[serde(default)]
-    api_token: Option<String>,
-    #[serde(default)]
-    domain: Option<String>,
-    since: i64,
-    #[serde(default)]
-    admin: bool,
-    #[serde(default)]
-    detach: bool,
-    /// A command was attached, which will attach again.
-    #[serde(default)]
-    attached: bool,
-    /// The names typed, which narrow the list.
-    #[serde(default)]
-    names: Vec<String>,
-    /// The apps open, in the order of their listeners' descriptors.
-    apps: Vec<App>,
-    /// Whom the list is for, as the server last said. Optional, like the next two: an agent of
-    /// IPC 15 without them ignores them, or, given none, says no `as` and no `signed_in_until`
-    /// until it next reads the list or trades a pass, as before.
-    #[serde(default, rename = "as", skip_serializing_if = "Option::is_none")]
-    as_whom: Option<String>,
-    /// The pass traded for the API token, when it expires and when it was got.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pass: Option<(String, i64, i64)>,
-    /// The server refused the API token: the new agent never presents it either.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    token_refused: bool,
 }
 
 /// How serving ended.
@@ -707,13 +536,14 @@ type Finished = oneshot::Receiver<Outcome>;
 /// Stays attached to the command: passes on what serving says, and goes down when the command's
 /// side of the connection closes, or a line to it can't be written in time. Ends with the last
 /// line: the `up` went down (`ok`, or the error), or moved to a new agent.
-async fn attach(running: Arc<Running>, up: IpcEvent, mut rx: mpsc::Receiver<IpcEvent>, mut r: OwnedReadHalf, mut w: OwnedWriteHalf, mut finished: Finished) {
+async fn attach(running: Arc<Running>, up: IpcEvent, mut rx: mpsc::Receiver<IpcEvent>, mut r: IpcConnRead, mut w: IpcConnWrite, mut finished: Finished) {
     let mut writing = matches!(tokio::time::timeout(WRITE_WITHIN, ipc::write_line(&mut w, &up)).await, Ok(Ok(())));
     if !writing {
         running.down.cancel();
     }
     let mut reading = true;
     let mut sink = [0u8; 64];
+    let mut pending = Vec::new();
     loop {
         tokio::select! {
             outcome = &mut finished => {
@@ -740,17 +570,51 @@ async fn attach(running: Arc<Running>, up: IpcEvent, mut rx: mpsc::Receiver<IpcE
                 }
             }
             n = r.read(&mut sink), if reading => {
-                // Its side closing asks to go down; a line from it says it signed in again.
-                match n {
-                    Ok(n) if n > 0 => running.refresh.notify_one(),
-                    _ => {
-                        reading = false;
-                        running.down.cancel();
-                    }
+                // Its side closing, or `down`, asks to go down; any other line says it signed in
+                // again.
+                let heard = match n {
+                    Ok(n) if n > 0 => command_said(&mut pending, sink.get(..n).unwrap_or_default()),
+                    _ => Said { down: true, refresh: false },
+                };
+                if heard.down {
+                    reading = false;
+                    running.down.cancel();
+                } else if heard.refresh {
+                    running.refresh.notify_one();
                 }
             }
         }
     }
+}
+
+/// The longest line of an attached command's that is kept; the rest of a longer one is dropped.
+const MAX_SAID: usize = 64;
+
+/// What an attached command asked, in the lines it ended.
+#[derive(Debug, Default, PartialEq)]
+struct Said {
+    down: bool,
+    refresh: bool,
+}
+
+/// Reads `bytes` from an attached command, after `pending`, the start of a line before them: `down`
+/// asks to go down (sent before it closes its side, which a Windows pipe can't do alone); any other
+/// line (`refresh`, from IPC 15) asks for the list to be read again.
+fn command_said(pending: &mut Vec<u8>, bytes: &[u8]) -> Said {
+    let mut said = Said::default();
+    for &b in bytes {
+        if b == b'\n' {
+            if pending.as_slice() == b"down" {
+                said.down = true;
+            } else {
+                said.refresh = true;
+            }
+            pending.clear();
+        } else if pending.len() < MAX_SAID {
+            pending.push(b);
+        }
+    }
+    said
 }
 
 /// Serves the apps until it goes down or moves, then lets go of what it held: on going down, the
@@ -913,7 +777,7 @@ async fn changes(r: &Arc<Running>, chosen: Vec<Listed>) {
         if app.added
             && let Some(h) = &r.helper
         {
-            let _ = h.call(Request::RemoveAddress { address: app.spot.address.to_string() }).await;
+            let _ = h.ask(Request::RemoveAddress { address: app.spot.address.to_string() }).await;
         }
     }
     let mut warn = Vec::new();
@@ -937,7 +801,7 @@ async fn changes(r: &Arc<Running>, chosen: Vec<Listed>) {
     }
     if let Some(h) = &r.helper {
         let all: Vec<App> = r.apps.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|e| e.app.clone()).collect();
-        if h.mode == Mode::Redirect && let Err(e) = set_redirects(h, &all).await {
+        if h.mode() == Mode::Redirect && let Err(e) = set_redirects(h, &all).await {
             warn.push(format!("The redirect table couldn't be changed: {e}"));
         }
         if r.names_wanted() && let Err(e) = set_names(h, &all).await {
@@ -958,7 +822,7 @@ fn stopped_early() -> ErrorInfo {
 async fn let_go(h: &Helper) {
     // A helper gone already undid when it went.
     h.release().await;
-    if h.mode == Mode::Redirect {
+    if h.mode() == Mode::Redirect {
         let _ = tokio::task::spawn_blocking(|| {
             let mut book = Book::load();
             book.table = false;
@@ -978,12 +842,12 @@ async fn set_redirects(h: &Helper, apps: &[App]) -> Result<(), String> {
         .filter_map(|a| a.redirect)
         .map(|r| RedirectEntry { address: r.address.to_string(), protocol: r.protocol, port: r.port, to: r.to })
         .collect();
-    h.call(Request::Redirects { entries }).await.map(drop)
+    h.ask(Request::Redirects { entries }).await
 }
 
 async fn set_names(h: &Helper, apps: &[App]) -> Result<(), String> {
     let entries = apps.iter().filter_map(|a| a.hostname.as_ref().map(|n| NameEntry { address: a.spot.address.to_string(), name: n.clone() })).collect();
-    h.call(Request::Names { entries }).await.map(drop)
+    h.ask(Request::Names { entries }).await
 }
 
 /// The agent's way to the server for `up`: never signing in itself, with the pass the command kept
@@ -1002,29 +866,6 @@ async fn link_for(server: Option<String>, ca_pem: Option<String>, api_token: Opt
     })
     .await
     .map_err(|e| ErrorInfo::new(ErrorCode::Internal, e.to_string()))?
-}
-
-/// Asks the command for the helper's socket and takes it: one byte with one descriptor, which
-/// must be a local stream socket a helper answers on before it is trusted with anything.
-async fn receive_helper(stream: &mut UnixStream, domain: Option<String>) -> Result<Helper, ErrorInfo> {
-    let gone = |e: std::io::Error| ErrorInfo::new(ErrorCode::AdminUnavailable, format!("the command didn't hand over the helper: {e}"));
-    ipc::write_line(stream, &IpcEvent::Helper { domain }).await.map_err(gone)?;
-    let received = async {
-        loop {
-            stream.readable().await?;
-            let (mut byte, mut fds) = ([0u8; 1], Vec::new());
-            match stream.try_io(Interest::READABLE, || access::recv_fds_on(stream.as_fd(), &mut byte, &mut fds)) {
-                Ok(0) => return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "it closed the connection")),
-                // Any other descriptor is dropped, which closes it.
-                Ok(_) if fds.len() == 1 => return fds.pop().ok_or_else(|| std::io::Error::other("no descriptor")),
-                Ok(_) => return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "not exactly one descriptor came")),
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
-                Err(e) => return Err(e),
-            }
-        }
-    };
-    let fd = tokio::time::timeout(HELPER_WITHIN, received).await.map_err(|_| gone(std::io::ErrorKind::TimedOut.into()))?.map_err(gone)?;
-    Helper::adopt(fd).await
 }
 
 /// What `set_up` made: the `up`, its listeners in the order of its apps, the lines to show before
@@ -1059,7 +900,7 @@ async fn place(server: &str, apps: &[Listed], keep: &[String], approve: Option<S
 /// redirects and the names. The helper is kept in `held` until the `up` takes it, so the caller
 /// lets it go if this fails or is dropped. `down` is the `up`'s own token, cancelled by a `down`
 /// while it sets up too.
-async fn set_up(req: UpRequest, stream: &mut UnixStream, held: &mut Option<Helper>, down: CancellationToken) -> Result<SetUp, ErrorInfo> {
+async fn set_up(req: UpRequest, stream: &mut IpcConn, held: &mut Option<Helper>, down: CancellationToken) -> Result<SetUp, ErrorInfo> {
     if req.helper && req.detach {
         return Err(ErrorInfo::new(ErrorCode::InvalidRequest, "--detach works only with --no-admin for now"));
     }
@@ -1075,7 +916,7 @@ async fn set_up(req: UpRequest, stream: &mut UnixStream, held: &mut Option<Helpe
     if let Some(d) = domain.as_deref().filter(|d| *d != listed.domain) {
         return Err(ErrorInfo::new(ErrorCode::DomainNotApproved, format!("the server says its apps' names are under {}, not {d}, which was approved", listed.domain)));
     }
-    access::raise_open_files(OPEN_FILES);
+    platform::raise_open_files(OPEN_FILES);
     let mut before = Vec::new();
     let (spots, saved) = place(&server, &chosen, &[], domain.clone()).await?;
     before.extend(saved);
@@ -1087,10 +928,10 @@ async fn set_up(req: UpRequest, stream: &mut UnixStream, held: &mut Option<Helpe
     }
 
     if req.helper {
-        *held = Some(receive_helper(stream, domain.clone()).await?);
+        *held = Some(Helper::receive(stream, domain.clone()).await?);
     }
     let helper = held.as_ref();
-    if helper.is_some_and(|h| h.mode == Mode::Redirect) {
+    if helper.is_some_and(|h| h.mode() == Mode::Redirect) {
         // Set first: if this agent is killed, `down` knows to clear the table, which only root sees.
         let _ = tokio::task::spawn_blocking(|| {
             let mut book = Book::load();
@@ -1103,10 +944,10 @@ async fn set_up(req: UpRequest, stream: &mut UnixStream, held: &mut Option<Helpe
     if opened.is_empty() && !chosen.is_empty() {
         return Err(ErrorInfo::new(ErrorCode::InvalidPort, "none of the apps could be given a listener here"));
     }
-    let (mut apps, listeners): (Vec<App>, Vec<(Listener, Option<OwnedFd>)>) = opened.into_iter().unzip();
+    let (mut apps, listeners): (Vec<App>, Vec<(Listener, Option<Handed>)>) = opened.into_iter().unzip();
 
     if let Some(h) = helper {
-        if h.mode == Mode::Redirect && let Err(e) = set_redirects(h, &apps).await {
+        if h.mode() == Mode::Redirect && let Err(e) = set_redirects(h, &apps).await {
             before.push(format!("The redirect table couldn't be set ({e}); apps are at their own ports, without names."));
             for app in &mut apps {
                 (app.redirect, app.port, app.nameable) = (None, app.spot.port, false);
@@ -1129,7 +970,7 @@ async fn set_up(req: UpRequest, stream: &mut UnixStream, held: &mut Option<Helpe
         after.push("Without --no-admin, apps also get names and their usual ports.".to_string());
     }
     let helper = held.take();
-    let (listeners, handed): (Vec<Listener>, Vec<Option<OwnedFd>>) = listeners.into_iter().unzip();
+    let (listeners, handed): (Vec<Listener>, Vec<Option<Handed>>) = listeners.into_iter().unzip();
     let entries = apps.into_iter().zip(handed).map(|(app, handed)| Entry { app, stop: CancellationToken::new(), handed }).collect();
     let start = Start { server, domain, names: req.names, since: magicpipes_core::unix_now(), detach: req.detach, link, helper, down, awaiting: false };
     let running = Running::new(start, entries);
@@ -1140,7 +981,7 @@ async fn set_up(req: UpRequest, stream: &mut UnixStream, held: &mut Option<Helpe
 /// Each app's listener, and another descriptor for it to hand on: where an ordinary user may listen
 /// without the helper; with it, at its address and usual port (macOS, which the helper opens) or
 /// redirected there (Linux, `nft`). An app that can't be given one is left out, saying why.
-async fn open_apps(chosen: &[Listed], spots: &[Spot], helper: Option<&Helper>, warn: &mut Vec<String>) -> Vec<(App, (Listener, Option<OwnedFd>))> {
+async fn open_apps(chosen: &[Listed], spots: &[Spot], helper: Option<&Helper>, warn: &mut Vec<String>) -> Vec<(App, (Listener, Option<Handed>))> {
     let mut opened = Vec::with_capacity(chosen.len());
     for (a, spot) in chosen.iter().zip(spots) {
         let protocol = if a.kind == Kind::Udp { Protocol::Udp } else { Protocol::Tcp };
@@ -1160,23 +1001,23 @@ async fn open_apps(chosen: &[Listed], spots: &[Spot], helper: Option<&Helper>, w
             nameable: false,
         };
         let own = SocketAddrV4::new(app.spot.address, app.spot.port);
-        let listener = match helper.map(|h| (h, h.mode)) {
+        let listener = match helper.map(|h| (h, h.mode())) {
             None => {
-                // Where an ordinary user may listen: the app's own address, or 127.0.0.1 on macOS.
-                let at = if access::ADDRESSES_NEED_ADMIN { SocketAddrV4::new(Ipv4Addr::LOCALHOST, app.spot.port) } else { own };
+                // Where an ordinary user may listen: the app's own address, or 127.0.0.1 on macOS
+                // and Windows.
+                let at = if platform::APP_ADDRESSES_NEED_ADMIN { SocketAddrV4::new(Ipv4Addr::LOCALHOST, app.spot.port) } else { own };
                 app.address = *at.ip();
                 Listener::bind(at, app.protocol).await.map_err(|e| format!("can't listen on {at}: {e}"))
             }
-            Some((h, Mode::Listen)) => match h.call(Request::AddAddress { address: app.spot.address.to_string() }).await {
+            Some((h, Mode::Listen)) => match h.ask(Request::AddAddress { address: app.spot.address.to_string() }).await {
                 Err(e) => Err(format!("couldn't add the address {}: {e}", app.spot.address)),
-                Ok(_) => {
+                Ok(()) => {
                     app.added = true;
                     let port = a.port.unwrap_or(app.spot.port);
-                    let request = Request::Listen { address: app.spot.address.to_string(), port, protocol: app.protocol };
-                    match h.call(request).await.and_then(|mut fds| fds.pop().ok_or_else(|| "no socket came with the answer".to_string())) {
-                        Ok(fd) => {
+                    match h.listen(app.spot.address, port, app.protocol).await {
+                        Ok(listener) => {
                             (app.port, app.nameable) = (port, true);
-                            Listener::from_fd(fd, app.protocol).map_err(|e| e.to_string())
+                            listener.map_err(|e| e.to_string())
                         }
                         Err(e) => {
                             // Its port is taken here: at its own port instead, and without a name,
@@ -1199,7 +1040,7 @@ async fn open_apps(chosen: &[Listed], spots: &[Spot], helper: Option<&Helper>, w
         };
         match listener {
             Ok(l) => {
-                let handed = l.handed().ok();
+                let handed = l.handed();
                 opened.push((app, (l, handed)));
             }
             Err(e) => {
@@ -1207,7 +1048,7 @@ async fn open_apps(chosen: &[Listed], spots: &[Spot], helper: Option<&Helper>, w
                 if app.added
                     && let Some(h) = helper
                 {
-                    let _ = h.call(Request::RemoveAddress { address: app.spot.address.to_string() }).await;
+                    let _ = h.ask(Request::RemoveAddress { address: app.spot.address.to_string() }).await;
                 }
             }
         }
@@ -1218,73 +1059,33 @@ async fn open_apps(chosen: &[Listed], spots: &[Spot], helper: Option<&Helper>, w
 mod tests {
     use super::*;
 
-    /// What an agent hands a new one taking over reads back as written, and a state with only the
-    /// fields every version writes still reads.
+    /// An attached command's lines, however they arrive: `down` goes down, anything else reads the
+    /// list again, and a line that never ends holds no more than [`MAX_SAID`].
     #[test]
-    fn what_is_carried_reads_back() {
-        let spot = Spot { address: Ipv4Addr::new(127, 77, 0, 10), port: 20000, used: 1 };
-        let app = App {
-            label: "db".into(),
-            title: Some("Postgres".into()),
-            usual: Some(5432),
-            kind: Kind::Tcp,
-            online: true,
-            protocol: Protocol::Tcp,
-            spot,
-            address: spot.address,
-            port: 5432,
-            hostname: Some("db.t.example.com".into()),
-            redirect: Some(Redirect { address: spot.address, protocol: Protocol::Tcp, port: 5432, to: 20000 }),
-            added: false,
-            nameable: true,
-        };
-        let c = Carried {
-            server: "https://mp.example.com".into(),
-            ca_pem: None,
-            api_token: Some("tok_x".into()),
-            domain: Some("t.example.com".into()),
-            since: 5,
-            admin: true,
-            detach: false,
-            attached: true,
-            names: vec!["db".into()],
-            apps: vec![app],
-            as_whom: Some("ann@example.com".into()),
-            pass: Some(("mpp_x".into(), 9, 3)),
-            token_refused: false,
-        };
-        let text = serde_json::to_vec(&c).unwrap();
-        let back: Carried = serde_json::from_slice(&text).unwrap();
-        assert_eq!((back.apps.len(), back.attached, back.api_token.as_deref(), back.names.len()), (1, true, Some("tok_x"), 1));
-        assert_eq!((back.as_whom.as_deref(), back.pass.clone(), back.token_refused), (Some("ann@example.com"), Some(("mpp_x".into(), 9, 3)), false));
-        assert!(serde_json::to_value(&back).unwrap().get("token_refused").is_none(), "left out when false");
-        assert_eq!((back.apps[0].usual, back.apps[0].title.as_deref()), (Some(5432), Some("Postgres")));
-        assert_eq!(back.apps[0].json(), c.apps[0].json());
-        let least: Carried = serde_json::from_str(r#"{"server":"https://mp.example.com","since":1,"apps":[]}"#).unwrap();
-        assert!(!least.admin && !least.attached && least.apps.is_empty() && least.names.is_empty());
-        assert!(least.as_whom.is_none() && least.pass.is_none() && !least.token_refused, "an IPC-15 agent carries none of these");
-        // An app as an agent at IPC 14 carried it, without a title or the server's port.
-        let old = r#"{"label":"db","kind":"tcp","online":true,"protocol":"tcp","spot":{"address":"127.77.0.10","port":20000},"address":"127.77.0.10","port":20000,"hostname":null,"redirect":null,"added":false,"nameable":false}"#;
-        let app: App = serde_json::from_str(old).unwrap();
-        assert_eq!((app.title, app.usual), (None, None));
+    fn what_an_attached_command_says() {
+        let mut pending = Vec::new();
+        assert_eq!(command_said(&mut pending, b"refresh\n"), Said { down: false, refresh: true });
+        assert_eq!(command_said(&mut pending, b"do"), Said::default(), "not a line yet");
+        assert_eq!(command_said(&mut pending, b"wn\n"), Said { down: true, refresh: false });
+        assert_eq!(command_said(&mut pending, b"refresh\ndown\n"), Said { down: true, refresh: true });
+        assert_eq!(command_said(&mut pending, &[b'x'; 1000]), Said::default());
+        assert_eq!(pending.len(), MAX_SAID);
+        assert_eq!(command_said(&mut pending, b"\n"), Said { down: false, refresh: true }, "a long line is no `down`");
+        assert!(pending.is_empty());
     }
 
-    /// An agent that isn't reaching apps lists nothing for `up`, carries nothing to a new agent,
-    /// and isn't kept from stopping.
+    /// An agent that isn't reaching apps lists nothing for `up`, and isn't kept from stopping.
     #[tokio::test]
     async fn down_until_the_first_up() {
         let reach = Reach::default();
         assert!(reach.is_down() && reach.listed().is_null() && reach.status().is_null());
-        assert!(matches!(reach.carry(), Ok(None)));
-        assert_eq!(reach.draining(), 0);
         reach.stop().await;
-        reach.moved();
         assert!(reach.is_down());
     }
 
     /// The answer a `down` command reads from `Reach::down`.
     async fn answer_to_down(reach: &Reach, hold: bool) -> Value {
-        let (ours, theirs) = UnixStream::pair().unwrap();
+        let (ours, theirs) = tokio::io::duplex(4096);
         let mut reader = tokio::io::BufReader::new(ours);
         let mut line = Vec::new();
         let (_, event) = tokio::join!(reach.down(hold, theirs), ipc::read_event(&mut reader, &mut line));
@@ -1298,7 +1099,7 @@ mod tests {
     async fn a_second_down_clears_nothing_while_one_holds() {
         let reach = Arc::new(Reach::default());
         // The control: held until its command lets go.
-        let (ours, theirs) = UnixStream::pair().unwrap();
+        let (ours, theirs) = tokio::io::duplex(4096);
         let holding = tokio::spawn({
             let reach = reach.clone();
             async move { reach.down(true, theirs).await }
@@ -1328,9 +1129,10 @@ mod tests {
     }
 
     /// F6: the agent itself refuses the helper with `--detach`, before anything is asked.
+    #[cfg(unix)]
     #[tokio::test]
     async fn the_agent_refuses_a_helper_with_detach() {
-        let (mut ours, _theirs) = UnixStream::pair().unwrap();
+        let (mut ours, _theirs) = tokio::net::UnixStream::pair().unwrap();
         let req = UpRequest { names: vec!["db".into()], helper: true, detach: true, ..UpRequest::default() };
         let mut held = None;
         let e = set_up(req, &mut ours, &mut held, CancellationToken::new()).await.err().unwrap();

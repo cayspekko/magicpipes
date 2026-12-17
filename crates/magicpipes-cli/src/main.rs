@@ -2,8 +2,6 @@
 
 mod agent;
 mod client;
-// Only `up` serves apps, and it isn't on Windows yet.
-#[cfg_attr(not(unix), allow(dead_code))]
 mod connect;
 mod declared;
 mod https;
@@ -11,7 +9,6 @@ mod ipc;
 mod platform;
 mod probe;
 mod state;
-#[cfg(unix)]
 mod up;
 mod upgrading;
 
@@ -496,13 +493,7 @@ fn main() -> ExitCode {
     }
     // The helper runs as root: nothing else of the CLI's, no runtime, no files under the home.
     if let Command::UpHelper { domain } = command {
-        #[cfg(unix)]
         return up::helper_main(domain);
-        #[cfg(not(unix))]
-        {
-            let _ = domain;
-            return ExitCode::from(ErrorCode::Unsupported.exit_code());
-        }
     }
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("tokio runtime");
     rt.block_on(dispatch(command))
@@ -736,7 +727,6 @@ async fn dispatch(cmd: Command) -> ExitCode {
                 Some(path) => std::fs::read_to_string(&path).map(Some).map_err(|e| ErrorInfo::new(ErrorCode::ConfigError, format!("reading {}: {e}", path.display()))),
                 None => Ok(api_token),
             };
-            #[cfg(unix)]
             let result = match api_token {
                 Ok(api_token) => {
                     let o = up::Options { names, server, ca_cert, no_browser, api_token, json: out.json, quiet: out.quiet, domain, no_admin, no_names, detach };
@@ -744,18 +734,10 @@ async fn dispatch(cmd: Command) -> ExitCode {
                 }
                 Err(e) => Err(e),
             };
-            #[cfg(not(unix))]
-            let result = {
-                let _ = (names, domain, no_admin, no_names, detach, server, ca_cert, no_browser, api_token);
-                Err(not_on_windows("up"))
-            };
             (out, result)
         }
         Command::Down { out } => {
-            #[cfg(unix)]
             let result = up::down(out.json).await;
-            #[cfg(not(unix))]
-            let result = Err(not_on_windows("down"));
             (out, result)
         }
         Command::UpHelper { .. } => unreachable!("handled in main"),
@@ -808,16 +790,11 @@ async fn dispatch(cmd: Command) -> ExitCode {
     }
 }
 
-/// `up` and `down` on Windows, until they come there (docs/PRIVATE-CLIENT.md, phases 15c and 15f).
-#[cfg(not(unix))]
-fn not_on_windows(command: &str) -> ErrorInfo {
-    ErrorInfo::new(ErrorCode::Unsupported, format!("magicpipes {command} isn't on Windows yet"))
-}
-
-/// `magicpipes connect`, retired with 15c: one line saying what does it now.
+/// `magicpipes connect`, retired with 15c: one line saying what does it now, in a form that works
+/// here (`up` makes names only where it can have administrator rights).
 fn connect_is_gone(tunnel: &str, local: bool) -> ErrorInfo {
     let name = shown(tunnel);
-    let how = if local { format!("magicpipes up {name} --no-admin (at a port of its own, which stays the same)") } else { format!("magicpipes up {name}") };
+    let how = if local || !up::NAMES_HERE { format!("magicpipes up {name} --no-admin (at a port of its own, which stays the same)") } else { format!("magicpipes up {name}") };
     ErrorInfo::new(ErrorCode::Unsupported, format!("magicpipes connect is gone: use {how}"))
 }
 
@@ -999,8 +976,11 @@ async fn login(
     let was_running = client::connect().await.is_some();
     let enrolled = enroll(&server, &token, ca_pem, &tls, &agent_name).await?;
     let mut handed_over = false;
+    let mut was_up = false;
     if was_running {
-        let up = client::request(&IpcRequest::Status, |_, _| {}).await.is_ok_and(|s| !s["up"].is_null() && s["agent"]["detached"] == true);
+        let status = client::request(&IpcRequest::Status, |_, _| {}).await.ok();
+        was_up = status.as_ref().is_some_and(|s| !s["up"].is_null());
+        let up = was_up && status.as_ref().is_some_and(|s| s["agent"]["detached"] == true);
         handed_over = up && client::request(&IpcRequest::HandOver, |_, _| {}).await.is_ok();
         if !handed_over {
             let _ = client::request(&IpcRequest::Shutdown { if_idle: false }, |_, _| {}).await;
@@ -1017,6 +997,10 @@ async fn login(
             println!("  The running agent handed over to one with the new identity; magicpipes up carries on.");
         } else if was_running {
             println!("  The running agent was stopped; it restarts with the new identity on the next command.");
+            if was_up {
+                // Where there's no take-over (Windows, or an agent in the foreground).
+                println!("  magicpipes up stopped with it: run it again.");
+            }
         }
         println!("\nNext: magicpipes add <port>");
     }
@@ -1257,7 +1241,6 @@ async fn list(out: Output) -> Result<(), ErrorInfo> {
     };
     // While not up: what `magicpipes up` would reach, as the server lists it.
     let mut data = data;
-    #[cfg(unix)]
     if data["up"].is_null() {
         data["apps"] = up::may_open().await.unwrap_or(Value::Null);
     }

@@ -21,19 +21,29 @@
 //! domain, starts the helper through `sudo` when the agent asks for it and hands the agent its
 //! socket, then stays attached, printing what changes and signing in again when the sign-in ends,
 //! until stopped. The agent goes down when the command's connection closes, however it ends.
+//!
+//! The same on every system, apart from what needs administrator rights, Unix or a take-over:
+//! the helper, the hosts block, redirects, sockets passed between processes, and carrying `up` to a
+//! new agent (`cfg(up_unix)`, set by build.rs). Without those (Windows) `up` is `--no-admin` only,
+//! and `no_helper` stands in for the helper.
 
 mod book;
+#[cfg_attr(not(up_unix), path = "no_helper.rs")]
 mod helper;
+#[cfg(up_unix)]
 mod hosts;
 mod list;
 mod reach;
+// The helper's half of its protocol isn't used where there's no helper.
+#[cfg_attr(not(up_unix), allow(dead_code))]
 mod rules;
 
-pub use reach::{FD_PREFIX, MAX_CARRIED, Reach};
+pub use reach::Reach;
+#[cfg(unix)]
+pub use reach::{FD_PREFIX, MAX_CARRIED};
 
 use std::io::{BufRead, IsTerminal, Read};
 use std::net::{Ipv4Addr, SocketAddrV4};
-use std::os::fd::AsFd;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -45,12 +55,23 @@ use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, UdpSocket};
 
 use self::book::{Book, Spot};
-use self::helper::Helper;
 use self::rules::{Protocol, Redirect};
 use crate::connect::{self, Link, LinkOptions};
 use crate::ipc::{self, ErrorInfo, IpcEvent, IpcRequest, UpRequest};
-use crate::platform::{self, access};
+use crate::platform::{self, IpcClientRead, IpcClientWrite};
 use crate::{client, shown, state};
+
+/// Whether `up` can give apps names and their usual ports on this system: only through the helper,
+/// with administrator rights, which needs Unix.
+pub const NAMES_HERE: bool = cfg!(up_unix);
+
+/// What `up` says without `--no-admin` where it can't have administrator rights.
+fn no_admin() -> ErrorInfo {
+    ErrorInfo::new(ErrorCode::Unsupported, "names and usual ports aren't on Windows yet: run magicpipes up --no-admin")
+}
+
+/// A command's connection to the agent, attached to an `up`.
+type Attached = (BufReader<IpcClientRead>, IpcClientWrite);
 
 /// How long the command waits for the agent to go down once asked, before it stops waiting.
 const DOWN_WAIT: Duration = Duration::from_secs(60);
@@ -84,22 +105,6 @@ impl Listener {
             Protocol::Tcp => Listener::Tcp(TcpListener::bind(addr).await?),
             Protocol::Udp => Listener::Udp(UdpSocket::bind(addr).await?),
         })
-    }
-
-    /// From a socket the helper opened, or the agent before this one handed on.
-    fn from_fd(fd: std::os::fd::OwnedFd, protocol: Protocol) -> std::io::Result<Self> {
-        Ok(match protocol {
-            Protocol::Tcp => Listener::Tcp(access::tcp_listener_from(fd)?),
-            Protocol::Udp => Listener::Udp(access::udp_socket_from(fd)?),
-        })
-    }
-
-    /// Another descriptor for it, to hand to a new agent taking over.
-    fn handed(&self) -> std::io::Result<std::os::fd::OwnedFd> {
-        match self {
-            Listener::Tcp(l) => l.as_fd().try_clone_to_owned(),
-            Listener::Udp(u) => u.as_fd().try_clone_to_owned(),
-        }
     }
 }
 
@@ -164,6 +169,10 @@ enum Failed {
 }
 
 pub async fn run(o: Options) -> Result<(), ErrorInfo> {
+    // Said rather than going without names: the person asked for them.
+    if !o.no_admin && !NAMES_HERE {
+        return Err(no_admin());
+    }
     let typed = list::typed(&o.names)?;
     let flag = o.domain.as_deref().map(|d| d.trim().trim_end_matches('.').to_ascii_lowercase());
     if let Some(d) = flag.as_deref().filter(|d| !rules::valid_domain(d)) {
@@ -308,7 +317,7 @@ fn odd() -> ErrorInfo {
 /// apps are and stays attached until stopped.
 async fn go_up(o: &Options, request: &UpRequest, link: &Link) -> Result<(), Failed> {
     let stream = client::connect().await.ok_or_else(|| Failed::Before(ErrorInfo::new(ErrorCode::AgentUnavailable, "the agent stopped")))?;
-    let (r, mut w) = stream.into_split();
+    let (r, mut w) = platform::split_client(stream);
     ipc::write_line(&mut w, &IpcRequest::Up(Box::new(request.clone()))).await.map_err(|e| Failed::Before(unavailable(e)))?;
     let mut reader = BufReader::new(r);
     let mut sudo = None;
@@ -320,11 +329,9 @@ async fn go_up(o: &Options, request: &UpRequest, link: &Link) -> Result<(), Fail
                     if !request.helper || sudo.is_some() || domain.as_deref().is_some_and(|d| !rules::valid_domain(d)) {
                         return Err(Failed::Before(odd()));
                     }
-                    let h = Helper::start(if request.no_names { None } else { domain.as_deref() }).await.map_err(Failed::Before)?;
-                    let fd = h.socket().map_err(|e| Failed::Before(unavailable(e)))?;
-                    send_fd(&w, fd).await.map_err(|e| Failed::Before(unavailable(e)))?;
-                    // Its own copy closed: from now on the agent's is the only one.
-                    sudo = Some(h.into_child());
+                    // Its own copy closed once handed: from now on the agent's is the only one.
+                    let domain = if request.no_names { None } else { domain.as_deref() };
+                    sudo = Some(helper::hand_to_agent(&w, domain).await.map_err(Failed::Before)?);
                 }
                 Some(IpcEvent::Notice { text, .. }) => notice(o, &text),
                 Some(IpcEvent::Up { data }) => break data,
@@ -350,20 +357,6 @@ async fn go_up(o: &Options, request: &UpRequest, link: &Link) -> Result<(), Fail
     .await;
     helper::wait_for(sudo.flatten()).await;
     result
-}
-
-/// Sends the helper's socket: one byte, with the descriptor alongside it (`SCM_RIGHTS`).
-async fn send_fd(w: &tokio::net::unix::OwnedWriteHalf, fd: std::os::fd::OwnedFd) -> std::io::Result<()> {
-    let stream: &tokio::net::UnixStream = w.as_ref();
-    loop {
-        stream.writable().await?;
-        match stream.try_io(tokio::io::Interest::WRITABLE, || access::send_fd_on(stream.as_fd(), b"h", fd.as_fd())) {
-            Ok(1) => return Ok(()),
-            Ok(_) => return Err(std::io::Error::new(std::io::ErrorKind::WriteZero, "the socket took nothing")),
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
-            Err(e) => return Err(e),
-        }
-    }
 }
 
 fn print_list(o: &Options, data: &Value) {
@@ -392,13 +385,13 @@ type SigningIn<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = Result<(
 /// Attached: prints what the agent says until stopped, or until the agent goes down. A new agent
 /// taking over is attached to again. When the sign-in ends, signs in again here, where there is a
 /// terminal and a browser, and tells the agent, which reads the new pass.
-async fn attached(o: &Options, link: &Link, mut reader: BufReader<tokio::net::unix::OwnedReadHalf>, mut w: tokio::net::unix::OwnedWriteHalf) -> Result<(), ErrorInfo> {
+async fn attached(o: &Options, link: &Link, mut reader: BufReader<IpcClientRead>, mut w: IpcClientWrite) -> Result<(), ErrorInfo> {
     // Watched once for the whole run, so no signal falls between two turns of the loop.
     let stop = async {
         tokio::select! {
             _ = platform::interrupt() => {}
             _ = platform::terminate() => {}
-            _ = access::hangup() => {}
+            _ = platform::hangup() => {}
         }
     };
     tokio::pin!(stop);
@@ -453,7 +446,7 @@ const EOF_REJOIN: Duration = Duration::from_secs(2);
 
 /// After the agent's connection ended without a last line: attaches to a new agent that took the
 /// `up` over, if one did. With no agent there (it was killed, nothing took over), gives up at once.
-async fn rejoin_after_eof() -> Option<(BufReader<tokio::net::unix::OwnedReadHalf>, tokio::net::unix::OwnedWriteHalf)> {
+async fn rejoin_after_eof() -> Option<Attached> {
     let deadline = tokio::time::Instant::now() + EOF_REJOIN;
     loop {
         match tokio::time::timeout_at(deadline, rejoin_once()).await {
@@ -464,9 +457,12 @@ async fn rejoin_after_eof() -> Option<(BufReader<tokio::net::unix::OwnedReadHalf
     }
 }
 
-/// Stopped: closing this side asks the agent to go down; it says when it has. A helper ended by
-/// the same Ctrl+C makes that an error, which is no news here.
-async fn going_down(mut reader: BufReader<tokio::net::unix::OwnedReadHalf>, mut w: tokio::net::unix::OwnedWriteHalf) -> Result<(), ErrorInfo> {
+/// Stopped: `down`, then closing this side, asks the agent to go down; it says when it has. (A
+/// Windows pipe can't close one side alone; an agent of IPC 15 takes the line as `refresh`, and
+/// goes down when the side closes.) A helper ended by the same Ctrl+C makes that an error, which is
+/// no news here.
+async fn going_down(mut reader: BufReader<IpcClientRead>, mut w: IpcClientWrite) -> Result<(), ErrorInfo> {
+    let _ = w.write_all(b"down\n").await;
     let _ = w.shutdown().await;
     let mut line = Vec::new();
     let answered = tokio::time::timeout(DOWN_WAIT, async {
@@ -487,9 +483,9 @@ async fn going_down(mut reader: BufReader<tokio::net::unix::OwnedReadHalf>, mut 
 }
 
 /// One attempt at attaching to an agent that took over and waits for this command.
-async fn rejoin_once() -> Result<(BufReader<tokio::net::unix::OwnedReadHalf>, tokio::net::unix::OwnedWriteHalf), ErrorInfo> {
+async fn rejoin_once() -> Result<Attached, ErrorInfo> {
     let stream = client::connect().await.ok_or_else(|| ErrorInfo::new(ErrorCode::AgentUnavailable, "no agent took over"))?;
-    let (r, mut w) = stream.into_split();
+    let (r, mut w) = platform::split_client(stream);
     let request = UpRequest { rejoin: true, ..UpRequest::default() };
     ipc::write_line(&mut w, &IpcRequest::Up(Box::new(request))).await.map_err(unavailable)?;
     let mut reader = BufReader::new(r);
@@ -506,7 +502,7 @@ async fn rejoin_once() -> Result<(BufReader<tokio::net::unix::OwnedReadHalf>, to
 }
 
 /// Attaches to the new agent that took over, which waits a few seconds for this.
-async fn rejoin() -> Result<(BufReader<tokio::net::unix::OwnedReadHalf>, tokio::net::unix::OwnedWriteHalf), ErrorInfo> {
+async fn rejoin() -> Result<Attached, ErrorInfo> {
     let deadline = tokio::time::Instant::now() + REJOIN_WAIT;
     loop {
         match rejoin_once().await {
@@ -519,15 +515,6 @@ async fn rejoin() -> Result<(BufReader<tokio::net::unix::OwnedReadHalf>, tokio::
     }
 }
 
-/// What a killed agent may have left: its helper's block in the hosts file, loopback addresses in
-/// the range (macOS), or, on Linux, its redirect table, which only root can list, so it's assumed
-/// left when the agent that made one didn't go down (`Book::table`).
-fn leftovers(table: bool) -> bool {
-    let block = access::read_regular(std::path::Path::new(access::HOSTS), hosts::MAX_HOSTS).is_ok_and(|t| hosts::has_block(&t));
-    let addresses = access::loopback_addresses().unwrap_or_default().into_iter().any(rules::is_app_address);
-    block || addresses || (table && access::nft_path().is_some())
-}
-
 /// `magicpipes down`: asks the agent to stop reaching apps, then clears what a killed agent left,
 /// holding the agent (or, with none running, its lock) meanwhile so no `up` starts.
 pub async fn down(json: bool) -> Result<(), ErrorInfo> {
@@ -538,7 +525,7 @@ pub async fn down(json: bool) -> Result<(), ErrorInfo> {
     match client::request(&IpcRequest::Status, |_, _| {}).await {
         Ok(status) if status["agent"]["ipc_version"].as_u64().unwrap_or(0) >= u64::from(ipc::UP_VERSION) => {
             let stream = client::connect().await.ok_or_else(|| ErrorInfo::new(ErrorCode::AgentUnavailable, "the agent stopped"))?;
-            let (r, mut w) = stream.into_split();
+            let (r, mut w) = platform::split_client(stream);
             ipc::write_line(&mut w, &IpcRequest::Down { hold: true }).await.map_err(unavailable)?;
             let mut reader = BufReader::new(r);
             let mut line = Vec::new();
@@ -570,19 +557,7 @@ pub async fn down(json: bool) -> Result<(), ErrorInfo> {
         }
         Err(e) => return Err(e),
     }
-    let table = tokio::task::spawn_blocking(|| Book::load().table).await.unwrap_or(true);
-    let cleared = if tokio::task::spawn_blocking(move || leftovers(table)).await.unwrap_or(false) {
-        Helper::start(None).await?.finish().await;
-        let _ = tokio::task::spawn_blocking(|| {
-            let mut book = Book::load();
-            book.table = false;
-            book.save()
-        })
-        .await;
-        true
-    } else {
-        false
-    };
+    let cleared = helper::clear_what_was_left().await?;
     drop(held);
     drop(lock);
     said(json, stopped, cleared)

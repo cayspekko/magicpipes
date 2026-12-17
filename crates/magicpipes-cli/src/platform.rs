@@ -191,6 +191,38 @@ pub async fn terminate() {
     std::future::pending::<()>().await
 }
 
+/// Resolves when the terminal hangs up (SIGHUP on Unix). Never on Windows: closing the console ends
+/// the process, and the agent sees its connection close.
+pub async fn hangup() {
+    #[cfg(unix)]
+    {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()) {
+            Ok(mut s) => {
+                s.recv().await;
+            }
+            Err(_) => std::future::pending().await,
+        }
+    }
+    #[cfg(not(unix))]
+    std::future::pending::<()>().await
+}
+
+/// Raises this process's limit on open files to `want` where there is one to raise (Unix: a
+/// terminal on macOS starts programs with 256, and `up` has a listener per app plus its
+/// connections). Windows has no such limit for sockets.
+pub fn raise_open_files(want: u64) {
+    #[cfg(unix)]
+    let _ = access::raise_open_files(want);
+    #[cfg(not(unix))]
+    let _ = want;
+}
+
+/// Whether a program needs administrator rights before it may listen on an address in
+/// `127.0.0.0/8` other than `127.0.0.1`. Linux answers for the whole range; macOS only for
+/// addresses added to `lo0`. On Windows `up` takes `127.0.0.1` too: the rest of the range isn't
+/// tried there yet.
+pub const APP_ADDRESSES_NEED_ADMIN: bool = !cfg!(target_os = "linux");
+
 /// Opens `url` in the user's browser, best effort: errors are ignored, because the URL is also
 /// printed. `url` is built by the CLI itself (never taken from the server as is).
 pub fn open_url(url: &str) {
@@ -254,6 +286,19 @@ mod unix_ipc {
 
     pub type IpcClient = UnixStream;
     pub type IpcConn = UnixStream;
+    /// A connection to the agent split in two, read and written at once (an attached `up`).
+    pub type IpcClientRead = tokio::net::unix::OwnedReadHalf;
+    pub type IpcClientWrite = tokio::net::unix::OwnedWriteHalf;
+    pub type IpcConnRead = IpcClientRead;
+    pub type IpcConnWrite = IpcClientWrite;
+
+    pub fn split_client(stream: IpcClient) -> (IpcClientRead, IpcClientWrite) {
+        stream.into_split()
+    }
+
+    pub fn split_conn(stream: IpcConn) -> (IpcConnRead, IpcConnWrite) {
+        stream.into_split()
+    }
 
     /// A connection to a local socket is made at once or not at all, but on macOS one made just
     /// as the agent closes its socket can wait forever: connected to a peer that's gone, it never
@@ -348,6 +393,20 @@ mod windows_ipc {
 
     pub type IpcClient = NamedPipeClient;
     pub type IpcConn = NamedPipeServer;
+    // A pipe keeps a read and a write of its own in flight (mio's `named_pipe::Io`), so its halves
+    // work at once; a broken pipe reads as end of file, as a closed Unix socket does.
+    pub type IpcClientRead = tokio::io::ReadHalf<NamedPipeClient>;
+    pub type IpcClientWrite = tokio::io::WriteHalf<NamedPipeClient>;
+    pub type IpcConnRead = tokio::io::ReadHalf<NamedPipeServer>;
+    pub type IpcConnWrite = tokio::io::WriteHalf<NamedPipeServer>;
+
+    pub fn split_client(stream: IpcClient) -> (IpcClientRead, IpcClientWrite) {
+        tokio::io::split(stream)
+    }
+
+    pub fn split_conn(stream: IpcConn) -> (IpcConnRead, IpcConnWrite) {
+        tokio::io::split(stream)
+    }
 
     const ERROR_PIPE_BUSY: i32 = 231;
 
@@ -471,6 +530,8 @@ pub fn limit_send_queue(_tcp: &tokio::net::TcpStream, _bytes: u32) {}
 /// open-file limit and signals; and the helper's socket, handed from the command to the agent and
 /// watched there. Programs run only by absolute path, with an empty environment.
 #[cfg(unix)]
+// Only the open-file limit is used where `up` has no helper: the check of that shape (build.rs).
+#[cfg_attr(not(up_unix), allow(dead_code))]
 pub mod access {
     use std::ffi::OsStr;
     use std::fs::File;
@@ -483,11 +544,6 @@ pub mod access {
 
     /// The system's hosts file.
     pub const HOSTS: &str = "/etc/hosts";
-
-    /// Whether this system needs administrator rights before a program may listen on an address in
-    /// `127.0.0.0/8` other than `127.0.0.1`: macOS answers only for addresses added to `lo0`, while
-    /// Linux answers for the whole range.
-    pub const ADDRESSES_NEED_ADMIN: bool = cfg!(target_os = "macos");
 
     /// Raises this process's soft limit on open files to `want`, or the hard limit if that is lower.
     /// A terminal on macOS starts programs with 256, and a listener per app plus its connections
@@ -894,16 +950,6 @@ pub mod access {
             then(sig);
         })?;
         Ok(())
-    }
-
-    /// Resolves when the terminal hangs up (SIGHUP).
-    pub async fn hangup() {
-        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()) {
-            Ok(mut s) => {
-                s.recv().await;
-            }
-            Err(_) => std::future::pending().await,
-        }
     }
 }
 

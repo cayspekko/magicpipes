@@ -126,8 +126,7 @@ pub fn run(detached: bool) -> anyhow::Result<Start> {
                 None => bail!("not logged in; run `magicpipes login --server <url> --token <token>` first, or set MAGICPIPES_SERVER and MAGICPIPES_TOKEN"),
             },
             // Started by `magicpipes up` on a machine not enrolled, only to reach apps.
-            None if cfg!(unix) => None,
-            None => bail!("not logged in; run `magicpipes login --server <url> --token <token>` first"),
+            None => None,
         };
         serve(cfg, detached, declared, health, ingress, &lock, joining).await
     });
@@ -293,7 +292,6 @@ async fn serve(
     } else {
         tracing::info!("agent stopping");
         // Down first: the helper undoes what it did, and the attached command hears why.
-        #[cfg(unix)]
         agent.reach.stop().await;
     }
     shutdown.cancel();
@@ -350,16 +348,8 @@ async fn handle_ipc(agent: Arc<Agent>, mut stream: platform::IpcConn) {
         }
     };
     let req = match req {
-        #[cfg(unix)]
         IpcRequest::Up(up) => return agent.reach.up(*up, stream, agent.shutdown.clone()).await,
-        #[cfg(unix)]
         IpcRequest::Down { hold } => return agent.reach.down(hold, stream).await,
-        #[cfg(not(unix))]
-        IpcRequest::Up(_) | IpcRequest::Down { .. } => {
-            let e = ErrorInfo::new(ErrorCode::Unsupported, "magicpipes up and down need Linux or macOS for now");
-            let _ = ipc::write_line(&mut stream, &IpcEvent::Error(e)).await;
-            return;
-        }
         other => other,
     };
     let (_r, mut w) = tokio::io::split(stream);

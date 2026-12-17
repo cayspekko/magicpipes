@@ -214,7 +214,6 @@ impl Link {
 
     /// The extra CA it trusts, and the API token it trades for passes: what a new agent taking
     /// over `up` needs to reach the server as this one does. Never logged.
-    #[cfg(unix)]
     pub(crate) fn carried(&self) -> (Option<&str>, Option<&str>) {
         (self.ca_pem.as_deref(), self.api_token.as_deref())
     }
@@ -223,7 +222,7 @@ impl Link {
     /// token (when it expires, when it was got), and whether the server refused the token, which
     /// is then never presented again there either. A pass from signing in isn't carried: it is
     /// kept in connect.json, which the new agent reads. Nothing while a pass is being renewed.
-    #[cfg(unix)]
+    #[cfg(up_unix)]
     pub(crate) fn carried_pass(&self) -> (Option<(String, i64, i64)>, bool) {
         let pass = match &self.api_token {
             Some(_) => self.pass.try_lock().ok().and_then(|p| p.clone()),
@@ -233,7 +232,7 @@ impl Link {
     }
 
     /// Takes what [`carried_pass`](Self::carried_pass) gave, on a link of the same API token.
-    #[cfg(unix)]
+    #[cfg(up_unix)]
     pub(crate) fn adopt_pass(&self, pass: Option<(String, i64, i64)>, token_refused: bool) {
         if self.api_token.is_none() {
             return;
@@ -248,13 +247,11 @@ impl Link {
     }
 
     /// When the pass in use ends (Unix seconds), if there is one.
-    #[cfg(unix)]
     pub(crate) fn pass_ends(&self) -> Option<i64> {
         Some(self.expires.load(Ordering::Relaxed)).filter(|e| *e > 0)
     }
 
     /// Whether the server refused the API token this link was given.
-    #[cfg(unix)]
     pub(crate) fn token_was_refused(&self) -> bool {
         self.token_refused.load(Ordering::SeqCst)
     }
@@ -271,7 +268,6 @@ impl Link {
     }
 
     /// Signs in again after the agent found the pass refused (`up`).
-    #[cfg(unix)]
     pub(crate) async fn sign_in_again(&self) -> Result<(), ErrorInfo> {
         self.forget().await;
         self.sign_in().await
@@ -386,7 +382,6 @@ impl Link {
     /// an older one refuses the pass, which isn't a reason to sign in again. A refused pass is
     /// signed in again in a command, and read again from `connect.json` in the agent, where a
     /// command may have kept a new one.
-    #[cfg(unix)]
     pub(crate) async fn apps(&self, limit: usize) -> Result<Value, ErrorInfo> {
         let mut again = true;
         loop {
@@ -429,7 +424,6 @@ impl Link {
 
     /// The agent's way to a new sign-in: the pass a command kept in `connect.json`, if it's another
     /// than the one in use and the one refused. Read off the agent's other threads.
-    #[cfg(unix)]
     async fn reload(&self) -> bool {
         let server = self.server.clone();
         let saved = tokio::task::spawn_blocking(move || ConnectPasses::load().passes.remove(&server)).await.ok().flatten();

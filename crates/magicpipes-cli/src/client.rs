@@ -158,7 +158,6 @@ pub async fn check_agent_understands(req: &ipc::AddRequest) -> Result<(), ErrorI
 
 /// Refuses, before anything is done, when the running agent is older than IPC `version`, which
 /// it needs to `what`.
-#[cfg(unix)]
 pub async fn require_agent(version: u32, what: &str) -> Result<(), ErrorInfo> {
     let status = request(&IpcRequest::Status, |_, _| {}).await?;
     if status["agent"]["ipc_version"].as_u64().unwrap_or(1) >= u64::from(version) {

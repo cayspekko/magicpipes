@@ -51,7 +51,6 @@ pub struct Agent {
     /// Started by a command, in the background, rather than with `agent run`.
     pub detached: std::sync::atomic::AtomicBool,
     /// Reaching apps from this computer (`magicpipes up`): nothing until the first `up`.
-    #[cfg(unix)]
     pub reach: Arc<crate::up::Reach>,
     /// Commands connected now, so an agent with nothing to do knows it's not wanted.
     pub commands: AtomicUsize,
@@ -84,7 +83,6 @@ impl Agent {
             #[cfg(unix)]
             handing: std::sync::OnceLock::new(),
             detached: std::sync::atomic::AtomicBool::new(false),
-            #[cfg(unix)]
             reach: Arc::default(),
             commands: AtomicUsize::new(0),
         })
@@ -701,30 +699,15 @@ impl Agent {
         json!({ "agent_running": true, "connection": conn, "tunnels": tunnels, "up": self.up_listed() })
     }
 
-    #[cfg(unix)]
     fn up_listed(&self) -> Value {
         self.reach.listed()
     }
-    #[cfg(not(unix))]
-    fn up_listed(&self) -> Value {
-        Value::Null
-    }
-    #[cfg(unix)]
     fn up_status(&self) -> Value {
         self.reach.status()
     }
-    #[cfg(not(unix))]
-    fn up_status(&self) -> Value {
-        Value::Null
-    }
     /// Whether it's reaching apps, or about to (`magicpipes up`, or `down` clearing).
-    #[cfg(unix)]
     pub fn reaching(&self) -> bool {
         !self.reach.is_down()
-    }
-    #[cfg(not(unix))]
-    pub fn reaching(&self) -> bool {
-        false
     }
 
     pub fn status(&self) -> Value {
