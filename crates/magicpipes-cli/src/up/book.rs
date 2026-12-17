@@ -19,6 +19,9 @@ use super::rules::{self, FIRST_APP, MAX_APPS, MIN_OWN_PORT};
 
 /// Where the client picks an app's own port: above the privileged ports and below the ephemeral
 /// ranges (Linux's starts at 32768, macOS's at 49152), so an outgoing connection never holds it.
+/// The tests' harness hands out ports from 10,000 to 19,999 (`free_port_range` in
+/// `tests/common/mod.rs`), which must stay apart from these: `up` in one test would otherwise take
+/// a port handed to another.
 const OWN_PORTS: std::ops::Range<u16> = 20_000..32_000;
 
 /// One app's place on this computer.
