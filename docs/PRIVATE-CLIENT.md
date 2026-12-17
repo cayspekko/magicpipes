@@ -389,11 +389,15 @@ No migration, no agent change, nothing new between agent and server.
 
    | Where | Today | Becomes |
    |---|---|---|
-   | Apps page, a TCP or UDP app | the command `magicpipes connect db` to copy | `db.t.example.com:5432` to copy, and under it "while `magicpipes up` runs on your computer" |
+   | Apps page, a TCP or UDP app | the command `magicpipes connect db` to copy | `db.t.example.com:5432` to copy, the port always in view; one line above the tiles says "Addresses work while `magicpipes up` runs on your computer." |
    | A tunnel's page, RDP and VNC | "Remote Desktop clients: `magicpipes connect office-pc`" | the address, with `magicpipes up` |
+   | A tunnel's page, private TCP and UDP | nothing | "TCP clients" or "UDP clients": the address, with `magicpipes up` |
    | The page that approves a sign-in (`/cli`) | names `magicpipes connect` | names MagicPipes on that computer, whichever command asked |
    | `add --tcp --private`, as text | `magicpipes connect db` | the address and `magicpipes up` |
    | `add --json`, `list --json` | `"public_url": "magicpipes connect db"` | the address ("Commands") |
+
+   The first plan put "while `magicpipes up` runs on your computer" under every such tile. With 30
+   apps that is the same sentence 27 times, so 15c says it once ("Phase 15c: built and checked").
 
    These are pages, so "UI rules" in CLAUDE.md apply in full, and the approval page is part of
    sign-in, so the browser sign-in test runs too.
@@ -584,7 +588,7 @@ fixer and are reviewed, as during the audit.
 | 15-0 | **Trial, thrown away.** On macOS and in the Linux VM: the helper started through sudo, a low port opened and handed over, loopback addresses added and removed, the hosts block written and cleared, a crash leaving nothing. | none | **done 2026-12-14** ("The trial (15-0)") |
 | 15a | **`magicpipes up <names…>` and `down`** on macOS and Linux, against today's servers. `connect.rs` split so one listener loop serves both commands; the `access` module (address book, hosts block, helper protocol); OS calls in `platform.rs` only. From the trial: redirect rules on Linux, with the rule that refuses an app address's other ports; the client raises its open-file limit; addresses added as apps appear. Foreground only. | none | unit: address book, hosts block (other content untouched, markers, sizes), every helper request's validation. e2e with `--no-admin`: two apps at once, TCP and UDP, one taken away while the other carries on. An ignored e2e test with sudo, run in the VM (CI doesn't run it yet): names resolve, a low port works, everything is gone after `down` and after a kill. Smoke test: `up --no-admin`. **Done 2026-12-14**, not pushed ("Phase 15a: built and checked") |
 | 15b | **One process.** Reaching apps becomes a role of the agent: IPC `Up` and `Down`, and the part of `List` and `Status`; the command signs in, starts the helper and hands it over; `up.lock` and stopping by pid go; the agent starts on a computer that was never enrolled and leaves when it has nothing to do; a take-over carries the listeners and the helper to the new agent; `--detach` with `--no-admin`. Names are still typed, so this phase is not released on its own. A short trial first, as 15-0 was: the helper's socket handed from a command to another process, and what happens to it when the terminal closes. | none | e2e: `up` and `down` through the agent; the command killed, and the agent goes down; `agent stop` while up leaves nothing; a computer never enrolled; an agent older than the command answers `agent_outdated`. Without a clock: a connection through `up` outlasts a take-over; reaching apps failing leaves a published tunnel serving. The ignored test with sudo, in the VM, again. Measured: "Performance". **Done 2026-12-16**, not pushed ("Phase 15b: built and checked") |
-| 15c | **One list, one wording.** Server: the Apps list answers a pass, with `port`, `reach` and `domain`; SSH tunnels through `connect`; the pages and messages in "What changes on the server". Client: `up` with nothing typed, the list kept current while up, both halves in `list`, the domain approval; `up --no-admin` on Windows; `:PORT` and `--domain` as a source removed; `connect` retired ("Commands"). | yes, small | e2e: what a pass reads is exactly what a connection is given (yours, shared by tag; another's absent; a web app listed with `reach: false`); an app shared while up appears and one taken away goes; an SSH tunnel is reached with `ssh` through its name; an older server gives `server_outdated`. trust: a server naming another domain, a name outside it, a bad port, an oversized list and terminal controls in a title are all refused. The pages at 1180, 1024 and 320 px, light and dark; the browser sign-in test. |
+| 15c | **One list, one wording.** Server: the Apps list answers a pass, with `port`, `reach` and `domain`; SSH tunnels through `connect`; the pages and messages in "What changes on the server". Client: `up` with nothing typed, the list kept current while up, both halves in `list`, the domain approval; `up --no-admin` on Windows; `:PORT` and `--domain` as a source removed; `connect` retired ("Commands"). | yes, small | e2e: what a pass reads is exactly what a connection is given (yours, shared by tag; another's absent; a web app listed with `reach: false`); an app shared while up appears and one taken away goes; an SSH tunnel is reached with `ssh` through its name; an older server gives `server_outdated`. trust: a server naming another domain, a name outside it, a bad port, an oversized list and terminal controls in a title are all refused. The pages at 1180, 1024 and 320 px, light and dark; the browser sign-in test. **Built 2026-12-16 ("Phase 15c: built and checked"): checked on macOS and Linux; the Windows part is written and has not been compiled or run on Windows.** |
 | 15d | **Level 3 for websites** ("Three levels of access"): the third value of `Visibility`, a website reached only through the client, and the words public, protected and private everywhere (decision 11): options, pages, `--json`, the README. Its own design first, for the owner to review. | yes: wire, a migration, the data path | with the design; `scripts/bench` on macOS and static Linux |
 | 15e | **The helper as an installed service**, so no password each time, and `--detach` with names. | none | e2e for detach, down and status; the service by hand per system, then in CI where the runner allows |
 | 15f | **Names and usual ports on Windows.** | none | on the owner's Windows machine; smoke test |
@@ -980,6 +984,13 @@ tunnel and is what ARCHITECTURE.md says, but it is worth saying plainly here: **
 ends a database session through `up` half a minute later**, whatever the upgrade's message says
 about not dropping a connection.
 
+**Corrected 2026-12-16, in 15c.** "A take-over … while up: carried" above was true only of what
+was tried: `up --detach`, and an attached `up` with a connection open through it. An attached `up`
+with nothing open was lost by a take-over, four times of four with this phase's release build in
+the VM: the old agent left before the command had been told where its `up` went, and the new agent
+took it down ten seconds later ("Phase 15c", finding 17). 15b as pushed has this; it was never
+released. Fixed in `17d7504`.
+
 The VM's hosts file has the same SHA-256 as before, and no table is left. The trust suite leaves
 eight of its agents running each time (its hostile homes are deleted before their pid is read; so
 it was before 15b); they were stopped by pid.
@@ -1066,6 +1077,25 @@ the old ones in place, and macOS then refuses to start them (they were copied af
 runs); and while the VM runs, its port forwarding can hold the benchmark's port on the Mac for a
 moment after a run there ends.
 
+### In CI
+
+Pushed 2026-12-16 to the branch `private-client` at the owner's word, and opened as a draft pull
+request (number 1) so that CI would run: a push to that branch alone starts none. The first run, on
+`d8bebd5`: the Windows lint check passed, as did the dependency check, the images and seven of nine
+test jobs. Two failed, each in one test that had never failed in CI before:
+
+| Job | Test | What it was | Now |
+|---|---|---|---|
+| End to end, macOS | `https_apps`: "Address already in use" | The tests' harness handed out ports from 20,000 to 31,999 and `up` picks its own from the same range. On macOS without administrator rights `up` listens on `127.0.0.1` there, so one test's `up` can take a port another test is about to open. This branch brought the overlap. Not reproduced: it fits the failure and is not proven to be it. | The harness hands out 10,000 to 19,999, and both places say they must stay apart (`2a9d2b3`). |
+| Trust, Linux | `nothing_outside_a_served_folder_or_hidden_in_it_reaches_a_visitor`: its control, that a name flipped between a file and a link out of the folder is served as a file at times, saw none in 200 requests | Not caused by anything here that could be found: the branch changes no line of file serving, the data path or the server. Measured on macOS before changing it: 58 to 86 of 200 served and the rest refused, nothing else. The name is a file for a few system calls in each flip, and the agent must resolve and open it inside that. | The flipper holds the file 200 µs every other flip, and the test asks until it has seen both a file and a refusal (at most 2,000 times). The control is stricter: both must be seen. Every answer is still checked for the file outside (`bc50a8e`). |
+
+Both were run again before pushing: on macOS the whole suite (739) and the changed test ten times;
+in the VM the five suites, the privileged test three times and the changed test twenty times. All
+pass. Whether CI's own machines agree is for its next run to say. One more thing seen on the way and
+left alone: `an_agents_connections_carry_on_when_one_is_cut` failed once on this Mac under a load
+of 20 (it waits to see the server at three connections, a state that lasts about a second), then
+passed in the whole suite and five times alone.
+
 ### Known gaps
 
 - With a password on macOS: not run (above). On macOS the helper opens the ports and passes them
@@ -1077,19 +1107,320 @@ moment after a run there ends.
 - An `up` from the 15a build is a process the new `down` doesn't know. 15a was never released.
 - The Windows lint check runs in CI, after a push; nothing here has been pushed.
 
+## Phase 15c: built and checked
+
+Built 2026-12-16, after the owner asked whether the pages for private tunnels had been done and,
+told that they were this phase, answered "okay keep going through the phase". A fixer wrote it; the
+auditor read every changed line, sent it back once with fourteen findings, read the fixes, and ran
+what is below. Twenty local commits on `bc50a8e`, **not pushed**: `dcb8d52`, `780c4d1`, `ad631e3`,
+`b678ada`, `9f3b074`; after the review `5d62f8a`, `071f1f9`, `6f2a81f`, `cc90d14`, `dc392e4`,
+`6a59908`; after the auditor's own runs `3c03174`, `17d7504`, `acf1410`, `5d243d8`; and the Windows
+part, `b541986`, `91dfdeb`, `3e272ef`, `a5f5f40`, `06c189c`. **The Windows part has never been
+compiled for Windows or run there** ("Known gaps"). What it is and how it works is in README.md
+and ARCHITECTURE.md.
+
+### What was built
+
+- **One list.** `GET /api/v1/apps`, the list the Apps page shows, now also answers the pass a
+  sign-in gives, as the person it stands for. Each app has its `port` (22, 3389, 5900, or the port
+  of the app behind a TCP or UDP tunnel) and `reach` (whether `up` can reach it); the answer names
+  the server's domain and whom it is for (`as`). Every answer says the server's protocol version,
+  which is how a command that holds only a pass learns that a server can list apps.
+- **`magicpipes up` takes its apps from that list.** With nothing typed it reaches every app the
+  person may open; names only narrow it. A port after a name (`db:5432`) is refused: the server
+  says each app's port. The agent reads the list again every 30 seconds, and at once (at most
+  every 10 seconds) when a connection is refused as not found: an app shared later appears, one
+  taken away goes, each with a line in the terminal.
+- **The domain is approved by the person, once per server.** The first `up` that wants names asks
+  "Names under t.example.com will lead to this server's apps on this computer. Continue? [y/N]";
+  `--domain` is a script's answer; without a terminal and without it, `up` ends with
+  `domain_not_approved` before anything is asked for or written. The approved domain is kept, and
+  a server that later says another is asked about again, or not followed while up.
+- **The list is checked whole.** At most 1 MiB is read; a name that isn't one label under the
+  domain, a name twice, a port that isn't one, a website offered as a port, the server's own name
+  as an app, or more than 256 apps refuses the whole list; a kind this version doesn't know is
+  left out and counted. While up, a list that can't be followed leaves the apps as they are and is
+  said once.
+- **SSH machines through `up`.** A pass now also reaches an SSH tunnel, admitted by the same check
+  the SSH gateway makes; the person still logs in to sshd itself.
+- **Both halves in `list` and `status`**: what this computer publishes and what it reaches, as
+  whom, and until when the sign-in lasts. Not up, `list` shows what `up` would reach.
+- **`connect` is retired** (decision 9): the command stays hidden and answers "magicpipes connect
+  is gone: use magicpipes up db" (`unsupported`, exit 6).
+- **One wording on the pages** ("What changes on the server", item 3, as corrected there).
+- **`up --no-admin` and `down` on Windows, as the same code.** The command, the agent's reaching
+  role, the list, the IPC events, `list` and `status` have no system-specific line in them any
+  more. Only what needs administrator rights or a take-over is left to Unix: the helper, the hosts
+  block, the redirects, sockets passed between processes, and carrying `up` to a new agent. On
+  Windows plain `up` is refused with one line that names `--no-admin` (`unsupported`, exit 6),
+  rather than going without names; a restart or upgrade of the agent, which has no take-over
+  there, ends `up`, and the attached command says so (exit 5). A build switch
+  (`MAGICPIPES_CHECK_UP_WITHOUT_UNIX=1`) compiles `up` in its Windows shape on macOS and Linux, so
+  that shape can be linted and tested where there is no Windows compiler.
+- **An attached command says `down` before it closes.** A Windows pipe can't close one side alone,
+  so closing was no longer enough to ask the agent to go down. The agent reads whole lines from an
+  attached command, keeping at most 64 bytes of one: `down` takes it down, any other line reads
+  the list again, and the side closing still takes it down.
+- **`agent stop` says when it ended an `up`** ("magicpipes up stopped with it: run it again to
+  reach your apps.", and `up_stopped` with `--json`): tunnels come back with `agent start`, an
+  `up` doesn't.
+
+### What the review found
+
+Fourteen findings: nine by reading, five by looking at the pages and running the commands. All
+fixed; the fixes were read and tried again.
+
+| | Finding | Now |
+|---|---|---|
+| 1 | **A refused API token was presented again and again.** `up` stays up, and every local connection and every reading of the list presented the dead credential; each refusal counts against the address, so a few would lock the person's next sign-in out of the server. | A refused pass is dropped and one new one traded for the token; refused again, or the token itself refused, it is never presented again by that agent. Tested with a server that counts, and tried by hand (below). |
+| 2 | `list`, which scripts run in loops, presented a kept sign-in the server had already refused on every run, and waited up to 5 s for the server. | A refused pass is taken out of `connect.json`; the wait is 2 s. Tested. |
+| 3 | A refusal quoted what the server sent: a port of 100 KiB went into the error, the terminal and the agent's log. | Refusals quote at most 64 characters of a name and nothing of a port; a server's own message is cut at 300. Tested. |
+| 4 | No test for the domain approval, the control the names rest on, nor for a list turning bad while up. | Both tested. `--domain` as the approval is tested as a function only, since the command goes on to ask for a password; it was run in the VM (below). |
+| 5 | `status` didn't say as whom, which the plan's "Commands" asks for. | The list says whom it is for; `status`, `list` and `up` say it. |
+| 6 | "Signed in until" was read from the kept sign-in even when a token was in use. | It is the pass in use, from the agent. |
+| 7 | `status` said "Up: no; magicpipes up reaches the apps you may open" on every computer, used or not. | Says nothing about `up` while nothing is up. |
+| 8 | An app named like the server's own host would have pointed the server's name at this computer. | Refused with the list. Tested. |
+| 9 | Not written down: what happens to open connections when an app leaves the list. | Written: the agent doesn't cut them; the server closes what it no longer admits. |
+| 10 | On the Apps page a tile cut the address before its port: `svc-01.t.example.com:39091` needs 196 px and the box is 127. The port is the part nobody can guess. | The host gives way and the port stays, at every width; the whole address is the tooltip and what the button copies. Measured (below). |
+| 11 | "while `magicpipes up` runs on your computer" stood under every tile, 27 times on a page of 30 apps. It was the plan's own wording. | One line above the tiles, only when an address is shown. The plan's table is corrected. |
+| 12 | A private TCP or UDP tunnel's own page showed its address with no word on how to use it. | A "TCP clients" or "UDP clients" row, as desktops have. |
+| 13 | The approval page had "MagicPipes" above the heading, under a header that says MagicPipes; and "reaches tunnels as you", where everything else says apps. | No eyebrow; "reaches your apps as you". |
+| 14 | Without names, `up` and `list` didn't say which app a line was: 25 of 30 lines read `127.0.0.1:25967  TCP`. | Every line starts with the app's name. Tested. |
+
+Read in the fixes and left as they are: the doc comment of one test stands above another
+(`main.rs`, tests only); and removing a refused pass from `connect.json` reads and writes the file
+in two steps, so a sign-in kept by another command in the few milliseconds between would be lost
+and asked for again.
+
+### What the auditor's own runs found
+
+Two more, after the fixes above, both by running what no test in the repository ran.
+
+| | Finding | Now |
+|---|---|---|
+| 15 | The test with administrator rights (`up_gives_apps_names_and_usual_ports_with_administrator_rights`, run only where `sudo` asks no password) still connected at 15b's typed ports and failed at its first name. Nobody had run it in its 15c form. | It follows the server's ports, and an SSH tunnel keeps a port below 1024 in it (`3c03174`). Run in the VM (below). |
+| 17 | **A take-over of the agent lost an attached `up` whenever no connection was open through it**: with administrator rights 4 times of 4, without 2 of 3. The command ended with "the agent stopped, so the apps are disconnected" and the new agent went down ten seconds later. An agent upgrade is a take-over. **15b has it too** (4 of 4 with `cd552ae`): its record above says a take-over carries `up`, and that was tried only with a connection open, which keeps the old agent alive long enough to say where `up` went. | The old agent doesn't leave before the command has been told (at most 10 s); once handed on, its `up` can only end as moved, so it never lets go of a helper that is the new agent's; and a command whose agent goes without a word asks for 2 s whether a new one holds its `up` (`17d7504`). A test takes the agent over six times in a row with nothing open; it fails on the code before. Run in the VM (below). |
+
+(16, 18 and 19 were smaller: a comment in the wrong place, an assertion in that test that asked
+`status` a few milliseconds too early, and `status` not saying as whom for a moment after a
+take-over.)
+
+And one by reading the Windows part:
+
+| | Finding | Now |
+|---|---|---|
+| 20 | **On Windows an API token given to `up` goes to whatever answers as the agent.** The command hands the token to the agent, which trades it for passes. On macOS and Linux the command checks who owns the agent's socket. On Windows it trusts whoever answers on the pipe's name, which another user of the same computer can take before the agent starts (SEC-051, open; EXC-11). Until this phase no request to the agent carried a secret, and `connect` kept the token in its own process, so this is new. A browser sign-in sends no secret: the pass stays in `connect.json` (the fixer checked the request's fields, and so did the auditor). Whoever answers as the agent also chooses the addresses the command prints, so could lead the person's clients to a listener of their own; that part is SEC-051 as it was. | **Not fixed; for the owner.** The README's Windows warning, its `up` section and ARCHITECTURE.md say it (`06c189c`), and SEC-051 in the ledger notes that it reaches further. The fix is SEC-051's: a pipe only its owner may open, and a check of who serves it. That is Windows code to write with a Windows machine at hand. |
+
+### What was run
+
+**macOS** (this Mac). At `6a59908`: the lint and dependency checks pass, the whole suite passes
+(core 55, server 355 with 3 ignored, CLI 109, end to end 98 with 9 ignored, flood 1, trust 131
+with 11 ignored, bench 1 and 2), the release smoke test passes, and so does the sign-in test that
+drives a real browser. At `5d243d8`, the last commit: the lint and dependency checks pass; of the
+suite, everything but two end-to-end tests of upgrades (97 of 99), which failed while a Linux
+build was using the machine: each waits for a freshly copied program to start, and it didn't in
+time. Run alone three times with the two take-over tests, all four passed each time. All without
+administrator rights: **`up` with a password on macOS has still been run by nobody in its 15b or
+15c form.**
+
+By hand on this Mac, against a throwaway server with 31 apps of two people:
+
+| What | Result |
+|---|---|
+| `up` with six names, an API token, `--no-admin --detach`; then `list` and `status` | "Connected to …, as ann@example.com. 6 apps:", every line starting with its app's name, the longest (40 characters) and a Unix-socket app among them; `status` says as whom and until when |
+| The token deleted on the server while up | Connections go on: the pass it was traded for lasts up to 8 hours, as the README says. Deleting a token doesn't stop someone now |
+| The account disabled while up, then 14 local connections over 80 s | Each refused at once; `status`: "Sign-in: ended"; one line in the agent's log |
+| The account enabled again, a new token, `down`, `up` | Up at once, from the same address: the refusals hadn't locked it out (finding 1) |
+| `down` on a computer never enrolled | The agent was gone three seconds later |
+
+**The pages**, saved from that server and looked at in a browser at 1180, 1024 and 320 px, light
+and dark, scripts on: the Apps page with 31 tiles never scrolls sideways (1165 of 1165 px, 1009
+of 1009, 320 of 320); all 27 addresses show their port at every width (the box is 127, 161 and
+77 px wide); the one line above the tiles is 5.41:1 on the dark page and its code 10.13:1. A
+private TCP tunnel's page has its "TCP clients" row; with the longest name allowed it wraps at
+320 px and nothing scrolls sideways. The approval page has no eyebrow and fits at 320 px with a
+35-character computer name. One thing left as it is: at 320 px a tile's address reads `d… :39091`,
+the port and almost nothing of the name; the button copies all of it.
+
+**Linux** (the VM, at `5d243d8`): core 55, CLI 109, end to end 99 (9 ignored), flood 1 and trust
+131 (11 ignored) pass. The test with administrator rights passes four times of four (names, the
+server's ports, an SSH tunnel at port 22 where the VM's own sshd listens on every address, `down`,
+the command killed, the agent killed); before `3c03174` it failed at once, and before `acf1410`
+twice of three. The new take-over test passes ten times of ten.
+
+The auditor's own runs there, with a real terminal and root rights:
+
+| What | Result | Left behind |
+|---|---|---|
+| The first `up`, the question answered `n` | "Names under t.test weren't approved for this computer…", exit 3 | nothing; nothing kept |
+| Answered `y`, nothing typed | up as the person, the app at `uptest.t.test:38091` and answering | the domain kept |
+| A tunnel shared while up, then removed | its name in the hosts file and answering 30 s later, "late is here now: late.t.test:38091."; gone 30 s after its removal, "late went: …" | |
+| Ctrl+C | exit 0 in 0.05 s | nothing: the hosts file byte for byte as before, no table, no helper |
+| `up` again | not asked again; `down` from another terminal ends it, exit 0 | nothing |
+| `--domain other.test` | "the server says its apps' names are under t.test, not other.test; nothing was changed", exit 3 | nothing |
+| A computer never enrolled, `--domain t.test`, then the terminal closed | up without a question; exit 0 in 0.05 s | nothing; its agent gone |
+| No terminal, nothing approved, no `--domain` | `domain_not_approved`, exit 3 | nothing |
+| **One take-over, nothing open**, six times with administrator rights and six without | before the fix lost 4 of 4 and 2 of 3; after it kept 12 of 12: the command stays attached and says nothing | |
+| Two take-overs with a connection open, three seconds apart | the same helper process served all three agents; `status` kept as whom and until when; a new connection by name worked after each. The connection opened before the first take-over ended at the second: the probe's agent also publishes the app, and the server keeps two runs of an agent at most, so a third ends what the first was finishing (its log says so). That is the server's rule for upgrades, not `up`'s | |
+| A tunnel shared after those take-overs, `up` having named one app | not taken on: the names typed were carried | |
+| The agent killed (`kill -9`), three times | "the agent stopped, so the apps are disconnected", exit 5, 0.03 s later | nothing 1.5 s later; `down` then cleared the note it keeps for that |
+
+The VM's hosts file has the same SHA-256 as before, and no table is left. The trust suite still
+leaves eight of its agents each time; they were stopped.
+
+**After the Windows part** (which moved about 460 lines between files and changed how an attached
+command asks to go down, on every system), everything above was run again:
+
+| What | Result |
+|---|---|
+| macOS, at the last commit (`06c189c`): lint, the whole suite, the dependency check, the smoke test, the browser sign-in test | all pass: core 55, server 355 (3 ignored), CLI 111, end to end 99 (9 ignored), flood 1, trust 131 (11 ignored), bench 1 and 2 |
+| The lint with `up` in its Windows shape, on macOS | passes |
+| The end-to-end test that now also checks `agent stop` saying `up_stopped`, 15 times on macOS | 15 of 15. In the fixer's runs it failed once for a reason it didn't capture, and once against a program built before the change |
+| Linux, at the last commit: the five suites and the test with administrator rights | all pass: core 55, CLI 111, end to end 99 (9 ignored), flood 1, trust 131 (11 ignored); hosts file and tables as before |
+| Linux, at `3e272ef` (before the `agent stop` line): the same, the test with administrator rights three more times, the take-over test ten times, and the auditor's probes | all pass; 4 of 4; 10 of 10; `up` kept through a take-over 12 of 12; the agent killed: said in 0.03 s, exit 5, nothing left, three times |
+| **`down` as a line, the connection left open** (what a Windows command does), sent by hand to the agent on Linux | the agent answered `stopped` at once and was down |
+| `refresh`; then 5,000 bytes followed by `down` on the same line | still up both times: a long line is no `down`, and no more than 64 bytes of it are kept |
+| `down` arriving in two pieces | down |
+| The connection closed with nothing said (a killed command) | down within 1.5 s |
+
+The fixer also ran, in the Windows shape on macOS: the unit tests (101 pass), the `--no-admin`
+end-to-end tests (3 pass; 4 others fail only where that shape is meant to differ: no helper, no
+take-over), and the smoke test (passes). The auditor checked in the libraries' sources the two
+facts the design rests on: a Windows pipe whose other end is gone reads as end of file
+(mio 1.2.4), and closing one side of one only flushes (tokio 1.54.1).
+
+### What it costs
+
+Measured 2026-12-16 with `scripts/bench`, release builds of 15b (`cd552ae`) and of this phase's
+last commit (`5d243d8`) in turns, three rounds a run, in the VM (static Linux) and on this Mac. The
+phase touches the server's traffic path in one function (which tunnel a pass may open, per new
+connection), and on the client what happens when a connection is opened (which pass it uses, what a
+refusal does), not how an open connection's bytes move. So little was expected to move.
+
+| Through `up` (the `up` suite) | Linux, 15b to 15c | macOS, 15b to 15c |
+|---|---|---|
+| Small requests, 16 at once (req/s) | 67,818 ±4% to 68,985 ±4% | 37,086 ±1% to 37,225 ±1% |
+| New connections, 16 at once (req/s) | 7,360 ±5% to 7,405 ±2% | 4,424 ±2% to 4,516 ±1% |
+| One download (MB/s) | 1,349 ±5% to 1,341 ±3% | 1,335 ±5% to 1,459 ±8% |
+| Four downloads (MB/s) | 1,801 ±6% to 1,814 ±3% | 2,068 ±4% to 2,102 ±1% |
+| A 1 GiB upload (ms) | 974 ±18% to 1,215 ±34% | 687 ±14% to 642 ±12% |
+| A small request to `web2` while two downloads run through `up` (ms, median) | 0.28 ±21% to 0.28 ±14% | 0.70 ±75% to 0.70 ±69% |
+| A small request through `up` while two downloads run from `web2` (ms, median) | 0.30 ±7% to 0.31 ±8% | 0.23 ±22% to 3.82 ±110%; in the other order 5.81 ±75% to 0.36 ±67% |
+
+| Memory of the agent that reaches (MB) | Linux, 15b to 15c | macOS, 15b to 15c |
+|---|---|---|
+| Before `up` | 7.40 to 7.43 | 8.73 to 8.83 |
+| Reaching one app, idle | 7.50 to 7.70 | 9.23 to 9.47 |
+| After the load | 7.93 to 8.17 | 13.8 to 13.9 |
+| 10 s after `down` | 7.73 to 7.97 | 13.9 to 13.9 |
+| Reaching 50 apps | 8.03 to 8.27 | 14.2 to 14.7 |
+| Reaching 250 apps | 9.03 to 8.87 | 15.6 to 15.6 |
+
+**Speed is unchanged.** Every pair of ranges overlaps on Linux. On macOS the last line of the
+first table is the exception, and it is the measurement, not the build: in each round the median is
+either about 0.2 ms or about 9 ms, in both builds (15b: 0.17, 0.27, 0.24, 8.26, 0.22, 8.95; 15c:
+0.81, 1.43, 9.23, 0.64, 0.15, 0.30), and a second run in the other order pointed the other way. It
+is the cost of one agent doing both jobs that 15b's record describes, and it is no better for this
+phase. The bytes of an open connection move through the same code as before.
+
+**What got worse.**
+
+- **An agent that is reaching apps holds about 0.2 MB more** on both systems (Linux 7.50 to
+  7.70 MB idle, 7.73 to 7.97 MB after `down`; macOS 9.23 to 9.47 MB): the list it now keeps and
+  refreshes, whom it's for, and the pass's end. An agent that only publishes holds 0.03 to 0.1 MB
+  more (`memory` suite on Linux, three runs: idle 7.50 to 7.60, 7.50 to 7.60, 7.57 to 7.60 MB),
+  which is the larger program. It still goes back down after load (12.8 MB under small requests,
+  8.1 MB ten seconds later). CLAUDE.md's "about 6 MB on Linux" was 7.4 MB after 15b and is 7.6 MB
+  now, for an agent connected with one tunnel.
+- **The program is 0.35 MB larger on Linux** (14,864,840 to 15,217,832 bytes with the Windows
+  part) and 0.28 MB on macOS. The server program is 9 KB smaller.
+- **The Windows part costs an agent on Linux another 0.2 MB, all of it the program file.** The
+  tables above are of `5d243d8`. The last commit (`06c189c`) was measured against it afterwards
+  (`up` suite, three rounds, both systems): speed unchanged on both (every pair overlaps but four
+  downloads on macOS, 2,092 ±1% to 2,053 ±2% MB/s); memory unchanged on macOS (8.83 to 8.80 MB
+  before `up`); on Linux 0.2 MB more at every point (before `up` 7.33 to 7.53 MB, reaching one
+  app 7.60 to 7.80 MB, 10 s after `down` 7.83 to 8.03 MB). Looked at apart, an idle connected
+  agent of each build three times (`/proc/<pid>/smaps_rollup`): its own memory is the same in all
+  three builds (0.73 to 0.78 MB), and the rest is the program file mapped in, which the system can
+  drop and read again: 6.64 to 6.73 MB in 15b, 6.75 MB before the Windows part, 6.96 MB after it.
+  The file grew by 0.03 MB; what changed is which parts of it a running agent touches, since some
+  460 lines moved between files. So of the roughly 7.7 MB an agent on Linux now shows, 0.75 MB is
+  memory of its own, as in 15b. If the figure matters, the place to look is the order of the code
+  in the program, not what the agent keeps.
+- **Not explained: the server after serving static files, on Linux.** In three runs of the `memory`
+  suite the server of this phase held more after the static-file load than 15b's: 54.2 to 61.1 MB,
+  54.9 to 60.6 MB and 53.3 to 57.5 MB, and 30 s later 51.0 to 60.7, 50.8 to 57.0 and 51.7 to
+  54.1 MB. Single rounds run from 47 to 69 MB in both builds, so the ranges overlap in all but one
+  line, but the mean was higher each time. A fourth run with the programs mixed showed nothing (the
+  old server with the new agent 56.3 MB, the new server with the old agent 55.1 MB), macOS showed
+  nothing (42.0 to 43.2 MB, overlapping), and nothing on that path changed in the server or in the
+  agent's file serving (the diff was read for it). Every other server line overlaps. Recorded as
+  seen; if it matters, the place to start is that suite's static-file step with more rounds.
+
+**`connect` against what replaces it.** The `connect` suite now runs `up --no-admin` where a build
+has no `connect`, through the same agent that publishes the app (on Linux, 15b's `connect` to 15c's
+`up`): small requests 70,440 ±5% to 70,218 ±2% req/s; new connections 7,003 ±2% to 7,584 ±3%, 8%
+faster; four downloads 1,866 ±2% to 1,763 ±3% MB/s; a 1 GiB upload 1,043 ±39% to 718 ±5% ms; **one
+download 1,457 ±5% to 1,019 ±0% MB/s, 30% slower.** `connect` was a process of its own; here both
+ends of the download are in one agent and share its threads, which is 15b's "the two jobs of one
+agent wait on each other" in its plainest form. With `up` in an agent of its own, as when one
+computer reaches another's app, a download ran at 1,341 MB/s in the same VM (first table). The
+`connect` process held 6.6 MB beside the agent; the agent that reaches holds 8.1 MB in all.
+
+### Known gaps
+
+- **Windows: written, never compiled or run there.** This Mac has no Windows compiler, and getting
+  one is a download nobody approved. What was checked instead: every line read; the shared code
+  through the whole suite on macOS and Linux; the Windows shape of `up` linted on macOS and its
+  `--no-admin` tests and smoke test run there by the fixer; the `down` line sent by hand with the
+  connection left open. What nothing here could check: the 18 or so lines only a Windows compiler
+  sees (two in `platform.rs` that do nothing there, and the pipe's read and write halves), every
+  place where the shared code meets a pipe instead of a socket, and how it behaves when run. The
+  first real check is CI's Windows lint, after a push. The second is the release workflow's dry
+  run ("Run workflow" on the branch: nothing is published), which builds for Windows and runs the
+  smoke test there, now with `up --no-admin`, attached and detached, and `down` in it; that is the
+  first time the code runs on Windows. The third is the owner's Windows machine. **Until the first
+  two pass, this branch must not be released**: 0.3.0 reaches private apps from Windows with
+  `connect`, and here `connect` is gone.
+- **Finding 20** is open, and is the owner's to decide.
+- With a password on macOS: `up` in its 15b or 15c form has been run by nobody. The owner ran 15a's.
+- The first-time question and `--domain`: unit tests of the decision, and the auditor's runs in a
+  real terminal in the VM (above). No test in the suite types an answer.
+- The approval page, the Apps page and a private TCP tunnel's page were looked at; a private UDP
+  tunnel's page was read as code only.
+- At 320 px an Apps tile shows the port and almost nothing of the name.
+- Removing a refused pass from `connect.json` reads, changes and writes the file in two steps. Two
+  commands doing it in the same moment could undo one another's change; the worst that follows is
+  one more trade of a token for a pass.
+- A server whose domain the person approved could name an app like the host of the server the
+  computer is enrolled with, if that host is under the same domain. Connections to that name on
+  this computer would then go to the app. It takes the person's approval of that domain, and it is
+  a server they already trust with their apps.
+- Two take-overs within 30 s end what the first was still finishing (the server keeps two runs of
+  an agent). UDP flows aren't carried across a take-over. Both as before this phase.
+- No unit test forces the exact moment the fix for finding 17 guards against (the agent's shutdown
+  arriving after its `up` was handed on); the test takes over six times and failed on the old code.
+- An agent upgrade from 15b's build to this one while `up` is attached was not tried: 15b was never
+  released, and the carried note's new fields are optional.
+- The Windows lint check runs in CI, after a push; nothing of this phase has been pushed.
+
 ## Not yet proven
 
 Settled by 15b ("Phase 15b: built and checked"): a take-over with `up` active, with and without
 administrator rights; an agent on a computer that was never enrolled; the agent's memory with the
 role added, used and put down again.
 
+Settled by 15c ("Phase 15c: built and checked"): how a command that holds only a pass learns that
+a server can list apps (every answer of the list says the server's protocol version); a take-over
+with `up` attached and nothing open, which 15b lost.
+
+Shown in part by 15c: that one list read two ways agrees. A test reads the list with a pass and
+reaches what it offers, a TCP app and an SSH machine, and is neither shown nor given another
+person's app; UDP, a desktop and a VNC app are reached through `up` in the smoke test. No test
+walks every kind the list can offer and asks for each.
+
 For the revision of 2026-12-15, none of it tried:
 
-- That one list read two ways agrees: the Apps list comes from the registry, a connection is
-  admitted from the published table. They are made from the same records by the same rule, and
-  15c's test is what shows it for every kind.
-- How a command that holds only a pass learns that a server can list apps, without an agent's
-  session to read the protocol version from.
 - Level 3 for a website, all of it: no line of it is designed past "Three levels of access".
   That includes what a machine's "private by default" setting, kept with its enrollment, means
   afterwards, and what "private" means for a desktop or an SSH tunnel.
