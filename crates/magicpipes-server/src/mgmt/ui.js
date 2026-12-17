@@ -98,7 +98,8 @@ const ask = (() => {
   });
   // A command on a tile in Apps.
   document.querySelectorAll('code[data-copy]').forEach((code) => {
-    code.after(button('copy-sm', 'Copy ' + code.textContent.trim(), () => code.textContent.trim()));
+    const all = code.dataset.copy || code.textContent.trim();
+    code.after(button('copy-sm', 'Copy ' + all, () => all));
   });
 })();
 

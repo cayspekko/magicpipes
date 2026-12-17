@@ -588,9 +588,11 @@ struct Parts<'a> {
     appearance: &'a str,
 }
 
-/// Where `magicpipes up` puts a desktop on the computer of someone who may reach it.
-fn up_address(hostname: &str, port: u16) -> String {
-    format!(r#"<code>{}:{port}</code><span class="sub">while <code>magicpipes up</code> runs on your computer</span>"#, esc(hostname))
+/// Where `magicpipes up` puts an app on the computer of someone who may reach it (no port for a Unix
+/// socket's).
+fn up_address(hostname: &str, port: Option<u16>) -> String {
+    let at = port.map_or_else(|| esc(hostname), |p| format!("{}:{p}", esc(hostname)));
+    format!(r#"<code>{at}</code><span class="sub">while <code>magicpipes up</code> runs on your computer</span>"#)
 }
 
 fn detail_body(t: &TunnelView, agent: &str, csrf: &str, people: &HashMap<String, String>, ssh_ca: Option<&str>, viewer_email: &str, parts: &Parts<'_>) -> String {
@@ -621,6 +623,9 @@ fn detail_body(t: &TunnelView, agent: &str, csrf: &str, people: &HashMap<String,
         if t.public_port.is_some() {
             let allow = if t.allow.is_empty() { "anyone".to_string() } else { esc(&t.allow.join(", ")) };
             dl.push_str(&field("Allowed clients", &allow));
+        } else {
+            let clients = if t.kind == Kind::Udp { "UDP clients" } else { "TCP clients" };
+            dl.push_str(&field(clients, &up_address(&t.hostname, crate::control::apps::usual_port(t.kind, &t.target))));
         }
     } else if let (Kind::Ssh, Some(ca)) = (t.kind, ssh_ca) {
         let open = format!(r#"<a href="{}">Open terminal</a>{}"#, esc(&super::terminal::href(&t.name)), super::terminal::setup(ca, viewer_email));
@@ -636,7 +641,7 @@ fn detail_body(t: &TunnelView, agent: &str, csrf: &str, people: &HashMap<String,
         };
         dl.push_str(&field("Machine's host key", &host_key));
     } else if t.kind == Kind::Rdp {
-        dl.push_str(&field("Remote Desktop clients", &up_address(&t.hostname, 3389)));
+        dl.push_str(&field("Remote Desktop clients", &up_address(&t.hostname, Some(3389))));
         let kept = match &t.rdp_certificate {
             None => r#"<span class="sub">Kept the first time a remote desktop connects.</span>"#.to_string(),
             Some(k) => format!(
@@ -648,7 +653,7 @@ fn detail_body(t: &TunnelView, agent: &str, csrf: &str, people: &HashMap<String,
         };
         dl.push_str(&field("Machine's certificate", &kept));
     } else if t.kind == Kind::Vnc {
-        dl.push_str(&field("VNC viewers", &up_address(&t.hostname, 5900)));
+        dl.push_str(&field("VNC viewers", &up_address(&t.hostname, Some(5900))));
     }
     if let Some(e) = &t.tls_error {
         dl.push_str(&field("TLS error", &esc(e)));

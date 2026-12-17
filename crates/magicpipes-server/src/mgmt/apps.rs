@@ -41,8 +41,8 @@ a.app:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 .app .d.full{display:block}
 .app .end{margin-top:auto}.app .status{font-size:12.5px}.app.off .tile{opacity:.5}
 .app .cmd{display:flex;align-items:center;gap:6px;min-width:0;margin-top:auto}
-.app .via{margin-top:-8px;font-size:12.5px;line-height:1.4;color:var(--muted)}.app .via code{font-size:11.5px}
 .app .cmd code{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:11.5px;padding:5px 8px;border-radius:6px;background:var(--bg);border:1px solid var(--line)}
+.app .cmd code.at{display:flex}.app .cmd code.at .h{min-width:0;overflow:hidden;text-overflow:ellipsis}.app .cmd code.at .p{flex:none}
 .copy-sm{flex:none;display:inline-grid;place-items:center;width:28px;height:28px;padding:0;border-radius:6px;border:1px solid var(--line-2);background:var(--surface);color:var(--muted);cursor:pointer}
 .copy-sm:hover,.copy-sm:focus-visible{color:var(--ink);border-color:var(--ink)}.copy-sm.done{color:var(--ok);border-color:var(--ok)}
 .copy-sm svg{width:13px;height:13px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
@@ -153,12 +153,20 @@ pub(super) fn tile(a: &AppView) -> String {
         AppStatus::AppUnreachable => r#"<span class="end"><span class="status warn">Can't reach app</span></span>"#.into(),
         AppStatus::PortClosed => r#"<span class="end"><span class="status bad">Port isn't open</span></span>"#.into(),
     };
-    // A command the tile cuts short shows whole on hover; the copy button copies all of it.
-    let mut command = a.command.as_deref().map_or_else(String::new, |c| format!(r#"<span class="cmd"><code data-copy title="{0}">{0}</code></span>"#, esc(c)));
-    // A port app's command is its address, which is there while `magicpipes up` runs.
-    if a.reach && a.kind.has_port() && a.command.is_some() {
-        command.push_str(r#"<span class="via">while <code>magicpipes up</code> runs on your computer</span>"#);
-    }
+    // A command the tile cuts short shows whole on hover; the copy button copies all of it. An
+    // address keeps its port in view, the host giving way: the port is the part nobody can guess.
+    let command = match a.command.as_deref() {
+        Some(c) => match c.rsplit_once(':').filter(|(h, p)| a.reach && !h.is_empty() && !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())) {
+            Some((host, port)) => format!(
+                r#"<span class="cmd"><code class="at" data-copy="{all}" title="{all}"><span class="h">{host}</span><span class="p">:{port}</span></code></span>"#,
+                all = esc(c),
+                host = esc(host),
+                port = esc(port)
+            ),
+            None => format!(r#"<span class="cmd"><code data-copy="{0}" title="{0}">{0}</code></span>"#, esc(c)),
+        },
+        None => String::new(),
+    };
     // How to open a writable terminal is the one thing its tile is for, so it's never cut short.
     let full = if a.needs_link { " full" } else { "" };
     let inner = format!(
@@ -312,7 +320,13 @@ pub async fn index(user: UiUser, State(app): State<AppState>, Query(query): Quer
     } else {
         String::new()
     };
-    let body = format!(r#"<h1>Apps</h1>{lede}{bar}{spacer}{list}{rest}"#, spacer = if bar.is_empty() { r#"<div class="spaced"></div>"# } else { "" });
+    // Said once, where an address on the page needs it: those work while `up` runs.
+    let via = if shown[..limit].iter().any(|a| a.reach && a.kind.has_port() && a.command.is_some()) {
+        r#"<p class="note below-section">Addresses work while <code>magicpipes up</code> runs on your computer.</p>"#
+    } else {
+        ""
+    };
+    let body = format!(r#"<h1>Apps</h1>{lede}{bar}{spacer}{via}{list}{rest}"#, spacer = if bar.is_empty() { r#"<div class="spaced"></div>"# } else { "" });
     page("Apps", Some(&user), &body)
 }
 

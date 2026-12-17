@@ -807,14 +807,15 @@ pub async fn device(user: UiUser, State(app): State<AppState>, axum::extract::Qu
     };
     let (eyebrow, question, asked, what, warning) = if connect {
         (
-            "MagicPipes",
+            // Under a header that says MagicPipes already: no eyebrow.
+            "",
             format!("Sign in on <em>{}</em>?", esc(&req.agent_name)),
             "MagicPipes on that computer asked to sign in as you",
             format!(
                 "It can then list and reach the apps you may open, for {} or until you sign out everywhere.",
                 lasting(app.control.config().users.session_max_age_secs)
             ),
-            "Only approve a request you just started yourself: an approved computer reaches tunnels as you.",
+            "Only approve a request you just started yourself: an approved computer reaches your apps as you.",
         )
     } else {
         (
@@ -826,13 +827,14 @@ pub async fn device(user: UiUser, State(app): State<AppState>, axum::extract::Qu
         )
     };
     let body = format!(
-        r#"<div class="auth"><div class="eyebrow">{eyebrow}</div><h1>{question}</h1>
+        r#"<div class="auth">{eyebrow}<h1>{question}</h1>
 <p class="lede">{asked} {ago} seconds ago, from <code>{client}</code>. Compare the code with the one in its terminal.</p>
 <div class="card"><div class="stat"><div class="k">Code</div><div class="v sm"><code>{code}</code></div></div>
 <form method="post" action="/cli">{csrf}<input type="hidden" name="code" value="{code}">
 <p class="note">{what}</p>
 <div class="row"><button class="btn primary" name="answer" value="approve">Approve</button><button class="btn danger" name="answer" value="deny">Deny</button></div></form></div>
 <p class="note">{warning}</p></div>"#,
+        eyebrow = if eyebrow.is_empty() { String::new() } else { format!(r#"<div class="eyebrow">{eyebrow}</div>"#) },
         ago = req.age_secs,
         client = esc(&req.client.to_string()),
         code = esc(&req.user_code),
