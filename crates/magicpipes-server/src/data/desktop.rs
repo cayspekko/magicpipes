@@ -9,7 +9,7 @@
 //! handshake with the machine itself, which a page can't. It answers with the machine's reply and
 //! certificate chain, and from then on carries the page's RDP, unencrypted inside the WebSocket,
 //! over that TLS session. So this side reads the session, as it does a browser terminal's; native
-//! clients through `magicpipes connect` stay end to end.
+//! clients through `magicpipes up` stay end to end.
 //!
 //! The machine's certificate key is kept the first time (`Report::HostKey`), and a different one
 //! is refused later, as browser terminals do with SSH host keys: the stream crosses the agent's

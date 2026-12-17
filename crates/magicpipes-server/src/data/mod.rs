@@ -327,7 +327,7 @@ pub struct DataPlane {
     ssh_ca: std::sync::OnceLock<Arc<russh::keys::PrivateKey>>,
     terminals: terminal::Limits,
     desktops: terminal::Limits,
-    /// `magicpipes connect` connections per person.
+    /// Connections with a connect pass (`magicpipes up`) per person.
     connections: connect::Limits,
     /// Just after taking over from an older version: the machines connected to it, which are on
     /// their way here, and until when a request for one of their tunnels waits for it.

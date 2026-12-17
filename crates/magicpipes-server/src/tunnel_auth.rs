@@ -23,7 +23,7 @@
 //! takes effect at once. Tokens are `kind~user~host~nonce~issued~expires~hmac` with an
 //! HMAC-SHA256 over the rest, keyed by `data_dir/session-key` (0600, created on first start).
 //!
-//! `magicpipes connect` holds a third kind, a connect pass: the user, bound to the management
+//! `magicpipes up` holds a third kind, a connect pass: the user, bound to the management
 //! host, which the CLI presents for each connection and the data plane checks the same way.
 
 use std::path::Path;
@@ -282,7 +282,7 @@ impl Signer {
         Some((claims, this_tunnel))
     }
 
-    /// A connect pass for `magicpipes connect`, bound to the management host, for a user whose
+    /// A connect pass for `magicpipes up`, bound to the management host, for a user whose
     /// sessions count from `valid_after`. Each is distinct.
     pub fn pass_after(&self, user_id: &str, management_host: &str, ttl_secs: i64, valid_after: i64) -> String {
         self.issue_at(Kind::Pass, user_id, management_host, &secret::random_string(16), issued_after(valid_after), ttl_secs)

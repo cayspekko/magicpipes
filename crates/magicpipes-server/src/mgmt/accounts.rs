@@ -767,7 +767,7 @@ pub async fn auth_tunnel(user: UiUser, State(app): State<AppState>, axum::extrac
     }
 }
 
-// ---- approving `magicpipes login` and `magicpipes connect` ---------------------------------------
+// ---- approving `magicpipes login`, and MagicPipes signing in as a person (`magicpipes up`) -------
 
 #[derive(Deserialize)]
 pub struct CodeQuery {
@@ -783,8 +783,9 @@ fn lasting(secs: u64) -> String {
     }
 }
 
-/// The page `magicpipes login` and `magicpipes connect` open: shows the waiting request and asks to
-/// approve it.
+/// The page `magicpipes login`, and `magicpipes up` (or a release's `magicpipes connect`) signing in,
+/// open: shows the waiting request and asks to approve it. A sign-in names MagicPipes, not the
+/// command, since either may have asked.
 pub async fn device(user: UiUser, State(app): State<AppState>, axum::extract::Query(q): axum::extract::Query<CodeQuery>) -> Response {
     let req = app.control.device_request(&q.code);
     let connect = req.as_ref().is_some_and(|r| r.purpose == Purpose::Connect);
@@ -806,11 +807,11 @@ pub async fn device(user: UiUser, State(app): State<AppState>, axum::extract::Qu
     };
     let (eyebrow, question, asked, what, warning) = if connect {
         (
-            "magicpipes connect",
-            format!("Connect from <em>{}</em>?", esc(&req.agent_name)),
-            "<code>magicpipes connect</code> on this computer asked to sign in as you",
+            "MagicPipes",
+            format!("Sign in on <em>{}</em>?", esc(&req.agent_name)),
+            "MagicPipes on that computer asked to sign in as you",
             format!(
-                "It can then reach the private TCP and UDP tunnels you can, for {} or until you sign out everywhere.",
+                "It can then list and reach the apps you may open, for {} or until you sign out everywhere.",
                 lasting(app.control.config().users.session_max_age_secs)
             ),
             "Only approve a request you just started yourself: an approved computer reaches tunnels as you.",
@@ -856,8 +857,8 @@ pub async fn answer_device(State(app): State<AppState>, Posted(user, f): Posted<
             let (title, lede) = match (approved, connect) {
                 (true, false) => ("Approved", "Go back to the terminal: the machine finishes signing in by itself."),
                 (false, false) => ("Denied", "The machine was not signed in."),
-                (true, true) => ("Approved", "Go back to the terminal: magicpipes connect carries on by itself."),
-                (false, true) => ("Denied", "magicpipes connect was not signed in."),
+                (true, true) => ("Approved", "Go back to the terminal: MagicPipes carries on by itself."),
+                (false, true) => ("Denied", "MagicPipes on that computer was not signed in."),
             };
             page(title, Some(&user), &format!(r#"<div class="auth"><h1>{title}</h1><p class="lede">{lede}</p></div>"#))
         }

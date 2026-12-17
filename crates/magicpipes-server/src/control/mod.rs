@@ -503,7 +503,7 @@ impl ControlPlane {
                 (Kind::Ssh, _) => {
                     table.by_ssh.insert(t.row.name.clone(), route);
                 }
-                // In the browser, and through `magicpipes connect` for a native client.
+                // In the browser, and through `magicpipes up` for a native client.
                 (kind @ (Kind::Rdp | Kind::Vnc), _) => {
                     table.by_connect.insert(t.row.name.clone(), (kind, route));
                 }

@@ -1170,7 +1170,7 @@ async fn connect_reaches_private_port_tunnels() {
     .await
     .unwrap();
     let approval = env.ui(&link, Some(&ann), None).await;
-    assert!(approval.html.contains("Connect from") && approval.html.contains("private TCP and UDP tunnels you can"), "{}", approval.html);
+    assert!(approval.html.contains("Sign in on") && approval.html.contains("list and reach the apps you may open"), "{}", approval.html);
     let code = link.split("code=").nth(1).unwrap().to_string();
     let done = env.ui("/cli", Some(&ann), Some(&[("csrf", &approval.csrf()), ("code", &code), ("answer", "approve")])).await;
     assert!(done.html.contains("carries on by itself"), "{}", done.html);

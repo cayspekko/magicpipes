@@ -41,6 +41,7 @@ a.app:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 .app .d.full{display:block}
 .app .end{margin-top:auto}.app .status{font-size:12.5px}.app.off .tile{opacity:.5}
 .app .cmd{display:flex;align-items:center;gap:6px;min-width:0;margin-top:auto}
+.app .via{margin-top:-8px;font-size:12.5px;line-height:1.4;color:var(--muted)}.app .via code{font-size:11.5px}
 .app .cmd code{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:11.5px;padding:5px 8px;border-radius:6px;background:var(--bg);border:1px solid var(--line)}
 .copy-sm{flex:none;display:inline-grid;place-items:center;width:28px;height:28px;padding:0;border-radius:6px;border:1px solid var(--line-2);background:var(--surface);color:var(--muted);cursor:pointer}
 .copy-sm:hover,.copy-sm:focus-visible{color:var(--ink);border-color:var(--ink)}.copy-sm.done{color:var(--ok);border-color:var(--ok)}
@@ -153,7 +154,11 @@ pub(super) fn tile(a: &AppView) -> String {
         AppStatus::PortClosed => r#"<span class="end"><span class="status bad">Port isn't open</span></span>"#.into(),
     };
     // A command the tile cuts short shows whole on hover; the copy button copies all of it.
-    let command = a.command.as_deref().map_or_else(String::new, |c| format!(r#"<span class="cmd"><code data-copy title="{0}">{0}</code></span>"#, esc(c)));
+    let mut command = a.command.as_deref().map_or_else(String::new, |c| format!(r#"<span class="cmd"><code data-copy title="{0}">{0}</code></span>"#, esc(c)));
+    // A port app's command is its address, which is there while `magicpipes up` runs.
+    if a.reach && a.kind.has_port() && a.command.is_some() {
+        command.push_str(r#"<span class="via">while <code>magicpipes up</code> runs on your computer</span>"#);
+    }
     // How to open a writable terminal is the one thing its tile is for, so it's never cut short.
     let full = if a.needs_link { " full" } else { "" };
     let inner = format!(

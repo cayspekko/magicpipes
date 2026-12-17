@@ -588,6 +588,11 @@ struct Parts<'a> {
     appearance: &'a str,
 }
 
+/// Where `magicpipes up` puts a desktop on the computer of someone who may reach it.
+fn up_address(hostname: &str, port: u16) -> String {
+    format!(r#"<code>{}:{port}</code><span class="sub">while <code>magicpipes up</code> runs on your computer</span>"#, esc(hostname))
+}
+
 fn detail_body(t: &TunnelView, agent: &str, csrf: &str, people: &HashMap<String, String>, ssh_ca: Option<&str>, viewer_email: &str, parts: &Parts<'_>) -> String {
     let Parts { notices, traffic, check, outside, appearance } = *parts;
     let field = |k: &str, v: &str| format!("<dt>{}</dt><dd>{}</dd>", esc(k), v);
@@ -631,7 +636,7 @@ fn detail_body(t: &TunnelView, agent: &str, csrf: &str, people: &HashMap<String,
         };
         dl.push_str(&field("Machine's host key", &host_key));
     } else if t.kind == Kind::Rdp {
-        dl.push_str(&field("Remote Desktop clients", &format!("<code>magicpipes connect {}</code>", esc(&t.name))));
+        dl.push_str(&field("Remote Desktop clients", &up_address(&t.hostname, 3389)));
         let kept = match &t.rdp_certificate {
             None => r#"<span class="sub">Kept the first time a remote desktop connects.</span>"#.to_string(),
             Some(k) => format!(
@@ -643,7 +648,7 @@ fn detail_body(t: &TunnelView, agent: &str, csrf: &str, people: &HashMap<String,
         };
         dl.push_str(&field("Machine's certificate", &kept));
     } else if t.kind == Kind::Vnc {
-        dl.push_str(&field("VNC viewers", &format!("<code>magicpipes connect {}</code>", esc(&t.name))));
+        dl.push_str(&field("VNC viewers", &up_address(&t.hostname, 5900)));
     }
     if let Some(e) = &t.tls_error {
         dl.push_str(&field("TLS error", &esc(e)));
