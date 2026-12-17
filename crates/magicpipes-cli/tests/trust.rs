@@ -5672,37 +5672,58 @@ async fn nothing_outside_a_served_folder_or_hidden_in_it_reaches_a_visitor() {
             wrong.push(format!("POST {selection}: {s}"));
         }
     }
-    // Someone who can write to the folder flips a name between a file and a symlink out of it.
+    // Someone who can write to the folder flips a name between a file and a symlink out of it, as
+    // fast as it can. Every other time the file stays 200 µs: the agent must resolve the name and
+    // open it while it is a file, and a file of a few microseconds, on a fast machine, can be gone
+    // before both are done, which left the control to luck (none of 200 once on a Linux runner).
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flips = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     let flipper = {
-        let (site, outside, stop) = (site.clone(), env.root.join("outside.txt"), stop.clone());
+        let (site, outside, stop, flips) = (site.clone(), env.root.join("outside.txt"), stop.clone(), flips.clone());
         std::thread::spawn(move || {
             let (file, link, name) = (site.join("race.file"), site.join("race.link"), site.join("race.txt"));
             while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                let n = flips.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let _ = std::fs::write(&file, "RACE-OK");
                 let _ = std::fs::rename(&file, &name);
+                if n % 2 == 1 {
+                    std::thread::sleep(Duration::from_micros(200));
+                }
                 let _ = std::fs::remove_file(&link);
                 let _ = symlink(&outside, &link);
                 let _ = std::fs::rename(&link, &name);
             }
         })
     };
-    let mut served = 0;
-    for _ in 0..200 {
+    // At least 200 requests, and on until both a file and a refusal have been seen (at most 2,000):
+    // the control is that the flip really happened while Eve was asking.
+    let (mut asked, mut served, mut refused) = (0, 0, 0);
+    let mut other: std::collections::BTreeMap<String, usize> = Default::default();
+    let flips_before = flips.load(std::sync::atomic::Ordering::Relaxed);
+    while asked < 200 || ((served == 0 || refused == 0) && asked < 2000) {
+        asked += 1;
         let mut tls = env.connect(&host, p).await;
         let _ = tls.write_all(format!("GET /race.txt HTTP/1.1\r\nHost: {host}:{p}\r\nConnection: close\r\n\r\n").as_bytes()).await;
         let mut out = Vec::new();
-        let _ = tokio::time::timeout(Duration::from_secs(10), tokio::io::AsyncReadExt::read_to_end(&mut tls, &mut out)).await;
+        let read = tokio::time::timeout(Duration::from_secs(10), tokio::io::AsyncReadExt::read_to_end(&mut tls, &mut out)).await;
         let text = String::from_utf8_lossy(&out);
-        served += usize::from(text.contains("RACE-OK"));
         if text.contains("OUTSIDE-SECRET") {
             wrong.push("a name flipped to a symlink mid-request served the file outside".into());
             break;
         }
+        match (&read, statuses(&text).first()) {
+            (Ok(Ok(_)), Some(200)) if text.contains("RACE-OK") => served += 1,
+            (Ok(Ok(_)), Some(404)) => refused += 1,
+            (Err(_), _) => *other.entry("timed out".into()).or_default() += 1,
+            (Ok(Err(e)), _) => *other.entry(format!("{:?}", e.kind())).or_default() += 1,
+            (Ok(Ok(_)), s) => *other.entry(format!("status {s:?}")).or_default() += 1,
+        }
     }
+    let flipped = flips.load(std::sync::atomic::Ordering::Relaxed) - flips_before;
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     flipper.join().unwrap();
-    assert!(served > 0, "the control: the flipped name was served as a file at times");
+    let seen = format!("{asked} requests, {flipped} flips: {served} served the file, {refused} refused, others {other:?}");
+    assert!(served > 0 && refused > 0, "the control: the flipped name was served as a file at times, and refused at others: {seen}");
     let _ = env.cli(&["agent", "stop"]).await;
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
