@@ -196,10 +196,10 @@ pub struct RouteTable {
     pub by_host: HashMap<String, Arc<Route>>,
     /// Port tunnels, by protocol and public port.
     pub by_port: HashMap<(Kind, u16), Arc<Route>>,
-    /// SSH tunnels, by name.
+    /// SSH tunnels, by name, which the gateway, browser terminals and `magicpipes up` reach.
     pub by_ssh: HashMap<String, Arc<Route>>,
-    /// Private TCP and UDP tunnels, which `magicpipes connect` reaches, and RDP tunnels, which it
-    /// and browser desktops do, by name.
+    /// Private TCP and UDP tunnels, which `magicpipes up` reaches, and desktops, which it and
+    /// browser desktops do, by name.
     pub by_connect: HashMap<String, (Kind, Arc<Route>)>,
     /// Active users, by id, for private tunnels: who a tunnel cookie stands for now.
     pub users: HashMap<String, TunnelUser>,

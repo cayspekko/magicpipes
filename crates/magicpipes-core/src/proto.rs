@@ -87,7 +87,18 @@ pub const PROTOCOL_HEADER: &str = "x-magicpipes-protocol";
 ///   keeps the first it is told, and the check after `add` then connects at no other port
 ///   (SEC-049). An older server says neither, and the agent checks the port as little as it did;
 ///   an older agent ignores both.
-pub const PROTOCOL_VERSION: u32 = 14;
+/// * 15: apps by connect pass. `GET` [`APPS_PATH`] takes a connect pass too, and answers with the
+///   `domain` the apps' names are under and each app's `port` and `reach`, which is what
+///   `magicpipes up` carries. Its answers, refusals too, carry [`PROTOCOL_HEADER`], so a client
+///   holding only a pass tells this from an older server (which answers without the header and
+///   refuses the pass) and reports `server_outdated` rather than asking to sign in again.
+pub const PROTOCOL_VERSION: u32 = 15;
+
+/// The apps a caller may open (`GET`), with an API token, an admin token or (protocol 15,
+/// [`APPS_PROTOCOL`]) a connect pass as the bearer token.
+pub const APPS_PATH: &str = "/api/v1/apps";
+/// The first protocol version whose server lists apps for a connect pass (see [`PROTOCOL_VERSION`]).
+pub const APPS_PROTOCOL: u32 = 15;
 
 /// Header on the server's answer to an agent's connection request (protocol 14): the port of
 /// tunnels' public addresses, as in `https://<name>.<base domain>:<port>`.

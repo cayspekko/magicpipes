@@ -1112,7 +1112,9 @@ async fn connect_reaches_private_port_tunnels() {
     env.cli_ok(&["login", "--server", &url, "--token", v["enrollment_token"].as_str().unwrap(), "--ca-cert", &ca, "--name", "anns-laptop"]).await;
     let (echo, dns) = (common::tcp_echo_app().await, common::udp_echo_app().await);
     let t = add_json(&env, &[&echo.port.to_string(), "--tcp", "--name", "db", "--tag", "team:dev"]).await;
-    assert_eq!((t["status"].as_str(), t["visibility"].as_str(), t["public_url"].as_str()), (Some("ready"), Some("private"), Some("magicpipes connect db")), "{t}");
+    // Its address is where `magicpipes up` puts it for whoever it's shared with.
+    let address = format!("db.{BASE}:{}", echo.port);
+    assert_eq!((t["status"].as_str(), t["visibility"].as_str(), t["public_url"].as_str()), (Some("ready"), Some("private"), Some(address.as_str())), "{t}");
     assert!(t.get("public_port").is_none() && t.get("reachable").is_none(), "{t}");
     assert_eq!(add_json(&env, &[&dns.port.to_string(), "--udp", "--name", "dns"]).await["visibility"], "private");
     let out = env.cli(&["add", &echo.port.to_string(), "--tcp", "--name", "open", "--allow-any", "--json"]).await;
@@ -1138,7 +1140,7 @@ async fn connect_reaches_private_port_tunnels() {
     // Given the tag, he gets in, and the tunnel is shared with him, with the way in.
     let bob_id = ids["bob@example.com"].clone();
     env.api_json("PATCH", &format!("/api/v1/users/{bob_id}"), Some(&admin), serde_json::json!({ "tags": ["team:dev"] })).await;
-    assert!(env.ui("/tunnels", Some(&bob), None).await.html.contains("<code>magicpipes connect db</code>"));
+    assert!(env.ui("/tunnels", Some(&bob), None).await.html.contains(&format!("<code>{address}</code>")));
     let mut bobs = env.cli_spawn(&["connect", "db", "--api-token", &bob_token, "--json"]);
     let bport = connect_port(&mut bobs).await;
     let mut open = tokio::net::TcpStream::connect(("127.0.0.1", bport)).await.unwrap();

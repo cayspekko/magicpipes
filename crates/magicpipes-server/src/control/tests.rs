@@ -448,9 +448,9 @@ async fn registration_respects_the_enrollment() {
     assert!(f.cp.register(&laptop, None, &with("ops", Some(Visibility::Private), &["team:ops"])).unwrap_err().is(ErrorCode::Forbidden));
     assert!(f.cp.register(&laptop, None, &with("qa", Some(Visibility::Private), &["team:qa"])).unwrap_err().is(ErrorCode::TagUnknown));
     // A port tunnel follows the default too. Private, it needs no port, nor a port range: people
-    // reach it with `magicpipes connect`.
+    // reach it with `magicpipes up`, at its name and its target's port.
     let t = f.cp.register(&laptop, None, &RegisterTunnel { kind: Kind::Tcp, ..with("db", None, &[]) }).unwrap();
-    assert_eq!((t.visibility, t.public_port, t.public_url.as_str()), (Some(Visibility::Private), None, "magicpipes connect db"));
+    assert_eq!((t.visibility, t.public_port, t.public_url.clone()), (Some(Visibility::Private), None, format!("{}:3000", t.hostname)));
     let public = RegisterTunnel { visibility: Some(Visibility::Public), tags: vec!["team:dev".into()], ..http("site") };
     assert!(f.cp.register(&ci, None, &public).unwrap_err().is(ErrorCode::InvalidRequest), "tags apply only to private tunnels");
 
@@ -648,7 +648,7 @@ async fn a_private_port_tunnel_has_no_port() {
     // Made private, it gives its port back, and the port closes.
     let private = |name: &str| RegisterTunnel { visibility: Some(Visibility::Private), ..public_port(name) };
     let closed = f.cp.register(&agent, None, &private("db")).unwrap();
-    assert_eq!((closed.id.as_str(), closed.public_port, closed.public_url.as_str()), (open.id.as_str(), None, "magicpipes connect db"));
+    assert_eq!((closed.id.as_str(), closed.public_port, closed.public_url.clone()), (open.id.as_str(), None, format!("{}:5432", closed.hostname)));
     assert!(f.data.lookup_port(Kind::Tcp, port).is_none());
     // A registration can't make it public again: the machine removes it and adds it anew.
     let_go(port).await;
@@ -796,6 +796,9 @@ async fn an_api_tokens_connect_pass_lasts_eight_hours_and_never_past_its_token()
     assert!((now + eight_hours..=now + eight_hours + 5).contains(&expires_at), "8 hours: {}", expires_at - now);
     let person = f.cp.data_plane().connect_person(&pass).expect("the pass is Ann's");
     assert_eq!((person.user_id.as_str(), person.expires_at), (ann.id.as_str(), expires_at));
+    // The apps list takes it as Ann, the way a connection does; a cookie or a made-up pass is nobody.
+    assert!(matches!(f.cp.pass_principal(&pass), Some(Principal::User { id, .. }) if id == ann.id));
+    assert!(f.cp.pass_principal(&format!("{pass}x")).is_none() && f.cp.pass_principal(&token).is_none());
 
     // The token ends in ten minutes: so does its pass.
     let db = rusqlite::Connection::open(f.dir.join("db.sqlite")).unwrap();

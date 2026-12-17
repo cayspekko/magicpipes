@@ -6,7 +6,7 @@ use axum::response::{IntoResponse, Response};
 use http::StatusCode;
 use http::request::Parts;
 use magicpipes_core::error::ErrorCode;
-use magicpipes_core::proto::{CONNECT_PROTOCOL, EnrollRequest, ErrorBody};
+use magicpipes_core::proto::{CONNECT_PROTOCOL, EnrollRequest, ErrorBody, PROTOCOL_HEADER, PROTOCOL_VERSION};
 use serde::Deserialize;
 use serde_json::json;
 
@@ -156,9 +156,23 @@ pub async fn change_tunnel(Caller(who): Caller, State(app): State<AppState>, Pat
     }
 }
 
-/// Everything the caller may open, as Apps shows it.
-pub async fn list_apps(Caller(who): Caller, State(app): State<AppState>) -> impl IntoResponse {
-    Json(json!({ "apps": app.control.apps(&who) }))
+/// Everything the caller may open, as Apps shows it, and the domain their names are under. Takes
+/// an admin token, an API token, or a connect pass checked as a connection's is (`magicpipes up`
+/// lists what it reaches with it). Every answer, refusals too, says the server's protocol version
+/// ([`PROTOCOL_HEADER`]), so a client holding only a pass can tell a server that lists apps for
+/// one (protocol 15) from an older one, which answers without it.
+pub async fn list_apps(State(app): State<AppState>, parts: Parts) -> Response {
+    let token = bearer_token(&parts.headers);
+    let who = token.and_then(|t| app.control.bearer(t).or_else(|| app.control.pass_principal(t))).ok_or(());
+    let mut resp = match app.check_credential(who, parts.extensions.get::<ClientIp>().map(|c| c.0)) {
+        Ok(who) => Json(json!({ "domain": app.control.config().base_domain, "apps": app.control.apps(&who) })).into_response(),
+        Err(Rejected::RateLimited) => rate_limited().into_response(),
+        Err(Rejected::Invalid(())) => {
+            api_err(ErrorCode::Unauthorized, "a valid bearer token (admin token, API token or connect pass) is required").into_response()
+        }
+    };
+    resp.headers_mut().insert(PROTOCOL_HEADER, http::HeaderValue::from(PROTOCOL_VERSION));
+    resp
 }
 
 /// Idempotent: deleting a missing tunnel returns 404 but changes nothing.
@@ -702,7 +716,7 @@ pub async fn connect(State(app): State<AppState>, Path(name): Path<String>, mut 
         Ok(p) => p,
         Err(Rejected::RateLimited) => return rate_limited().into_response(),
         Err(Rejected::Invalid(())) => {
-            let message = "your connect pass is missing, has expired or no longer counts; run `magicpipes connect` again to sign in";
+            let message = "your connect pass is missing, has expired or no longer counts; sign in again (`magicpipes up`)";
             return api_err(ErrorCode::Unauthenticated, message).into_response();
         }
     };
@@ -722,7 +736,7 @@ pub async fn connect(State(app): State<AppState>, Path(name): Path<String>, mut 
         Ok(o) => o,
         Err(why) => {
             let (code, message) = match why {
-                Refused::Busy => (ErrorCode::Busy, format!("you have {MAX_PER_PERSON} connections open with magicpipes connect, or the server is at its limit")),
+                Refused::Busy => (ErrorCode::Busy, format!("you have {MAX_PER_PERSON} connections open to private apps, or the server is at its limit")),
                 Refused::Offline => (ErrorCode::AgentOffline, format!("the machine serving {name} is offline")),
                 Refused::LocalUnreachable => (ErrorCode::LocalUnreachable, format!("the machine serving {name} couldn't reach the service behind it")),
             };

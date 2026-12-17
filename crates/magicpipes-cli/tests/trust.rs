@@ -782,7 +782,7 @@ async fn nothing_a_member_or_a_stranger_can_see_names_another_members_tunnels() 
 
     let ids = |v: &Value| [v["id"].as_str().unwrap().to_string(), v["name"].as_str().unwrap().to_string(), hostname(v["public_url"].as_str().unwrap_or_default())];
     let mut private_things: Vec<String> = [&wiki, &store, &db].iter().flat_map(|v| ids(v)).collect();
-    private_things.retain(|s| s != "magicpipes connect qdbz" && !s.is_empty());
+    private_things.retain(|s| !s.is_empty());
     private_things.extend([shop.clone(), svc_app.id.clone(), svc_app.name.clone(), svc_app.hostname.clone(), "qprobez".into()]);
     private_things.extend([cast.laptop_a.id.clone(), cast.svc_1.id.clone(), "laptop-a".into(), "svc-1".into(), cast.alice.personal_tag.clone()]);
     // Targets are for those who manage a tunnel, public or not.
@@ -3628,7 +3628,8 @@ async fn ssh_ends(child: &mut tokio::process::Child) -> bool {
 
 /// ISO-R6, S3, S4, P8. Each entry point reaches only its own kinds of tunnel. Carol may use every
 /// one of Alice's tunnels ([`EveryKind`]: web, TCP, UDP, SSH, RDP, VNC, and a public port) and asks
-/// each entry point for each of them by name: `magicpipes connect` (its lookup and its upgrade),
+/// each entry point for each of them by name: a connect pass's (its lookup and its upgrade: what
+/// `magicpipes up` uses; SSH since 15c),
 /// the browser terminal (page and WebSocket), the remote desktop (page and WebSocket), the SSH
 /// gateway, and the name as a hostname on the tunnels' port. Every refusal comes first, and none
 /// of them opens a stream to any machine. The controls: each entry point reaches its own kinds,
@@ -3640,7 +3641,7 @@ async fn each_entry_point_reaches_only_its_own_kinds() {
     let pass = entry::pass(env, &cast.carol.api).await.expect("a pass");
     let session = cast.carol.cookie.as_str();
     let expected = |at: &str, name: &str| match at {
-        "connect" => ["db", "dns", "pc", "pi"].contains(&name),
+        "connect" => ["db", "dns", "pc", "pi", "box"].contains(&name),
         "terminal" | "gateway" => name == "box",
         "desktop" => ["pc", "pi"].contains(&name),
         "hostname" => name == "web",

@@ -84,9 +84,17 @@ pub struct AppView {
     /// What opens it in a browser, where something does.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
-    /// What to run or connect to instead: an address, `magicpipes connect …` or `ssh -J …`.
+    /// What to run or connect to instead: an address (a port app's, while `magicpipes up` runs)
+    /// or `ssh -J …`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub command: Option<String>,
+    /// The port a client reaching it gives it: the usual one for its kind, or for a TCP or UDP
+    /// tunnel its target's ([`usual_port`]). None for a Unix socket or a website.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    /// `magicpipes up` can carry it: a private TCP or UDP tunnel, a desktop or an SSH tunnel,
+    /// exactly what a connection with a connect pass is given (`data::connect`).
+    pub reach: bool,
     /// A terminal anyone may type into opens only from the full link its machine prints.
     pub needs_link: bool,
     pub status: AppStatus,
@@ -173,6 +181,8 @@ impl ControlPlane {
             category,
             url,
             command,
+            port: usual_port(row.kind, &row.target),
+            reach: reachable(row.kind, row.public_port),
             needs_link: writable_shell,
             status,
             mine: me.is_some() && owner == me,
@@ -216,6 +226,29 @@ impl ControlPlane {
     }
 }
 
+/// The port a client reaching a tunnel gives it: 22 for SSH, 3389 for RDP, 5900 for VNC, and for a
+/// TCP or UDP tunnel its target's. None for a Unix socket and for websites.
+pub fn usual_port(kind: Kind, target: &str) -> Option<u16> {
+    match kind {
+        Kind::Ssh => Some(22),
+        Kind::Rdp => Some(3389),
+        Kind::Vnc => Some(5900),
+        Kind::Tcp | Kind::Udp => target_port(target),
+        Kind::Http => None,
+    }
+}
+
+/// Whether a connection with a connect pass is given the tunnel: it is in the published table's
+/// `by_connect` or `by_ssh` (`ControlPlane::publish`). A TCP or UDP tunnel with a public port is
+/// reached at that port instead.
+pub fn reachable(kind: Kind, public_port: Option<u16>) -> bool {
+    match kind {
+        Kind::Tcp | Kind::Udp => public_port.is_none(),
+        Kind::Ssh | Kind::Rdp | Kind::Vnc => true,
+        Kind::Http => false,
+    }
+}
+
 /// The port of a `host:port` target, if it has one.
 fn target_port(target: &str) -> Option<u16> {
     target.rsplit_once(':')?.1.parse().ok()
@@ -246,5 +279,18 @@ mod tests {
         assert_eq!(target_port("unix:/run/pg.sock"), None);
         assert_eq!(Category::parse("desktop"), Some(Category::Desktop));
         assert_eq!(Category::parse("nope"), None);
+    }
+
+    #[test]
+    fn a_client_reaches_ports_desktops_and_ssh_at_their_usual_ports() {
+        assert_eq!(usual_port(Kind::Tcp, "127.0.0.1:5432"), Some(5432));
+        assert_eq!(usual_port(Kind::Udp, "127.0.0.1:53"), Some(53));
+        assert_eq!(usual_port(Kind::Tcp, "unix:/run/pg.sock"), None);
+        assert_eq!(usual_port(Kind::Ssh, "127.0.0.1:2222"), Some(22));
+        assert_eq!((usual_port(Kind::Rdp, "x:1"), usual_port(Kind::Vnc, "x:1")), (Some(3389), Some(5900)));
+        assert_eq!(usual_port(Kind::Http, "127.0.0.1:8080"), None);
+        assert!(reachable(Kind::Tcp, None) && !reachable(Kind::Tcp, Some(21950)) && !reachable(Kind::Udp, Some(21951)));
+        assert!(reachable(Kind::Ssh, None) && reachable(Kind::Rdp, None) && reachable(Kind::Vnc, None));
+        assert!(!reachable(Kind::Http, None));
     }
 }

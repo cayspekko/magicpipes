@@ -1,4 +1,5 @@
-//! `magicpipes connect`: how a signed-in person reaches a private TCP or UDP tunnel.
+//! How a signed-in person reaches a private TCP or UDP tunnel, a desktop or an SSH tunnel from
+//! their own computer (`magicpipes up`).
 //!
 //! The CLI listens on the person's machine and makes one HTTPS connection to the management host for
 //! each local connection (TCP) or local client (UDP), with a connect pass as the bearer token. The
@@ -106,10 +107,15 @@ fn tunnel_name<'a>(asked: &'a str, base_domain: &str) -> &'a str {
     }
 }
 
-/// The tunnel's route, if the person may still use it.
-fn admitted<'t>(table: &'t RouteTable, p: &Person, name: &str, client: IpAddr) -> Option<&'t (Kind, Arc<Route>)> {
+/// The tunnel's route, if the person may still use it: a private TCP or UDP tunnel or a desktop,
+/// or an SSH tunnel, admitted by the same check the SSH gateway makes (`ssh.rs`).
+fn admitted(table: &RouteTable, p: &Person, name: &str, client: IpAddr) -> Option<(Kind, Arc<Route>)> {
     let user = table.users.get(&p.user_id).filter(|u| crate::tunnel_auth::outlives(p.issued_at, u.valid_after))?;
-    table.by_connect.get(name).filter(|(_, r)| r.access.admits(&user.principal, client))
+    let found = match table.by_connect.get(name) {
+        Some((kind, route)) => (*kind, route),
+        None => (Kind::Ssh, table.by_ssh.get(name)?),
+    };
+    found.1.access.admits(&user.principal, client).then(|| (found.0, found.1.clone()))
 }
 
 impl DataPlane {
@@ -125,7 +131,7 @@ impl DataPlane {
     /// answer is `None`, so nobody learns of tunnels they can't use.
     pub fn connect_find(&self, person: &Person, asked: &str, client: IpAddr) -> Option<Found> {
         let name = tunnel_name(asked, &self.settings.base_domain);
-        let (kind, route) = admitted(&self.table(), person, name, client)?.clone();
+        let (kind, route) = admitted(&self.table(), person, name, client)?;
         Some(Found { kind, name: name.to_string(), route })
     }
 

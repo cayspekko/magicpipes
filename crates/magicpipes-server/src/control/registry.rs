@@ -69,13 +69,22 @@ impl State {
     }
 }
 
+/// Where `magicpipes up` puts a tunnel on the computer of someone who may reach it: its name under
+/// the base domain, at its usual port when it has one ([`super::apps::usual_port`]).
+pub(super) fn reach_address(row: &TunnelRow) -> String {
+    match super::apps::usual_port(row.kind, &row.target) {
+        Some(port) => format!("{}:{port}", row.hostname),
+        None => row.hostname.clone(),
+    }
+}
+
 /// A private TCP or UDP tunnel's public port: none, so nothing that applies to one.
 fn private_port(allow: &[String], remote_port: Option<u16>) -> Result<Option<u16>, ErrorBody> {
     if remote_port.is_some() || !allow.is_empty() {
         return Err(err(
             ErrorCode::InvalidRequest,
             "a private TCP or UDP tunnel has no public port, so --remote-port and --allow-cidr don't apply; people you share it with reach it with \
-             `magicpipes connect`",
+             `magicpipes up`",
         ));
     }
     Ok(None)
@@ -130,7 +139,7 @@ impl ControlPlane {
                     ErrorCode::InvalidRequest,
                     format!(
                         "this would open a {} port to the whole internet. Say who may connect with --allow-cidr <network>, or use --allow-any if anyone \
-                         should; or use --private, and people you share it with reach it with `magicpipes connect`",
+                         should; or use --private, and people you share it with reach it with `magicpipes up`",
                         req.kind
                     ),
                 ));
@@ -524,7 +533,8 @@ impl ControlPlane {
                 Some(gateway) => format!("ssh -J {gateway} {}", row.name),
                 None => row.name.clone(),
             },
-            (Kind::Tcp | Kind::Udp, None) => format!("magicpipes connect {}", row.name),
+            // Where `magicpipes up` puts it on the computer of someone it's shared with.
+            (Kind::Tcp | Kind::Udp, None) => reach_address(row),
             (Kind::Rdp | Kind::Vnc, _) => format!("{}/desktop/{}", self.cfg.management_url(), row.name),
             (Kind::Http, _) => self.cfg.public_url(&row.hostname),
             (kind, Some(port)) => self.cfg.port_url(kind, port),
