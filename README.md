@@ -66,7 +66,10 @@ Prebuilt archives are attached to each
 **On Windows, run the agent only on a machine where you trust every local user account.** On macOS
 and Linux the agent is protected from other users of the same machine; on Windows it isn't yet:
 another local user can answer the `magicpipes` command in the agent's place, and can change what a
-served folder serves if they can write to it. A Windows machine that only you use is not affected.
+served folder serves if they can write to it. That includes an API token given to `magicpipes up`
+(`--api-token`, `--api-token-file`, `MAGICPIPES_API_TOKEN`): it goes to whatever answers as the
+agent, so such a user could take it. Signing in through the browser sends no secret to the agent.
+A Windows machine that only you use is not affected.
 
 Or build from source:
 
@@ -1027,7 +1030,7 @@ magicpipes status                   # login, agent and connection status
 magicpipes remove myapp             # by name, id or local port; ends its open connections too
 
 magicpipes agent status
-magicpipes agent stop               # tunnels stay registered and resume on next start
+magicpipes agent stop               # tunnels stay registered and resume on next start; `up` doesn't
 magicpipes agent start
 magicpipes agent run                # foreground (systemd, launchd, containers, debugging)
 magicpipes agent logs [-f]
@@ -1482,7 +1485,8 @@ ssh nas.t.example.com                   # an SSH machine, with your key on your 
   list says where each is.
 * **On Windows** `up` works only with `--no-admin`, attached or `--detach`, and `down` with it:
   names and usual ports aren't there yet, and `up` without `--no-admin` says so (`unsupported`)
-  rather than going without them.
+  rather than going without them. An API token given to `up` there is exposed to other local
+  users (see the Windows warning under "Get the binaries"); signing in through the browser isn't.
 * **`--json`** prints one line, then keeps running:
   `{"server", "domain", "signed_in", "as", "apps": [{"name", "kind", "address", "port",
   "hostname", "online", "title"}]}`. `domain` is `null` and `hostname` is left out when there are
@@ -1517,7 +1521,8 @@ ssh nas.t.example.com                   # an SSH machine, with your key on your 
   at once, shared by all the apps; UDP clients are forgotten after a minute without datagrams.
 * **Until it's stopped**: the apps stay up while `up` runs, also with none left (one shared with
   you later appears). Ctrl+C (or the terminal closing, or `up` being killed) has the agent take
-  them away. They also go when the agent stops (`agent stop`; `up` then ends with
+  them away. They also go when the agent stops (`agent stop`, which says so, `"up_stopped": true`
+  with `--json`; `up` then ends with
   `agent_unavailable`). A new agent taking over (`magicpipes --upgrade`) carries them on: a
   connection open finishes on the agent before, `up` attaches to the new one, and nothing is
   interrupted. Where there's no take-over (Windows, or an agent run in the foreground), upgrading

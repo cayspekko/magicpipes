@@ -160,7 +160,8 @@ refused and `signed_in` is `false` until you run `up` again with a valid one. St
 `agent_outdated` means the running agent is older: run `magicpipes --upgrade --restart`, then try
 again. On Windows (and with an agent run in the foreground) a restart or upgrade stops the agent,
 which takes the apps away: an attached `up` ends with `agent_unavailable` (exit 5), a `--detach`
-one is gone; run `up` again afterwards. Don't run `up` without `--no-admin` for the user: it asks for their password through `sudo`
+one is gone; run `up` again afterwards. `magicpipes agent stop --json` says `"up_stopped": true`
+when it ended an `up` this way; `agent start` doesn't bring it back. Don't run `up` without `--no-admin` for the user: it asks for their password through `sudo`
 to give apps names and usual ports, and the first time asks them to approve the server's domain,
 which they should do themselves in a terminal. `admin_unavailable` means those rights were refused:
 suggest `--no-admin`. `magicpipes connect` is retired: it only says to use `up`.

@@ -1856,7 +1856,10 @@ place of that minute, so a test can ask past it without waiting.
   bytes.
 * Windows IPC relies on `first_pipe_instance` and the default pipe ACL. Another local user who
   creates the pipe name first could receive the CLI's requests; an explicit owner-only ACL and
-  a server-owner check are still to do.
+  a server-owner check are still to do. Since `magicpipes up`, a request can carry a secret: with
+  an API token (`--api-token`, `--api-token-file`, `MAGICPIPES_API_TOKEN`), `UpRequest.api_token`
+  holds it, so that user would be handed it. A browser sign-in sends none: the command keeps the
+  pass in `connect.json`, which the agent reads (SEC-051).
 * Windows support is newer and less tested than Unix: it is covered by the CI smoke test on a
   Windows runner (login, `add`, a public request, `up --no-admin` attached and detached, `down`,
   `agent stop`), not by the full end-to-end suite, which is Unix-only. Files in `%USERPROFILE%\.magicpipes` rely on the profile's
