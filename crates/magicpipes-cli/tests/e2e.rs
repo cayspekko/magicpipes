@@ -1544,7 +1544,8 @@ async fn up_goes_down_with_its_command_and_with_the_agent() {
     let mut up = env.cli_spawn(&["up", "db", "--no-admin", "--api-token", &token, "--json"]);
     let db = app_at(&up_line(&mut up).await, "db");
     let mut open = tokio::net::TcpStream::connect(db).await.unwrap();
-    env.cli_ok(&["agent", "stop"]).await;
+    let stopped = env.cli_json(&["agent", "stop", "--json"]).await;
+    assert_eq!((stopped["stopped"].as_bool(), stopped["up_stopped"].as_bool()), (Some(true), Some(true)), "{stopped}");
     let out = tokio::time::timeout(Duration::from_secs(20), up.wait_with_output()).await.unwrap().unwrap();
     assert_eq!((out.status.code(), last_json(&out)["error"]["code"].as_str()), (Some(5), Some("agent_unavailable")), "{out:?}");
     assert!(tokio::net::TcpStream::connect(db).await.is_err(), "db's listener is closed");

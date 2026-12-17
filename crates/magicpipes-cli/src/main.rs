@@ -1422,16 +1422,22 @@ async fn agent_start(out: Output) -> Result<(), ErrorInfo> {
 
 async fn agent_stop(out: Output) -> Result<(), ErrorInfo> {
     let running = client::connect().await.is_some();
+    // An `up` stops with the agent, attached or detached, and doesn't come back with `agent start`.
+    let mut was_up = false;
     if running {
+        was_up = client::request(&IpcRequest::Status, |_, _| {}).await.is_ok_and(|s| !s["up"].is_null());
         client::request(&IpcRequest::Shutdown { if_idle: false }, |_, _| {}).await?;
         if !client::wait_stopped(Duration::from_secs(10)).await {
             return Err(ErrorInfo::new(ErrorCode::AgentUnavailable, "agent did not stop within 10s"));
         }
     }
     if out.json {
-        print_json(&json!({ "stopped": running }));
+        print_json(&json!({ "stopped": running, "up_stopped": was_up }));
     } else if running {
         println!("Agent stopped. Tunnels stay registered and resume with `magicpipes agent start`.");
+        if was_up {
+            println!("magicpipes up stopped with it: run it again to reach your apps.");
+        }
     } else {
         println!("Agent is not running.");
     }
