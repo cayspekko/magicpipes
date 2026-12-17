@@ -177,6 +177,8 @@ impl Agent {
             "name": tunnel.name,
             "kind": tunnel.kind,
             "public_url": tunnel.public_url,
+            // Where it is: for a desktop, `magicpipes up` puts it there at its usual port.
+            "hostname": tunnel.hostname,
             "target": tunnel.describe(),
             "share_url": tunnel.share_url(),
             "status": "ready",
@@ -290,7 +292,7 @@ impl Agent {
             .map(ToString::to_string)
             .collect();
         let allow_list = !asked.is_empty() || req.allow_any;
-        // A newer server takes private TCP and UDP tunnels, which people reach with `magicpipes connect`.
+        // A newer server takes private TCP and UDP tunnels, which people reach with `magicpipes up`.
         let private_ports = self.session()?.server_protocol().is_some_and(|v| v >= 6);
         if req.kind.has_port() && req.visibility == Some(Visibility::Private) && !private_ports {
             return Err(ErrorInfo::new(ErrorCode::ServerOutdated, "the server does not support private TCP and UDP tunnels; it needs a newer magicpipesd"));

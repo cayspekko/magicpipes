@@ -35,7 +35,7 @@ Choose one with `compare.sh --suite <name>`, or run one build alone with `bench.
 | `wan` | Over a shaped link: do downloads delay everyone else's requests? Needs `wan.sh` |
 | `unix` | What does a Unix socket target cost, beside a port in the same build? Needs a build with `--unix` |
 | `ssh` | What does the SSH gateway cost, beside sshd directly and a raw port? Needs a build with `--ssh`, and OpenSSH's server and client |
-| `connect` | What does `magicpipes connect` cost, beside a raw port, to the same application? Needs a build with `connect` |
+| `connect` | What does reaching a private tunnel from a computer cost, beside a raw port, to the same application? Through `magicpipes connect` in builds that have it, and `magicpipes up --no-admin` where it's retired (then memory is the agent's: `memory_agent_reaching`) |
 | `up` | What does `magicpipes up` cost: requests through it, what it and another tunnel of the same machine do to each other, and the memory of what reaches (the agent, plus `up` where that is its own process) idle, after load, after `down` and with many apps (`BENCH_UP_APPS`, default `50 250`). Needs a build with `up` |
 
 To measure the management host on the tunnels' port (one listener, chosen by SNI), copy a build

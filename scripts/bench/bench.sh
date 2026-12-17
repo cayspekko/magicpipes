@@ -415,8 +415,8 @@ suite_wan() {
   cat bulk.out
 }
 
-# A person with an API token (in `token.txt`, read by `connect`), and their machine enrolled, for
-# the connect suite.
+# A person with an API token (in `token.txt`, read by `connect` and `up`), and their machine
+# enrolled, for the connect and up suites.
 connect_person() {
   local admin url=https://localhost:$MGMT jar=cookies.txt email=bench@example.com password=correct-horse-battery-staple csrf token
   local curl="curl -sS --cacert $CA"
@@ -448,10 +448,15 @@ measure_tcp() {
   sleep 1
 }
 
-# What `magicpipes connect` costs: the same requests through a public TCP port, and through
-# `connect` to a private TCP tunnel of the same machine, to the same application, in the same run.
+# What reaching a private tunnel from a computer costs: the same requests through a public TCP
+# port, and through a private TCP tunnel of the same machine, to the same application, in the same
+# run. Through `magicpipes connect` in builds that have it, and `magicpipes up --no-admin` (the
+# agent) in those where it is retired; the lines keep their names, so builds compare.
 suite_connect() {
-  "$BIN/magicpipes" connect --help > /dev/null 2>&1 || fail "this build has no connect"
+  local by=connect host=127.0.0.1 port=$CONNECT name
+  "$BIN/magicpipes" --help 2>/dev/null | grep -q '^  connect ' || by=up
+  [ "$by" = connect ] || "$BIN/magicpipes" up --help > /dev/null 2>&1 || fail "this build has neither connect nor up"
+  [ "$by" = up ] && export MAGICPIPES_SOCKET=$RUN/home/a.sock
   start_server
   connect_person
   start_app
@@ -459,22 +464,38 @@ suite_connect() {
   add "$APP" --tcp --name db
   grep -q '"visibility": "private"' add.out || fail "the tunnel isn't private" add.out
   AGENT=$(cat home/agent.pid)
-  "$BIN/magicpipes" connect db --local "$CONNECT" --api-token-file token.txt --json > connect.out 2>&1 &
-  CONNECT_PID=$!
-  disown "$CONNECT_PID"
-  for _ in $(seq 1 100); do grep -q '"local"' connect.out && break; sleep 0.1; done
-  grep -q '"local"' connect.out || fail "connect didn't start" connect.out
-  local name port
+  if [ "$by" = connect ]; then
+    "$BIN/magicpipes" connect db --local "$CONNECT" --api-token-file token.txt --json > connect.out 2>&1 &
+    CONNECT_PID=$!
+    disown "$CONNECT_PID"
+    for _ in $(seq 1 100); do grep -q '"local"' connect.out && break; sleep 0.1; done
+    grep -q '"local"' connect.out || fail "connect didn't start" connect.out
+  else
+    "$BIN/magicpipes" up db --no-admin --detach --api-token-file token.txt --json > up.out 2> up.err < /dev/null || fail "up didn't start" up.err
+    read -r host port < <(up_at db)
+  fi
   for name in port connect; do
-    port=21959
-    [ "$name" = connect ] && port=$CONNECT
-    measure_tcp "${name}_small_c16" rps "$port" --conc 16
-    measure_tcp "${name}_new_connections_c16" rps "$port" --conc 16 --close
-    measure_tcp "${name}_download_1" mb_s "$port" --conc 1 --path /big/2048
-    measure_tcp "${name}_download_4" mb_s "$port" --conc 4 --path /big/2048
-    measure_tcp "${name}_upload_1gib" p50 "$port" --conc 1 --reqs 1 --post 1073741824
+    if [ "$name" = port ]; then
+      measure_tcp "${name}_small_c16" rps 21959 --conc 16
+      measure_tcp "${name}_new_connections_c16" rps 21959 --conc 16 --close
+      measure_tcp "${name}_download_1" mb_s 21959 --conc 1 --path /big/2048
+      measure_tcp "${name}_download_4" mb_s 21959 --conc 4 --path /big/2048
+      measure_tcp "${name}_upload_1gib" p50 21959 --conc 1 --reqs 1 --post 1073741824
+      continue
+    fi
+    measure_tcp "${name}_small_c16" rps "$port" --host "$host" --conc 16
+    measure_tcp "${name}_new_connections_c16" rps "$port" --host "$host" --conc 16 --close
+    measure_tcp "${name}_download_1" mb_s "$port" --host "$host" --conc 1 --path /big/2048
+    measure_tcp "${name}_download_4" mb_s "$port" --host "$host" --conc 4 --path /big/2048
+    measure_tcp "${name}_upload_1gib" p50 "$port" --host "$host" --conc 1 --reqs 1 --post 1073741824
   done
-  printf 'test=memory_connect key=mb mb=%s\n' "$(mb "$CONNECT_PID")"
+  # Its own process with `connect`; with `up`, the agent, which also carries the tunnels.
+  if [ "$by" = connect ]; then
+    printf 'test=memory_connect key=mb mb=%s\n' "$(mb "$CONNECT_PID")"
+  else
+    printf 'test=memory_agent_reaching key=mb mb=%s\n' "$(mb "$AGENT")"
+    "$BIN/magicpipes" down > down.out 2>&1 || fail "down failed" down.out
+  fi
 }
 
 # R, a second machine of the same person, in a home of its own.

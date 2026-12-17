@@ -1067,16 +1067,6 @@ async fn udp_roundtrip(client: &tokio::net::UdpSocket, port: u16, msg: &[u8]) ->
     Vec::new()
 }
 
-/// Waits for `magicpipes connect --json` to say where it listens, and returns that port.
-async fn connect_port(child: &mut tokio::process::Child) -> u16 {
-    use tokio::io::AsyncBufReadExt;
-    let mut line = String::new();
-    let mut stdout = tokio::io::BufReader::new(child.stdout.as_mut().unwrap());
-    tokio::time::timeout(Duration::from_secs(60), stdout.read_line(&mut line)).await.expect("connect never said where it listens").unwrap();
-    let v: Value = serde_json::from_str(&line).unwrap_or_else(|_| panic!("not where it listens: {line:?}"));
-    v["local"].as_str().unwrap().parse::<std::net::SocketAddr>().unwrap().port()
-}
-
 /// What a `magicpipes` process that ended said last on stdout, as JSON.
 fn last_json(out: &std::process::Output) -> Value {
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -1089,6 +1079,9 @@ async fn api_token(env: &Env, cookie: &str) -> String {
     shown_secret(&env.ui("/account/tokens", Some(cookie), Some(&[("csrf", &account.csrf()), ("name", "connect")])).await.html)
 }
 
+/// People reach private TCP and UDP tunnels through `magicpipes up`, as whoever signed in, and only
+/// while they may. (Named for `magicpipes connect`, which did this before 15c, as docs/security
+/// cites it.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn connect_reaches_private_port_tunnels() {
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
@@ -1120,79 +1113,98 @@ async fn connect_reaches_private_port_tunnels() {
     let out = env.cli(&["add", &echo.port.to_string(), "--tcp", "--name", "open", "--allow-any", "--json"]).await;
     assert_eq!(last_json(&out)["error"]["code"], "public_not_allowed");
 
-    // With an API token, Ann reaches both from here.
+    // With an API token, Ann reaches both from here, through `magicpipes up`. The list the server
+    // gives her pass is what she can reach: her own two apps, at their own ports.
     let ann_token = api_token(&env, &ann).await;
-    let mut tcp = env.cli_spawn(&["connect", "db", "--api-token", &ann_token, "--json"]);
-    let port = connect_port(&mut tcp).await;
-    assert_eq!(tcp_roundtrip(port, b"hello over connect").await, b"hello over connect");
+    let mut up = env.cli_spawn(&["up", "--no-admin", "--api-token", &ann_token, "--json"]);
+    let line = up_line(&mut up).await;
+    let names: Vec<&str> = line["apps"].as_array().unwrap().iter().filter_map(|a| a["name"].as_str()).collect();
+    assert_eq!(names, ["db", "dns"], "{line}");
+    let (db, dns_at) = (app_at(&line, "db"), app_at(&line, "dns"));
+    assert_eq!(tcp_roundtrip_at(db, b"hello over up").await, b"hello over up");
     let big: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
-    assert_eq!(tcp_roundtrip(port, &big).await, big, "large transfers arrive intact");
-    let mut udp = env.cli_spawn(&["connect", "dns", "--api-token", &ann_token, "--json"]);
-    let uport = connect_port(&mut udp).await;
-    let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    assert_eq!(udp_roundtrip(&client, uport, b"ping").await, b"echo:ping");
-    assert_eq!(udp_roundtrip(&client, uport, b"again").await, b"echo:again");
+    assert_eq!(tcp_roundtrip_at(db, &big).await, big, "large transfers arrive intact");
+    assert_eq!(udp_roundtrip_at(dns_at, b"ping").await, b"echo:ping");
+    assert_eq!(udp_roundtrip_at(dns_at, b"again").await, b"echo:again");
+    env.cli_ok(&["down"]).await;
+    let _ = tokio::time::timeout(Duration::from_secs(20), up.wait()).await;
 
-    // Bob holds no tag that lets him in: to him, there's no such tunnel.
+    // Bob holds no tag that lets him in: to him, there's no such app, and nothing to reach.
     let bob_token = api_token(&env, &bob).await;
-    let out = env.cli(&["connect", "db", "--api-token", &bob_token, "--json"]).await;
+    let out = env.cli(&["up", "db", "--no-admin", "--api-token", &bob_token, "--json"]).await;
     assert_eq!((out.status.code(), last_json(&out)["error"]["code"].as_str()), (Some(6), Some("not_found")));
     // Given the tag, he gets in, and the tunnel is shared with him, with the way in.
     let bob_id = ids["bob@example.com"].clone();
     env.api_json("PATCH", &format!("/api/v1/users/{bob_id}"), Some(&admin), serde_json::json!({ "tags": ["team:dev"] })).await;
     assert!(env.ui("/tunnels", Some(&bob), None).await.html.contains(&format!("<code>{address}</code>")));
-    let mut bobs = env.cli_spawn(&["connect", "db", "--api-token", &bob_token, "--json"]);
-    let bport = connect_port(&mut bobs).await;
-    let mut open = tokio::net::TcpStream::connect(("127.0.0.1", bport)).await.unwrap();
+    let mut bobs = env.cli_spawn(&["up", "db", "--no-admin", "--api-token", &bob_token, "--json"]);
+    let bdb = app_at(&up_line(&mut bobs).await, "db");
+    let mut open = tokio::net::TcpStream::connect(bdb).await.unwrap();
     open.write_all(b"ping").await.unwrap();
     let mut got = [0u8; 4];
     tokio::time::timeout(Duration::from_secs(10), open.read_exact(&mut got)).await.unwrap().unwrap();
     assert_eq!(&got, b"ping");
-    // Losing it closes his open connection at once, and the next one ends `connect`, saying why.
+    // Losing it closes his open connection at once; the next one is refused, and the app goes from
+    // his list, saying so, while `up` carries on.
     env.api_json("PATCH", &format!("/api/v1/users/{bob_id}"), Some(&admin), serde_json::json!({ "tags": [] })).await;
     let read = tokio::time::timeout(Duration::from_secs(10), open.read(&mut got)).await.expect("the connection stayed open");
     assert!(matches!(read, Ok(0) | Err(_)), "{read:?}");
-    let _ = tokio::net::TcpStream::connect(("127.0.0.1", bport)).await;
-    let out = tokio::time::timeout(Duration::from_secs(30), bobs.wait_with_output()).await.unwrap().unwrap();
-    assert_eq!((out.status.code(), last_json(&out)["error"]["code"].as_str()), (Some(6), Some("not_found")));
+    assert!(tcp_roundtrip_at(bdb, b"gone?").await.is_empty());
+    env.eventually("db to leave Bob's list", Duration::from_secs(25), || async { tokio::net::TcpStream::connect(bdb).await.is_err() }).await;
+    env.cli_ok(&["down"]).await;
+    let out = tokio::time::timeout(Duration::from_secs(20), bobs.wait_with_output()).await.unwrap().unwrap();
+    assert!(String::from_utf8_lossy(&out.stderr).contains("db went"), "{out:?}");
 
-    // Without a token, `connect` asks Ann to approve it in a browser, on any device, and keeps the pass.
-    let mut child = env.cli_spawn(&["connect", "db", "--no-browser", "--json"]);
+    // Without a token, `up` asks Ann to approve it in a browser, on any device, and keeps the pass.
+    let mut child = env.cli_spawn(&["up", "db", "--no-admin", "--no-browser", "--json"]);
     let mut lines = tokio::io::BufReader::new(child.stderr.take().unwrap()).lines();
-    let link = tokio::time::timeout(Duration::from_secs(20), async {
-        while let Some(line) = lines.next_line().await.unwrap() {
-            if let Some(at) = line.find("/cli?code=") {
-                return line[at..].trim().to_string();
+    let approval_link = async |lines: &mut tokio::io::Lines<tokio::io::BufReader<tokio::process::ChildStderr>>| {
+        tokio::time::timeout(Duration::from_secs(40), async {
+            while let Some(line) = lines.next_line().await.unwrap() {
+                if let Some(at) = line.find("/cli?code=") {
+                    return line[at..].trim().to_string();
+                }
             }
-        }
-        panic!("no approval link");
-    })
-    .await
-    .unwrap();
-    let approval = env.ui(&link, Some(&ann), None).await;
-    assert!(approval.html.contains("Sign in on") && approval.html.contains("list and reach the apps you may open"), "{}", approval.html);
-    let code = link.split("code=").nth(1).unwrap().to_string();
-    let done = env.ui("/cli", Some(&ann), Some(&[("csrf", &approval.csrf()), ("code", &code), ("answer", "approve")])).await;
-    assert!(done.html.contains("carries on by itself"), "{}", done.html);
-    let port = connect_port(&mut child).await;
-    assert_eq!(tcp_roundtrip(port, b"signed in").await, b"signed in");
+            panic!("no approval link");
+        })
+        .await
+        .unwrap()
+    };
+    let approve = async |link: &str, ann: &str| {
+        let approval = env.ui(link, Some(ann), None).await;
+        assert!(approval.html.contains("Sign in on") && approval.html.contains("list and reach the apps you may open"), "{}", approval.html);
+        let code = link.split("code=").nth(1).unwrap().to_string();
+        let done = env.ui("/cli", Some(ann), Some(&[("csrf", &approval.csrf()), ("code", &code), ("answer", "approve")])).await;
+        assert!(done.html.contains("carries on by itself"), "{}", done.html);
+    };
+    approve(&approval_link(&mut lines).await, &ann).await;
+    let at = app_at(&up_line(&mut child).await, "db");
+    assert_eq!(tcp_roundtrip_at(at, b"signed in").await, b"signed in");
     {
         use std::os::unix::fs::PermissionsExt;
         let mode = std::fs::metadata(env.home().join("connect.json")).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
     }
-    drop(child);
-    // The next run uses it: nothing to approve.
-    let mut again = env.cli_spawn(&["connect", "db", "--no-browser", "--json"]);
-    let port = connect_port(&mut again).await;
-    assert_eq!(tcp_roundtrip(port, b"once more").await, b"once more");
-    // Signing out everywhere ends the pass (issued before it, at second precision).
+    // Signing out everywhere ends the pass (issued before it, at second precision): the listener
+    // stays, connections are refused, and `up` offers the sign-in page again.
     tokio::time::sleep(Duration::from_millis(1100)).await;
     let account = env.ui("/account", Some(&ann), None).await;
     env.ui("/account/logout-everywhere", Some(&ann), Some(&[("csrf", &account.csrf())])).await;
-    let _ = tokio::net::TcpStream::connect(("127.0.0.1", port)).await;
-    let out = tokio::time::timeout(Duration::from_secs(30), again.wait_with_output()).await.unwrap().unwrap();
-    assert_eq!((out.status.code(), last_json(&out)["error"]["code"].as_str()), (Some(3), Some("unauthenticated")));
+    assert!(tcp_roundtrip_at(at, b"signed out").await.is_empty());
+    let again = approval_link(&mut lines).await;
+    assert!(tokio::net::TcpStream::connect(at).await.is_ok(), "the listener stays");
+    // Signed in to the browser again and approved, the same address works again.
+    let ann = env.ui("/login", None, Some(&[("email", "ann@example.com"), ("password", "correct horse battery again")])).await.cookie.expect("signed in");
+    approve(&again, &ann).await;
+    env.eventually("db to work again after signing in", Duration::from_secs(20), || async { tcp_roundtrip_at(at, b"back").await == b"back" }).await;
+    env.cli_ok(&["down"]).await;
+    drop(child);
+    // The next run uses the kept pass: nothing to approve.
+    let mut next = env.cli_spawn(&["up", "db", "--no-admin", "--no-browser", "--json"]);
+    let at = app_at(&up_line(&mut next).await, "db");
+    assert_eq!(tcp_roundtrip_at(at, b"once more").await, b"once more");
+    env.cli_ok(&["down"]).await;
+    drop(next);
 
     // Each way in is written down.
     env.eventually("connections in the audit log", Duration::from_secs(10), || async {
@@ -1200,7 +1212,104 @@ async fn connect_reaches_private_port_tunnels() {
         audit.contains("tunnel.connect") && audit.contains("connect.approve")
     })
     .await;
-    drop((tcp, udp));
+    env.cli_ok(&["agent", "stop"]).await;
+}
+
+/// 15c: one list. What a connect pass reads from `GET /api/v1/apps` is what the Apps page's list
+/// gives the same person, and what `magicpipes up` reaches with nothing typed: an app of theirs
+/// shared by a tag (a TCP tunnel and an SSH machine), a website marked `reach: false` and not
+/// reached, and someone else's app not shared with them absent and refused. An app shared while
+/// `up` runs appears, and one taken away goes. The SSH machine answers `ssh` at the address `up`
+/// gives it, as its own sshd.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn up_reaches_what_the_apps_list_gives_a_pass() {
+    let gateway = common::free_port();
+    let env = Env::with_config(Tls::DevCa, &format!("[ssh]\nlisten = \"127.0.0.1:{gateway}\"\n")).await;
+    let admin = env.admin_token();
+    env.api_json("POST", "/api/v1/tags", Some(&admin), serde_json::json!({ "name": "team:dev" })).await;
+    let mut ids = std::collections::HashMap::new();
+    for email in ["ann@example.com", "bob@example.com"] {
+        let (_, v) = env.api_json("POST", "/api/v1/users", Some(&admin), serde_json::json!({ "email": email, "password": "correct horse battery" })).await;
+        let id = v["user"]["id"].as_str().unwrap().to_string();
+        env.api_json("PATCH", &format!("/api/v1/users/{id}"), Some(&admin), serde_json::json!({ "tags": ["team:dev"] })).await;
+        ids.insert(email, id);
+    }
+    let ann = sign_in(&env, "ann@example.com", "correct horse battery").await;
+    // Bob's machine publishes: `db` and `box` for team:dev, `web` too, and `mine` for himself only.
+    let body = serde_json::json!({ "owner_user_id": ids["bob@example.com"], "allow_public": false });
+    let (_, v) = env.api_json("POST", "/api/v1/enrollments", Some(&admin), body).await;
+    let (url, ca) = (env.server_url(), env.ca_path.to_string_lossy().to_string());
+    env.cli_ok(&["login", "--server", &url, "--token", v["enrollment_token"].as_str().unwrap(), "--ca-cert", &ca, "--name", "bobs-box"]).await;
+    let (echo, app) = (common::tcp_echo_app().await, common::http_app(Arc::new(tokio::sync::Notify::new())).await);
+    add_json(&env, &[&echo.port.to_string(), "--tcp", "--name", "db", "--tag", "team:dev"]).await;
+    add_json(&env, &[&echo.port.to_string(), "--tcp", "--name", "mine"]).await;
+    add_json(&env, &[&app.port.to_string(), "--name", "web", "--tag", "team:dev", "--no-verify"]).await;
+    let sshd = common::Sshd::start(&env.root, "").await;
+    if let Some(sshd) = &sshd {
+        add_json(&env, &[&sshd.port.to_string(), "--ssh", "--name", "box", "--tag", "team:dev"]).await;
+    } else {
+        assert!(std::env::var_os("CI").is_none(), "CI needs OpenSSH's server and client for this test");
+        eprintln!("no OpenSSH here: no SSH machine in this test");
+    }
+
+    // What Ann's pass reads is the list her API token reads: one list, one shape.
+    let token = api_token(&env, &ann).await;
+    let (status, pass) = env.api_json("POST", "/api/v1/passes", Some(&token), serde_json::json!({})).await;
+    assert_eq!(status, StatusCode::CREATED, "{pass}");
+    let by_pass = env.api("GET", "/api/v1/apps", pass["pass"].as_str()).await.1;
+    let by_token = env.api("GET", "/api/v1/apps", Some(&token)).await.1;
+    assert_eq!(by_pass, by_token);
+    assert_eq!(by_pass["domain"].as_str(), Some(BASE), "{by_pass}");
+    let listed = |name: &str| by_pass["apps"].as_array().unwrap().iter().find(|a| a["name"] == name).cloned();
+    assert_eq!(listed("db").map(|a| (a["reach"].clone(), a["port"].clone())), Some((Value::Bool(true), serde_json::json!(echo.port))), "{by_pass}");
+    assert_eq!(listed("web").map(|a| (a["reach"].clone(), a.get("port").cloned())), Some((Value::Bool(false), None)), "{by_pass}");
+    assert!(listed("mine").is_none(), "{by_pass}");
+    if sshd.is_some() {
+        assert_eq!(listed("box").map(|a| (a["reach"].clone(), a["port"].clone())), Some((Value::Bool(true), serde_json::json!(22))), "{by_pass}");
+    }
+
+    // `up` with nothing typed reaches exactly the apps marked `reach`, at their own ports.
+    let mut up = env.cli_spawn(&["up", "--no-admin", "--api-token", &token, "--json"]);
+    let line = up_line(&mut up).await;
+    let mut names: Vec<&str> = line["apps"].as_array().unwrap().iter().filter_map(|a| a["name"].as_str()).collect();
+    names.sort_unstable();
+    assert_eq!(names, if sshd.is_some() { vec!["box", "db"] } else { vec!["db"] }, "{line}");
+    assert_eq!(line["signed_in"], true, "{line}");
+    assert_eq!(tcp_roundtrip_at(app_at(&line, "db"), b"listed").await, b"listed");
+    // The SSH machine, at the address `up` gave it: its own sshd answers, and Ann's key logs in.
+    if let Some(sshd) = &sshd {
+        let person = sshd.person("ann", gateway, true).await;
+        let at = app_at(&line, "box");
+        let mut cmd = tokio::process::Command::new("ssh");
+        cmd.arg("-F").arg("/dev/null").arg("-i").arg(sshd.dir.join("ann_key")).arg("-o").arg(format!("UserKnownHostsFile={}", sshd.dir.join("ann_up_known").display()));
+        cmd.args(["-o", "StrictHostKeyChecking=accept-new", "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-o", "ConnectTimeout=15", "-p", &at.port().to_string()]);
+        cmd.arg(format!("{}@{}", common::Sshd::login(), at.ip())).arg("echo reached over up").stdin(std::process::Stdio::null()).kill_on_drop(true);
+        let out = tokio::time::timeout(Duration::from_secs(30), common::finished(&mut cmd)).await.expect("ssh took too long").unwrap();
+        assert!(String::from_utf8_lossy(&out.stdout).contains("reached over up"), "{} {}", String::from_utf8_lossy(&out.stderr), person.public);
+    }
+    // Someone else's app, and a website, are refused by name before anything is set up.
+    for name in ["mine", "web"] {
+        let out = env.cli(&["up", name, "--no-admin", "--api-token", &token, "--json"]).await;
+        assert_eq!(last_json(&out)["error"]["code"].as_str(), Some("not_found"), "{name}: {out:?}");
+    }
+
+    // Shared while up runs, an app appears (the list is read again every 30 s); taken away, it goes.
+    add_json(&env, &[&echo.port.to_string(), "--tcp", "--name", "late", "--tag", "team:dev"]).await;
+    let late = || async {
+        let list = env.cli_json(&["list", "--json"]).await;
+        list["up"]["apps"].as_array().and_then(|a| a.iter().find(|a| a["name"] == "late").cloned())
+    };
+    env.eventually("late to appear", Duration::from_secs(45), || async { late().await.is_some() }).await;
+    let at: std::net::SocketAddr = late().await.map(|a| format!("{}:{}", a["address"].as_str().unwrap(), a["port"])).unwrap().parse().unwrap();
+    assert_eq!(tcp_roundtrip_at(at, b"late").await, b"late");
+    env.cli_ok(&["remove", "late"]).await;
+    assert!(tcp_roundtrip_at(at, b"gone?").await.is_empty());
+    env.eventually("late to go", Duration::from_secs(25), || async { late().await.is_none() }).await;
+    assert_eq!(tcp_roundtrip_at(app_at(&line, "db"), b"carries on").await, b"carries on");
+    env.cli_ok(&["down"]).await;
+    let out = tokio::time::timeout(Duration::from_secs(20), up.wait_with_output()).await.unwrap().unwrap();
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains("late is here now") && said.contains("late went"), "{said}");
     env.cli_ok(&["agent", "stop"]).await;
 }
 
@@ -1895,13 +2004,13 @@ async fn rdp_desktops() {
     junk.send(Message::binary(b"GET / HTTP/1.1\r\n\r\n".to_vec())).await.unwrap();
     assert!(desktop_echo(&mut junk, b"x").await.is_none_or(|b| ironrdp_rdcleanpath::RDCleanPathPdu::from_der(&b).is_ok()));
 
-    // A Remote Desktop client gets there with `magicpipes connect`.
+    // A Remote Desktop client gets there through `magicpipes up`.
     let token = api_token(&env, &ann).await;
-    let mut connect = env.cli_spawn(&["connect", "pc", "--api-token", &token, "--json"]);
-    let local = connect_port(&mut connect).await;
+    let mut connect = env.cli_spawn(&["up", "pc", "--no-admin", "--api-token", &token, "--json"]);
+    let local = app_at(&up_line(&mut connect).await, "pc");
     {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let mut c = tokio::net::TcpStream::connect(("127.0.0.1", local)).await.unwrap();
+        let mut c = tokio::net::TcpStream::connect(local).await.unwrap();
         c.write_all(&RDP_REQUEST).await.unwrap();
         let mut answer = [0u8; RDP_CONFIRM.len()];
         tokio::time::timeout(Duration::from_secs(20), c.read_exact(&mut answer)).await.unwrap().unwrap();
@@ -2036,13 +2145,13 @@ async fn vnc_desktops() {
     assert_eq!(closed, Some(CloseCode::Library(4502)));
     as_vnc.store(true, Ordering::SeqCst);
 
-    // A VNC viewer gets there with `magicpipes connect`.
+    // A VNC viewer gets there through `magicpipes up`.
     let token = api_token(&env, &ann).await;
-    let mut connect = env.cli_spawn(&["connect", "pi", "--api-token", &token, "--json"]);
-    let local = connect_port(&mut connect).await;
+    let mut connect = env.cli_spawn(&["up", "pi", "--no-admin", "--api-token", &token, "--json"]);
+    let local = app_at(&up_line(&mut connect).await, "pi");
     {
         use tokio::io::AsyncReadExt;
-        let mut c = tokio::net::TcpStream::connect(("127.0.0.1", local)).await.unwrap();
+        let mut c = tokio::net::TcpStream::connect(local).await.unwrap();
         let mut greeting = [0u8; 12];
         tokio::time::timeout(Duration::from_secs(20), c.read_exact(&mut greeting)).await.unwrap().unwrap();
         assert_eq!(&greeting, b"RFB 003.008\n");

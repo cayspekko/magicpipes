@@ -10,7 +10,7 @@
 //! | `agent-start.lock` | shared locks held by commands waiting for an agent to start |
 //! | `agent.pid`   | pid of the running agent                         |
 //! | `agent.log`   | background agent log                             |
-//! | `connect.json`| `magicpipes connect`'s passes, one per server (0600) |
+//! | `connect.json`| `magicpipes up`'s connect passes, one per server (0600) |
 //! | `addresses.json` | `magicpipes up`'s address and port for each app, and the domain approved for names, per server; whether a redirect table may be left (0600) |
 
 use std::io::Write;

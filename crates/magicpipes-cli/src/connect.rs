@@ -1,24 +1,22 @@
-//! `magicpipes connect`: reach a private TCP or UDP tunnel, or a remote desktop, from this computer, as yourself.
+//! Reaching a private app from this computer, as yourself: the listener loops `magicpipes up`
+//! (`crate::up`) serves its apps with, and the [`Link`] to the server they share. (`magicpipes
+//! connect`, which served one app with them, is retired.)
 //!
-//! It listens here and, for each local connection (TCP) or local client (UDP), makes an HTTPS
-//! connection to the server's management address and upgrades it with a connect pass
-//! (`GET /api/v1/connect/<name>`; `data::connect` on the server). After that the connection is
-//! the tunnel's: raw bytes for TCP, and for UDP each datagram behind its `u16` length, as the agent
-//! carries them.
-//!
-//! `magicpipes up` (`crate::up`) serves many tunnels at once through the same [`Link`] and the
-//! same loops ([`serve_tcp`], [`serve_udp`]), sharing one budget of open connections, in the
-//! agent: the command signs in, and the agent uses the pass it kept.
+//! For each local connection (TCP) or local client (UDP), a listener makes an HTTPS connection to
+//! the server's management address and upgrades it with a connect pass (`GET
+//! /api/v1/connect/<name>`; `data::connect` on the server). After that the connection is the
+//! tunnel's: raw bytes for TCP and SSH, and for UDP each datagram behind its `u16` length, as the
+//! agent carries them. Every app shares one budget of open connections.
 //!
 //! A pass comes from signing in: approved in a browser, on this computer or any other, and kept in
-//! `connect.json` until it expires. For scripts, an API token (`MAGICPIPES_API_TOKEN`) is traded for
-//! a short pass instead, and again before that one expires. The agent plays no part, so a computer
-//! that was never enrolled can connect.
+//! `connect.json` until it expires; `up` signs in in the command, and the agent uses the pass it
+//! kept. For scripts, an API token (`MAGICPIPES_API_TOKEN`) is traded for a short pass instead, and
+//! again before that one expires. The machine's own enrollment plays no part, so a computer that was
+//! never enrolled can reach apps.
 
 use std::collections::HashMap;
 use std::io::IsTerminal;
 use std::net::SocketAddr;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -28,7 +26,7 @@ use http_body_util::Full;
 use hyper_util::rt::TokioIo;
 use magicpipes_core::error::ErrorCode;
 use magicpipes_core::mux::COPY_BUFFER;
-use magicpipes_core::proto::{self, CONNECT_PATH, CONNECT_PROTOCOL, Kind};
+use magicpipes_core::proto::{self, CONNECT_PATH, CONNECT_PROTOCOL};
 use magicpipes_core::unix_now;
 use rustls::ClientConfig;
 use serde_json::{Value, json};
@@ -56,17 +54,6 @@ const RENEW_BEFORE_SECS: i64 = 300;
 const REFRESH_AFTER_SECS: i64 = 900;
 /// Time for a connection's handshake, which includes the agent reaching its service.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
-
-pub struct Options {
-    pub tunnel: String,
-    pub local: Option<SocketAddr>,
-    pub server: Option<String>,
-    pub ca_cert: Option<PathBuf>,
-    pub no_browser: bool,
-    pub api_token: Option<String>,
-    pub json: bool,
-    pub quiet: bool,
-}
 
 /// What a sign-in approved in a browser is for, in the words the CLI shows.
 pub struct SignIn<'a> {
@@ -134,16 +121,7 @@ pub(crate) fn error_from(status: StatusCode, v: &Value, otherwise: &str) -> Erro
 }
 
 fn outdated() -> ErrorInfo {
-    ErrorInfo::new(ErrorCode::ServerOutdated, "this server doesn't offer magicpipes connect; it needs a newer magicpipesd")
-}
-
-/// A tunnel's name as typed: its name, or its name under the base domain.
-fn tunnel_name(asked: &str) -> Result<String, ErrorInfo> {
-    let name = asked.trim().trim_end_matches('.');
-    if name.is_empty() || name.len() > 253 || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.') {
-        return Err(ErrorInfo::new(ErrorCode::InvalidName, format!("'{asked}' isn't a tunnel's name")));
-    }
-    Ok(name.to_ascii_lowercase())
+    ErrorInfo::new(ErrorCode::ServerOutdated, "this server doesn't let people reach private apps from their computers; it needs a newer magicpipesd")
 }
 
 /// Whether a pass traded for an API token is presented once more, with `left` seconds to go and
@@ -153,7 +131,7 @@ fn token_pass_serves(left: i64, held: i64) -> bool {
     left > RENEW_BEFORE_SECS && held < REFRESH_AFTER_SECS
 }
 
-/// How `connect` or `up` reaches the server and signs in.
+/// How `up` reaches the server and signs in.
 pub(crate) struct LinkOptions<'a> {
     pub server: Option<&'a str>,
     /// An extra CA certificate to trust (PEM).
@@ -161,17 +139,11 @@ pub(crate) struct LinkOptions<'a> {
     pub api_token: Option<&'a str>,
     pub no_browser: bool,
     pub quiet: bool,
-    /// The command to run again to sign in, in messages: `connect` or `up`.
+    /// The command to run again to sign in, in messages: `up`.
     pub command: &'static str,
     /// It may sign in, in a browser: a command, which has a terminal. Never the agent, which only
     /// uses the pass a command kept.
     pub interactive: bool,
-}
-
-/// What the server says a tunnel is, for someone who may connect to it.
-pub(crate) struct Found {
-    pub kind: Kind,
-    pub online: bool,
 }
 
 /// The server, and the pass this computer connects with.
@@ -187,6 +159,9 @@ pub(crate) struct Link {
     /// The pass in use, when it expires and when this run got it. Held while one is renewed, so
     /// one at a time is.
     pass: tokio::sync::Mutex<Option<(String, i64, i64)>>,
+    /// The last signed-in pass the server refused, never presented again: each refusal counts
+    /// against this address's failed attempts, so a dead pass is dropped, not retried.
+    refused: std::sync::Mutex<Option<String>>,
 }
 
 impl Link {
@@ -214,7 +189,8 @@ impl Link {
         // An API token stands for its own person, whoever signed in on this computer.
         let pass = if api_token.is_none() { saved.map(|s| (s.pass, s.expires_at, unix_now())) } else { None };
         let (no_browser, quiet, command, interactive) = (o.no_browser, o.quiet, o.command, o.interactive);
-        Ok(Self { server, tls, ca_pem, api_token, no_browser, quiet, command, interactive, pass: tokio::sync::Mutex::new(pass) })
+        let (pass, refused) = (tokio::sync::Mutex::new(pass), std::sync::Mutex::new(None));
+        Ok(Self { server, tls, ca_pem, api_token, no_browser, quiet, command, interactive, pass, refused })
     }
 
     /// The server's management URL.
@@ -286,40 +262,25 @@ impl Link {
         Ok(())
     }
 
+    /// Drops a signed-in pass the server refused, so that no connection presents it again; with an
+    /// API token, a new pass is traded for it instead.
+    async fn drop_refused(&self, pass: &str) {
+        if self.api_token.is_some() {
+            return;
+        }
+        let mut current = self.pass.lock().await;
+        if current.as_ref().is_some_and(|(p, ..)| p == pass) {
+            *current = None;
+        }
+        *self.refused.lock().unwrap_or_else(|e| e.into_inner()) = Some(pass.to_string());
+    }
+
     /// Forgets a pass the server no longer takes.
     async fn forget(&self) {
         *self.pass.lock().await = None;
         let mut saved = ConnectPasses::load();
         if saved.passes.remove(&self.server).is_some() {
             let _ = saved.save();
-        }
-    }
-
-    /// What the tunnel is and whether it's online, signing in first when this computer has no pass
-    /// that will last a while.
-    pub(crate) async fn find(&self, name: &str) -> Result<Found, ErrorInfo> {
-        let mut signed_in = false;
-        loop {
-            let lasting = self.pass.lock().await.as_ref().is_some_and(|(_, expires, _)| expires - unix_now() > RENEW_BEFORE_SECS);
-            if self.api_token.is_none() && !lasting {
-                self.sign_in().await?;
-                signed_in = true;
-            }
-            let pass = self.pass().await?;
-            let path = format!("{CONNECT_PATH}{name}");
-            let (status, v) = https::call(&self.server, Method::GET, &path, &self.tls, Some(&pass), None).await.map_err(|e| crate::unreachable_server(&e))?;
-            if status.is_success() {
-                // An RDP tunnel is TCP to a Remote Desktop client.
-                let kind = serde_json::from_value::<Kind>(v["kind"].clone()).ok().filter(|k| k.has_port() || k.is_desktop());
-                let kind = kind.ok_or_else(|| ErrorInfo::new(ErrorCode::Protocol, "unexpected answer about the tunnel"))?;
-                return Ok(Found { kind, online: v["online"].as_bool().unwrap_or(true) });
-            }
-            // Signed out everywhere, or a pass from before the server's key changed.
-            if status == StatusCode::UNAUTHORIZED && self.api_token.is_none() && !signed_in {
-                self.forget().await;
-                continue;
-            }
-            return Err(error_from(status, &v, "the server refused"));
         }
     }
 
@@ -337,14 +298,23 @@ impl Link {
                 self.sign_in().await?;
                 again = false;
             }
+            // The agent, its pass refused: only a new one a command kept is worth presenting.
+            if self.api_token.is_none() && !self.interactive && self.pass.lock().await.is_none() && !self.reload().await {
+                return Err(signed_out(self.command));
+            }
             let pass = self.pass().await?;
-            let (status, protocol, v) =
-                https::exchange(&self.server, Method::GET, proto::APPS_PATH, &self.tls, Some(&pass), None, limit).await.map_err(|e| crate::unreachable_server(&e))?;
+            let (status, protocol, v) = https::exchange(&self.server, Method::GET, proto::APPS_PATH, &self.tls, Some(&pass), None, limit).await.map_err(|e| match e.downcast_ref::<https::TooLarge>() {
+                Some(big) => ErrorInfo::new(ErrorCode::Protocol, format!("the server's list of apps was refused: {big}")),
+                None => crate::unreachable_server(&e),
+            })?;
             if protocol.is_none_or(|p| p < proto::APPS_PROTOCOL) {
                 return Err(ErrorInfo::new(ErrorCode::ServerOutdated, "this server is too old to list your apps for magicpipes up; it needs a newer magicpipesd"));
             }
             if status.is_success() {
                 return Ok(v);
+            }
+            if status == StatusCode::UNAUTHORIZED {
+                self.drop_refused(&pass).await;
             }
             if status == StatusCode::UNAUTHORIZED && self.api_token.is_none() && again {
                 again = false;
@@ -360,14 +330,15 @@ impl Link {
     }
 
     /// The agent's way to a new sign-in: the pass a command kept in `connect.json`, if it's another
-    /// than the one refused. Read off the agent's other threads.
+    /// than the one in use and the one refused. Read off the agent's other threads.
     #[cfg(unix)]
     async fn reload(&self) -> bool {
         let server = self.server.clone();
         let saved = tokio::task::spawn_blocking(move || ConnectPasses::load().passes.remove(&server)).await.ok().flatten();
         let mut current = self.pass.lock().await;
+        let refused = self.refused.lock().unwrap_or_else(|e| e.into_inner()).clone();
         match saved {
-            Some(s) if current.as_ref().is_none_or(|(p, ..)| *p != s.pass) && s.expires_at > unix_now() => {
+            Some(s) if current.as_ref().is_none_or(|(p, ..)| *p != s.pass) && refused.as_deref() != Some(s.pass.as_str()) && s.expires_at > unix_now() => {
                 *current = Some((s.pass, s.expires_at, unix_now()));
                 true
             }
@@ -395,6 +366,9 @@ impl Link {
                 return Ok(TokioIo::new(upgraded));
             }
             let status = resp.status();
+            if status == StatusCode::UNAUTHORIZED {
+                self.drop_refused(&pass).await;
+            }
             let v = https::read_json(resp).await.unwrap_or(Value::Null);
             Err(error_from(status, &v, "the server refused the connection"))
         };
@@ -429,27 +403,17 @@ fn failed(e: ErrorInfo, what: &str, s: &Serving) {
     }
 }
 
-/// Where lines about connections that failed go.
+/// Where lines about connections that failed go: whatever the agent passes them on to (`up`).
 #[derive(Clone)]
-pub(crate) enum Say {
-    /// To this terminal (`connect`), through `shown`; nowhere with `--quiet`.
-    Terminal { quiet: bool },
-    /// To whatever the agent passes them on to (`up`).
-    #[cfg_attr(not(unix), allow(dead_code))]
-    To(Arc<dyn Fn(String) + Send + Sync>),
-}
+pub(crate) struct Say(pub Arc<dyn Fn(String) + Send + Sync>);
 
 impl Say {
     fn line(&self, text: impl FnOnce() -> String) {
-        match self {
-            Say::Terminal { quiet: true } => {}
-            Say::Terminal { quiet: false } => eprintln!("{}", crate::shown(&text())),
-            Say::To(to) => to(text()),
-        }
+        (self.0)(text())
     }
 }
 
-/// One tunnel's listener, as `connect` and `up` serve it.
+/// One tunnel's listener, as `up` serves it.
 pub(crate) struct Serving {
     pub link: Arc<Link>,
     pub name: Arc<str>,
@@ -473,54 +437,6 @@ impl Serving {
             (true, _) => format!("Datagrams from {peer} to {} couldn't get through", self.name),
             (false, _) => format!("Datagrams from {peer} couldn't get through"),
         }
-    }
-}
-
-pub async fn run(o: Options) -> Result<(), ErrorInfo> {
-    let name = tunnel_name(&o.tunnel)?;
-    let options = LinkOptions {
-        server: o.server.as_deref(),
-        ca_pem: read_ca(o.ca_cert.as_deref())?,
-        api_token: o.api_token.as_deref(),
-        no_browser: o.no_browser,
-        quiet: o.quiet,
-        command: "connect",
-        interactive: true,
-    };
-    let link = Link::new(&options)?;
-    let Found { kind, online, .. } = link.find(&name).await?;
-    let local = o.local.unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 0)));
-    let cannot_listen = |e: std::io::Error| ErrorInfo::new(ErrorCode::InvalidPort, format!("can't listen on {local}: {e}. Choose another with --local"));
-    let (link, name): (Arc<Link>, Arc<str>) = (Arc::new(link), name.into());
-    let (fatal, mut ended) = mpsc::channel(1);
-    let (open, say) = (Arc::new(Semaphore::new(MAX_OPEN)), Say::Terminal { quiet: o.quiet });
-    let serving = Serving { link: link.clone(), name: name.clone(), open, fatal, named: false, say, ended: CancellationToken::new() };
-    let (bound, serving) = match kind {
-        Kind::Udp => {
-            let socket = UdpSocket::bind(local).await.map_err(cannot_listen)?;
-            let bound = socket.local_addr().map_err(cannot_listen)?;
-            (bound, futures_util::future::Either::Left(serve_udp(serving, socket)))
-        }
-        _ => {
-            let listener = TcpListener::bind(local).await.map_err(cannot_listen)?;
-            let bound = listener.local_addr().map_err(cannot_listen)?;
-            (bound, futures_util::future::Either::Right(serve_tcp(serving, listener)))
-        }
-    };
-    if o.json {
-        // One line, so a script can read it and carry on while this keeps running.
-        println!("{}", json!({ "tunnel": &*name, "kind": kind, "local": bound.to_string(), "server": link.server(), "online": online }));
-    } else {
-        println!("Forwarding {bound} to {name} ({}), as you, through {}.\nPress Ctrl+C to stop.", kind.to_string().to_uppercase(), link.server());
-    }
-    if !online && !o.quiet {
-        eprintln!("Warning: the machine serving {name} is offline right now; connections fail until it's back.");
-    }
-    tokio::select! {
-        _ = serving => Ok(()),
-        _ = platform::interrupt() => Ok(()),
-        _ = platform::terminate() => Ok(()),
-        e = ended.recv() => Err(e.map(|(_, e)| e).unwrap_or_else(|| signed_out("connect"))),
     }
 }
 
@@ -648,15 +564,6 @@ async fn udp_flow(remote: TokioIo<hyper::upgrade::Upgraded>, socket: &UdpSocket,
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn tunnel_names_as_typed() {
-        assert_eq!(tunnel_name("db").unwrap(), "db");
-        assert_eq!(tunnel_name(" DB.example.com. ").unwrap(), "db.example.com");
-        for bad in ["", "a/b", "a b", "../x", "a?b", "a#b", "%2e"] {
-            assert!(tunnel_name(bad).is_err(), "{bad:?}");
-        }
-    }
 
     /// SEC-032's 6a: with an 8-hour pass, every connection is opened with one got in the last 15
     /// minutes, so it has at least 7 hours 45 minutes; an older server's 15-minute pass is renewed

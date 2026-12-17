@@ -168,10 +168,26 @@ pub async fn exchange(
         let resp = send(stream, req).await?;
         let status = resp.status();
         let protocol = resp.headers().get(magicpipes_core::proto::PROTOCOL_HEADER).and_then(|v| v.to_str().ok()).and_then(|v| v.trim().parse().ok());
-        anyhow::Ok((status, protocol, read_json_at_most(resp, limit).await?))
+        let body = http_body_util::Limited::new(resp.into_body(), limit).collect().await.map_err(|e| match e.downcast::<http_body_util::LengthLimitError>() {
+            Ok(_) => anyhow::Error::new(TooLarge(limit)),
+            Err(e) => anyhow!("reading the server's answer: {e}"),
+        })?;
+        anyhow::Ok((status, protocol, serde_json::from_slice(&body.to_bytes()).unwrap_or(serde_json::Value::Null)))
     };
     tokio::time::timeout(Duration::from_secs(30), exchange).await.map_err(|_| anyhow!("request timed out"))?
 }
+
+/// An answer longer than the limit [`exchange`] was given: the server's doing, not the network's.
+#[derive(Debug)]
+pub struct TooLarge(pub usize);
+
+impl std::fmt::Display for TooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the server's answer is longer than {} KiB", self.0 / 1024)
+    }
+}
+
+impl std::error::Error for TooLarge {}
 
 /// A response's JSON body, at most 64 KiB; `null` if it isn't JSON.
 pub async fn read_json(resp: Response<Incoming>) -> anyhow::Result<serde_json::Value> {

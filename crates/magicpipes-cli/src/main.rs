@@ -2,6 +2,8 @@
 
 mod agent;
 mod client;
+// Only `up` serves apps, and it isn't on Windows yet.
+#[cfg_attr(not(unix), allow(dead_code))]
 mod connect;
 mod declared;
 mod https;
@@ -40,8 +42,7 @@ use crate::state::AgentConfig;
   magicpipes add --serve ./public                    Share a folder
   magicpipes add 22 --tcp --allow-cidr 203.0.113.0/24   Open a raw TCP port to one network
   magicpipes add 5432 --tcp --tag team:dev           A private TCP tunnel, for people with that tag
-  magicpipes connect db --local 5432                 Reach a private TCP or UDP tunnel from here
-  magicpipes up db:5432 office-pc --domain t.example.com   Reach private apps by name
+  magicpipes up                                      Reach the apps you may open, by name, from here
   magicpipes probe                                   Check your tunnels' addresses from here
   magicpipes list                                    See what's running
   magicpipes remove <name>                           Stop one
@@ -128,7 +129,7 @@ enum Command {
   magicpipes add --serve ./public             Share a folder
   magicpipes add --shell -- htop              Let people watch a program
   magicpipes add 5432 --tcp --allow-cidr 203.0.113.0/24
-  magicpipes add 5432 --tcp --tag team:dev    No public port: they use `magicpipes connect`
+  magicpipes add 5432 --tcp --tag team:dev    No public port: they use `magicpipes up`
   magicpipes add 22 --ssh --tag team:dev      Log in with `ssh -J`, with people sharing that tag
   magicpipes add 3389 --rdp --tag team:dev    A remote desktop in the browser, for people with that tag
   magicpipes add 5900 --vnc --tag team:dev    The same for a VNC server: Linux, a Mac, a Raspberry Pi
@@ -157,12 +158,12 @@ Run it again with other options to change a tunnel.")]
         ssh: bool,
         /// Open this machine's (or --host's) Remote Desktop in the browser, from the server's
         /// management page. Always private: you, and people sharing a --tag with it, who then sign in
-        /// to Windows as usual. Remote Desktop clients reach it with `magicpipes connect`.
+        /// to Windows as usual. Remote Desktop clients reach it with `magicpipes up`.
         #[arg(long, conflicts_with_all = ["serve", "shell", "udp", "tcp", "ssh", "unix", "public", "hostname", "no_verify"])]
         rdp: bool,
         /// Open this machine's (or --host's) VNC server in the browser, from the server's
         /// management page. Always private: you, and people sharing a --tag with it, then the VNC
-        /// server's own password if it has one. VNC viewers reach it with `magicpipes connect`.
+        /// server's own password if it has one. VNC viewers reach it with `magicpipes up`.
         #[arg(long, conflicts_with_all = ["serve", "shell", "udp", "tcp", "ssh", "rdp", "unix", "public", "hostname", "no_verify"])]
         vnc: bool,
         /// Publish a UDP port (udp://host:port); datagrams go to the local UDP port.
@@ -212,7 +213,7 @@ Run it again with other options to change a tunnel.")]
         #[arg(last = true, value_name = "PROGRAM")]
         command: Vec<String>,
         /// Only you, and people sharing a --tag with it, can open it, after signing in. A private
-        /// --tcp/--udp tunnel has no public port: people reach it with `magicpipes connect`. Default
+        /// --tcp/--udp tunnel has no public port: people reach it with `magicpipes up`. Default
         /// for machines enrolled once the server has user accounts.
         #[arg(long, conflicts_with_all = ["public", "remote_port", "allow_cidr", "allow_any"])]
         private: bool,
@@ -261,15 +262,8 @@ Run it again with other options to change a tunnel.")]
         #[command(flatten)]
         out: Output,
     },
-    /// Reach a private TCP or UDP tunnel from this computer: listens here and passes each
-    /// connection through the server, as you, until stopped.
-    #[command(after_help = "Examples:
-  magicpipes connect db                    Listen on a free local port, and print it
-  magicpipes connect db --local 5432       Then: psql -h 127.0.0.1 -p 5432
-  MAGICPIPES_API_TOKEN=tok_... magicpipes connect db --local 5432   In a script
-
-The first time, it signs you in: approve it in a browser on this computer, or on any other
-device with the address and code it prints. That lasts as long as a browser session.")]
+    /// Gone: `magicpipes up <name>` reaches an app now (with --no-admin, at a port of its own).
+    #[command(hide = true)]
     Connect {
         /// The tunnel's name.
         tunnel: String,
@@ -295,26 +289,28 @@ device with the address and code it prints. That lasts as long as a browser sess
         #[command(flatten)]
         out: Output,
     },
-    /// Reach private apps from this computer at addresses and names of their own, through the
-    /// server, as you, until stopped (macOS and Linux). The agent does the reaching.
+    /// Reach the private apps you may open from this computer, at addresses and names of their own,
+    /// through the server, as you, until stopped (macOS and Linux). The agent does the reaching.
     #[command(after_help = "Examples:
-  magicpipes up db:5432 office-pc --domain t.example.com   Then: psql -h db.t.example.com
-  magicpipes up db.t.example.com:5432 nas.t.example.com:22  The domain typed in full instead
-  magicpipes up db --no-admin --json                        No administrator rights: an address and port each
-  magicpipes up db --no-admin --detach                      Return at once; the agent stays up
-  magicpipes down                                           Disconnect, from another terminal
+  magicpipes up                          Every app you may open. Then: psql -h db.t.example.com
+  magicpipes up db office-pc             Only these
+  magicpipes up --no-admin --json        No administrator rights: an address and port each
+  magicpipes up db --no-admin --detach   Return at once; the agent stays up
+  magicpipes down                        Disconnect, from another terminal
 
-Names and usual ports need administrator rights: it asks for your password through sudo, and only
-a small helper holds them. A TCP or UDP app without :PORT is at a port of its own, shown in the
-list. Signing in works as for `magicpipes connect`. The agent starts if it isn't running, on a
-machine not enrolled too.")]
+The server lists the apps you may open, with their kinds and ports, and the domain their names are
+under; the first time, you're asked to approve that domain for this computer. Names and usual ports
+need administrator rights: it asks for your password through sudo, and only a small helper holds
+them. Apps shared with you later appear by themselves, and those no longer shared go. The first
+time, it signs you in: approve it in a browser on this computer, or on any other device with the
+address and code it prints. The agent starts if it isn't running, on a machine not enrolled too.")]
     Up {
-        /// The apps: each a tunnel's name, or its name under the domain, with :PORT for the port
-        /// it should be at (RDP and VNC default to 3389 and 5900).
-        #[arg(value_name = "NAME[:PORT]")]
+        /// Only these apps: each a tunnel's name, or its name under the server's domain. None: every
+        /// app you may open.
+        #[arg(value_name = "NAME")]
         names: Vec<String>,
-        /// The domain names are made under, such as t.example.com (also: type a name in full). Kept
-        /// for the server; needed again only to change it.
+        /// Approve the domain the server's names are under, such as t.example.com, without being
+        /// asked (for scripts). Kept for the server; asked again only if the server names another.
         #[arg(long, value_name = "DOMAIN")]
         domain: Option<String>,
         /// No administrator rights: no names, and each app at a port of its own above 1024 (on
@@ -734,17 +730,7 @@ async fn dispatch(cmd: Command) -> ExitCode {
             let (req, out) = add_request(cmd).expect("an add command");
             (out, add(req, out).await)
         }
-        Command::Connect { tunnel, local, server, ca_cert, no_browser, api_token, api_token_file, out } => {
-            let api_token = match api_token_file {
-                Some(path) => std::fs::read_to_string(&path).map(Some).map_err(|e| ErrorInfo::new(ErrorCode::ConfigError, format!("reading {}: {e}", path.display()))),
-                None => Ok(api_token),
-            };
-            let result = match api_token {
-                Ok(api_token) => connect::run(connect::Options { tunnel, local, server, ca_cert, no_browser, api_token, json: out.json, quiet: out.quiet }).await,
-                Err(e) => Err(e),
-            };
-            (out, result)
-        }
+        Command::Connect { tunnel, local, out, .. } => (out, Err(connect_is_gone(&tunnel, local.is_some()))),
         Command::Up { names, domain, no_admin, no_names, detach, server, ca_cert, no_browser, api_token, api_token_file, out } => {
             let api_token = match api_token_file {
                 Some(path) => std::fs::read_to_string(&path).map(Some).map_err(|e| ErrorInfo::new(ErrorCode::ConfigError, format!("reading {}: {e}", path.display()))),
@@ -822,10 +808,17 @@ async fn dispatch(cmd: Command) -> ExitCode {
     }
 }
 
-/// `up` and `down` on Windows, until they come there (docs/PRIVATE-CLIENT.md, phase 15d).
+/// `up` and `down` on Windows, until they come there (docs/PRIVATE-CLIENT.md, phases 15c and 15f).
 #[cfg(not(unix))]
 fn not_on_windows(command: &str) -> ErrorInfo {
-    ErrorInfo::new(ErrorCode::Unsupported, format!("magicpipes {command} isn't on Windows yet; use magicpipes connect for one app at a time"))
+    ErrorInfo::new(ErrorCode::Unsupported, format!("magicpipes {command} isn't on Windows yet"))
+}
+
+/// `magicpipes connect`, retired with 15c: one line saying what does it now.
+fn connect_is_gone(tunnel: &str, local: bool) -> ErrorInfo {
+    let name = shown(tunnel);
+    let how = if local { format!("magicpipes up {name} --no-admin (at a port of its own, which stays the same)") } else { format!("magicpipes up {name}") };
+    ErrorInfo::new(ErrorCode::Unsupported, format!("magicpipes connect is gone: use {how}"))
 }
 
 /// Text from a server (or anything relayed from one), as it may be written to a terminal: every
@@ -1103,7 +1096,7 @@ async fn add(mut req: AddRequest, out: Output) -> Result<(), ErrorInfo> {
         }
     };
     let open_to_anyone = data["allow"].as_array().is_some_and(|a| a.is_empty());
-    // A private TCP or UDP tunnel has no public port: its address is the command that reaches it.
+    // A private TCP or UDP tunnel has no public port: its address is where `magicpipes up` puts it.
     let by_command = kind.has_port() && data.get("public_port").is_none();
     if out.json {
         print_json(&data);
@@ -1154,12 +1147,12 @@ async fn add(mut req: AddRequest, out: Output) -> Result<(), ErrorInfo> {
                     println!("Tunnel active in background. Private: only {who} can reach it, using an SSH key on an account.");
                 } else if kind == Kind::Rdp {
                     println!("Tunnel active in background. Private: only {who} can open it, after signing in here and then to Windows.");
-                    println!("Remote Desktop clients reach it with: magicpipes connect {}", shown_str(&data["name"]));
+                    println!("Remote Desktop clients reach it at {} while magicpipes up runs on their computer.", up_address(&data, 3389));
                 } else if kind == Kind::Vnc {
                     println!("Tunnel active in background. Private: only {who} can open it, after signing in here, then to the VNC server if it asks.");
-                    println!("VNC viewers reach it with: magicpipes connect {}", shown_str(&data["name"]));
+                    println!("VNC viewers reach it at {} while magicpipes up runs on their computer.", up_address(&data, 5900));
                 } else if by_command {
-                    println!("Tunnel active in background. Private: only {who} can reach it, by running that command.");
+                    println!("Tunnel active in background. Private: only {who} can reach it, at that address while magicpipes up runs on their computer.");
                 } else {
                     println!("Tunnel active in background. Private: only {who} can open it, after signing in.");
                 }
@@ -1210,7 +1203,7 @@ async fn add(mut req: AddRequest, out: Output) -> Result<(), ErrorInfo> {
         if kind == Kind::Udp {
             eprintln!();
             if by_command {
-                eprintln!("UDP cannot be verified end to end: datagrams sent through `{url}` now reach the local port.");
+                eprintln!("UDP cannot be verified end to end: datagrams sent to {url} through magicpipes up now reach the local port.");
             } else {
                 eprintln!("UDP cannot be verified end to end: datagrams to {url} now reach the local port.");
             }
@@ -1236,6 +1229,11 @@ async fn add(mut req: AddRequest, out: Output) -> Result<(), ErrorInfo> {
         eprintln!("Pages here open with scripts turned off. If this is a web app or a site you trust, add --site.");
     }
     Ok(())
+}
+
+/// Where `magicpipes up` puts a desktop that `add` just published: its name at its usual port.
+fn up_address(data: &Value, port: u16) -> String {
+    format!("{}:{port}", shown(data["hostname"].as_str().or(data["name"].as_str()).unwrap_or_default()))
 }
 
 async fn list(out: Output) -> Result<(), ErrorInfo> {

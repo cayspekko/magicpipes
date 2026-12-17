@@ -517,6 +517,8 @@ pub struct HostileServer {
     pub other: Arc<Mutex<Vec<String>>>,
     answer: Arc<Mutex<Option<Answer>>>,
     http: Arc<Mutex<(u16, String)>>,
+    /// The protocol version those answers say they're from (`X-MagicPipes-Protocol`), if any.
+    http_protocol: Arc<Mutex<Option<u32>>>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -574,9 +576,10 @@ impl HostileServer {
             other: Arc::default(),
             answer: Arc::default(),
             http: Arc::new(Mutex::new((404, "{}".into()))),
+            http_protocol: Arc::default(),
             task: tokio::spawn(async {}),
         };
-        let (sessions, rpcs, hellos, other, answer, http) = (s.sessions.clone(), s.rpcs.clone(), s.hellos.clone(), s.other.clone(), s.answer.clone(), s.http.clone());
+        let (sessions, rpcs, hellos, other, answer, http) = (s.sessions.clone(), s.rpcs.clone(), s.hellos.clone(), s.other.clone(), s.answer.clone(), (s.http.clone(), s.http_protocol.clone()));
         let task = tokio::spawn(async move {
             loop {
                 let Ok((tcp, _)) = listener.accept().await else { return };
@@ -587,10 +590,13 @@ impl HostileServer {
                     async move {
                         if req.uri().path() != AGENT_CONNECT_PATH {
                             other.lock().unwrap().push(req.uri().path().to_string());
-                            let (status, body) = http.lock().unwrap().clone();
+                            let (status, body) = http.0.lock().unwrap().clone();
                             let mut resp = http::Response::new(http_body_util::Full::new(Bytes::from(body)));
                             *resp.status_mut() = StatusCode::from_u16(status).unwrap();
                             resp.headers_mut().insert(header::CONTENT_TYPE, "application/json".parse().unwrap());
+                            if let Some(v) = *http.1.lock().unwrap() {
+                                resp.headers_mut().insert(PROTOCOL_HEADER, v.to_string().parse().unwrap());
+                            }
                             return Ok::<_, std::convert::Infallible>(resp);
                         }
                         hellos.lock().unwrap().push(req.headers().clone());
@@ -629,6 +635,12 @@ impl HostileServer {
     /// The status and JSON body every request other than the agent's connection gets.
     pub fn http(&self, status: u16, body: &str) {
         *self.http.lock().unwrap() = (status, body.to_string());
+    }
+
+    /// From now on, those answers say they're from a server of protocol `v` (none: an older
+    /// server, which says nothing).
+    pub fn http_protocol(&self, v: Option<u32>) {
+        *self.http_protocol.lock().unwrap() = v;
     }
 
     /// The variables that make `magicpipes` this server's agent.

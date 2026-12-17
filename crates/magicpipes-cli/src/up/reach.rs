@@ -225,7 +225,7 @@ impl Running {
     /// Serves one app's listener on its own task until `stop`, or the `up` ends.
     fn serve_app(self: &Arc<Self>, label: &str, listener: Listener, stop: CancellationToken) {
         let attached = self.attached.clone();
-        let say = Say::To(Arc::new(move |text| notify(&attached, text)));
+        let say = Say(Arc::new(move |text| notify(&attached, text)));
         let s = Serving { link: self.link.clone(), name: label.into(), open: self.open.clone(), fatal: self.fatal.clone(), named: true, say, ended: self.ended.clone() };
         tokio::spawn(async move {
             let serve = async move {
