@@ -1109,6 +1109,9 @@ async fn connect_reaches_private_port_tunnels() {
     let address = format!("db.{BASE}:{}", echo.port);
     assert_eq!((t["status"].as_str(), t["visibility"].as_str(), t["public_url"].as_str()), (Some("ready"), Some("private"), Some(address.as_str())), "{t}");
     assert!(t.get("public_port").is_none() && t.get("reachable").is_none(), "{t}");
+    // Its page says where `up` puts it, as a desktop's does.
+    let page = env.ui(&format!("/tunnels/{}", t["id"].as_str().unwrap()), Some(&ann), None).await.html;
+    assert!(page.contains(&format!("<code>{address}</code><span class=\"sub\">while <code>magicpipes up</code> runs on your computer</span>")), "{page}");
     assert_eq!(add_json(&env, &[&dns.port.to_string(), "--udp", "--name", "dns"]).await["visibility"], "private");
     let out = env.cli(&["add", &echo.port.to_string(), "--tcp", "--name", "open", "--allow-any", "--json"]).await;
     assert_eq!(last_json(&out)["error"]["code"], "public_not_allowed");
@@ -1173,6 +1176,7 @@ async fn connect_reaches_private_port_tunnels() {
     let approve = async |link: &str, ann: &str| {
         let approval = env.ui(link, Some(ann), None).await;
         assert!(approval.html.contains("Sign in on") && approval.html.contains("list and reach the apps you may open"), "{}", approval.html);
+        assert!(approval.html.contains("reaches your apps as you") && !approval.html.contains(r#"<div class="eyebrow">"#), "{}", approval.html);
         let code = link.split("code=").nth(1).unwrap().to_string();
         let done = env.ui("/cli", Some(ann), Some(&[("csrf", &approval.csrf()), ("code", &code), ("answer", "approve")])).await;
         assert!(done.html.contains("carries on by itself"), "{}", done.html);
@@ -1252,6 +1256,10 @@ async fn up_reaches_what_the_apps_list_gives_a_pass() {
         eprintln!("no OpenSSH here: no SSH machine in this test");
     }
 
+    // Ann's Apps page: the address keeps its port in view, and how addresses work is said once.
+    let page = env.ui("/", Some(&ann), None).await.html;
+    assert!(page.contains(&format!(r#"data-copy="db.{BASE}:{port}""#, port = echo.port)) && page.contains(&format!(r#"<span class="p">:{}</span>"#, echo.port)), "{page}");
+    assert_eq!(page.matches("Addresses work while <code>magicpipes up</code> runs on your computer.").count(), 1, "{page}");
     // What Ann's pass reads is the list her API token reads: one list, one shape.
     let token = api_token(&env, &ann).await;
     let (status, pass) = env.api_json("POST", "/api/v1/passes", Some(&token), serde_json::json!({})).await;
@@ -1274,8 +1282,18 @@ async fn up_reaches_what_the_apps_list_gives_a_pass() {
     let mut names: Vec<&str> = line["apps"].as_array().unwrap().iter().filter_map(|a| a["name"].as_str()).collect();
     names.sort_unstable();
     assert_eq!(names, if sshd.is_some() { vec!["box", "db"] } else { vec!["db"] }, "{line}");
-    assert_eq!(line["signed_in"], true, "{line}");
+    assert_eq!((line["signed_in"].as_bool(), line["as"].as_str()), (Some(true), Some("ann@example.com")), "{line}");
     assert_eq!(tcp_roundtrip_at(app_at(&line, "db"), b"listed").await, b"listed");
+    // Whom it's for, and until when, from the agent; every app named in `list` without names.
+    let status = env.cli_json(&["status", "--json"]).await;
+    assert_eq!(status["up"]["as"].as_str(), Some("ann@example.com"), "{status}");
+    assert!(status["up"]["signed_in_until"].as_str().is_some(), "{status}");
+    let text = String::from_utf8_lossy(&env.cli_ok(&["status"]).await.stdout).into_owned();
+    assert!(text.contains(", as ann@example.com, since"), "{text}");
+    let text = String::from_utf8_lossy(&env.cli_ok(&["list"]).await.stdout).into_owned();
+    for name in &names {
+        assert!(text.lines().any(|l| l.trim_start().starts_with(&format!("{name} "))), "{name} isn't named: {text}");
+    }
     // The SSH machine, at the address `up` gave it: its own sshd answers, and Ann's key logs in.
     if let Some(sshd) = &sshd {
         let person = sshd.person("ann", gateway, true).await;
@@ -1310,6 +1328,14 @@ async fn up_reaches_what_the_apps_list_gives_a_pass() {
     let out = tokio::time::timeout(Duration::from_secs(20), up.wait_with_output()).await.unwrap().unwrap();
     let said = String::from_utf8_lossy(&out.stderr);
     assert!(said.contains("late is here now") && said.contains("late went"), "{said}");
+    // `up` itself, without names, names every app on its lines.
+    let out = env.cli_ok(&["up", "--no-admin", "--detach", "--api-token", &token]).await;
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(text.contains("as ann@example.com"), "{text}");
+    for name in &names {
+        assert!(text.lines().any(|l| l.trim_start().starts_with(&format!("{name} "))), "{name} isn't named: {text}");
+    }
+    env.cli_ok(&["down"]).await;
     env.cli_ok(&["agent", "stop"]).await;
 }
 
@@ -1412,7 +1438,7 @@ async fn up_reaches_several_private_apps_at_once() {
     assert_eq!((list["tunnels"].as_array().map(Vec::len), list["up"]["apps"].as_array().map(Vec::len)), (Some(2), Some(2)), "{list}");
     assert_eq!(list["up"]["apps"], line["apps"], "{list}");
     let text = String::from_utf8_lossy(&env.cli_ok(&["list"]).await.stdout).to_string();
-    assert!(text.contains(&format!("Reaching from {} (magicpipes up):", env.server_url())) && text.contains(&db.to_string()), "{text}");
+    assert!(text.contains(&format!("Reaching from {} as ann@example.com (magicpipes up):", env.server_url())) && text.contains(&db.to_string()), "{text}");
     let text = String::from_utf8_lossy(&env.cli_ok(&["status"]).await.stdout).to_string();
     assert!(text.contains("Up:         2 apps from ") && text.contains("(magicpipes up is attached)"), "{text}");
 
@@ -1473,7 +1499,7 @@ async fn up_reaches_several_private_apps_at_once() {
             }
         }
     }
-    let want = format!("Connected to {}, as you. 1 app:\n\n  {dns}  UDP", env.server_url());
+    let want = format!("Connected to {}, as ann@example.com. 1 app:\n\n  dns  {dns}  UDP", env.server_url());
     assert!(text.starts_with(&want) && text.ends_with("\nPress Ctrl+C to disconnect.\n"), "{text}");
     // Ctrl+C: the command asks the agent to go down, and ends once it has, saying nothing.
     unsafe { libc::kill(up.id().unwrap() as i32, libc::SIGINT) };

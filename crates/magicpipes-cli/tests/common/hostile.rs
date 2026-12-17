@@ -519,6 +519,10 @@ pub struct HostileServer {
     http: Arc<Mutex<(u16, String)>>,
     /// The protocol version those answers say they're from (`X-MagicPipes-Protocol`), if any.
     http_protocol: Arc<Mutex<Option<u32>>>,
+    /// Answers for paths starting with a prefix, before the one for everything else.
+    http_paths: Arc<Mutex<Vec<(String, u16, String)>>>,
+    /// Each other request's path and `Authorization` header, as it came.
+    pub requests: Arc<Mutex<Vec<(String, String)>>>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -577,9 +581,11 @@ impl HostileServer {
             answer: Arc::default(),
             http: Arc::new(Mutex::new((404, "{}".into()))),
             http_protocol: Arc::default(),
+            http_paths: Arc::default(),
+            requests: Arc::default(),
             task: tokio::spawn(async {}),
         };
-        let (sessions, rpcs, hellos, other, answer, http) = (s.sessions.clone(), s.rpcs.clone(), s.hellos.clone(), s.other.clone(), s.answer.clone(), (s.http.clone(), s.http_protocol.clone()));
+        let (sessions, rpcs, hellos, other, answer, http) = (s.sessions.clone(), s.rpcs.clone(), s.hellos.clone(), s.other.clone(), s.answer.clone(), (s.http.clone(), s.http_protocol.clone(), s.http_paths.clone(), s.requests.clone()));
         let task = tokio::spawn(async move {
             loop {
                 let Ok((tcp, _)) = listener.accept().await else { return };
@@ -590,7 +596,11 @@ impl HostileServer {
                     async move {
                         if req.uri().path() != AGENT_CONNECT_PATH {
                             other.lock().unwrap().push(req.uri().path().to_string());
-                            let (status, body) = http.0.lock().unwrap().clone();
+                            let auth = req.headers().get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
+                            http.3.lock().unwrap().push((req.uri().path().to_string(), auth));
+                            let path = req.uri().path().to_string();
+                            let special = http.2.lock().unwrap().iter().find(|(p, ..)| path.starts_with(p.as_str())).map(|(_, s, b)| (*s, b.clone()));
+                            let (status, body) = special.unwrap_or_else(|| http.0.lock().unwrap().clone());
                             let mut resp = http::Response::new(http_body_util::Full::new(Bytes::from(body)));
                             *resp.status_mut() = StatusCode::from_u16(status).unwrap();
                             resp.headers_mut().insert(header::CONTENT_TYPE, "application/json".parse().unwrap());
@@ -635,6 +645,19 @@ impl HostileServer {
     /// The status and JSON body every request other than the agent's connection gets.
     pub fn http(&self, status: u16, body: &str) {
         *self.http.lock().unwrap() = (status, body.to_string());
+    }
+
+    /// From now on, a request whose path starts with `prefix` gets `status` and `body` instead.
+    pub fn http_at(&self, prefix: &str, status: u16, body: &str) {
+        let mut paths = self.http_paths.lock().unwrap();
+        paths.retain(|(p, ..)| p != prefix);
+        paths.push((prefix.to_string(), status, body.to_string()));
+    }
+
+    /// How many requests so far carried `credential` as their bearer token.
+    pub fn requests_with(&self, credential: &str) -> usize {
+        let want = format!("Bearer {credential}");
+        self.requests.lock().unwrap().iter().filter(|(_, a)| *a == want).count()
     }
 
     /// From now on, those answers say they're from a server of protocol `v` (none: an older

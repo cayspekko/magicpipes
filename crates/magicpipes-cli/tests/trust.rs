@@ -5269,6 +5269,16 @@ async fn up_refuses_a_list_that_doesnt_make_sense() {
     refused("a website to reach like a port", answer("t.test", web), v15, &[], "protocol").await;
     let many: Vec<Value> = (0..300).map(|i| app(&format!("db{i}"), json!(1000 + i))).collect();
     refused("300 apps", answer("t.test", json!(many)), v15, &[], "limit_reached").await;
+    // What's refused is said briefly, whatever the server sent.
+    for (what, apps) in [("a 100 KiB port", json!([app("db", json!("9".repeat(100 * 1024)))])), ("a 100 KiB name", json!([app(&"n".repeat(100 * 1024), json!(1))]))] {
+        s.http(200, &answer("t.test", apps));
+        s.http_protocol(v15);
+        let (out, v) = up(&[]).await;
+        let message = v["error"]["message"].as_str().unwrap_or_default().len();
+        if out.status.success() || message == 0 || message >= 1024 || out.stderr.len() >= 2048 {
+            wrong.push(format!("{what}: a message of {message} bytes, {} on stderr", out.stderr.len()));
+        }
+    }
     let big: Vec<Value> = (0..20_000).map(|i| json!({ "name": format!("web{i}"), "kind": "http", "reach": false, "description": "x".repeat(60) })).collect();
     let big = answer("t.test", json!(big));
     assert!(big.len() > 1024 * 1024, "the list is past 1 MiB");
@@ -5298,6 +5308,204 @@ async fn up_refuses_a_list_that_doesnt_make_sense() {
     let _ = s.cli(&["agent", "stop"]).await;
     let _ = std::fs::remove_dir_all(&dir);
     assert!(out.status.success() && text.contains("Orders"), "the control: a list that makes sense is reached, its title shown: {text}");
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A hostile server for `magicpipes up`, its CA written out, and its URL.
+async fn up_server(what: &str) -> (std::path::PathBuf, hostile::HostileServer, std::path::PathBuf, String) {
+    let dir = scratch(what);
+    let s = hostile::HostileServer::start(&dir, false).await;
+    let ca = dir.join("ca.pem");
+    std::fs::write(&ca, &s.ca_pem).unwrap();
+    let server = format!("https://localhost:{}", s.port);
+    s.http_protocol(Some(magicpipes_core::proto::APPS_PROTOCOL));
+    (dir, s, ca, server)
+}
+
+/// One answer for every request: a pass traded for a token, and a list of apps under `domain`.
+fn up_answer(pass: &str, domain: &str, apps: Value) -> String {
+    json!({ "pass": pass, "expires_at": magicpipes_core::unix_now() + 3600, "domain": domain, "apps": apps }).to_string()
+}
+
+fn up_app(name: &str, port: u16) -> Value {
+    json!({ "name": name, "kind": "tcp", "status": "ok", "reach": true, "port": port })
+}
+
+/// Where `up --json`'s first line says `name` is.
+fn up_at(out: &std::process::Output, name: &str) -> std::net::SocketAddr {
+    let line: Value = serde_json::from_slice(out.stdout.split(|b| *b == b'\n').next().unwrap_or_default()).unwrap_or_else(|_| panic!("{out:?}"));
+    let app = line["apps"].as_array().and_then(|a| a.iter().find(|a| a["name"] == name)).unwrap_or_else(|| panic!("{line}"));
+    format!("{}:{}", app["address"].as_str().unwrap(), app["port"]).parse().unwrap()
+}
+
+/// A local connection to an app, held until the agent has had the server's answer.
+async fn poke(at: std::net::SocketAddr) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    if let Ok(Ok(mut c)) = tokio::time::timeout(Duration::from_secs(5), tokio::net::TcpStream::connect(at)).await {
+        let _ = c.write_all(b"x").await;
+        let mut b = [0u8; 16];
+        let _ = tokio::time::timeout(Duration::from_secs(5), c.read(&mut b)).await;
+    }
+}
+
+/// 15c round 1, ISO-A6. Every refused credential counts against the address's failed attempts, so
+/// `up`, which stays up, must not present one again: a pass traded for the API token that the
+/// server refuses is dropped and one new pass is traded; the token refused for that is never
+/// presented again. After both refusals, more local connections and two reads of the list (60 s)
+/// send no request with either. The controls: both were presented once each, and `status` says
+/// the sign-in no longer holds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn up_never_presents_a_refused_token_or_pass_again() {
+    let (dir, s, ca, server) = up_server("uptok").await;
+    s.http(200, &up_answer("mpp_one", "t.test", json!([up_app("db", 5432)])));
+    let out = s.cli(&["up", "--no-admin", "--detach", "--server", &server, "--ca-cert", ca.to_str().unwrap(), "--api-token", "mpt_tok", "--json"]).await;
+    assert!(out.status.success(), "the control: up goes up: {out:?}");
+    let db = up_at(&out, "db");
+    // From now on the server refuses everything.
+    let (pass0, token0) = (s.requests_with("mpp_one"), s.requests_with("mpt_tok"));
+    s.http(401, &json!({ "error": { "code": "unauthenticated", "message": "no" } }).to_string());
+    poke(db).await;
+    poke(db).await;
+    for _ in 0..100 {
+        if s.requests_with("mpt_tok") > token0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let (pass, token) = (s.requests_with("mpp_one"), s.requests_with("mpt_tok"));
+    let status: Value = serde_json::from_slice(&s.cli(&["status", "--json"]).await.stdout).unwrap_or(Value::Null);
+    for _ in 0..5 {
+        poke(db).await;
+    }
+    tokio::time::sleep(Duration::from_secs(62)).await;
+    let after = (s.requests_with("mpp_one"), s.requests_with("mpt_tok"));
+    let _ = s.cli(&["down"]).await;
+    let _ = s.cli(&["agent", "stop"]).await;
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(pass == pass0 + 1 && token == token0 + 1, "the control: the pass was refused once, and then the token: {:?}", s.requests.lock().unwrap());
+    assert_eq!(status["up"]["signed_in"], false, "the control: {status}");
+    assert_eq!(after, (pass, token), "a refused credential was presented again");
+}
+
+/// 15c round 1. A kept sign-in the server refuses is taken out of connect.json, so `list`, which
+/// scripts run in loops, doesn't present it on every run. The control: the first `list` asked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn list_presents_a_refused_kept_pass_once() {
+    let (dir, s, _ca, server) = up_server("uplist2").await;
+    let kept = json!({ "passes": { &server: { "pass": "mpp_dead", "expires_at": magicpipes_core::unix_now() + 3600 } } });
+    std::fs::write(s.home.join("connect.json"), kept.to_string()).unwrap();
+    s.http(401, &json!({ "error": { "code": "unauthenticated", "message": "no" } }).to_string());
+    let _ = s.cli(&["list", "--json"]).await;
+    let first = s.requests_with("mpp_dead");
+    let _ = s.cli(&["list", "--json"]).await;
+    let _ = s.cli(&["list"]).await;
+    let file = std::fs::read_to_string(s.home.join("connect.json")).unwrap_or_default();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(first, 1, "the control: the first list asked with it");
+    assert_eq!(s.requests_with("mpp_dead"), 1, "a refused pass was presented again");
+    assert!(!file.contains("mpp_dead"), "the refused pass is still kept: {file}");
+}
+
+/// 15c round 1, the domain approval. `up` wanting administrator rights, with no `--domain` and no
+/// terminal to ask at, refuses a domain it hasn't approved before anything is asked or written: no
+/// helper, nothing kept, the hosts file as it was; and a domain other than the one kept is refused
+/// the same way, the kept one unchanged. (`--domain` naming it is the person's approval: the unit
+/// test `a_domain_is_approved_only_by_the_person`, since it goes on to the helper.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn up_refuses_a_domain_nobody_approved() {
+    let (dir, s, ca, server) = up_server("updom").await;
+    let hosts = std::fs::read_to_string("/etc/hosts").unwrap_or_default();
+    let book = s.home.join("addresses.json");
+    let up = async || s.cli(&["up", "--server", &server, "--ca-cert", ca.to_str().unwrap(), "--api-token", "mpt_tok", "--json"]).await;
+    let mut wrong = Vec::new();
+    s.http(200, &up_answer("mpp_one", "t.test", json!([up_app("db", 5432)])));
+    let out = up().await;
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);
+    if out.status.code() != Some(3) || v["error"]["code"] != "domain_not_approved" {
+        wrong.push(format!("nothing kept: not refused: {v} {}", String::from_utf8_lossy(&out.stderr)));
+    }
+    if std::fs::read_to_string(&book).unwrap_or_default().contains("t.test") {
+        wrong.push("nothing kept: the domain was kept anyway".into());
+    }
+    if s.agent_log().contains("helper") || String::from_utf8_lossy(&out.stderr).to_lowercase().contains("password") {
+        wrong.push(format!("nothing kept: a helper was asked for: {}", String::from_utf8_lossy(&out.stderr)));
+    }
+    // Kept: t.test. The server now says evil.example.
+    let kept = json!({ "servers": { &server: { "domain": "t.test", "apps": {} } } });
+    std::fs::write(&book, kept.to_string()).unwrap();
+    s.http(200, &up_answer("mpp_one", "evil.example", json!([up_app("db", 5432)])));
+    let out = up().await;
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);
+    if out.status.code() != Some(3) || v["error"]["code"] != "domain_not_approved" || !v["error"]["message"].as_str().unwrap_or_default().contains("t.test") {
+        wrong.push(format!("another domain: not refused, saying what was kept: {v}"));
+    }
+    let after: Value = serde_json::from_str(&std::fs::read_to_string(&book).unwrap_or_default()).unwrap_or(Value::Null);
+    if after["servers"][&server]["domain"] != "t.test" {
+        wrong.push(format!("another domain: the kept one changed: {after}"));
+    }
+    if std::fs::read_to_string("/etc/hosts").unwrap_or_default() != hosts {
+        wrong.push("the hosts file changed".into());
+    }
+    let _ = s.cli(&["agent", "stop"]).await;
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// 15c round 1. A list that turns bad while `up` runs isn't followed: the apps stay as they were,
+/// nothing new is opened, and each refusal is said once however often the list is read (in the
+/// agent's log, since a detached `up` has no terminal). A refused connection has the list read
+/// again, at most every 10 s. Bad names, 300 apps, and a server that no longer says protocol 15.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn up_doesnt_follow_a_list_that_turns_bad() {
+    let (dir, s, ca, server) = up_server("upbad").await;
+    s.http(200, &up_answer("mpp_one", "t.test", json!([up_app("db", 5432)])));
+    let out = s.cli(&["up", "--no-admin", "--detach", "--server", &server, "--ca-cert", ca.to_str().unwrap(), "--api-token", "mpt_tok", "--json"]).await;
+    assert!(out.status.success(), "the control: up goes up: {out:?}");
+    let db = up_at(&out, "db");
+    // A connection is now refused as not found, which has the list read again.
+    s.http_at("/api/v1/connect/", 404, &json!({ "error": { "code": "not_found", "message": "no" } }).to_string());
+    let said = |s: &hostile::HostileServer| s.agent_log().matches("wasn't followed").count();
+    let many: Vec<Value> = (0..300).map(|i| up_app(&format!("db{i}"), 1000 + i)).collect();
+    let mut wrong = Vec::new();
+    for (n, (what, body, protocol)) in [
+        ("a bad name", up_answer("mpp_one", "t.test", json!([up_app("db", 5432), up_app("../x", 1)])), true),
+        ("300 apps", up_answer("mpp_one", "t.test", json!(many)), true),
+        ("an older server", up_answer("mpp_one", "t.test", json!([up_app("db", 5432), up_app("new", 1)])), false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        s.http(200, &body);
+        s.http_protocol(protocol.then_some(magicpipes_core::proto::APPS_PROTOCOL));
+        let mut heard = false;
+        for _ in 0..30 {
+            poke(db).await;
+            if said(&s) > n {
+                heard = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        if !heard {
+            wrong.push(format!("{what}: never said\n{}", s.agent_log()));
+            continue;
+        }
+        // Read again (after 10 s at least): said once.
+        tokio::time::sleep(Duration::from_secs(11)).await;
+        poke(db).await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        if said(&s) != n + 1 {
+            wrong.push(format!("{what}: said {} times", said(&s) - n));
+        }
+        let list: Value = serde_json::from_slice(&s.cli(&["list", "--json"]).await.stdout).unwrap_or(Value::Null);
+        let names: Vec<&str> = list["up"]["apps"].as_array().into_iter().flatten().filter_map(|a| a["name"].as_str()).collect();
+        if names != ["db"] {
+            wrong.push(format!("{what}: the apps changed: {names:?}"));
+        }
+    }
+    let _ = s.cli(&["down"]).await;
+    let _ = s.cli(&["agent", "stop"]).await;
+    let _ = std::fs::remove_dir_all(&dir);
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
