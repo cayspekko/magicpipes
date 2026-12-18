@@ -472,19 +472,19 @@ absolute path of printable characters without spaces, at most 200.
 ### From outside (`control/outside.rs`, `magicpipes-cli/src/probe.rs`)
 
 The probe from outside is the CLI, run wherever someone likes, not the server or the agent: the
-server can't see its own DNS, firewall or front proxy, and an agent on the server's network
-wouldn't either, while a CLI with an API token runs on any network, needs no protocol change, and
-keeps the agent from growing. `magicpipes probe` lists the tunnels its token's user manages
-(`GET /api/v1/tunnels`), checks those with an address of their own (HTTP tunnels with
-`GET <check path>`, public TCP ports by connecting), 16 at once within 10 seconds each, and reports
-in batches (`POST /api/v1/probes`, at most 200 results). It skips a tunnel reached only through
-`magicpipes up` (`"up_only": true` in the list, protocol 17's websites and 15d-1's private names;
-the latter's ports have no `public_port` anyway). The server keeps a result only for a tunnel its
-sender may manage (`authorize`) and that isn't reached only through `up` (so an older probe's results
-for one are ignored, and one kept from before it turned so is dropped at the next sample), cleans the sentence like a check's, and keeps the last
-per tunnel in memory, bounded by the tunnels there are. Two failed reports in a row make a finding
-on the next sample while the last report is under an hour old, so a probe that stops running
-closes its alert rather than holding it open.
+server can't see its own DNS, firewall or front proxy, and an agent on the server's network wouldn't
+either, while a CLI with an API token runs on any network, needs no protocol change, and keeps the
+agent from growing. `magicpipes probe` lists the tunnels its token's user manages (`GET
+/api/v1/tunnels`), checks those with an address of their own (HTTP tunnels with `GET <check path>`,
+public TCP ports by connecting), 16 at once within 10 seconds each, and reports in batches (`POST
+/api/v1/probes`, at most 200 results). It skips a tunnel reached only through `magicpipes up`
+(`"up_only": true` in the list, protocol 17's websites and 15d-1's private names; the latter's ports
+have no `public_port` anyway). The server keeps a result only for a tunnel its sender may manage
+(`authorize`) and that isn't reached only through `up` (so an older probe's results for one are
+ignored, and one kept from before it turned so is dropped at the next sample), cleans the sentence
+like a check's, and keeps the last per tunnel in memory, bounded by the tunnels there are. Two
+failed reports in a row make a finding on the next sample while the last report is under an hour
+old, so a probe that stops running closes its alert rather than holding it open.
 
 ### Telling people (`control/notify.rs`)
 
@@ -728,12 +728,37 @@ why, which the pages and `add` show, and takes no order slot or daily allowance.
   `document` (frames, embeds and objects are refused). Without Fetch Metadata only the edge rule's
   `Origin` test applies, for unsafe methods and upgrades.
 * **The Apps list** gives a client of protocol 17 such a website with its `host`, `reach: true` and
-  port 443; an older one gets it as websites always were (`reach: false`), since 15c's `up` refuses a
-  whole list that says a website can be reached. 15d-2's `up` leaves them out, counted, and says so.
+  port 443, and `authority`, the `[[tls.authorities]]` domain whose CA issued its certificate, if
+  one did (an optional field); an older one gets it as websites always were (`reach: false`), since
+  15c's `up` refuses a whole list that says a website can be reached. 15d-3's `up` opens them
+  ("Private websites in `up`", below).
 * **An older release on the migrated database** doesn't know the column and serves such a website as
   a private (protected) one: signed in to from anywhere, by the same people. It may order its
   certificate as for any website. Writing such a row it keeps the mark (its updates don't name the
   column).
+
+**The words** (15d-3, decision 11). People and scripts are told a level in three words, from one
+function, `magicpipes_core::level::Level::of(kind, visibility, up_only)`, which both binaries use:
+`public`; `protected` for a website, SSH machine or desktop that a browser or the gateway opens
+after a sign-in; `private` for anything reached only through `up` (a port with no public port,
+anything on a private name, a `client_only` website). That word is `"visibility"` in `add`/`list
+--json`, the API's tunnel, shared and Apps JSON, and the pages; `"up_only"` stays beside it. The
+wire and the database keep their own words (`public`, `private`, `client_only`), so no peer reads a
+level differently and no protocol is bumped for it. Only typed words changed: `add --private` on a
+website asks for `client_only` (`server_outdated` from a server below 17, before anything is
+registered), `--protected` is new and asks for `private` with `AddRequest::protected` set (IPC 17),
+and a `--tag` alone still asks for `private`, which the agent turns into `client_only` when the
+tunnel it has is reached only through `up` (saying nothing keeps the level). On a port `--private`
+is unchanged and `--protected` is refused by the CLI. The server can't tell `--protected` from a
+`--tag` on the wire, so the agent refuses `--protected` itself: before asking, over a website it
+keeps reached only through `up` ("remove it first"; the server refuses that too), and after, when the
+answer is `client_only` because the name is private (it removes what it just created). Lines of
+`MAGICPIPES_TUNNELS` and the Ingress annotation are typed words, so their `--private` follows the new
+meaning and the agent logs each declared tunnel's level. `tunnels.json` isn't typed words: it keeps
+`visibility: private` for a website reached only through `up`, which every release reads as it
+always did, plus `up_only: true`, which an older release ignores and which has re-adding and
+restoring after a reconnect ask for `client_only` again; a server that answers anything else gets
+the tunnel removed (restore) or the `add` refused (`server_outdated`), never a wider level.
 
 **DNS-01** (`[tls.dns01]`, `certs/dns.rs`, `AcmeClient::order_wildcard`) gets one certificate for a
 domain `D` and `*.D` from the ACME CA:
@@ -1187,7 +1212,9 @@ connect-pass connection (above), through `connect::Link` and its loops (`connect
 * **One list** (15c, `up/list.rs`): with nothing typed, `up` reaches every app the server's list
   marks `reach`, at the `port` it gives; names only narrow it. The list is hostile input: at most
   1 MiB read, a valid domain, every name one tunnel label (and valid under the domain), ports 1 to
-  65535, no duplicates, a web app marked `reach` refused, kinds this build doesn't know skipped and
+  65535, no duplicates, a web app marked `reach` refused unless it is a private website (protocol
+  17: port 443, a host that passes the same name check, an `authority` that is null or a valid
+  domain; anything else refuses the list), kinds this build doesn't know skipped and
   counted, titles cut to 80 characters and shown only through `shown()`; after narrowing, more than
   256 apps is refused, not cut. The list gives ports and names, never an address or a command: the
   agent still dials only the server, and what the list says only decides where on loopback the
@@ -1373,6 +1400,26 @@ connect-pass connection (above), through `connect::Link` and its loops (`connect
   most 330 s (`sudo`), a `down` hold at most 10 minutes. Nothing of the role exists before the
   first `up`, and what it held goes with `down`; no panic on what the command, the helper or the
   agent before sent.
+* **Private websites in `up`** (15d-3). A website is an app like the others: an address, a TCP
+  listener, and each connection carried byte for byte to `connect/<name>` with the pass
+  (`connect::serve_tcp`). The browser's TLS goes through still encrypted and ends at the server
+  ("Private websites", above); the agent ends no TLS, holds no certificate and reads nothing of it,
+  so nothing about it is new on the traffic path. With administrator rights it gets its name and
+  443, and port 80 of the same address too: on macOS the helper opens both sockets (`listen`), on
+  Linux the redirect table sends both to unprivileged ports, so the helper's cap on redirects is two
+  per app (`rules::MAX_REDIRECTS`, 512). Port 80 never reaches the server: the agent answers it
+  itself (`up/plain.rs`), reading at most the request head (8 KiB, 5 s) and writing one 308 to
+  `https://<the hostname the list gave><path>`. The path is the request line's, used only when it
+  starts with `/`, is printable ASCII without spaces and is at most 2,048 bytes, else `/`; the `Host`
+  the request sent is never read, so a request can't send the browser anywhere else. Its
+  connections have their own bound, 64 at a time for the whole `up` (one more is closed at once),
+  apart from the 64 that reach the server, and 5 s for each read and write. Where port 80 can't be
+  had, the website still opens at `https://`, and `up` says so. Without names (`--no-admin`,
+  Windows) there is no port 80, and the website is at its address and a port of its own, which a
+  browser can't use (TLS and cookies need the name): `up`, `list` and `--json` (`needs_name`) say
+  so. A website's certificates from a server authority are named once per authority (the list's
+  `authority`, valid domains only, a few named and the rest counted, through `shown()`), with the
+  address of that authority's certificate; nothing is installed.
 * **Access ending:** a connection refused as `not_found` or `forbidden` has the list read again, and
   an app no longer on it closes alone (its listener, name, redirect and address); an ended sign-in
   refuses connections until a new one (above).

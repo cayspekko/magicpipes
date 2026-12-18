@@ -26,34 +26,44 @@ open.
    {"id":"tn_…","name":"bright-otter","public_url":"https://bright-otter.t.example.com","target":"http://127.0.0.1:5173","status":"ready","background":true,"created":true}
    ```
 
-4. Give the user `public_url`. If `visibility` is `"private"`, tell them they (and people with
-   the tunnel's other `tags`; `user:…` tags are personal) must sign in to open it; otherwise,
-   that anyone with the link can reach it.
+4. Give the user `public_url`. `visibility` is one of three words: `"public"`, anyone with the
+   link can reach it; `"protected"`, they (and people with the tunnel's other `tags`; `user:…`
+   tags are personal) must sign in to open it; `"private"`, only they and those people, and only
+   through `magicpipes up` on their computer.
 
-Add `--private` to keep it to the user, `--tag dev` to share it with people holding `dev` too
-(only tags the user holds), `--tag user:…` to share it with one person (their personal tag, as
-the user gives it to you), or `--public` for a link anyone can open; without either, the server
-applies the machine's default. With `--json`, a private tunnel's `access` lists the tags that
-let people in and `owner_tag` is the user's own.
+**`--private` on a website changed its meaning** (step 15d, after 0.3.0): it used to mean behind a
+sign-in and now means only through `magicpipes up`. For what it used to do, use `--protected`. So:
+add `--protected` to keep it to the user behind a sign-in, `--tag dev` to share it with people
+holding `dev` too (only tags the user holds; still behind a sign-in), `--tag user:…` to share it
+with one person (their personal tag, as the user gives it to you), `--private` for only through
+`magicpipes up`, or `--public` for a link anyone can open; without any, the server applies the
+machine's default. On `--tcp`/`--udp`, `--private` is as before (no public port) and `--protected`
+is refused. A website made private can't be made protected or public by another `add`: remove it
+first. With `--json`, a protected or private tunnel's `access` lists the tags that let people in
+and `owner_tag` is the user's own.
 
 Use `--name <label>` for a stable, readable hostname (`https://<label>.<base domain>`), or
-`--hostname shop.example.com` for a hostname an administrator assigned to the user or this
-machine (`not_found` means it isn't assigned). An assigned wildcard such as `*.exhub.internal`
-allows any name one label under it (`--hostname wiki.exhub.internal`). When the JSON has
-`"authority": "exhub.internal"`, the certificate is from the server's own CA for that domain:
-browsers warn until that CA is installed, which the human output says where to download. `--no-verify` registers without the certificate
-wait and public check (the JSON then has `"verified": false`); use it only when the user says
-DNS doesn't point at the server yet. Running
+`--hostname shop.example.com` for a hostname an administrator assigned to the user or this machine
+(`not_found` means it isn't assigned). An assigned wildcard such as `*.exhub.internal` allows any
+name one label under it (`--hostname wiki.exhub.internal`). When the JSON has `"authority":
+"exhub.internal"`, the certificate is from the server's own CA for that domain: browsers warn until
+that CA is installed, which the human output says where to download. `--no-verify` registers without
+the certificate wait and public check (the JSON then has `"verified": false`); use it only when the
+user says DNS doesn't point at the server yet (a private website has no DNS to wait for). Running
 the same `add` again is safe: it returns the existing tunnel (`"created": false`).
 
-A website on a private name an administrator registered (`--hostname wiki.home.example` under a
-private `*.home.example`) is reached only through `magicpipes up`: the JSON has
-`"visibility": "private"` and `"up_only": true`, and `public_url` is `https://wiki.home.example`.
-Tell the user it opens at that address in a browser while `magicpipes up` runs on the computer, for
-them and people with its tags, with no sign-in; from anywhere else it doesn't exist. (This version
-of `up` lists such sites but can't open them yet, and says so.) `--public` is
-refused there (`invalid_request`), and `unsupported` means the server has no certificate for that
-name that needs no public check (an administrator's to set up).
+A private website (`--private`, or any website on a private name an administrator registered,
+`--hostname wiki.home.example` under a private `*.home.example`) is reached only through
+`magicpipes up`: the JSON has `"visibility": "private"` and `"up_only": true`, and `public_url` is
+where it opens (`https://wiki.home.example`). Tell the user it opens at that address in a browser
+while `magicpipes up` runs on the computer, for them and people with its tags, with no sign-in;
+from anywhere else it doesn't exist. `--public` and `--protected` are refused on a private name
+(`invalid_request`), and `unsupported` means the server has no certificate for that name that
+needs no public check (an administrator's to set up). `server_outdated` for `--private` on a
+website means the server is too old for it: offer `--protected`. In `up --json`, such a website
+without its name (`--no-admin`, Windows) has `"needs_name": true`: a browser can't open it at the
+address and port given, only a program told the name; `"authority"` there names the server
+authority whose certificate the computer must trust.
 
 The server then checks the app once a minute through this machine (`GET` on `--probe-path` for
 HTTP, any answer counting). If the app shouldn't get those requests, add `--no-check`; running the
