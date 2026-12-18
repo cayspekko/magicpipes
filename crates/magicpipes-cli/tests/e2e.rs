@@ -1339,6 +1339,114 @@ async fn up_reaches_what_the_apps_list_gives_a_pass() {
     env.cli_ok(&["agent", "stop"]).await;
 }
 
+/// Private names (phase 15d): an administrator registers two private wildcards for Ann, and her
+/// machine serves a TCP app under one and a UDP app under the other. `up` reaches them at those
+/// names; `list` and `status` say so; a client older than protocol 16 isn't offered them; nothing
+/// on the public listeners answers for them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn private_names_lead_to_apps_only_through_up() {
+    let (env, token, echo, dns) = two_private_apps().await;
+    let admin = env.admin_token();
+    let (_, users) = env.api("GET", "/api/v1/users", Some(&admin)).await;
+    let ann_id = users["users"].as_array().unwrap().iter().find(|u| u["email"] == "ann@example.com").unwrap()["id"].as_str().unwrap().to_string();
+    for wildcard in ["*.home.example", "*.lab.example"] {
+        let body = serde_json::json!({ "hostname": wildcard, "owner_user_id": ann_id, "private": true });
+        let (s, v) = env.api_json("POST", "/api/v1/hostnames", Some(&admin), body).await;
+        assert_eq!((s, v["private"].as_bool(), v["tls"].as_str()), (StatusCode::CREATED, Some(true), Some("none")), "{v}");
+    }
+    // A port on a private name is private and nothing else; a name not registered isn't there.
+    let out = env.cli(&["add", &echo.port.to_string(), "--tcp", "--hostname", "pg.home.example", "--public", "--json"]).await;
+    assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("magicpipes up"), "{out:?}");
+    let out = env.cli(&["add", &echo.port.to_string(), "--tcp", "--hostname", "pg.elsewhere.example", "--json"]).await;
+    assert_eq!(last_json(&out)["error"]["code"].as_str(), Some("not_found"), "{out:?}");
+    let out = env.cli(&["add", &echo.port.to_string(), "--tcp", "--hostname", "pg.home.example", "--name", "other", "--json"]).await;
+    assert_eq!(last_json(&out)["error"]["code"].as_str(), Some("invalid_name"), "{out:?}");
+    // A website there is for later (15d-2).
+    let out = env.cli(&["add", &echo.port.to_string(), "--hostname", "www.home.example", "--no-verify", "--json"]).await;
+    assert_eq!(last_json(&out)["error"]["code"].as_str(), Some("unsupported"), "{out:?}");
+
+    let pg = add_json(&env, &[&echo.port.to_string(), "--tcp", "--hostname", "pg.home.example"]).await;
+    assert_eq!((pg["name"].as_str(), pg["visibility"].as_str()), (Some("pg"), Some("private")), "{pg}");
+    assert_eq!(pg["public_url"].as_str(), Some(format!("pg.home.example:{}", echo.port).as_str()), "{pg}");
+    let lookup = add_json(&env, &[&dns.port.to_string(), "--udp", "--hostname", "lookup.lab.example"]).await;
+    assert_eq!((lookup["name"].as_str(), lookup["public_url"].as_str()), (Some("lookup"), Some(format!("lookup.lab.example:{}", dns.port).as_str())), "{lookup}");
+    // Kept in tunnels.json, so the next agent asks for the same names.
+    let tunnels = std::fs::read_to_string(env.home().join("tunnels.json")).unwrap();
+    assert!(tunnels.contains("pg.home.example") && tunnels.contains("lookup.lab.example"), "{tunnels}");
+
+    // A client that says protocol 16 or more gets each app's hostname; one that says less, or
+    // nothing, isn't offered apps at names it couldn't give them.
+    let older = env.api("GET", "/api/v1/apps", Some(&token)).await.1;
+    let reach = |list: &Value, name: &str| list["apps"].as_array().unwrap().iter().find(|a| a["name"] == name).map(|a| (a["reach"].clone(), a.get("host").cloned()));
+    assert_eq!(reach(&older, "db"), Some((Value::Bool(true), None)), "{older}");
+    for name in ["pg", "lookup"] {
+        assert_eq!(reach(&older, name), Some((Value::Bool(false), None)), "{older}");
+    }
+    assert_eq!(older["domain"].as_str(), Some(BASE), "{older}");
+
+    // `up` reaches all four, each at its own hostname, and the two on private names work.
+    let mut up = env.cli_spawn(&["up", "--no-admin", "--api-token", &token, "--json"]);
+    let line = up_line(&mut up).await;
+    let host = |v: &Value, name: &str| v["apps"].as_array().unwrap().iter().find(|a| a["name"] == name).and_then(|a| a["host"].as_str().map(str::to_string));
+    assert_eq!(host(&line, "pg").as_deref(), Some("pg.home.example"), "{line}");
+    assert_eq!(host(&line, "lookup").as_deref(), Some("lookup.lab.example"), "{line}");
+    assert_eq!(host(&line, "db"), Some(format!("db.{BASE}")), "{line}");
+    assert_eq!(tcp_roundtrip_at(app_at(&line, "pg"), b"private name").await, b"private name");
+    assert_eq!(udp_roundtrip_at(app_at(&line, "lookup"), b"lab").await, b"echo:lab");
+    let list = env.cli_json(&["list", "--json"]).await;
+    assert_eq!(host(&list["up"], "pg").as_deref(), Some("pg.home.example"), "{list}");
+    let tunnel = |name: &str| list["tunnels"].as_array().unwrap().iter().find(|t| t["name"] == name).cloned().unwrap();
+    assert_eq!(tunnel("lookup")["public_url"].as_str(), Some(format!("lookup.lab.example:{}", dns.port).as_str()), "{list}");
+    let text = String::from_utf8_lossy(&env.cli_ok(&["list"]).await.stdout).into_owned();
+    assert!(text.contains("pg.home.example") && text.contains("lookup.lab.example"), "{text}");
+    let status = env.cli_json(&["status", "--json"]).await;
+    assert_eq!(status["up"]["apps"].as_u64(), Some(4), "{status}");
+    env.cli_ok(&["down"]).await;
+    tokio::time::timeout(Duration::from_secs(20), up.wait()).await.unwrap().unwrap();
+
+    // Nothing public answers for a private name: no certificate, and plain HTTP gets what a name
+    // nobody registered gets.
+    assert!(env.try_connect("pg.home.example", env.https_port).await.is_err());
+    assert_eq!(plain_answer(&env, "pg.home.example").await, plain_answer(&env, "nobody.elsewhere.example").await);
+    let (_, v) = env.api("GET", "/api/v1/hostnames", Some(&admin)).await;
+    assert!(v["hostnames"].as_array().unwrap().iter().all(|h| h["private"] == true && h["tls"] == "none"), "{v}");
+    // The Hostnames page marks them, and registers one; a public one gets no word.
+    let body = serde_json::json!({ "email": "ad@example.com", "password": "correct horse battery", "role": "admin" });
+    env.api_json("POST", "/api/v1/users", Some(&admin), body).await;
+    let cookie = sign_in(&env, "ad@example.com", "correct horse battery").await;
+    let page = env.ui("/hostnames", Some(&cookie), None).await;
+    assert_eq!(page.html.matches("private: through magicpipes up").count(), 2, "{}", page.html);
+    assert!(page.html.contains(r#"name="private" value="on""#) && page.html.contains("none needed"), "{}", page.html);
+    let assign = format!("user:{ann_id}");
+    let form = [("csrf", page.csrf()), ("hostname", "*.office.example".to_string()), ("assign", assign.clone()), ("private", "on".to_string())];
+    let form: Vec<(&str, &str)> = form.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let made = env.ui("/hostnames", Some(&cookie), Some(&form)).await;
+    assert_eq!(made.location.as_deref(), Some("/hostnames?done=private-hostname-registered"), "{}", made.html);
+    let (_, v) = env.api("GET", "/api/v1/hostnames", Some(&admin)).await;
+    assert!(v["hostnames"].as_array().unwrap().iter().any(|h| h["hostname"] == "*.office.example" && h["private"] == true), "{v}");
+
+    // Removing a registration removes what was under it, of any kind.
+    let (s, _) = env.api("DELETE", "/api/v1/hostnames/*.lab.example", Some(&admin)).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let (_, v) = env.api("GET", "/api/v1/tunnels", Some(&admin)).await;
+    assert!(!v.to_string().contains("lookup.lab.example") && v.to_string().contains("pg.home.example"), "{v}");
+    env.cli_ok(&["agent", "stop"]).await;
+}
+
+/// The status line and MagicPipes' error code of a plain HTTP request for `host`.
+async fn plain_answer(env: &Env, host: &str) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut s = tokio::net::TcpStream::connect(("127.0.0.1", env.http_port)).await.unwrap();
+    s.write_all(format!("GET / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+    let mut got = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(5), s.read_to_end(&mut got)).await;
+    let text = String::from_utf8_lossy(&got).into_owned();
+    let first = text.lines().next().unwrap_or_default().to_string();
+    let code = text.lines().find(|l| l.to_ascii_lowercase().starts_with("x-magicpipes-error")).unwrap_or_default().to_string();
+    let location = text.lines().find(|l| l.to_ascii_lowercase().starts_with("location")).map(|l| l.replace(host, "HOST")).unwrap_or_default();
+    format!("{first} {code} {location}")
+}
+
 /// Waits for `magicpipes up --json` to say where its apps are, and returns that line.
 async fn up_line(child: &mut tokio::process::Child) -> Value {
     use tokio::io::AsyncBufReadExt;
@@ -1858,6 +1966,13 @@ async fn up_gives_apps_names_and_usual_ports_with_administrator_rights() {
     let (ssh_port, _ssh) = vnc_stand_in(Arc::new(std::sync::atomic::AtomicBool::new(false))).await;
     let t = add_json(&env, &[&ssh_port.to_string(), "--ssh", "--name", "shell"]).await;
     assert_eq!((t["status"].as_str(), t["kind"].as_str()), (Some("ready"), Some("ssh")), "{t}");
+    // And a TCP app at a private name (15d), under a domain other than the server's.
+    let admin = env.admin_token();
+    let (_, users) = env.api("GET", "/api/v1/users", Some(&admin)).await;
+    let ann_id = users["users"].as_array().unwrap().iter().find(|u| u["email"] == "ann@example.com").unwrap()["id"].as_str().unwrap().to_string();
+    let body = serde_json::json!({ "hostname": "*.home.example", "owner_user_id": ann_id, "private": true });
+    assert_eq!(env.api_json("POST", "/api/v1/hostnames", Some(&admin), body).await.0, StatusCode::CREATED);
+    add_json(&env, &[&_echo.port.to_string(), "--tcp", "--hostname", "pg.home.example"]).await;
     // Bytes through `at`: the stand-in's greeting first (sshd's own would name its version), then
     // the echo.
     let through_ssh = |at: std::net::SocketAddr| async move {
@@ -1872,11 +1987,11 @@ async fn up_gives_apps_names_and_usual_ports_with_administrator_rights() {
             _ => Vec::new(),
         }
     };
-    let names = ["up", "--domain", BASE, "--api-token", &token, "--json"];
+    let names = ["up", "--domain", BASE, "--domain", "home.example", "--api-token", &token, "--json"];
     for ending in ["down", "kill -9", "kill -9 the agent"] {
         let mut up = env.cli_spawn(&names);
         let line = up_line(&mut up).await;
-        assert_eq!(line["domain"].as_str(), Some(BASE), "{line}");
+        assert_eq!((line["domain"].as_str(), &line["domains"]), (Some(BASE), &serde_json::json!([BASE, "home.example"])), "{line}");
         let (db, dns) = (app_at(&line, "db"), app_at(&line, "dns"));
         // At the ports the server says: those of the apps the tunnels lead to.
         assert_eq!((db.port(), dns.port()), (_echo.port, _dns.port), "{line}");
@@ -1899,6 +2014,12 @@ async fn up_gives_apps_names_and_usual_ports_with_administrator_rights() {
         let resolved = resolve("shell", 22);
         assert!(resolved.contains(&shell), "{resolved:?}");
         assert_eq!(through_ssh(shell).await, b"SSH-2.0-OpenSSH\r\nby name", "bytes go through at shell:22, to the tunnel");
+        // The private name, through the resolver too.
+        let pg = app_at(&line, "pg");
+        assert_eq!(hostname("pg").as_deref(), Some("pg.home.example"), "{line}");
+        let resolved: Vec<std::net::SocketAddr> = ("pg.home.example", pg.port()).to_socket_addrs().unwrap().collect();
+        assert!(resolved.contains(&pg), "{resolved:?}");
+        assert_eq!(tcp_roundtrip_at(pg, b"private").await, b"private");
         // The hosts file was replaced, keeping its mode and owner.
         let (_, mode, uid, gid) = hosts();
         assert_eq!((mode, uid, gid), (hosts_before.1, hosts_before.2, hosts_before.3));

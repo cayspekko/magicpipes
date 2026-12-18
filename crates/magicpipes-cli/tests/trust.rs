@@ -5219,7 +5219,7 @@ async fn magicpipes_connect_shows_no_terminal_controls_from_a_server() {
 /// 15c, "Security" in docs/PRIVATE-CLIENT.md. What a server lists for `magicpipes up` is hostile
 /// input, and nothing it says becomes a name, a listener or a line on the terminal unchecked: a
 /// server naming a domain other than the one approved, a name that isn't one label under its
-/// domain, a port that isn't one, a list past 256 apps or past 1 MiB, and a server that doesn't
+/// domain, a hostname that isn't the app's name under a domain, a port that isn't one, a list past 256 apps or past 1 MiB, and a server that doesn't
 /// say it lists apps for a pass (an older one) are all refused before anything is set up; a title
 /// with terminal controls is shown without them. The control: a list that makes sense is reached,
 /// its title shown.
@@ -5265,6 +5265,12 @@ async fn up_refuses_a_list_that_doesnt_make_sense() {
         refused(&format!("the port {port}"), answer("t.test", json!([app("db", port.clone())])), v15, &[], "protocol").await;
     }
     refused("a name twice", answer("t.test", json!([app("db", json!(1)), app("db", json!(2))])), v15, &[], "protocol").await;
+    // Private names (protocol 16): an app's hostname must be its own name under a domain.
+    for host in ["db.home.example\n127.0.0.1 bank.example", "pg.home.example", "DB.home.example", "db", "db.home example"] {
+        let mut a = app("db", json!(5432));
+        a["host"] = json!(host);
+        refused(&format!("the hostname {host:?}"), answer("t.test", json!([a])), v15, &[], "protocol").await;
+    }
     let web = json!([{ "name": "site", "kind": "http", "status": "ok", "reach": true }]);
     refused("a website to reach like a port", answer("t.test", web), v15, &[], "protocol").await;
     let many: Vec<Value> = (0..300).map(|i| app(&format!("db{i}"), json!(1000 + i))).collect();

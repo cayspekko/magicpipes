@@ -336,7 +336,7 @@ unset MAGICPIPES_API_TOKEN
 grep -q '"ok": true' cmd.out
 grep -q '"reported": true' cmd.out
 
-step "private tcp and udp tunnels"
+step "private tcp and udp tunnels, one at a private name"
 # A person holding a tag that the machine's private tunnels carry reaches them with `magicpipes
 # up` (next step), here with an API token; signing in in a browser is in the end-to-end tests.
 ADMIN=$(tr -d '\r\n' < server/admin-token)
@@ -354,6 +354,11 @@ run "$MP" add "$ECHO_TCP" --tcp --tag smoke --name pdb --json --timeout 60
 grep -q "\"public_url\": \"pdb.t.test:$ECHO_TCP\"" cmd.out
 run "$MP" add "$ECHO_UDP" --udp --tag smoke --name pdns --json --timeout 60
 grep -q '"visibility": "private"' cmd.out
+# A private name: registered for this machine, reached only through `magicpipes up`, at that name.
+run api -X POST -d "{\"hostname\":\"*.home.example\",\"agent_id\":\"$AGENT_ID\",\"private\":true}" "$MGMT_URL/api/v1/hostnames"
+grep -q '"private":true' cmd.out
+run "$MP" add "$ECHO_TCP" --tcp --tag smoke --hostname pg.home.example --json --timeout 60
+grep -q "\"public_url\": \"pg.home.example:$ECHO_TCP\"" cmd.out
 # The person's API token, from their account page, after the password change a new account asks for.
 cat > account.py <<'PYEOF'
 import http.client, re, ssl, sys, urllib.parse
@@ -410,6 +415,8 @@ cat up.out up.err | tee -a transcript.log
 at() { "$PY" -c 'import json, sys; v = json.loads(open(sys.argv[2]).readline()); a = [a for a in v["apps"] if a["name"] == sys.argv[1]][0]; print("%s:%s" % (a["address"], a["port"]))' "$1" "${2:-up.out}"; }
 run "$PY" ports.py tcp "$(at pdb)" "smoke over up"
 run "$PY" ports.py udp "$(at pdns)" "smoke over up"
+run "$PY" ports.py tcp "$(at pg)" "smoke over up at a private name"
+grep -q '"host":"pg.home.example"' up.out
 # The agent reaches them, and says so.
 run "$MP" status --json
 grep -q '"attached": true' cmd.out
@@ -429,6 +436,7 @@ run "$MP" down --json
 grep -q '"stopped":true' cmd.out
 run "$MP" remove pdb
 run "$MP" remove pdns
+run "$MP" remove pg
 
 step "private tunnel that takes changes from other sites"
 # The edge rule refuses a sibling's or another site's POST and WebSocket to a private tunnel (in a
