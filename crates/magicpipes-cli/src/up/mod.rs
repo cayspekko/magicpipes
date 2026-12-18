@@ -274,17 +274,37 @@ pub async fn run(o: Options) -> Result<(), ErrorInfo> {
         detach: o.detach,
         rejoin: false,
     };
+    // Watched from here to the end, before "Press Ctrl+C" is printed, so a Ctrl+C right after it
+    // ends this cleanly. Its handler replaces the signals' default action, so every wait from now
+    // on watches it too: a stop before the apps are up ends the command at once, its connection
+    // to the agent closed, which has the agent undo what it began.
+    let stop = platform::stop_signals();
+    tokio::pin!(stop);
     let mut again = true;
     loop {
         // An agent with nothing to do may have stopped while this signed in (on a machine not
         // enrolled, it does after a few seconds).
-        client::ensure_agent_for(false).await?;
-        match go_up(&o, &request, &link).await {
+        tokio::select! {
+            started = client::ensure_agent_for(false) => {
+                started?;
+            }
+            () = stop.as_mut() => {
+                stopped_before_up(&o);
+                return Ok(());
+            }
+        }
+        match go_up(&o, &request, &link, stop.as_mut()).await {
             Ok(()) => return Ok(()),
             // The server no longer takes the pass the agent read: once more, signed in again.
             Err(Failed::Before(e)) if again && e.is(ErrorCode::Unauthenticated) && o.api_token.is_none() => {
                 again = false;
-                link.sign_in_again().await?;
+                tokio::select! {
+                    signed = link.sign_in_again() => signed?,
+                    () = stop.as_mut() => {
+                        stopped_before_up(&o);
+                        return Ok(());
+                    }
+                }
             }
             // It stopped just as this connected.
             Err(Failed::Before(e)) if again && e.is(ErrorCode::AgentUnavailable) => again = false,
@@ -439,48 +459,77 @@ fn odd() -> ErrorInfo {
     ErrorInfo::new(ErrorCode::AgentProtocol, "the agent answered `up` in a way this command doesn't know")
 }
 
+/// Stopped (Ctrl+C, or a termination request) before the apps were up: as a stop while attached,
+/// it isn't a failure; nothing is left connected.
+fn stopped_before_up(o: &Options) {
+    notice(o, "Stopped before the apps were up; nothing is connected.");
+}
+
 /// 3 and 4: asks the agent to go up, starting the helper when it asks; then 5: prints where the
-/// apps are and stays attached until stopped.
-async fn go_up(o: &Options, request: &UpRequest, link: &Link) -> Result<(), Failed> {
-    let stream = client::connect().await.ok_or_else(|| Failed::Before(ErrorInfo::new(ErrorCode::AgentUnavailable, "the agent stopped")))?;
+/// apps are and stays attached until stopped. `stop` ends any of it.
+async fn go_up<S: std::future::Future<Output = ()>>(o: &Options, request: &UpRequest, link: &Link, mut stop: std::pin::Pin<&mut S>) -> Result<(), Failed> {
+    let stream = tokio::select! {
+        stream = client::connect() => stream.ok_or_else(|| Failed::Before(ErrorInfo::new(ErrorCode::AgentUnavailable, "the agent stopped")))?,
+        () = stop.as_mut() => {
+            stopped_before_up(o);
+            return Ok(());
+        }
+    };
     let (r, mut w) = platform::split_client(stream);
     ipc::write_line(&mut w, &IpcRequest::Up(Box::new(request.clone()))).await.map_err(|e| Failed::Before(unavailable(e)))?;
-    let mut reader = BufReader::new(r);
     let mut sudo = None;
-    // Watched from before "Press Ctrl+C" is printed, so a Ctrl+C right after it ends this cleanly.
-    let stop = platform::stop_signals();
     let result = async {
+        // Owned here, so however this ends the connection is closed before the helper is waited
+        // for: the agent, seeing it close, undoes what it began and lets the helper go.
+        let (mut reader, w) = (BufReader::new(r), w);
         let mut line = Vec::new();
-        let data = loop {
-            match ipc::read_event(&mut reader, &mut line).await.map_err(Failed::Before)? {
-                Some(IpcEvent::Helper { domain, domains }) => {
-                    let domains = if domains.is_empty() { domain.into_iter().collect() } else { domains };
-                    // Only domains this command approved, which the agent was given.
-                    if !request.helper || sudo.is_some() || !rules::valid_domains(&domains) || domains.iter().any(|d| !request.domains.contains(d)) {
-                        return Err(Failed::Before(odd()));
+        let until_up = async {
+            loop {
+                match ipc::read_event(&mut reader, &mut line).await.map_err(Failed::Before)? {
+                    Some(IpcEvent::Helper { domain, domains }) => {
+                        let domains = if domains.is_empty() { domain.into_iter().collect() } else { domains };
+                        // Only domains this command approved, which the agent was given.
+                        if !request.helper || sudo.is_some() || !rules::valid_domains(&domains) || domains.iter().any(|d| !request.domains.contains(d)) {
+                            return Err(Failed::Before(odd()));
+                        }
+                        // Its own copy closed once handed: from now on the agent's is the only one.
+                        let domains = if request.no_names { Vec::new() } else { domains };
+                        sudo = Some(helper::hand_to_agent(&w, &domains).await.map_err(Failed::Before)?);
                     }
-                    // Its own copy closed once handed: from now on the agent's is the only one.
-                    let domains = if request.no_names { Vec::new() } else { domains };
-                    sudo = Some(helper::hand_to_agent(&w, &domains).await.map_err(Failed::Before)?);
+                    Some(IpcEvent::Notice { text, .. }) => notice(o, &text),
+                    Some(IpcEvent::Up { data }) => return Ok(data),
+                    Some(IpcEvent::Error(e)) => return Err(Failed::Before(e)),
+                    Some(_) => return Err(Failed::Before(odd())),
+                    None => return Err(Failed::Before(ErrorInfo::new(ErrorCode::AgentUnavailable, "the agent closed the connection before the apps were up"))),
                 }
-                Some(IpcEvent::Notice { text, .. }) => notice(o, &text),
-                Some(IpcEvent::Up { data }) => break data,
-                Some(IpcEvent::Error(e)) => return Err(Failed::Before(e)),
-                Some(_) => return Err(Failed::Before(odd())),
-                None => return Err(Failed::Before(ErrorInfo::new(ErrorCode::AgentUnavailable, "the agent closed the connection before the apps were up"))),
+            }
+        };
+        // Ctrl+C at sudo's password prompt ends sudo and this together, as before.
+        let data = tokio::select! {
+            data = until_up => data?,
+            () = stop.as_mut() => {
+                stopped_before_up(o);
+                return Ok(());
             }
         };
         print_list(o, &data);
         if request.detach {
-            // Up until `magicpipes down`: the agent says so, and this returns.
-            loop {
-                match ipc::read_event(&mut reader, &mut line).await.map_err(Failed::After)? {
-                    Some(IpcEvent::Notice { text, .. }) => notice(o, &text),
-                    Some(IpcEvent::Ok { .. }) => return Ok(()),
-                    Some(IpcEvent::Error(e)) => return Err(Failed::After(e)),
-                    _ => return Err(Failed::After(odd())),
+            // Up until `magicpipes down`: the agent says so, and this returns. Stopped meanwhile,
+            // the apps stay up as asked; `magicpipes down` disconnects them.
+            let said = async {
+                loop {
+                    match ipc::read_event(&mut reader, &mut line).await.map_err(Failed::After)? {
+                        Some(IpcEvent::Notice { text, .. }) => notice(o, &text),
+                        Some(IpcEvent::Ok { .. }) => return Ok(()),
+                        Some(IpcEvent::Error(e)) => return Err(Failed::After(e)),
+                        _ => return Err(Failed::After(odd())),
+                    }
                 }
-            }
+            };
+            return tokio::select! {
+                said = said => said,
+                () = stop.as_mut() => Ok(()),
+            };
         }
         attached(o, link, reader, w, stop).await.map_err(Failed::After)
     }

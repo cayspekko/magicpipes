@@ -528,7 +528,13 @@ impl Reach {
         if detach {
             // Up until `down`: the command has its list, and goes.
             let data = running.listed();
-            let _ = tokio::time::timeout(WRITE_WITHIN, ipc::write_line(&mut w, &up)).await;
+            // The command gone before it had the list (stopped while this set up): nobody was
+            // told the apps are up, so they go down, as an attached `up` does.
+            if !matches!(tokio::time::timeout(WRITE_WITHIN, ipc::write_line(&mut w, &up)).await, Ok(Ok(()))) {
+                running.down.cancel();
+                let _ = finished.await;
+                return;
+            }
             for text in after {
                 let _ = tokio::time::timeout(WRITE_WITHIN, ipc::write_line(&mut w, &IpcEvent::Notice { text, sign_in: false })).await;
             }
