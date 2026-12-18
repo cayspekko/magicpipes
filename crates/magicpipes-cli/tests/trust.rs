@@ -569,7 +569,7 @@ async fn a_machines_token_cannot_turn_a_private_tunnel_public() {
     let eve = env.tunnel_get(&host, "/", "", false).await;
     let (still, _) = env.api("GET", &format!("/api/v1/tunnels/{id}"), Some(&cast.admin)).await;
     assert_eq!(
-        visibility, "private",
+        visibility, "protected",
         "the server made Alice's private tunnel public for her token's holder ({r:?}); after her agent came back the tunnel is {still} \
          and Eve gets {} {}; Alice's app saw {} requests",
         eve.status,
@@ -1918,7 +1918,7 @@ async fn revocation_reaches_the_next_request_and_open_websockets() {
     let site = hostname(cast.add(&env, &cast.laptop_b, &[&port, "--name", "site", "--public"]).await["public_url"].as_str().unwrap());
     let (mut ws, head) = raw_head(&env, &site, p, upgrade_request(&site, p, "/ws", "", "").as_bytes()).await;
     assert!(head.starts_with("HTTP/1.1 101") && still_open(&mut ws).await, "the control: {head}");
-    cast.add(&env, &cast.laptop_b, &[&port, "--name", "site", "--private"]).await;
+    cast.add(&env, &cast.laptop_b, &[&port, "--name", "site", "--protected"]).await;
     let next = env.tunnel_get(&site, "/", "", false).await;
     if next.status != StatusCode::UNAUTHORIZED {
         wrong.push(format!("made private: Eve's next request got {}", next.status));
@@ -5762,7 +5762,7 @@ async fn a_cookie_from_a_names_earlier_tunnel_names_nobody_on_the_next() {
     assert_eq!(env.tunnel_get(&app, "/", &cookie, true).await.body, format!("alice path=/ user={}", cast.carol.email), "the control");
     assert!(cast.cli(&env, &cast.laptop_a, &["remove", "app"]).await.status.success());
     release_name(&env, &cast.admin, "app").await;
-    let mallorys = cast.add(&env, &cast.laptop_m, &[&mallory_app.port.to_string(), "--name", "app", "--private"]).await;
+    let mallorys = cast.add(&env, &cast.laptop_m, &[&mallory_app.port.to_string(), "--name", "app", "--protected"]).await;
     assert_eq!(hostname(mallorys["public_url"].as_str().unwrap()), app);
     let mut wrong = Vec::new();
     for html in [true, false] {
