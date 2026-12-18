@@ -755,6 +755,23 @@ async fn private_websites_are_reached_only_through_up() {
     let port = RegisterTunnel { kind: Kind::Tcp, target: "tcp://127.0.0.1:5432".into(), ..site(None, Some(Visibility::ClientOnly)) };
     assert!(f.cp.register(&third, None, &port).unwrap_err().is(ErrorCode::InvalidRequest));
 
+    // Changed by name, without its hostname, it is where it is: its tags change and it stays reached
+    // only through `up`; `--public` is still refused.
+    f.cp.create_tag(&admin, "team:b", "", true).unwrap();
+    f.cp.set_user_tags(&admin, &ann.id, &["team:b".to_string()]).unwrap();
+    let by_name = |visibility, tags: &[&str]| RegisterTunnel { name: Some("wiki".into()), tags: tags.iter().map(|t| t.to_string()).collect(), ..site(None, Some(visibility)) };
+    let retagged = f.cp.register(&anns, None, &by_name(Visibility::Private, &["team:b"])).unwrap();
+    assert_eq!((retagged.id.as_str(), retagged.created, retagged.visibility), (wiki.id.as_str(), false, Some(Visibility::ClientOnly)));
+    assert!(retagged.tags.contains(&"team:b".to_string()) && f.data.lookup("wiki.home.example").is_some_and(|r| r.up_only), "{retagged:?}");
+    let e = f.cp.register(&anns, None, &by_name(Visibility::Public, &[])).unwrap_err();
+    assert!(e.is(ErrorCode::InvalidRequest) && e.message.contains("private hostname"), "{e:?}");
+    // An exact registration over it under the wildcard: public is refused, saying why; private keeps
+    // it as it is.
+    let e = f.cp.create_hostname(&admin, "wiki.home.example", Some(&ann.id), None, false).unwrap_err();
+    assert!(e.is(ErrorCode::InvalidRequest) && e.message.contains("reached only through magicpipes up"), "{e:?}");
+    f.cp.create_hostname(&admin, "wiki.home.example", Some(&ann.id), None, true).unwrap();
+    assert!(f.data.lookup("wiki.home.example").is_some_and(|r| r.up_only) && f.cp.tunnel(&admin, &wiki.id).is_some());
+
     // An agent before protocol 17 is never sent the word: not for a new website, nor an existing one.
     let (x, y) = tokio::io::duplex(1 << 16);
     let (handle, _) = mux::spawn(x, Mode::Server);
@@ -872,6 +889,76 @@ async fn a_private_website_needs_a_certificate_without_a_public_check() {
         let port = RegisterTunnel { name: None, kind: magicpipes_core::proto::Kind::Tcp, target: "tcp://127.0.0.1:5432".into(), hostname: Some("db.home.example".into()), ..http("x") };
         f.cp.register(&anns, None, &port).unwrap();
     }
+}
+
+/// Review of step 15d-2: a name on a private registration is never sent to a public CA, whatever asks
+/// for its certificate. A website there covered by a brought certificate, once that is removed, gets
+/// a failed status with the reason and no order or order slot, through `refresh` and the periodic
+/// `ensure` too; the same name on a public registration orders.
+#[tokio::test]
+async fn a_private_name_is_never_ordered_from_a_public_ca() {
+    use crate::authz::Role;
+    use crate::certs::CertStatus;
+    use crate::control::EnrollmentOptions;
+    // ACME, at an address nothing answers. The test runs on one thread, so an order started by a
+    // call shows (`ordering`) before it can fail.
+    let dir = std::env::temp_dir().join(format!("mp-control-{}", secret::random_string(8)));
+    std::fs::create_dir_all(&dir).unwrap();
+    let f = fixture_tls(dir, "mgmt.example.test", "mode = \"acme\"\nacme_directory = \"https://127.0.0.1:9/directory\"", "");
+    let admin = Principal::AdminToken;
+    let (ann, _) = f.cp.create_user(&admin, "ann@example.com", "", Role::Member, Some("correct horse battery")).await.unwrap();
+    let opts = EnrollmentOptions { owner_user_id: Some(ann.id.clone()), ..Default::default() };
+    let anns = f.cp.enroll(&EnrollRequest { enrollment_token: f.cp.create_enrollment(&admin, opts).unwrap(), agent_name: "m".into() }).unwrap().agent_id;
+    f.cp.create_hostname(&admin, "*.home.example", Some(&ann.id), None, true).unwrap();
+    let key = rcgen::KeyPair::generate().unwrap();
+    let mut params = rcgen::CertificateParams::new(vec!["*.home.example".to_string()]).unwrap();
+    params.not_before = time::OffsetDateTime::now_utc() - time::Duration::days(1);
+    params.not_after = time::OffsetDateTime::now_utc() + time::Duration::days(90);
+    let Ok(brought) = f.cp.certs.add_provided(&params.self_signed(&key).unwrap().pem(), &key.serialize_pem()) else { panic!("refused") };
+    let wiki = RegisterTunnel { name: None, hostname: Some("wiki.home.example".into()), ..http("x") };
+    f.cp.register(&anns, None, &wiki).unwrap();
+    assert_eq!(f.cp.certs.ordering("wiki.home.example"), (false, 2));
+
+    assert!(f.cp.certs.remove_provided(&brought.id).unwrap());
+    f.cp.refresh();
+    f.cp.ensure_certificates();
+    f.cp.certs.ensure("wiki.home.example");
+    f.cp.register(&anns, None, &wiki).unwrap();
+    tokio::task::yield_now().await;
+    assert_eq!(f.cp.certs.ordering("wiki.home.example"), (false, 2), "no order, and no slot taken");
+    match f.cp.certs.status("wiki.home.example") {
+        CertStatus::Failed(m) => assert!(m.contains("private name") && m.contains("[tls.dns01]"), "{m}"),
+        other => panic!("{other:?}"),
+    }
+
+    // The same name, registered public once the private one is gone: ordered.
+    assert!(f.cp.delete_hostname(&admin, "*.home.example").unwrap());
+    f.cp.create_hostname(&admin, "wiki.home.example", Some(&ann.id), None, false).unwrap();
+    assert!(f.cp.certs.ordering("wiki.home.example").0, "a public name is ordered");
+}
+
+/// Review of step 15d-2, with no clock: a long-lived connection (a response body, an upgraded
+/// connection) goes on only on the side the website is reached from now. One opened on a public
+/// listener ends when the website turns reached only through `up`, and one through `up` is admitted
+/// only while it is.
+#[tokio::test]
+async fn a_connection_ends_when_its_side_no_longer_reaches_the_website() {
+    use magicpipes_core::proto::Visibility;
+
+    use crate::authz::Role;
+    use crate::control::EnrollmentOptions;
+    let f = fixture();
+    let admin = Principal::AdminToken;
+    let (ann, _) = f.cp.create_user(&admin, "ann@example.com", "", Role::Member, Some("correct horse battery")).await.unwrap();
+    let opts = EnrollmentOptions { owner_user_id: Some(ann.id.clone()), ..Default::default() };
+    let anns = f.cp.enroll(&EnrollRequest { enrollment_token: f.cp.create_enrollment(&admin, opts).unwrap(), agent_name: "m".into() }).unwrap().agent_id;
+    let notes = f.cp.register(&anns, None, &RegisterTunnel { visibility: Some(Visibility::Private), ..http("notes") }).unwrap();
+    let (now, client) = (magicpipes_core::unix_now(), "10.0.0.9".parse().unwrap());
+    let admitted = |through| f.data.still_admitted(&notes.hostname, Some((&ann.id, now)), client, through);
+    assert!(admitted(false) && !admitted(true), "signed in to from anywhere");
+    let narrowed = RegisterTunnel { id: Some(notes.id.clone()), visibility: Some(Visibility::ClientOnly), ..http("notes") };
+    assert_eq!(f.cp.register(&anns, None, &narrowed).unwrap().visibility, Some(Visibility::ClientOnly));
+    assert!(!admitted(false) && admitted(true), "reached only through up");
 }
 
 /// A tunnel's name is one per server, and a private name's first label needn't be: `db.home.example`
