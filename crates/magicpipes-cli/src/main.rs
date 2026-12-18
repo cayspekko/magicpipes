@@ -222,7 +222,8 @@ Run it again with other options to change a tunnel.")]
         /// comma-separated; only tags you hold).
         #[arg(long = "tag", value_name = "TAG", value_parser = parse_tag, value_delimiter = ',', conflicts_with_all = ["remote_port", "allow_cidr", "allow_any"])]
         tags: Vec<String>,
-        /// Tunnel name (first label of the public hostname). Random if omitted.
+        /// Tunnel name, one per server: it is at <name>.<base domain> unless --hostname says
+        /// otherwise. If omitted: --hostname's first label when no tunnel has it, else made up.
         #[arg(long)]
         name: Option<String>,
         /// Serve it at this hostname instead of <name>.<base domain>. An administrator must have

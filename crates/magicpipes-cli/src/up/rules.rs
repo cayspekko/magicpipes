@@ -172,27 +172,34 @@ fn port(p: u16) -> Result<u16, String> {
 /// that a tunnel's name under it is a valid hostname), and not ending in a number, which would let
 /// a name look like an address.
 pub fn valid_domain(d: &str) -> bool {
-    let label = |l: &str| !l.is_empty() && l.len() <= 63 && !l.starts_with('-') && !l.ends_with('-') && l.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
     let labels: Vec<&str> = d.split('.').collect();
-    d.len() <= 200 && labels.len() >= 2 && labels.iter().all(|l| label(l)) && labels.last().is_some_and(|l| !l.bytes().all(|b| b.is_ascii_digit()))
+    d.len() <= 200 && labels.len() >= 2 && labels.iter().all(|l| dns_label(l)) && labels.last().is_some_and(|l| !l.bytes().all(|b| b.is_ascii_digit()))
 }
 
-/// Whether `name` is exactly one valid tunnel label directly under `domain`.
+/// Whether `l` is one DNS label as names are made here: 1 to 63 lowercase letters, digits and
+/// hyphens, not starting or ending with a hyphen. Not a tunnel name's rule: under a domain someone
+/// approved, `www` and a label of 63 characters are names like any other.
+pub fn dns_label(l: &str) -> bool {
+    !l.is_empty() && l.len() <= 63 && !l.starts_with('-') && !l.ends_with('-') && l.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// The longest hostname a name may be (DNS's limit).
+pub const MAX_HOSTNAME: usize = 253;
+
+/// Whether `name` is exactly one DNS label directly under `domain`, at most [`MAX_HOSTNAME`]
+/// characters in all.
 pub fn name_under(name: &str, domain: &str) -> Result<(), String> {
-    let refused = || format!("{name:?} isn't one tunnel name directly under {domain}");
+    let refused = || format!("{name:?} isn't one label directly under {domain}");
     let label = name.strip_suffix(domain).and_then(|rest| rest.strip_suffix('.')).ok_or_else(refused)?;
-    match magicpipes_core::names::validate(label) {
-        Ok(normal) if normal == label => Ok(()),
-        _ => Err(refused()),
-    }
+    if name.len() <= MAX_HOSTNAME && dns_label(label) { Ok(()) } else { Err(refused()) }
 }
 
-/// Whether `name` is exactly one valid tunnel label directly under one of `domains`.
+/// Whether `name` is exactly one DNS label directly under one of `domains`.
 pub fn name_under_one(name: &str, domains: &[String]) -> Result<(), String> {
     if domains.iter().any(|d| name_under(name, d).is_ok()) {
         return Ok(());
     }
-    Err(format!("{name:?} isn't one tunnel name directly under {}", domains.join(" or ")))
+    Err(format!("{name:?} isn't one label directly under {}", domains.join(" or ")))
 }
 
 /// The domains a helper may be started with: each one names may be made under, at most
@@ -335,9 +342,23 @@ mod tests {
             assert!(!valid_domain(bad), "{bad:?}");
         }
         assert!(name_under("db.t.example.com", DOMAIN).is_ok());
-        for bad in ["accounts.example.org", "db.example.com", "a.db.t.example.com", "db\n.t.example.com", "db.t.example.com\n", "DB.t.example.com", ".t.example.com", "t.example.com", "dbt.example.com", "www.t.example.com", "-db.t.example.com"] {
+        for bad in ["accounts.example.org", "db.example.com", "a.db.t.example.com", "db\n.t.example.com", "db.t.example.com\n", "DB.t.example.com", ".t.example.com", "t.example.com", "dbt.example.com", "-db.t.example.com"] {
             assert!(name_under(bad, DOMAIN).is_err(), "{bad:?}");
         }
+        // A label under an approved domain is a DNS label, not a tunnel name: reserved words and
+        // 41 to 63 characters are fine; the whole name is at most 253 characters.
+        let home = "home.example";
+        for ok in ["www.home.example".to_string(), "mail.home.example".into(), format!("{}.home.example", "a".repeat(63))] {
+            assert!(name_under(&ok, home).is_ok() && name_under_one(&ok, &[DOMAIN.into(), home.into()]).is_ok(), "{ok}");
+        }
+        let deep = format!("{}.example", ["b".repeat(63), "c".repeat(63), "d".repeat(60)].join("."));
+        assert!(valid_domain(&deep), "a domain names may be made under, made to be long");
+        let long = format!("{}.{deep}", "a".repeat(63));
+        assert!(long.len() > MAX_HOSTNAME);
+        for bad in [format!("{}.home.example", "a".repeat(64)), "-a.home.example".into(), "a-.home.example".into()] {
+            assert!(name_under(&bad, home).is_err(), "{bad}");
+        }
+        assert!(name_under(&long, &deep).is_err(), "over 253 characters");
     }
 
     /// Every refusal the trial made (docs/PRIVATE-CLIENT.md, "The trial (15-0)"), and more.

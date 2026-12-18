@@ -1372,6 +1372,11 @@ async fn private_names_lead_to_apps_only_through_up() {
     let lab = add_json(&env, &[&dns.port.to_string(), "--udp", "--hostname", "pg.lab.example"]).await;
     let lab_name = lab["name"].as_str().unwrap().to_string();
     assert!(lab_name != "pg" && lab["public_url"].as_str() == Some(format!("pg.lab.example:{}", dns.port).as_str()), "{lab}");
+    // A label no tunnel may be named is a hostname like any other under a private domain: `www`
+    // gets a made-up name and `up` gives it its hostname.
+    let www = add_json(&env, &[&echo.port.to_string(), "--tcp", "--hostname", "www.home.example"]).await;
+    let www_name = www["name"].as_str().unwrap().to_string();
+    assert!(www_name != "www" && www["public_url"].as_str() == Some(format!("www.home.example:{}", echo.port).as_str()), "{www}");
     // An SSH machine, named as asked, and a VNC desktop: at their names and usual ports, nothing to
     // open in a browser and no `ssh -J`.
     let (ssh_port, _ssh) = vnc_stand_in(Arc::new(std::sync::atomic::AtomicBool::new(false))).await;
@@ -1390,7 +1395,7 @@ async fn private_names_lead_to_apps_only_through_up() {
     let older = env.api("GET", "/api/v1/apps", Some(&token)).await.1;
     let reach = |list: &Value, name: &str| list["apps"].as_array().unwrap().iter().find(|a| a["name"] == name).map(|a| (a["reach"].clone(), a.get("host").cloned()));
     assert_eq!(reach(&older, "db"), Some((Value::Bool(true), None)), "{older}");
-    for name in ["pg", lab_name.as_str(), "shell", "studio"] {
+    for name in ["pg", lab_name.as_str(), www_name.as_str(), "shell", "studio"] {
         assert_eq!(reach(&older, name), Some((Value::Bool(false), None)), "{older}");
     }
     let listed = |name: &str| older["apps"].as_array().unwrap().iter().find(|a| a["name"] == name).cloned().unwrap();
@@ -1398,13 +1403,16 @@ async fn private_names_lead_to_apps_only_through_up() {
     assert_eq!((listed("studio").get("url"), listed("studio")["command"].as_str()), (None, Some("studio.lab.example:5900")), "{older}");
     assert_eq!(older["domain"].as_str(), Some(BASE), "{older}");
 
-    // `up` reaches all six, each at its own hostname, and the four on private names work.
+    // `up` reaches all seven, each at its own hostname, and the five on private names work.
     let mut up = env.cli_spawn(&["up", "--no-admin", "--api-token", &token, "--json"]);
     let line = up_line(&mut up).await;
     let host = |v: &Value, name: &str| v["apps"].as_array().unwrap().iter().find(|a| a["name"] == name).and_then(|a| a["host"].as_str().map(str::to_string));
     assert_eq!(host(&line, "pg").as_deref(), Some("pg.home.example"), "{line}");
     assert_eq!(host(&line, &lab_name).as_deref(), Some("pg.lab.example"), "{line}");
     assert_eq!(host(&line, "shell").as_deref(), Some("box.home.example"), "{line}");
+    assert_eq!(host(&line, &www_name).as_deref(), Some("www.home.example"), "{line}");
+    assert_eq!(tcp_roundtrip_at(app_at(&line, &www_name), b"at www").await, b"at www");
+    assert!(!line.to_string().contains("whole domain"), "{line}");
     assert_eq!(host(&line, "db"), Some(format!("db.{BASE}")), "{line}");
     assert_eq!(tcp_roundtrip_at(app_at(&line, "pg"), b"private name").await, b"private name");
     assert_eq!(udp_roundtrip_at(app_at(&line, &lab_name), b"lab").await, b"echo:lab");
@@ -1425,7 +1433,7 @@ async fn private_names_lead_to_apps_only_through_up() {
     let text = String::from_utf8_lossy(&env.cli_ok(&["list"]).await.stdout).into_owned();
     assert!(text.contains("pg.home.example") && text.contains("pg.lab.example") && text.contains("box.home.example") && !text.contains("ssh -J"), "{text}");
     let status = env.cli_json(&["status", "--json"]).await;
-    assert_eq!(status["up"]["apps"].as_u64(), Some(6), "{status}");
+    assert_eq!(status["up"]["apps"].as_u64(), Some(7), "{status}");
     env.cli_ok(&["down"]).await;
     tokio::time::timeout(Duration::from_secs(20), up.wait()).await.unwrap().unwrap();
 

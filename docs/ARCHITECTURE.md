@@ -1124,8 +1124,10 @@ connect-pass connection (above), through `connect::Link` and its loops (`connect
   person's own listeners are, and under which approved name. From protocol 16 each app has `host`,
   which must be one valid tunnel label directly under a domain `valid_domain` accepts, not
   necessarily the app's name; anything that isn't a lowercase hostname, the server's own name, or a
-  hostname twice refuses the list, and a whole domain (`example.com`) or a label no name is made with
-  (`www`) is left out and counted. Without `host` an app is `<name>.<domain>`.
+  hostname twice refuses the list, and a whole domain (`example.com`) or a name over 253 characters
+  is left out and counted. The label is checked as a DNS label (`up/rules.rs` `dns_label`, which the
+  helper's `name_under` uses too), not as a tunnel name: `www` and 63 characters are fine under a
+  domain someone approved. Without `host` an app is `<name>.<domain>`.
 * **Each domain is approved by the person** (15c; several since 15d): the first `up` that makes
   names under a domain (the server's, or a private name's) shows it and asks (`--domain`, repeated,
   is a script's answer). The agent keeps the answers per server in `addresses.json`

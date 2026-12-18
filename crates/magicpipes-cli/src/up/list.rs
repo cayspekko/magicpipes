@@ -50,7 +50,7 @@ pub struct List {
     /// How many it left out because this version doesn't know their kind (a newer server's).
     pub unknown: usize,
     /// How many it left out because no name can be given to them here: a private name registered as
-    /// a whole domain (`example.com`), or one whose label isn't a name this computer makes (`www`).
+    /// a whole domain (`example.com`), or a hostname longer than DNS allows.
     pub unnamed: usize,
     /// Whom the server says the list is for (`as`, its email), cut short; none from an older server.
     pub as_whom: Option<String>,
@@ -92,14 +92,17 @@ pub fn parse(v: &Value, server: &str) -> Result<List, ErrorInfo> {
         if host.is_empty() || !host.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.') {
             return Err(refused(format!("{name}'s hostname, {:?}, isn't a hostname", quoted())));
         }
-        let Some((label, app_domain)) = host.split_once('.') else {
+        let Some((_, app_domain)) = host.split_once('.') else {
             return Err(refused(format!("{name}'s hostname, {:?}, isn't a name under a domain", quoted())));
         };
-        // A whole domain (`example.com`), or a label no name is made with here (`www`, `ns`): left
-        // out, and counted.
-        if !rules::valid_domain(app_domain) || !magicpipes_core::names::validate(label).is_ok_and(|l| l == label) {
+        // A whole domain (`example.com`), or a name longer than DNS allows: left out, and counted.
+        if !rules::valid_domain(app_domain) || host.len() > rules::MAX_HOSTNAME {
             unnamed += 1;
             continue;
+        }
+        // One DNS label under it, the helper's rule (`www` is fine there; `-db` is no hostname).
+        if rules::name_under(&host, app_domain).is_err() {
+            return Err(refused(format!("{name}'s hostname, {:?}, isn't a hostname", quoted())));
         }
         if !hosts.insert(host.clone()) {
             return Err(refused(format!("{host} is in it twice")));
@@ -160,7 +163,10 @@ fn parse_typed(typed: &str) -> Result<Typed, ErrorInfo> {
         return Err(bad("has a port: the server says each app's port, so name it alone, such as magicpipes up db"));
     }
     let (label, domain) = match name.split_once('.') {
-        Some((label, domain)) if rules::valid_domain(domain) => (label.to_string(), Some(domain.to_string())),
+        // A hostname in full: its label is a DNS label, such as `www` under a private domain.
+        Some((label, domain)) if rules::valid_domain(domain) && rules::name_under(&name, domain).is_ok() => {
+            return Ok(Typed { label: label.to_string(), domain: Some(domain.to_string()) });
+        }
         Some(_) => return Err(bad("isn't an app's name")),
         None => (name, None),
     };
@@ -294,11 +300,16 @@ mod tests {
     }
 
     /// From protocol 16, each app's hostname: one label under its own domain, not necessarily its
-    /// tunnel's name. A whole domain, or a label no name is made with here, is left out and counted;
-    /// anything that isn't a hostname, or a hostname twice, refuses the list.
+    /// tunnel's name, and any DNS label (`www` too). A whole domain is left out and counted; anything
+    /// that isn't a hostname, or a hostname twice, refuses the list.
     #[test]
     fn each_app_at_its_own_hostname() {
         let at = |name: &str, host: Value| json!({ "name": name, "kind": "tcp", "port": 5432, "reach": true, "host": host });
+        // A label of 63 characters is a hostname here, though no tunnel name; 254 characters isn't.
+        let long = format!("{}.home.example", "a".repeat(63));
+        let deep = format!("{}.example", ["b".repeat(63), "c".repeat(63), "d".repeat(60)].join("."));
+        let deep = format!("{}.{deep}", "a".repeat(63));
+        assert!(deep.len() > 253 && rules::valid_domain(deep.split_once('.').unwrap().1), "{}", deep.len());
         let v = json!({ "domain": "t.example.com", "apps": [
             at("db", json!("db.home.example")),
             at("db2", json!("db.lab.example")),
@@ -307,6 +318,8 @@ mod tests {
             at("nas", json!("nas.lab.home.example")),
             at("example", json!("example.com")),
             at("web", json!("www.home.example")),
+            at("long", json!(long)),
+            at("deep", json!(deep)),
         ]});
         let list = parse(&v, SERVER).unwrap();
         let hosts: Vec<(&str, &str, &str)> = list.apps.iter().map(|a| (a.name.as_str(), a.host.as_str(), a.domain.as_str())).collect();
@@ -316,8 +329,10 @@ mod tests {
             ("pc", "pc.t.example.com", "t.example.com"),
             ("old", "old.t.example.com", "t.example.com"),
             ("nas", "nas.lab.home.example", "lab.home.example"),
+            ("web", "www.home.example", "home.example"),
+            ("long", &long, "home.example"),
         ]);
-        assert_eq!((list.unnamed, list.domain.as_str()), (2, "t.example.com"), "a whole domain and a reserved label: left out");
+        assert_eq!((list.unnamed, list.domain.as_str()), (2, "t.example.com"), "a whole domain and a name over 253 characters: left out");
         for (what, apps) in [
             ("upper case", vec![at("db", json!("DB.home.example"))]),
             ("a line break", vec![at("db", json!("db.home.example\n127.0.0.1 bank.example"))]),
@@ -327,6 +342,9 @@ mod tests {
             ("not text", vec![at("db", json!(5))]),
             ("the server's own name", vec![at("pg", json!("mp.t.example.com"))]),
             ("one host twice", vec![at("db", json!("pg.home.example")), at("pg", json!("pg.home.example"))]),
+            ("a hyphen first", vec![at("db", json!("-db.home.example"))]),
+            ("a hyphen last", vec![at("db", json!("db-.home.example"))]),
+            ("a label of 64", vec![at("db", json!(format!("{}.home.example", "a".repeat(64))))]),
         ] {
             let e = parse(&json!({ "domain": "t.example.com", "apps": apps }), SERVER).err().unwrap_or_else(|| panic!("{what}: accepted"));
             assert!(e.is(ErrorCode::Protocol) && e.message.len() < 1024, "{what}: {e:?}");
@@ -336,6 +354,7 @@ mod tests {
         let found = |n: &[&str]| narrow(&list, &names(n), true).map(|l| l.iter().map(|a| a.name.clone()).collect::<Vec<_>>());
         assert_eq!(found(&["db.home.example", "db.lab.example"]).unwrap(), ["db", "db2"], "two hostnames with one first label");
         assert_eq!(found(&["db2"]).unwrap(), ["db2"]);
+        assert_eq!(found(&["www.home.example"]).unwrap(), ["web"], "a reserved word is a label like any other");
         assert_eq!(found(&["db", "db.home.example"]).unwrap(), ["db"], "the same app twice: once");
         let e = found(&["db.t.example.com"]).unwrap_err();
         assert!(e.is(ErrorCode::NotFound) && e.message.contains("db.home.example"), "{e:?}");
