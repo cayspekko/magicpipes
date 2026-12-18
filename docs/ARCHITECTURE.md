@@ -641,6 +641,21 @@ removes the tunnels under it in the same transaction. An older release reading t
 upgrade sees `*.exhub.internal` as a hostname no tunnel can have, and orders a certificate for it that
 fails and backs off: harmless, and only while both run.
 
+**Private registrations** (15d, migration 22: `hostnames.private`, default 0, set when the row is
+made and never changed) are names reached only through `magicpipes up`. Under one, a machine it is
+assigned to serves TCP, UDP, SSH, RDP and VNC tunnels, which are then always private (no public
+port, no allow-list, no public visibility) and named by the hostname's first label, so the Apps list
+can give `host` as `<name>.<domain>` and `up` can check that; a website there is `unsupported` until
+15d-2, and a port tunnel on a public registration is refused. Such a tunnel's row simply has that
+hostname where `<name>.<base domain>` would be, so `public_url`, the Apps page and `up` show it, and
+the data plane needs nothing new: only HTTP tunnels are in `by_host`, so nothing on a public
+listener answers for a private name, and `publish` leaves private registrations out of the names it
+wants certificates for. A mark that can't be read counts as private. An older client (protocol below
+16) can't give an app a name other than `<name>.<base domain>`, so `GET /api/v1/apps` gives it
+`reach: false` for the others; an agent checks the server's protocol before sending a hostname for
+a port tunnel (`server_outdated`). An older release reading the table during an upgrade sees a
+private registration as a public one, and may order its certificate, which fails and backs off.
+
 **DNS-01** (`[tls.dns01]`, `certs/dns.rs`, `AcmeClient::order_wildcard`) gets one certificate for a
 domain `D` and `*.D` from the ACME CA:
 
@@ -1094,15 +1109,21 @@ connect-pass connection (above), through `connect::Link` and its loops (`connect
   1 MiB read, a valid domain, every name one tunnel label (and valid under the domain), ports 1 to
   65535, no duplicates, a web app marked `reach` refused, kinds this build doesn't know skipped and
   counted, titles cut to 80 characters and shown only through `shown()`; after narrowing, more than
-  256 apps is refused, not cut. The list gives ports and a domain, never a host or a command: the
+  256 apps is refused, not cut. The list gives ports and names, never an address or a command: the
   agent still dials only the server, and what the list says only decides where on loopback the
-  person's own listeners are.
-* **The domain is approved by the person** (15c): the first `up` that makes names shows the domain
-  the list names and asks (`--domain` is a script's answer). The agent keeps the answer per server
-  in `addresses.json` (`Book::pin_domain`), and gives the helper only that domain, as an argument.
-  A server that later names another domain is refused (`domain_not_approved`) until that one is
-  approved; while up, a list naming another domain isn't followed. So the server proposes the
-  domain, and nothing it says becomes a name on the computer without the person's yes.
+  person's own listeners are, and under which approved name. From protocol 16 each app has `host`,
+  which must be its name as one label under a domain `valid_domain` accepts (lowercase, no address);
+  anything else refuses the list, except a whole domain (an exact private registration such as
+  `example.com`), which is left out and counted. Without `host` an app is `<name>.<domain>`.
+* **Each domain is approved by the person** (15c; several since 15d): the first `up` that makes
+  names under a domain (the server's, or a private name's) shows it and asks (`--domain`, repeated,
+  is a script's answer). The agent keeps the answers per server in `addresses.json`
+  (`Book::approve`, at most 16; `domain` keeps the first, for the version before, which reads only
+  that), and gives the helper only those domains, as arguments. An app under a domain not approved
+  is left out, with the command that approves it; none approved at all is `domain_not_approved`.
+  While up, a new domain is never approved: its apps wait for the next `up`, said once. So the
+  server proposes the domains, and nothing it says becomes a name on the computer without the
+  person's yes.
 * **The list is kept current** (15c, `up/reach.rs`): the agent reads it again every 30 s and when
   a connection is refused as gone or not shared, one read at a time and at most every 10 s, on its
   control threads; connections never wait for it. An app that appears gets its place in the book,
@@ -1208,9 +1229,10 @@ connect-pass connection (above), through `connect::Link` and its loops (`connect
   by absolute path with an empty environment. It undoes everything when told to, when its socket
   closes (the client ended, however), and on SIGINT, SIGTERM and SIGHUP; first thing, it clears
   what a killed helper may have left (the block, every address in the range, its table).
-* **Names only under an approved domain.** The domain is the server's, approved by the person (above),
-  kept per server; another domain later needs approving again. The helper is given the approved
-  domain as an argument, not in a request, and refuses any name that isn't one label under it.
+* **Names only under approved domains.** The domains are the server's, approved by the person (above),
+  kept per server; another domain later needs approving too. The helper is given the approved
+  domains as arguments (`--domain`, at most 16), not in a request, and refuses any name that isn't
+  one label under one of them.
 * **macOS:** an ordinary user can't listen on `127.77.x` until the address is added, so the helper
   adds each as its app appears (about 8 ms each) and opens the app's port there, low or not. An
   app's own listener there takes its connections even where another program listens on that port
@@ -1275,14 +1297,15 @@ connect-pass connection (above), through `connect::Link` and its loops (`connect
 Defined in `magicpipes-core/src/proto.rs`. It is a yamux session over the upgraded connection.
 
 * **Handshake**: the agent's upgrade request and the server's `101` carry
-  `X-MagicPipes-Protocol: <version>` (`PROTOCOL_VERSION`, now 15: 2 added the handshake and
+  `X-MagicPipes-Protocol: <version>` (`PROTOCOL_VERSION`, now 16: 2 added the handshake and
   answers to unknown messages, 3 visibility and tags, 4 custom hostnames, 5 SSH tunnels, 6 private TCP
   and UDP tunnels, 7 RDP tunnels, 8 VNC tunnels, 9 several connections per agent, 10 why an app
   couldn't be reached, 11 replicas, 12 upgrades: see "Upgrades without downtime", 13 the CA that issues a
   tunnel's certificate: see "Certificate authorities", 14 the port of public addresses, below, 15
   the Apps list for a connect pass, with `domain`, `reach` and `port`, which `GET /api/v1/apps`
-  says by carrying the header on every answer: see "Reaching private apps"). A peer without the
-  header is
+  says by carrying the header on every answer: see "Reaching private apps", 16 private names: a
+  hostname for TCP, UDP, SSH, RDP and VNC tunnels, and `host` in the Apps list for a client that
+  says 16, see "Private registrations"). A peer without the header is
   version 1. Each side knows the other's version before sending anything, so a new feature can
   be skipped or refused with `server_outdated` / `agent_outdated` instead of misbehaving. Bump
   the version when a peer must know about a new request, stream type or field before using it,

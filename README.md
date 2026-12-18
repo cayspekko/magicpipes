@@ -955,6 +955,24 @@ still points at the old server, switch it, then run the same command without `--
 check the public address. Removing a registration deletes the tunnels it allowed: the one on an
 exact name, or those under a wildcard that have no registration of their own.
 
+**Private names.** A registration marked **Private** when it is made (`"private": true` with the
+API; it can't be changed afterwards) is reached only through [`magicpipes up`](#private-ones-with-magicpipes-up):
+it needs no public DNS and orders no certificate, and nothing on the server's public listeners
+answers for it (a request for one of its names gets what an unknown name gets). Under it, a
+machine it is assigned to serves TCP, UDP, SSH, RDP and VNC tunnels, always private: the tunnel is
+named by the hostname's first label, and `--public`, `--remote-port`, `--allow-cidr` and
+`--allow-any` are refused. Websites on a private name come later (`unsupported` for now). The Hostnames
+page and `GET /api/v1/hostnames` mark it (`"private": true`, with `"tls": "none"`).
+
+```bash
+magicpipes add 5432 --tcp --hostname db.home.example       # under a private *.home.example assigned to you
+magicpipes add 3389 --rdp --hostname office.home.example --tag team:it
+```
+
+Its address is that hostname at the app's port (`db.home.example:5432`), in `add`, `list`, `status`
+and on the Apps page. An agent asks a server too old for this before sending it
+(`server_outdated`).
+
 * Opening a private tunnel in a browser without being signed in shows the sign-in page, then
   comes back to the same address. Signed in without a shared tag: an "access denied" page. API
   clients and scripts get `401 unauthenticated` or `403 forbidden` instead.
@@ -1433,8 +1451,9 @@ Tunnel active in background. Private: only you, people with dev can reach it, at
 `magicpipes up` reaches every app you may open from your computer, each at an address of its own
 and, with administrator rights, at its usual port and under its name (macOS and Linux; on Windows,
 only `--no-admin` for now): the private TCP and UDP tunnels, SSH machines and remote desktops shared with you,
-whoever published them. The server says which those are, their ports, and the domain their names
-are under, which is the list the Apps page shows. The agent does the reaching, beside publishing
+whoever published them. The server says which those are, their ports, and the name of each: under
+the server's domain, or under a [private name](#your-own-hostnames) such as `db.home.example`. That
+is the list the Apps page shows. The agent does the reaching, beside publishing
 your tunnels; `up` starts it if it isn't running (on a computer that was never enrolled too) and
 stays attached to it:
 
@@ -1461,11 +1480,13 @@ ssh nas.t.example.com                   # an SSH machine, with your key on your 
   name under the domain). A name you can't reach stops `up` before anything is set up
   (`not_found`), and so does one with a port (`invalid_name`): ports are the server's to say. Web
   apps open in a browser instead, from the Apps page. At most 256 apps at once.
-* **The domain is approved once.** The first `up` that makes names shows the domain the server
-  says its names are under and asks; the answer is kept for that server (`--domain` gives it
-  without asking, for scripts). If the server later names another domain, `up` refuses
-  (`domain_not_approved`) until you approve that one. Names are only ever made under the approved
-  domain, and every name is one label under it.
+* **Each domain is approved once.** The first `up` that makes names under a domain (the server's,
+  or a private name's such as `home.example`) shows it and asks; the answer is kept for that
+  server, up to 16 domains (`--domain`, which may be repeated, gives them without asking, for
+  scripts). Apps under a domain you didn't approve are left out, with a line giving the command
+  that approves it; with none approved at all, `up` stops (`domain_not_approved`). While `up` runs,
+  a new domain is never approved: its apps are left out, saying so once, until the next `up`.
+  Names are only ever made under approved domains, and every name is one label under one of them.
 * **The list is kept current.** While `up` runs, the agent reads it again every 30 seconds, and at
   once (at most every 10 seconds) when a connection is refused: an app shared with you appears,
   with its address, name and listener, and one taken away closes, each with a line saying so, while
@@ -1488,9 +1509,11 @@ ssh nas.t.example.com                   # an SSH machine, with your key on your 
   rather than going without them. An API token given to `up` there is exposed to other local
   users (see the Windows warning under "Get the binaries"); signing in through the browser isn't.
 * **`--json`** prints one line, then keeps running:
-  `{"server", "domain", "signed_in", "as", "apps": [{"name", "kind", "address", "port",
-  "hostname", "online", "title"}]}`. `domain` is `null` and `hostname` is left out when there are
-  no names; `title` is there when the tunnel has one; `as` is the account's email (left out when
+  `{"server", "domain", "domains", "signed_in", "as", "apps": [{"name", "kind", "address", "port",
+  "hostname", "host", "online", "title"}]}`. `domains` are the approved domains names are made
+  under, and `domain` the first of them; `host` is the app's name as the server gives it, and
+  `hostname` that name when it was written on this computer. `domain` is `null`, `domains` empty and
+  `hostname` left out when there are no names; `title` is there when the tunnel has one; `as` is the account's email (left out when
   signed in with the admin token). Without names, every line of the text output starts with the
   app's name.
 * **Signing in.** The first time, `up` shows an address and a code, and opens the address in a
@@ -1785,7 +1808,7 @@ answer `403 forbidden` to members.
 | POST | `/api/v1/enroll` | Exchange an enrollment token for agent credentials (used by `login`) |
 | GET | `/api/v1/me` | `{"kind": "admin_token"}` or `{"kind": "user", "user": {...}}` |
 | GET | `/api/v1/shared` | Tunnels you can reach but don't manage (`name`, `public_url`, `kind`, `visibility`, `owner_email`) |
-| GET | `/api/v1/apps` | `{"domain", "as", "apps": [...]}`: everything you may open, as Apps shows it: `name`, `title`, `description`, `kind`, `category` (`web`, `files`, `terminal`, `desktop`, `port`), `url` (what opens it in a browser) or `command` (what to copy: for a private TCP or UDP tunnel, its address), `needs_link`, `status` (`ok`, `offline`, `app_unreachable`, `port_closed`), `mine`, `visibility`, `owner_email`, `reach` (whether `magicpipes up` reaches it) and `port` (where it does, when the app has one). `domain` is the base domain the names are under; `as` is whom the list is for (the account's email; left out for the admin token). Takes an API token or a connect pass (used by `up`), and answers with `X-MagicPipes-Protocol` |
+| GET | `/api/v1/apps` | `{"domain", "as", "apps": [...]}`: everything you may open, as Apps shows it: `name`, `title`, `description`, `kind`, `category` (`web`, `files`, `terminal`, `desktop`, `port`), `url` (what opens it in a browser) or `command` (what to copy: for a private TCP or UDP tunnel, its address), `needs_link`, `status` (`ok`, `offline`, `app_unreachable`, `port_closed`), `mine`, `visibility`, `owner_email`, `reach` (whether `magicpipes up` reaches it), `port` (where it does, when the app has one) and `host` (its hostname: `<name>.<domain>`, or a [private name](#your-own-hostnames); only for a client that sends `X-MagicPipes-Protocol: 16` or more, and for one that sends less or nothing, `reach` is `false` for an app on a private name). `domain` is the base domain; `as` is whom the list is for (the account's email; left out for the admin token). Takes an API token or a connect pass (used by `up`), and answers with `X-MagicPipes-Protocol` |
 | PATCH | `/api/v1/agents/{id}` | `{"tags"?, "replicas"?}`; a service agent's tags (administrators); `replicas`: several runs of the machine may serve at once, each the tunnels it registered (whoever manages it). Turning it off keeps the newest run |
 | GET | `/api/v1/tags` | `{"tags": [{"name", "description", "access", "created_at"}]}` (administrators; personal tags not listed) |
 | POST | `/api/v1/tags` | 201; body `{"name", "description"?, "access"?}` (`access` defaults to true; `user:` names are reserved) |
@@ -1795,8 +1818,8 @@ answer `403 forbidden` to members.
 | DELETE | `/api/v1/tag-rules/{id}` | 204; whoever held its tag only through it loses it |
 | DELETE | `/api/v1/tag-rules/{id}/binding` | 204; a GitHub rule holds to no ids again, and whoever held its tag only through it loses it; the next matching sign-in binds it |
 | DELETE | `/api/v1/tags/{name}` | 204; removes it from every user, agent and tunnel |
-| GET | `/api/v1/hostnames` | `{"hostnames": [{"hostname", "owner_user_id"?, "owner_email"?, "agent_id"?, "agent_name"?, "tunnel"?, "tunnels"?, "tls", "authority"?, "created_at"}]}` (administrators: all; others: those assigned to them). A wildcard (`*.example.com`) lists the tunnels under it in `tunnels`, and `tls` is the worst of theirs; `authority` is the `[[tls.authorities]]` domain whose CA issues its certificates |
-| POST | `/api/v1/hostnames` | 201; body `{"hostname", "owner_user_id"? \| "agent_id"?}` (exactly one; administrators). `hostname` is an exact name or a wildcard `*.domain` |
+| GET | `/api/v1/hostnames` | `{"hostnames": [{"hostname", "owner_user_id"?, "owner_email"?, "agent_id"?, "agent_name"?, "tunnel"?, "tunnels"?, "tls", "authority"?, "created_at"}]}` (administrators: all; others: those assigned to them), and `"private": true` for a [private](#your-own-hostnames) one, whose `tls` is `none`. A wildcard (`*.example.com`) lists the tunnels under it in `tunnels`, and `tls` is the worst of theirs; `authority` is the `[[tls.authorities]]` domain whose CA issues its certificates |
+| POST | `/api/v1/hostnames` | 201; body `{"hostname", "owner_user_id"? \| "agent_id"?, "private"?}` (exactly one of the first two; administrators). `hostname` is an exact name or a wildcard `*.domain`; `private` (default `false`, set now or never) makes it reached only through `magicpipes up` |
 | DELETE | `/api/v1/hostnames/{hostname}` | 204; deletes the tunnels it allowed |
 | GET | `/api/v1/held-names` | `{"held_names": [{"name", "hostname", "holder_user_id"? \| "holder_agent_id"?, "holder_email"?, "holder_agent_name"?, "was_private", "released_at", "held_until"}], "total"}`: names of removed tunnels kept for whoever had them, the 500 removed latest (administrators) |
 | DELETE | `/api/v1/held-names/{name}` | 204; releases a kept name, so anyone may take it and it may be public (administrators) |

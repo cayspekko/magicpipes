@@ -71,7 +71,7 @@ present a URL. Act on the code:
 | 5 | `agent_outdated` | The background agent is older than the CLI: run `magicpipes agent stop`, then the command again (the agent restarts). If the message says to upgrade magicpipes, the machine's install is too old for its server. |
 | 6 | `name_conflict`, `name_taken`, `invalid_name` | Choose another `--name`, or `magicpipes remove <name>` first. `name_taken` is also the answer for a name someone else's tunnel had until it was removed in the last 30 days: choose another name. |
 | 6 | `server_outdated`, `unsupported` | The server is too old for this request (for a private `--tcp`/`--udp` tunnel, or `up`). Tell the user it needs a newer `magicpipesd`. With `--unix`, `unsupported` means this machine is on Windows: use a port; from `up` without `--no-admin` too: run it with `--no-admin`. From `connect`, which is retired: use `up` as its message says. |
-| 3 | `domain_not_approved` | From `up`: the server's apps' names are under a domain the user hasn't approved on this computer. Show the user the domain in the message and ask; only if they agree, run the same `up` with `--domain <that domain>`. Or use `--no-admin` or `--no-names`, which make no names. |
+| 3 | `domain_not_approved` | From `up`: the server's apps' names are under a domain the user hasn't approved on this computer. Show the user the domain in the message and ask; only if they agree, run the same `up` with `--domain <that domain>` (repeat it for several). Or use `--no-admin` or `--no-names`, which make no names. When only some apps are under an unapproved domain, `up` goes up without them and says so on stderr, with the command: ask the user the same way. |
 | 6 | `public_not_allowed` | This machine may only publish private tunnels, or the tunnel exists already as a private one, which an `add` never makes public, or its name was a private tunnel's until lately. Retry without `--public`, or use another `--name`. Removing the tunnel and adding it again with `--public` does not work: the name stays private for 30 days unless an administrator releases it, so tell the user that. |
 | 6 | `tag_unknown` | The tag doesn't exist. Ask the user which tag to use. |
 | 3 | `forbidden` | The user doesn't hold that tag (or it is someone's personal tag). Retry without `--tag`, or ask the user. |
@@ -118,7 +118,12 @@ opens it, the VNC server's own password (if any) is typed there, and viewers rea
 `magicpipes add 5432 --tcp --json` (or `--udp`) publishes a raw port. With `--private` or `--tag`, and
 by default on a machine whose tunnels are private, it gets no public port: `public_url` is then its
 address, `<name>.<domain>:<port>` (the app's own port), where people reach it while `magicpipes up`
-runs on their own computer. (Before 15c it was the command `magicpipes connect <name>`.) A public port
+runs on their own computer. (Before 15c it was the command `magicpipes connect <name>`.) With
+`--hostname db.home.example` (also for `--ssh`, `--rdp`, `--vnc`), it is at a private name an
+administrator registered for the user or this machine: the tunnel is named by the first label
+(`db`; leave out `--name`), is always private, and `--public`, `--remote-port`, `--allow-cidr` and
+`--allow-any` are refused; `public_url` is `db.home.example:5432`. `server_outdated` means the
+server is too old for that. A public port
 needs `--allow-cidr <network>` or `--allow-any`; only use `--allow-any` if the user asked for the
 whole internet. A port that has a list is never widened in place (`invalid_request`, "remove it
 first"): a re-add's `--allow-cidr` may only narrow it, and `--allow-any` or a wider network takes
@@ -135,8 +140,9 @@ keeps reaching them until `magicpipes down`:
 magicpipes up db dns --no-admin --detach --json
 ```
 
-It prints `{"server","domain","signed_in","as","apps":[{"name","kind","address","port","online","title"}]}`
-(`title` only when the tunnel has one; `as` is the account it reaches them as): connect each client to its app's `address` and `port` (each
+It prints `{"server","domain","domains","signed_in","as","apps":[{"name","kind","address","port","host","online","title"}]}`
+(`title` only when the tunnel has one; `as` is the account it reaches them as; `host` is the app's
+name as the server gives it, such as `db.t.example.com` or a private `db.home.example`): connect each client to its app's `address` and `port` (each
 app keeps them between runs). Without `--detach` it prints the same line first and stays attached
 (run it in the background); stopping it, however, takes the apps away. A name with a port
 (`db:5432`) is `invalid_name`: ports are the server's to say. `not_found` means no app by that name
@@ -162,8 +168,8 @@ again. On Windows (and with an agent run in the foreground) a restart or upgrade
 which takes the apps away: an attached `up` ends with `agent_unavailable` (exit 5), a `--detach`
 one is gone; run `up` again afterwards. `magicpipes agent stop --json` says `"up_stopped": true`
 when it ended an `up` this way; `agent start` doesn't bring it back. Don't run `up` without `--no-admin` for the user: it asks for their password through `sudo`
-to give apps names and usual ports, and the first time asks them to approve the server's domain,
-which they should do themselves in a terminal. `admin_unavailable` means those rights were refused:
+to give apps names and usual ports, and the first time asks them to approve each domain those
+names are under, which they should do themselves in a terminal. `admin_unavailable` means those rights were refused:
 suggest `--no-admin`. `magicpipes connect` is retired: it only says to use `up`.
 
 ## Other commands
