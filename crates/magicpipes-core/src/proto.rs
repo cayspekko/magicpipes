@@ -98,7 +98,19 @@ pub const PROTOCOL_HEADER: &str = "x-magicpipes-protocol";
 ///   `GET` [`APPS_PATH`] with [`PROTOCOL_HEADER`] at 16 or more answers with each app's full
 ///   hostname (`host`); to a client that says less, or nothing, it offers (`reach`) only the apps
 ///   whose hostname is `<name>.<domain>`, since it would give any other the wrong name.
-pub const PROTOCOL_VERSION: u32 = 16;
+/// * 17: private websites. [`Visibility::ClientOnly`] (`client_only`), for websites only: reached
+///   only through `magicpipes up`, from anywhere else answering as an address with no tunnel. An
+///   older peer can't read the word, so the server never sends it to an agent below 17 (a
+///   registration that would get it is `agent_outdated`), and an agent checks the server's version
+///   before asking for it. A website on a private hostname is `client_only` whatever was asked
+///   (but `public`, refused), where 16 refused it. `GET` [`APPS_PATH`] with [`PROTOCOL_HEADER`] at
+///   17 or more offers such a website (`reach`, its `host`, port 443); to a client that says less
+///   it gives one as websites are given (`reach: false`).
+pub const PROTOCOL_VERSION: u32 = 17;
+
+/// The first protocol version that knows private websites: [`Visibility::ClientOnly`], and such
+/// websites in the Apps list (see [`PROTOCOL_VERSION`]).
+pub const PRIVATE_WEBSITES_PROTOCOL: u32 = 17;
 
 /// The first protocol version that knows private names: a hostname for a port, SSH or desktop
 /// tunnel, and each app's `host` in the Apps list (see [`PROTOCOL_VERSION`]).
@@ -281,6 +293,10 @@ pub enum Visibility {
     /// Only people who share a tag with it that grants access (its owner through their personal
     /// tag), after signing in.
     Private,
+    /// Protocol 17, websites only: the people `Private` admits, and only through `magicpipes up`,
+    /// which carries who they are; from anywhere else its address answers as one with no tunnel,
+    /// and there's no sign-in page. Stored as `Private` with a mark of its own.
+    ClientOnly,
 }
 
 impl Visibility {
@@ -288,6 +304,7 @@ impl Visibility {
         match self {
             Visibility::Public => "public",
             Visibility::Private => "private",
+            Visibility::ClientOnly => "client_only",
         }
     }
 
@@ -295,7 +312,22 @@ impl Visibility {
         match s {
             "public" => Some(Visibility::Public),
             "private" => Some(Visibility::Private),
+            "client_only" => Some(Visibility::ClientOnly),
             _ => None,
+        }
+    }
+
+    /// Private, or more closed still (`client_only`).
+    pub fn is_private(self) -> bool {
+        matches!(self, Visibility::Private | Visibility::ClientOnly)
+    }
+
+    /// As people are told it, and as a machine keeps it: `client_only` is a kind of private (step
+    /// 15d-2), and an older release reading `tunnels.json` wouldn't know the word.
+    pub fn kept(self) -> Self {
+        match self {
+            Visibility::ClientOnly => Visibility::Private,
+            v => v,
         }
     }
 }
@@ -708,6 +740,25 @@ mod tests {
         let r = r_register(r#"{"op":"register","id":null,"name":"db","target":"x","kind":"tcp","visibility":"private","hostname":"db.home.example"}"#);
         assert_eq!((r.kind, r.hostname.as_deref()), (Kind::Tcp, Some("db.home.example")));
         const { assert!(PRIVATE_NAMES_PROTOCOL <= PROTOCOL_VERSION && PRIVATE_NAMES_PROTOCOL > APPS_PROTOCOL) };
+        // Protocol 17: a website only through `magicpipes up`, asked for and answered with a word
+        // an older peer can't read; the server sends it only to agents at 17, and an agent asks
+        // for it only of a server at 17. Everything else in the request is as it was.
+        let r = r_register(r#"{"op":"register","id":null,"name":"wiki","target":"x","visibility":"client_only","hostname":"wiki.home.example"}"#);
+        assert_eq!((r.kind, r.visibility), (Kind::Http, Some(Visibility::ClientOnly)));
+        let t: TunnelInfo =
+            serde_json::from_str(r#"{"id":"tn","name":"wiki","hostname":"wiki.home.example","public_url":"https://wiki.home.example","created":true,"visibility":"client_only"}"#).unwrap();
+        assert_eq!(t.visibility, Some(Visibility::ClientOnly));
+        // What an agent at 16 reads: the word is unknown to it, so the answer wouldn't parse.
+        #[derive(Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        #[allow(dead_code)]
+        enum Before17 {
+            Public,
+            Private,
+        }
+        assert!(serde_json::from_str::<Before17>(r#""client_only""#).is_err() && serde_json::from_str::<Before17>(r#""private""#).is_ok());
+        assert_eq!(serde_json::to_string(&Visibility::Private).unwrap(), r#""private""#, "what every peer reads is unchanged");
+        const { assert!(PRIVATE_WEBSITES_PROTOCOL <= PROTOCOL_VERSION && PRIVATE_WEBSITES_PROTOCOL > PRIVATE_NAMES_PROTOCOL) };
         // Protocol 7: like SSH, an older peer can't read this kind.
         let r: Request = serde_json::from_str(r#"{"op":"register","id":null,"name":"pc","target":"x","kind":"rdp"}"#).unwrap();
         assert!(matches!(r, Request::Register(RegisterTunnel { kind: Kind::Rdp, .. })));
@@ -999,7 +1050,7 @@ mod mutation_tests {
             for k in [Kind::Http, Kind::Tcp, Kind::Udp, Kind::Ssh, Kind::Rdp, Kind::Vnc] {
                 assert_eq!(Kind::parse(k.as_str()), Some(k));
             }
-            for v in [Visibility::Public, Visibility::Private] {
+            for v in [Visibility::Public, Visibility::Private, Visibility::ClientOnly] {
                 assert_eq!(Visibility::parse(v.as_str()), Some(v));
             }
             for b in 0..=u8::MAX {

@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use magicpipes_core::error::ErrorCode;
-use magicpipes_core::proto::{self, CertState, ErrorBody, Kind, RegisterTunnel, ServerOpen, StreamStatus, TunnelInfo, Visibility};
+use magicpipes_core::proto::{self, CertState, ErrorBody, Kind, PRIVATE_WEBSITES_PROTOCOL, RegisterTunnel, ServerOpen, StreamStatus, TunnelInfo, Visibility};
 use magicpipes_core::mux::MuxHandle;
 use magicpipes_core::{cidr, names, secret, tags, unix_now};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -69,26 +69,25 @@ impl State {
     }
 }
 
-/// Where `magicpipes up` puts a tunnel on the computer of someone who may reach it: its name under
-/// the base domain, at its usual port when it has one ([`super::apps::usual_port`]).
+/// Where `magicpipes up` puts a tunnel on the computer of someone who may reach it: its hostname,
+/// at its usual port when it has one ([`super::apps::usual_port`]), or for a website `https://` and
+/// its hostname (port 443).
 pub(super) fn reach_address(row: &TunnelRow) -> String {
     match super::apps::usual_port(row.kind, &row.target) {
         Some(port) => format!("{}:{port}", row.hostname),
+        None if row.kind.is_http() => format!("https://{}", row.hostname),
         None => row.hostname.clone(),
     }
 }
 
 /// What a tunnel on the custom hostname `h` may be, under a registration that is `private` or not
 /// (`no_allow`: it asks for no allow-list). Under a private one, what `magicpipes up` reaches: a
-/// private port, SSH or desktop tunnel, with no public port; a website there comes with step 15d-2.
-/// Under a public one, websites only: a public port is reached at the server's own address and port.
+/// private port, SSH or desktop tunnel, with no public port, or a website only through `up`
+/// ([`ControlPlane::level`] says which). Under a public one, websites only: a public port is
+/// reached at the server's own address and port.
 fn name_rules(req: &RegisterTunnel, h: &str, private: bool, no_allow: bool) -> Result<(), ErrorBody> {
     match (req.kind, private) {
-        (Kind::Http, false) => Ok(()),
-        (Kind::Http, true) => Err(err(
-            ErrorCode::Unsupported,
-            format!("{h} is a private hostname, and websites on private hostnames aren't supported yet; use it for a port, SSH or desktop tunnel"),
-        )),
+        (Kind::Http, _) => Ok(()),
         (kind, false) => Err(err(
             ErrorCode::InvalidRequest,
             format!(
@@ -116,6 +115,15 @@ fn private_port(allow: &[String], remote_port: Option<u16>) -> Result<Option<u16
     Ok(None)
 }
 
+/// The protocol of the agent's connection `conn` (runs of an agent may be different versions),
+/// else of its first; this build's when it has none.
+fn agent_protocol(st: &State, agent_id: &str, conn: Option<u64>) -> u32 {
+    st.sessions
+        .get(agent_id)
+        .and_then(|l| l.lanes().find(|s| Some(s.conn_id) == conn).or_else(|| l.lanes().next()))
+        .map_or(proto::PROTOCOL_VERSION, |s| s.protocol)
+}
+
 impl ControlPlane {
     /// Whether a new tunnel may not take `name`: a sign-in name, or the management host's first
     /// label (`mp` for `mp.example.com`), whose tunnel at `mp.<base domain>` would pass for it.
@@ -140,12 +148,7 @@ impl ControlPlane {
         // `members_can_publish` applies to machines enrolled before it was turned off, too.
         let members_may_not = st.dir.member_owned(agent_id) && !self.cfg.users.members_can_publish;
         let invalid = |m: String| err(ErrorCode::InvalidRequest, m);
-        // The registering connection's (runs of an agent may be different versions), else its first.
-        let protocol = st
-            .sessions
-            .get(agent_id)
-            .and_then(|l| l.lanes().find(|s| Some(s.conn_id) == conn).or_else(|| l.lanes().next()))
-            .map_or(proto::PROTOCOL_VERSION, |s| s.protocol);
+        let protocol = agent_protocol(st, agent_id, conn);
         let (visibility, requested) = match (req.visibility, existing) {
             (None, Some(row)) => return Ok((row.visibility, row.tags.clone())),
             // An agent from before private tunnels would wait for its readiness probe, which
@@ -177,6 +180,9 @@ impl ControlPlane {
             (None, None) => (Visibility::Public, Vec::new()),
             (Some(v), _) => (v, tags::normalize_list(&req.tags).map_err(invalid)?),
         };
+        // Only through `magicpipes up` is stored as private with a mark of its own ([`Self::level`]),
+        // and admits the same people.
+        let visibility = if visibility == Visibility::ClientOnly { Visibility::Private } else { visibility };
         match visibility {
             Visibility::Public if private_name => {
                 return Err(err(
@@ -218,6 +224,52 @@ impl ControlPlane {
         list.sort();
         list.dedup();
         Ok((visibility, list))
+    }
+
+    /// Whether a website is reached only through `magicpipes up` (`client_only`, step 15d-2): any
+    /// website on a private name (`private_name`), whatever was asked (`public` is refused by
+    /// [`Self::requested_access`]); one whose machine asked for it, under the base domain; and an
+    /// existing one asked nothing. Asked of a port, SSH or desktop tunnel, or of a website on a public
+    /// hostname, it is refused with the reason. A registration never takes it away (it would open
+    /// the website to sign-ins from anywhere), and an agent older than
+    /// [`PRIVATE_WEBSITES_PROTOCOL`] gets none of it: it couldn't read the answer.
+    fn level(&self, protocol: u32, req: &RegisterTunnel, existing: Option<&TunnelRow>, custom: Option<&str>, private_name: bool) -> Result<bool, ErrorBody> {
+        let asked = req.visibility == Some(Visibility::ClientOnly);
+        if asked && !req.kind.is_http() {
+            return Err(err(
+                ErrorCode::InvalidRequest,
+                format!("only a website can be reached only through `magicpipes up`; a private {} tunnel already is", req.kind),
+            ));
+        }
+        if let Some(h) = custom.filter(|_| asked && !private_name) {
+            return Err(err(
+                ErrorCode::InvalidRequest,
+                format!(
+                    "{h} is a public hostname: its name is in public DNS and its certificate is ordered publicly, so it can't be reached only through \
+                     `magicpipes up`; use a hostname an administrator registered as private, or leave out --hostname"
+                ),
+            ));
+        }
+        let client_only = req.kind.is_http()
+            && match (req.visibility, existing) {
+                _ if private_name => true,
+                (Some(Visibility::ClientOnly), _) => true,
+                (None, Some(row)) => row.client_only,
+                _ => false,
+            };
+        if let Some(row) = existing.filter(|r| r.client_only && !client_only) {
+            return Err(err(
+                ErrorCode::PublicNotAllowed,
+                format!(
+                    "tunnel '{}' is reached only through `magicpipes up`; to let people sign in to it from anywhere, remove it first (`magicpipes remove {}`) and add it again",
+                    row.name, row.name
+                ),
+            ));
+        }
+        if client_only && protocol < PRIVATE_WEBSITES_PROTOCOL {
+            return Err(err(ErrorCode::AgentOutdated, "a website reached only through `magicpipes up` needs a newer magicpipes on this machine"));
+        }
+        Ok(client_only)
     }
 
     /// Registers a tunnel for an agent, or changes one of its own, from its connection `conn`: from
@@ -299,7 +351,9 @@ impl ControlPlane {
                     format!("tunnel '{}' is served at {}; remove it first to move it to {h}", row.name, row.hostname),
                 ));
             }
+            let client_only = self.level(agent_protocol(&st, agent_id, conn), req, Some(&row), custom.as_deref(), private_name)?;
             let (visibility, tags) = self.requested_access(&st, agent_id, conn, req, Some(&row), private_name)?;
+            row.client_only = client_only;
             // A registration never widens a private tunnel to anyone: whoever holds a copy of the
             // machine's token could, and the people it's shared with trust its hostname as private.
             // Public to private narrows, so it stays allowed in place.
@@ -356,7 +410,7 @@ impl ControlPlane {
             row.cross_site = req.cross_site.unwrap_or(row.cross_site);
             if row.kind.has_port() {
                 row.public_port = match (row.visibility, req.remote_port, row.public_port) {
-                    (Visibility::Private, ..) => private_port(&row.allow, req.remote_port)?,
+                    (Visibility::Private | Visibility::ClientOnly, ..) => private_port(&row.allow, req.remote_port)?,
                     (Visibility::Public, Some(p), current) if current != Some(p) => Some(self.claim_port(&st, &who, row.kind, p)?),
                     // It has none yet: it needs one now.
                     (Visibility::Public, None, None) => {
@@ -366,7 +420,8 @@ impl ControlPlane {
                     (Visibility::Public, _, current) => current,
                 };
             }
-            let settings = |r: &TunnelRow| (r.target.clone(), r.allow.clone(), r.public_port, r.visibility, r.tags.clone(), r.checks, r.check_path.clone(), r.cross_site);
+            let settings =
+                |r: &TunnelRow| (r.target.clone(), r.allow.clone(), r.public_port, r.visibility, r.tags.clone(), r.checks, r.check_path.clone(), r.cross_site, r.client_only);
             let changed = settings(&st.tunnels[&id].row) != settings(&row);
             // Registering a tunnel again as it is costs nothing and isn't counted: an agent does
             // that for every tunnel each time it connects.
@@ -457,12 +512,24 @@ impl ControlPlane {
                 }
             }
         }
+        let client_only = self.level(agent_protocol(&st, agent_id, conn), req, None, custom.as_deref(), private_name)?;
         let (visibility, tags) = self.requested_access(&st, agent_id, conn, req, None, private_name)?;
+        // On a private name the certificate can come from nowhere that needs the name public: no
+        // order is made on demand, and a public HTTP check would never reach this server for it.
+        if client_only && private_name && !self.certs.presents_privately(&hostname) {
+            return Err(err(
+                ErrorCode::Unsupported,
+                format!(
+                    "{hostname} is a private hostname, and this server has no certificate for it that needs no public check: an administrator \
+                     can set up [tls.dns01] or [[tls.authorities]] for its domain, or add a certificate that covers it"
+                ),
+            ));
+        }
         // A name removed lately is kept for whoever had it, and a private one stays private.
         self.check_holds(&st, agent_id, &name, &hostname, visibility)?;
         let public_port = match (req.kind.has_port(), visibility, req.remote_port) {
             (false, ..) => None,
-            (true, Visibility::Private, _) => private_port(&allow, req.remote_port)?,
+            (true, Visibility::Private | Visibility::ClientOnly, _) => private_port(&allow, req.remote_port)?,
             (true, Visibility::Public, port) => {
                 self.room_for_a_port(&st, agent_id)?;
                 Some(match port {
@@ -489,6 +556,7 @@ impl ControlPlane {
             cross_site: req.cross_site.unwrap_or(false),
             title: None,
             description: None,
+            client_only,
         };
         self.store.insert_tunnel(&row).map_err(internal)?;
         self.end_hold(&row.name);
@@ -603,7 +671,8 @@ impl ControlPlane {
             created,
             kind: row.kind,
             public_port: row.public_port,
-            visibility: Some(row.visibility),
+            // Only to an agent that knows the word: [`Self::level`] refuses older ones.
+            visibility: Some(if row.kind.is_http() && up_only { Visibility::ClientOnly } else { row.visibility }),
             tags: row.tags.clone(),
             access,
             owner_tag,
@@ -746,9 +815,10 @@ fn described(row: &TunnelRow, from: &str) -> String {
     let who = match row.visibility {
         Visibility::Public if row.allow.is_empty() => "public".to_string(),
         Visibility::Public => format!("public to {}", row.allow.join(",")),
-        Visibility::Private if row.cross_site => format!("private tags={} cross-site allowed", row.tags.join(",")),
-        Visibility::Private => format!("private tags={}", row.tags.join(",")),
+        Visibility::Private | Visibility::ClientOnly if row.cross_site => format!("private tags={} cross-site allowed", row.tags.join(",")),
+        Visibility::Private | Visibility::ClientOnly => format!("private tags={}", row.tags.join(",")),
     };
+    let who = if row.client_only { format!("{who} only through magicpipes up") } else { who };
     format!("{} {at} {who} from {from}", row.name)
 }
 
@@ -787,8 +857,13 @@ impl ControlPlane {
         let Principal::User { id, .. } = who else { return TunnelSignIn::Denied };
         let (allowed, valid_after, tunnel_id) = {
             let st = self.state.lock().unwrap();
+            // One reached only through `magicpipes up` has no sign-in: as a name nobody has.
             let found = st.tunnels.values().find(|t| {
-                t.row.hostname == host && t.row.kind.is_http() && t.row.visibility == Visibility::Private && st.dir.agent_active(&t.row.agent_id)
+                t.row.hostname == host
+                    && t.row.kind.is_http()
+                    && t.row.visibility == Visibility::Private
+                    && !st.up_only(&self.cfg.base_domain, &t.row)
+                    && st.dir.agent_active(&t.row.agent_id)
             });
             match found {
                 None => return TunnelSignIn::NotFound,

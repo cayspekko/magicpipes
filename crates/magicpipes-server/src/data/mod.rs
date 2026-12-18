@@ -78,9 +78,11 @@ pub struct Route {
     /// Private tunnels: pages of other origins may send unsafe requests and WebSocket handshakes
     /// as the visitor (`add --allow-cross-site`); off, [`gate::from_another_origin`] refuses them.
     pub cross_site: bool,
-    /// Reached only through `magicpipes up` (`data/connect.rs`): a tunnel on a private name. Set by
-    /// `ControlPlane::publish`; browser desktops refuse it, and such an SSH tunnel isn't in
-    /// [`RouteTable::by_ssh`] at all.
+    /// Reached only through `magicpipes up` (`data/connect.rs`): a tunnel on a private name, or a
+    /// website at the `client_only` level. Set by `ControlPlane::publish` from one function
+    /// (`State::up_only`); browser desktops refuse it, such an SSH tunnel isn't in
+    /// [`RouteTable::by_ssh`] at all, and the public listener answers for such a website as for a
+    /// name nobody has, unless the connection came through `up` ([`connect::Through`]).
     pub up_only: bool,
 }
 
@@ -204,7 +206,8 @@ pub struct RouteTable {
     /// one on a private name ([`Route::up_only`]): that one is in `by_connect`.
     pub by_ssh: HashMap<String, Arc<Route>>,
     /// Private TCP and UDP tunnels, which `magicpipes up` reaches, and desktops, which it and
-    /// browser desktops do, by name; and SSH tunnels on a private name, which only `up` reaches.
+    /// browser desktops do, by name; and SSH tunnels on a private name and websites reached only
+    /// through `up` (the same route as in `by_host`), which only `up` reaches.
     pub by_connect: HashMap<String, (Kind, Arc<Route>)>,
     /// Active users, by id, for private tunnels: who a tunnel cookie stands for now.
     pub users: HashMap<String, TunnelUser>,
@@ -334,6 +337,8 @@ pub struct DataPlane {
     desktops: terminal::Limits,
     /// Connections with a connect pass (`magicpipes up`) per person.
     connections: connect::Limits,
+    /// What websites through `up` take from the public HTTPS listener, once it runs.
+    websites: std::sync::OnceLock<connect::WebsiteSite>,
     /// Just after taking over from an older version: the machines connected to it, which are on
     /// their way here, and until when a request for one of their tunnels waits for it.
     hold: Mutex<Option<Hold>>,
@@ -375,6 +380,7 @@ impl DataPlane {
             terminals: terminal::Limits::default(),
             desktops: terminal::Limits::default(),
             connections: connect::Limits::default(),
+            websites: std::sync::OnceLock::new(),
             hold: Mutex::new(None),
             holding: Arc::new(Semaphore::new(MAX_HELD)),
         });
@@ -439,6 +445,12 @@ impl DataPlane {
     pub fn on_traffic_threads<T>(&self, f: impl FnOnce() -> T) -> T {
         let _traffic = self.traffic.as_ref().map(tokio::runtime::Handle::enter);
         f()
+    }
+
+    /// Lets websites reached only through `up` be served, with what they take from the public HTTPS
+    /// listener (at startup, as it starts).
+    pub fn set_website_site(&self, site: connect::WebsiteSite) {
+        let _ = self.websites.set(site);
     }
 
     /// The published table. Crate-wide so the control plane's tests can see what was published.

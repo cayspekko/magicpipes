@@ -1,7 +1,7 @@
 //! Apps: everything a person may open, and how each tunnel looks there (docs/ROADMAP.md, "Apps").
 
 use magicpipes_core::error::ErrorCode;
-use magicpipes_core::proto::{ErrorBody, Kind, PRIVATE_NAMES_PROTOCOL, Visibility};
+use magicpipes_core::proto::{ErrorBody, Kind, PRIVATE_NAMES_PROTOCOL, PRIVATE_WEBSITES_PROTOCOL, Visibility};
 use serde::Serialize;
 
 use super::{ControlPlane, State, TunnelRecord, err, internal};
@@ -89,12 +89,13 @@ pub struct AppView {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub command: Option<String>,
     /// The port a client reaching it gives it: the usual one for its kind, or for a TCP or UDP
-    /// tunnel its target's ([`usual_port`]). None for a Unix socket or a website.
+    /// tunnel its target's ([`usual_port`]), and 443 for a website reached only through `up`. None
+    /// for a Unix socket or another website.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub port: Option<u16>,
-    /// `magicpipes up` can carry it: a private TCP or UDP tunnel, a desktop or an SSH tunnel,
-    /// exactly what a connection with a connect pass is given (`data::connect`); see
-    /// [`for_protocol`] for what an older client is told.
+    /// `magicpipes up` can carry it: a private TCP or UDP tunnel, a desktop, an SSH tunnel or a
+    /// website reached only through `up`, exactly what a connection with a connect pass is given
+    /// (`data::connect`); see [`for_protocol`] for what an older client is told.
     pub reach: bool,
     /// Its full hostname, where `magicpipes up` names it, for a client of protocol 16 or more
     /// ([`for_protocol`]).
@@ -192,8 +193,8 @@ impl ControlPlane {
             category,
             url,
             command,
-            port: usual_port(row.kind, &row.target),
-            reach: reachable(row.kind, row.public_port),
+            port: if row.kind.is_http() && up_only { Some(443) } else { usual_port(row.kind, &row.target) },
+            reach: reachable(row.kind, row.public_port) || (row.kind.is_http() && up_only),
             host: None,
             hostname: row.hostname.clone(),
             needs_link: writable_shell,
@@ -241,9 +242,14 @@ impl ControlPlane {
 
 /// The Apps list as a client that says `protocol` reads it (`X-MagicPipes-Protocol`, none: 1). From
 /// [`PRIVATE_NAMES_PROTOCOL`] on, each app's `host`. An older one (15c's `up`) names every app
-/// `<name>.<domain>`, so an app at any other hostname (a private name) isn't offered to it.
+/// `<name>.<domain>`, so an app at any other hostname (a private name) isn't offered to it. Before
+/// [`PRIVATE_WEBSITES_PROTOCOL`] a website is given as websites always were, not reached (15c's `up`
+/// refuses a whole list that says a website can be).
 pub fn for_protocol(apps: &mut [AppView], protocol: u32, base_domain: &str) {
     for a in apps {
+        if protocol < PRIVATE_WEBSITES_PROTOCOL && a.kind.is_http() {
+            (a.reach, a.port) = (false, None);
+        }
         if protocol >= PRIVATE_NAMES_PROTOCOL {
             a.host = Some(a.hostname.clone());
         } else if a.hostname.strip_suffix(base_domain).and_then(|h| h.strip_suffix('.')) != Some(a.name.as_str()) {
@@ -341,6 +347,40 @@ mod tests {
             for_protocol(&mut old, protocol, "t.example.com");
             assert_eq!(old.iter().map(|a| a.reach).collect::<Vec<_>>(), [true, false, false], "{protocol}");
             assert!(old.iter().all(|a| a.host.is_none()) && serde_json::to_value(&old[0]).unwrap().get("host").is_none());
+        }
+    }
+
+    /// A client of protocol 17 is offered a website reached only through `up`, at port 443; an older
+    /// one is given it as websites always were.
+    #[test]
+    fn a_private_website_is_offered_from_protocol_17() {
+        let site = AppView {
+            name: "wiki".into(),
+            title: "wiki".into(),
+            description: None,
+            kind: Kind::Http,
+            category: Category::Web,
+            url: None,
+            command: Some("https://wiki.home.example".into()),
+            port: Some(443),
+            reach: true,
+            host: None,
+            hostname: "wiki.home.example".into(),
+            needs_link: false,
+            status: AppStatus::Ok,
+            mine: true,
+            visibility: Visibility::Private,
+            owner_email: None,
+            glyph: Glyph::Web,
+        };
+        let mut new = vec![site.clone()];
+        for_protocol(&mut new, PRIVATE_WEBSITES_PROTOCOL, "t.example.com");
+        assert_eq!((new[0].reach, new[0].port, new[0].host.as_deref()), (true, Some(443), Some("wiki.home.example")));
+        for protocol in [1, 15, PRIVATE_NAMES_PROTOCOL] {
+            let mut old = vec![site.clone()];
+            for_protocol(&mut old, protocol, "t.example.com");
+            assert_eq!((old[0].reach, old[0].port), (false, None), "{protocol}");
+            assert!(serde_json::to_value(&old[0]).unwrap().get("port").is_none());
         }
     }
 

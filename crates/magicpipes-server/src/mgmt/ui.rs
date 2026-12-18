@@ -613,6 +613,10 @@ fn detail_body(t: &TunnelView, agent: &str, csrf: &str, people: &HashMap<String,
         r#"<p class="note">To change it, run the same <code>magicpipes add</code> on that machine with <code>--private</code>, <code>--public</code> or <code>--tag</code>.</p>"#
     };
     dl.push_str(&field("Who can open it", &format!("{}{change}", access_cell(t, people, false))));
+    if t.kind.is_http() && t.up_only {
+        // Only through `magicpipes up`: where a browser opens it there.
+        dl.push_str(&field("Browsers", &up_address(&t.public_url, None)));
+    }
     if t.kind.is_http() {
         let from_ca = t.authority.as_deref().map_or_else(String::new, |d| {
             format!(
@@ -779,8 +783,8 @@ pub async fn revoke_agent(State(app): State<AppState>, Path(id): Path<String>, P
 fn access_cell(t: &TunnelView, people: &HashMap<String, String>, in_a_row: bool) -> String {
     match t.visibility {
         Visibility::Public => format!(r#"<span class="status warn iconic">{GLOBE}anyone</span>"#),
-        Visibility::Private if t.access.is_empty() => format!(r#"<div class="access"><span class="status ok iconic">{LOCK}private</span><span class="sub">nobody: it has no tag that grants access</span></div>"#),
-        Visibility::Private => {
+        Visibility::Private | Visibility::ClientOnly if t.access.is_empty() => format!(r#"<div class="access"><span class="status ok iconic">{LOCK}private</span><span class="sub">nobody: it has no tag that grants access</span></div>"#),
+        Visibility::Private | Visibility::ClientOnly => {
             // Whoever is looking first, then other people, then groups.
             let mut tags: Vec<(&str, Option<&str>)> = t
                 .access

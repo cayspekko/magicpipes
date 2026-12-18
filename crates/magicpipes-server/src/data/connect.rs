@@ -14,6 +14,12 @@
 //! or `tcp_idle_timeout` (TCP, if set), or once the person may no longer reach the tunnel: checked on
 //! every publish, which follows tag changes, signing out everywhere, disabled users and the tunnel
 //! going away.
+//!
+//! A website reached only through `up` (step 15d-2) is the one exception: no agent stream is opened
+//! for it here. The server ends the browser's TLS inside the connection itself, for that website's
+//! hostname alone, and serves it with the public listener's own code ([`crate::listen::serve_through`]
+//! and `proxy`), knowing the person from the pass instead of a cookie. Its requests open data streams
+//! as public ones do, under the reaching computer's address.
 
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -24,6 +30,9 @@ use magicpipes_core::proto::{Kind, ServerOpen};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::OwnedSemaphorePermit;
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
+
+use crate::listen::{ConnInfo, ConnLimits, Stop, TLS_HANDSHAKE_TIMEOUT};
 
 use super::ssh::Report;
 use super::{DataPlane, Outcome, Route, RouteTable, ports};
@@ -53,6 +62,41 @@ impl Found {
     pub fn online(&self) -> bool {
         self.route.agent.as_ref().is_some_and(|a| a.is_online())
     }
+
+    /// A website reached only through `up`: served here ([`DataPlane::connect_website`]), not
+    /// joined to an agent stream.
+    pub fn is_website(&self) -> bool {
+        self.kind == Kind::Http
+    }
+}
+
+/// A connection to a website through `magicpipes up` (step 15d-2), as `proxy` sees it: who opened
+/// it, the tunnel it was opened for, and the client's address as `connect` found it for the
+/// management connection. Nothing inside the connection is believed about addresses.
+#[derive(Debug)]
+pub struct Through {
+    pub person: Person,
+    pub tunnel_id: String,
+    pub client: IpAddr,
+}
+
+/// A website connection admitted by `connect`, holding its person's place, before its upgrade.
+pub struct Website {
+    person: Person,
+    found: Found,
+    client: IpAddr,
+    slot: Slot,
+}
+
+/// What a website through `up` takes from the public HTTPS listener: the tunnels' certificates
+/// (hidden names included, [`crate::certs::ThroughUp`]), its header and idle timeouts, how it stops,
+/// and the tasks it waits for.
+pub struct WebsiteSite {
+    pub tls: Arc<rustls::ServerConfig>,
+    pub header_timeout: std::time::Duration,
+    pub idle_timeout: Option<std::time::Duration>,
+    pub stop: Stop,
+    pub tracker: TaskTracker,
 }
 
 /// Why a connection couldn't be opened.
@@ -138,6 +182,85 @@ impl DataPlane {
         let name = tunnel_name(asked, &self.settings.base_domain);
         let (kind, route) = admitted(&self.table(), person, name, client)?;
         Some(Found { kind, name: name.to_string(), route })
+    }
+
+    /// Takes the person's place for a connection to a website through `up` (it counts with their
+    /// ports and in the shared `[ports] max_connections`); no agent stream is opened yet.
+    pub fn connect_website(&self, person: Person, found: Found, client: IpAddr) -> Result<Website, Refused> {
+        if self.websites.get().is_none() {
+            return Err(Refused::Offline);
+        }
+        let slot = self.connect_slot(&person.user_id).ok_or(Refused::Busy)?;
+        Ok(Website { person, found, client, slot })
+    }
+
+    /// Once `upgraded` gives the connection, serves the website on it, on the traffic threads, among
+    /// the public listener's connections (`Stop`, and the tasks a shutdown waits for).
+    pub fn serve_website_after<F, S>(self: &Arc<Self>, upgraded: F, w: Website)
+    where
+        F: std::future::Future<Output = Option<S>> + Send + 'static,
+        S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+    {
+        let Some(site) = self.websites.get() else { return };
+        let dp = self.clone();
+        self.on_traffic_threads(|| {
+            site.tracker.spawn(async move {
+                if let Some(io) = upgraded.await {
+                    dp.serve_website(io, w).await;
+                }
+            })
+        });
+    }
+
+    /// The TLS handshake, refused before any certificate is sent unless the name asked for is this
+    /// website's hostname, published now and still only through `up`; then HTTP as the public
+    /// listener serves it, until either side closes, the listener's timeouts, the pass expires or the
+    /// person is no longer admitted (checked on every publish).
+    async fn serve_website<S>(self: Arc<Self>, io: S, w: Website)
+    where
+        S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+    {
+        let Some(site) = self.websites.get() else { return };
+        let Website { person, found, client, slot } = w;
+        let tunnel_id = found.route.tunnel_id.clone();
+        let handshake = async {
+            let start = tokio_rustls::LazyConfigAcceptor::new(rustls::server::Acceptor::default(), io).await.ok()?;
+            let sni = start.client_hello().server_name().map(str::to_ascii_lowercase)?;
+            if !self.table().by_host.get(&sni).is_some_and(|r| r.tunnel_id == tunnel_id && r.up_only) {
+                tracing::debug!(user = %person.user_id, tunnel = %tunnel_id, "connect: a website asked for another name");
+                return None;
+            }
+            Some((start.into_stream(site.tls.clone()).await.ok()?, sni))
+        };
+        let Ok(Some((tls, sni))) = tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, handshake).await else { return };
+        tracing::debug!(user = %person.user_id, tunnel = %tunnel_id, %client, "connect: a website opened");
+        self.report(Report::Connect { user_id: person.user_id.clone(), tunnel_id: tunnel_id.clone(), client });
+        let through = Through { person: person.clone(), tunnel_id: tunnel_id.clone(), client };
+        // Bounded by the person's place, held until the connection and anything upgraded from it end:
+        // no more than a port connection through `connect` can hold, and nothing of the public
+        // listener's (its places, its per-client counts), which public clients keep.
+        let conn = Arc::new(ConnInfo {
+            peer: std::net::SocketAddr::new(client, 0),
+            sni: Some(sni),
+            limits: Arc::new(ConnLimits::holding(slot)),
+            through: Some(Arc::new(through)),
+        });
+        let dp = self.clone();
+        let svc = hyper::service::service_fn(move |req| super::proxy::handle(dp.clone(), conn.clone(), req));
+        let revoked = async {
+            let mut changes = self.generation.subscribe();
+            loop {
+                let ok = admitted(&self.table(), &person, &found.name, client).is_some_and(|(kind, r)| kind == Kind::Http && r.tunnel_id == tunnel_id && r.up_only);
+                if !ok || changes.changed().await.is_err() {
+                    return;
+                }
+            }
+        };
+        tokio::select! {
+            _ = crate::listen::serve_through(tls, svc, site.header_timeout, site.idle_timeout, site.stop.clone()) => {}
+            _ = revoked => tracing::debug!(user = %person.user_id, tunnel = %tunnel_id, "connect: closing a website, no longer admitted"),
+            _ = super::terminal::until(person.expires_at) => tracing::debug!(user = %person.user_id, tunnel = %tunnel_id, "connect: closing a website, the pass expired"),
+        }
     }
 
     /// Opens the agent's stream for one connection or UDP flow.

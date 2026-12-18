@@ -313,6 +313,45 @@ pub(super) fn from_another_origin<B>(req: &Request<B>) -> bool {
     !from_own_page(req)
 }
 
+/// For a website reached only through `magicpipes up` (step 15d-2), what the edge rule refuses
+/// ([`from_another_origin`]), and in addition any request a page of another origin made that isn't a
+/// top-level navigation. Every request on such a connection is the person's, whichever page caused
+/// it, so this does what `SameSite=Lax` does for a cookie: another site can link to the website but
+/// not load its pages, images or data in the background. Fetch Metadata decides when it's there:
+/// `same-origin` and `none` pass, and any other `Sec-Fetch-Site` only for a `GET` or `HEAD` that
+/// navigates to a document (`Sec-Fetch-Mode: navigate`, `Sec-Fetch-Dest: document`; not a frame or
+/// an embedded object). Without it (a browser too old for it, or a program that isn't a browser),
+/// only the edge rule's `Origin` test applies.
+pub(super) fn from_another_site_through_up<B>(req: &Request<B>) -> bool {
+    if from_another_origin(req) {
+        return true;
+    }
+    let h = req.headers();
+    let Some(site) = h.get("sec-fetch-site").map(|v| v.as_bytes()) else { return false };
+    if site.eq_ignore_ascii_case(b"same-origin") || site.eq_ignore_ascii_case(b"none") {
+        return false;
+    }
+    let says = |name: &str, want: &[u8]| h.get(name).is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(want));
+    !(matches!(*req.method(), Method::GET | Method::HEAD) && says("sec-fetch-mode", b"navigate") && says("sec-fetch-dest", b"document"))
+}
+
+/// A request on a connection through `magicpipes up` to a website (step 15d-2): admitted from the
+/// pass the connection was opened with instead of a cookie, against the current table: the route
+/// is still the tunnel it was opened for and still only through `up`, the pass hasn't expired, its
+/// person may still sign in (no "sign out everywhere" since it was issued) and may connect.
+pub(super) fn admit_through(table: &RouteTable, route: &Route, t: &super::connect::Through) -> Option<Admitted> {
+    if route.tunnel_id != t.tunnel_id || !route.up_only || unix_now() > t.person.expires_at {
+        return None;
+    }
+    let user = table.users.get(&t.person.user_id).filter(|u| outlives(t.person.issued_at, u.valid_after))?;
+    route.access.admits(&user.principal, t.client).then(|| Admitted {
+        user: user.clone(),
+        user_id: t.person.user_id.clone(),
+        issued_at: t.person.issued_at,
+        expires_at: t.person.expires_at,
+    })
+}
+
 /// What `/.magicpipes/logout` shows to anything but a POST from the tunnel's own page: a button
 /// that signs out, and no change.
 fn logout_page(host: &str) -> Response<ProxyBody> {
@@ -649,6 +688,53 @@ mod tests {
         assert!(!req(Method::GET, &[ws[0], ws[1], ("origin", "https://wiki.t.test:8443")]));
         for m in [Method::GET, Method::HEAD, Method::OPTIONS] {
             assert!(!req(m.clone(), &[("sec-fetch-site", "cross-site"), ("origin", "https://evil.example")]), "{m}");
+        }
+    }
+
+    /// Step 15d-2's rule for a website reached only through `up`: another site may link to it, and
+    /// nothing else. The table of cases, with Fetch Metadata and without.
+    #[test]
+    fn a_website_through_up_takes_only_navigations_from_other_sites() {
+        let req = |method: Method, headers: &[(&'static str, &'static str)]| {
+            let mut b = Request::builder().method(method).uri("/x").header(header::HOST, "wiki.home.example");
+            for (k, v) in headers {
+                b = b.header(*k, *v);
+            }
+            from_another_site_through_up(&b.body(()).unwrap())
+        };
+        let nav = |site: &'static str, dest: &'static str| [("sec-fetch-site", site), ("sec-fetch-mode", "navigate"), ("sec-fetch-dest", dest)];
+        let ws = [("connection", "Upgrade"), ("upgrade", "websocket")];
+        // (refused, method, headers, what)
+        type Case<'a> = (bool, Method, &'a [(&'static str, &'static str)], &'a str);
+        let cases: &[Case] = &[
+            (false, Method::GET, &[("sec-fetch-site", "same-origin"), ("sec-fetch-mode", "cors"), ("sec-fetch-dest", "empty")], "its own page's fetch"),
+            (false, Method::POST, &[("sec-fetch-site", "same-origin")], "its own page's form"),
+            (false, Method::GET, &nav("none", "document"), "the person typing the address"),
+            (false, Method::POST, &[("sec-fetch-site", "none")], "the person's own action"),
+            (false, Method::GET, &nav("cross-site", "document"), "a link on another site"),
+            (false, Method::HEAD, &nav("same-site", "document"), "a link on a sibling"),
+            (false, Method::GET, &nav("Cross-Site", "Document"), "in any case"),
+            (true, Method::POST, &nav("cross-site", "document"), "another site's form, a navigation though it is"),
+            (true, Method::GET, &nav("cross-site", "iframe"), "another site's frame"),
+            (true, Method::GET, &nav("cross-site", "frame"), "another site's old frame"),
+            (true, Method::GET, &[("sec-fetch-site", "cross-site"), ("sec-fetch-mode", "navigate"), ("sec-fetch-dest", "embed")], "an embed"),
+            (true, Method::GET, &[("sec-fetch-site", "cross-site"), ("sec-fetch-mode", "navigate"), ("sec-fetch-dest", "object")], "an object"),
+            (true, Method::GET, &[("sec-fetch-site", "cross-site"), ("sec-fetch-mode", "no-cors"), ("sec-fetch-dest", "image")], "an image"),
+            (true, Method::GET, &[("sec-fetch-site", "cross-site"), ("sec-fetch-mode", "no-cors"), ("sec-fetch-dest", "script")], "a script"),
+            (true, Method::GET, &[("sec-fetch-site", "same-site"), ("sec-fetch-mode", "cors"), ("sec-fetch-dest", "empty")], "a sibling's fetch"),
+            (true, Method::GET, &[("sec-fetch-site", "cross-site")], "a cross-site request that says nothing else"),
+            (true, Method::GET, &[("sec-fetch-site", "cross-site"), ("sec-fetch-dest", "document")], "a document that isn't navigated to"),
+            (true, Method::GET, &[ws[0], ws[1], ("sec-fetch-site", "cross-site"), ("sec-fetch-mode", "websocket"), ("sec-fetch-dest", "websocket")], "another site's WebSocket"),
+            (false, Method::GET, &[ws[0], ws[1], ("sec-fetch-site", "same-origin"), ("sec-fetch-mode", "websocket")], "its own WebSocket"),
+            // Without Fetch Metadata: the edge rule's `Origin` test, for unsafe methods and upgrades.
+            (true, Method::POST, &[("origin", "https://evil.example")], "an old browser's cross-site form"),
+            (true, Method::GET, &[ws[0], ws[1], ("origin", "https://evil.example")], "an old browser's cross-site WebSocket"),
+            (false, Method::POST, &[("origin", "https://wiki.home.example")], "an old browser's own form"),
+            (false, Method::GET, &[("origin", "https://evil.example")], "a GET without Fetch Metadata"),
+            (false, Method::POST, &[], "a program that isn't a browser"),
+        ];
+        for (refused, method, headers, what) in cases {
+            assert_eq!(req(method.clone(), headers), *refused, "{what}");
         }
     }
 

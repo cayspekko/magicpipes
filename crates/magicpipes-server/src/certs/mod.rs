@@ -61,6 +61,9 @@ pub struct CertResolver {
     exact: RwLock<HashMap<String, Arc<CertifiedKey>>>,
     wildcard: RwLock<HashMap<String, Arc<CertifiedKey>>>,
     provided: RwLock<provided::NameMap>,
+    /// Websites reached only through `magicpipes up` (step 15d-2), set on every publish: the public
+    /// listener gives them what it gives a name nobody has, the connection through `up` their own.
+    hidden: RwLock<HashSet<String>>,
 }
 
 impl CertResolver {
@@ -87,10 +90,43 @@ impl CertResolver {
         }
     }
 
-    /// What the public listener serves.
+    /// What the public listener serves. A name reached only through `magicpipes up` gets what a name
+    /// nobody has would get there: a certificate of its own would say the name is served (exact
+    /// names only; under a wildcard every name's handshake looks alike already).
+    /// In the order of [`Self::lookup_through_up`]; the hidden names are read only for an exact hit.
     pub fn lookup(&self, host: &str) -> Option<Arc<CertifiedKey>> {
         let host = host.to_ascii_lowercase();
+        let shown = |k: Arc<CertifiedKey>| (!self.hidden.read().unwrap_or_else(PoisonError::into_inner).contains(&host)).then_some(k);
+        let provided = self.provided.read().unwrap_or_else(PoisonError::into_inner);
+        if let Some(k) = provided.exact(&host).and_then(shown) {
+            return Some(k);
+        }
+        if let Some(k) = provided.under_wildcard(&host) {
+            return Some(k);
+        }
+        drop(provided);
+        let exact = self.exact.read().unwrap_or_else(PoisonError::into_inner).get(&host).cloned();
+        exact.and_then(shown).or_else(|| self.under_wildcard(&host))
+    }
+
+    /// What a connection through `magicpipes up` serves for `host`: what the public listener would
+    /// if the name weren't hidden.
+    pub fn lookup_through_up(&self, host: &str) -> Option<Arc<CertifiedKey>> {
+        let host = host.to_ascii_lowercase();
         self.provided.read().unwrap_or_else(PoisonError::into_inner).get(&host).or_else(|| self.issued(&host))
+    }
+
+    /// The names reached only through `magicpipes up`, from the published table.
+    pub fn set_hidden(&self, names: HashSet<String>) {
+        let mut hidden = self.hidden.write().unwrap_or_else(PoisonError::into_inner);
+        if *hidden != names {
+            *hidden = names;
+        }
+    }
+
+    fn under_wildcard(&self, host: &str) -> Option<Arc<CertifiedKey>> {
+        let (_, parent) = host.split_once('.')?;
+        self.wildcard.read().unwrap_or_else(PoisonError::into_inner).get(parent).cloned()
     }
 
     /// Without what people brought, for the management listener.
@@ -110,6 +146,18 @@ impl CertResolver {
 impl ResolvesServerCert for CertResolver {
     fn resolve(&self, hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
         self.lookup(hello.server_name()?)
+    }
+}
+
+/// The tunnels' certificates for a connection through `magicpipes up` to a website (step 15d-2),
+/// hidden names included. Which name it may ask for is checked before, on the ClientHello
+/// (`DataPlane::serve_website`).
+#[derive(Debug)]
+pub struct ThroughUp(pub Arc<CertResolver>);
+
+impl ResolvesServerCert for ThroughUp {
+    fn resolve(&self, hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        self.0.lookup_through_up(hello.server_name()?)
     }
 }
 
@@ -428,6 +476,18 @@ impl CertManager {
     /// limits them: not when an authority here issues it, or a DNS-01 wildcard covers it.
     pub fn orders_its_own(&self, host: &str) -> bool {
         self.cfg.mode == TlsMode::Acme && !self.issued_here(host) && self.key(host) == host
+    }
+
+    /// Whether `host` can have a certificate here with no check that needs the name to be public
+    /// (a private name's, step 15d-2): from the dev CA within the names it may vouch for, one of `[[tls.authorities]]`, a
+    /// `[tls.dns01]` wildcard, one people brought, or `tls.mode = "files"`. Never an ACME order of
+    /// the name itself, whose HTTP check would have to reach this server under that name.
+    pub fn presents_privately(&self, host: &str) -> bool {
+        self.devca.as_ref().is_some_and(|d| d.covers(host))
+            || self.issued_here(host)
+            || self.cfg.dns01_domain_for(host).is_some()
+            || self.provided_covers(host)
+            || (self.cfg.mode == TlsMode::Files && covers(&self.static_names, host))
     }
 
     /// `[tls.dns01]`, for the page that says which records to add and how each domain is doing.

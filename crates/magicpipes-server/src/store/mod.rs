@@ -73,6 +73,9 @@ pub struct TunnelRow {
     pub title: Option<String>,
     /// A line under its title in Apps.
     pub description: Option<String>,
+    /// Websites: reached only through `magicpipes up` (`client_only`, phase 15d-2), with
+    /// `visibility` private. Read as set when it can't be read: the more closed level.
+    pub client_only: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -552,6 +555,14 @@ const MIGRATIONS: &[&str] = &[
     r#"
     ALTER TABLE hostnames ADD COLUMN private INTEGER NOT NULL DEFAULT 0;
     "#,
+    // 23: private websites (docs/PRIVATE-CLIENT.md, step 15d-2): a website reached only through
+    // `magicpipes up`, whose row keeps `visibility` private. Off for every tunnel already there.
+    // A release before this one ignores the column, so on this database it serves such a website
+    // as a private (signed-in) one, to the same people; it leaves the column as it is when it
+    // changes the tunnel, and a tunnel it adds gets the default.
+    r#"
+    ALTER TABLE tunnels ADD COLUMN client_only INTEGER NOT NULL DEFAULT 0;
+    "#,
 ];
 
 fn migrate(conn: &mut Connection) -> anyhow::Result<()> {
@@ -577,7 +588,7 @@ fn migrate(conn: &mut Connection) -> anyhow::Result<()> {
 }
 
 const TUNNEL_COLUMNS: &str =
-    "id, name, hostname, agent_id, target, created_at, kind, public_port, allow, visibility, checks, check_path, cross_site, title, description";
+    "id, name, hostname, agent_id, target, created_at, kind, public_port, allow, visibility, checks, check_path, cross_site, title, description, client_only";
 
 fn tunnel_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<TunnelRow> {
     let kind: String = r.get(6)?;
@@ -601,6 +612,8 @@ fn tunnel_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<TunnelRow> {
         cross_site: r.get(12)?,
         title: r.get(13)?,
         description: r.get(14)?,
+        // A mark that can't be read keeps the website only through `magicpipes up`.
+        client_only: r.get::<_, i64>(15) != Ok(0),
     })
 }
 
@@ -843,7 +856,7 @@ impl Store {
         let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let tx = conn.transaction()?;
         tx.execute(
-            &format!("INSERT INTO tunnels ({TUNNEL_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)"),
+            &format!("INSERT INTO tunnels ({TUNNEL_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)"),
             params![
                 t.id,
                 t.name,
@@ -859,7 +872,8 @@ impl Store {
                 t.check_path,
                 t.cross_site,
                 t.title,
-                t.description
+                t.description,
+                t.client_only
             ],
         )?;
         Self::write_tags(&tx, t)?;
@@ -872,8 +886,8 @@ impl Store {
         let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let tx = conn.transaction()?;
         tx.execute(
-            "UPDATE tunnels SET target = ?1, public_port = ?2, allow = ?3, visibility = ?4, checks = ?5, check_path = ?6, cross_site = ?7 WHERE id = ?8",
-            params![t.target, t.public_port, t.allow.join(" "), t.visibility.as_str(), t.checks, t.check_path, t.cross_site, t.id],
+            "UPDATE tunnels SET target = ?1, public_port = ?2, allow = ?3, visibility = ?4, checks = ?5, check_path = ?6, cross_site = ?7, client_only = ?8 WHERE id = ?9",
+            params![t.target, t.public_port, t.allow.join(" "), t.visibility.as_str(), t.checks, t.check_path, t.cross_site, t.client_only, t.id],
         )?;
         Self::write_tags(&tx, t)?;
         tx.commit()?;
@@ -944,6 +958,7 @@ mod tests {
                     cross_site: false,
                     title: None,
                     description: None,
+                    client_only: false,
                 })
                 .unwrap();
         }
@@ -980,6 +995,7 @@ mod tests {
             cross_site: false,
             title: None,
             description: None,
+            client_only: false,
         };
         store.insert_tunnel(&row("tn_tcp", Kind::Tcp, 65500)).unwrap();
         store.insert_tunnel(&row("tn_udp", Kind::Udp, 65500)).unwrap();
@@ -1135,6 +1151,45 @@ mod tests {
         store.with(|c| c.execute("DELETE FROM tunnels WHERE id = 'tn_a'", [])).unwrap();
         store.with(|c| c.execute("INSERT INTO tunnels (id, name, hostname, agent_id, target, created_at, checks, check_path, cross_site) VALUES ('tn_b', 'a', 'a.t.test', 'ag_a', 'x', 0, 1, '/', 0)", [])).unwrap();
         assert_eq!(store.tunnels().unwrap().len(), 1);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// Migration 23 (step 15d-2): a database from before private websites keeps its tunnels as they
+    /// were (none only through `magicpipes up`); the mark is kept and changed; the previous release,
+    /// which knows nothing of it, changes such a tunnel without clearing it; and a mark that can't be
+    /// read counts as set, the more closed level.
+    #[test]
+    fn a_database_from_before_private_websites_keeps_its_tunnels_as_they_were() {
+        let dir = std::env::temp_dir().join(format!("mp-store-{}", secret::random_string(8)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("db.sqlite");
+        let mut c = Connection::open(&path).unwrap();
+        c.execute_batch("PRAGMA foreign_keys = ON").unwrap();
+        for (i, sql) in MIGRATIONS.iter().enumerate().take(22) {
+            let tx = c.transaction().unwrap();
+            tx.execute_batch(sql).unwrap();
+            tx.pragma_update(None, "user_version", i as i64 + 1).unwrap();
+            tx.commit().unwrap();
+        }
+        c.execute("INSERT INTO agents (id, name, token_hash, created_at) VALUES ('ag_a', 'old', 'x', 0)", []).unwrap();
+        c.execute("INSERT INTO tunnels (id, name, hostname, agent_id, target, created_at, visibility) VALUES ('tn_a', 'wiki', 'wiki.t.test', 'ag_a', 'x', 0, 'private')", []).unwrap();
+        drop(c);
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.schema_version().unwrap(), MIGRATIONS.len() as i64);
+        let mut t = store.tunnels().unwrap().remove(0);
+        assert_eq!((t.visibility, t.client_only), (Visibility::Private, false), "as it was");
+        t.client_only = true;
+        store.update_tunnel(&t).unwrap();
+        assert!(store.tunnels().unwrap()[0].client_only);
+        // The previous release changes the tunnel as it always did, and the mark stays.
+        store.with(|c| c.execute("UPDATE tunnels SET target = 'y', visibility = 'private' WHERE id = 'tn_a'", [])).unwrap();
+        assert!(store.tunnels().unwrap()[0].client_only, "kept");
+        // One that can't be read is the more closed level.
+        store.with(|c| c.execute("UPDATE tunnels SET client_only = 'unreadable' WHERE id = 'tn_a'", [])).unwrap();
+        assert!(store.tunnels().unwrap()[0].client_only);
+        let fresh = TunnelRow { id: "tn_b".into(), name: "b".into(), hostname: "b.t.test".into(), client_only: true, ..t.clone() };
+        store.insert_tunnel(&fresh).unwrap();
+        assert!(store.tunnels().unwrap().iter().any(|t| t.id == "tn_b" && t.client_only));
         std::fs::remove_dir_all(dir).ok();
     }
 
@@ -1480,6 +1535,7 @@ mod tests {
                 cross_site: false,
                 title: None,
                 description: None,
+                client_only: false,
             })
             .unwrap();
         assert!(store.delete_tag("secret").unwrap());

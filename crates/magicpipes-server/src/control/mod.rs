@@ -476,6 +476,8 @@ impl ControlPlane {
         }
         // One link per agent with one run, shared by its routes; beside other runs (or one taking
         // over from another), each tunnel goes to those that serve it.
+        // Websites reached only through `magicpipes up`, whose certificates the public listener hides.
+        let mut hidden = std::collections::HashSet::new();
         let links: HashMap<&str, AgentLink> =
             st.sessions.iter().filter(|(_, link)| link.runs.len() == 1).map(|(agent, link)| (agent.as_str(), link.data())).collect();
         for t in st.tunnels.values() {
@@ -495,10 +497,18 @@ impl ControlPlane {
             };
             let access = AccessPolicy { allow, authz: st.tunnel_authz(t) };
             let host_key = st.host_keys.get(&t.row.id).cloned();
-            // On a private name: reached through the connect upgrade alone.
+            // On a private name, or a website only through `up`: reached through the connect upgrade
+            // alone.
             let up_only = st.up_only(&self.cfg.base_domain, &t.row);
             let route = Arc::new(Route { tunnel_id: t.row.id.clone(), agent, stats: t.stats.clone(), access, version: t.version, host_key, cross_site: t.row.cross_site, up_only });
             match (t.row.kind, t.row.public_port) {
+                // A website only through `up` is where the public listener looks too, which answers
+                // for it as for a name nobody has (`Route::up_only`), and where `connect` looks.
+                (Kind::Http, _) if up_only => {
+                    hidden.insert(t.row.hostname.clone());
+                    table.by_connect.insert(t.row.name.clone(), (Kind::Http, route.clone()));
+                    table.by_host.insert(t.row.hostname.clone(), route);
+                }
                 (Kind::Http, _) => {
                     table.by_host.insert(t.row.hostname.clone(), route);
                 }
@@ -526,6 +536,8 @@ impl ControlPlane {
         }
         let registered = st.dir.hostnames().map(|h| h.hostname.as_str());
         table.count_below(st.tunnels.values().filter(|t| t.row.kind.is_http()).map(|t| t.row.hostname.as_str()).chain(registered));
+        // Hidden first: a website turning up-only never shows its own certificate in between.
+        self.certs.resolver().set_hidden(hidden);
         self.data.publish(table);
         let mut wanted: std::collections::HashSet<&str> =
             st.tunnels.values().filter(|t| t.row.kind.is_http()).map(|t| t.row.hostname.as_str()).collect();

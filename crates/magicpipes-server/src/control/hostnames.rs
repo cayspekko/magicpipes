@@ -18,7 +18,7 @@
 //! (docs/PRIVATE-CLIENT.md, step 15d-2) and are refused until then.
 
 use magicpipes_core::error::ErrorCode;
-use magicpipes_core::proto::ErrorBody;
+use magicpipes_core::proto::{ErrorBody, Kind};
 use magicpipes_core::rfc3339;
 use serde::Serialize;
 
@@ -128,14 +128,19 @@ impl State {
     }
 
     /// Whether a tunnel is reached only through `magicpipes up` (the connect upgrade,
-    /// `data/connect.rs`): a port, SSH or desktop tunnel on a private registration. Nothing else
-    /// answers for it: not the SSH gateway, a browser terminal or a browser desktop. Fails closed: such
-    /// a tunnel at a hostname other than `<name>.<base domain>` whose registration can't be found
-    /// counts as reached only through `up`. (15d-2 sets the same from a registration's level.)
+    /// `data/connect.rs`): a port, SSH or desktop tunnel on a private registration, or a website
+    /// marked `client_only` or on a private registration (step 15d-2). Nothing else answers for it:
+    /// not the public listeners, the SSH gateway, a browser terminal or desktop, or a sign-in. Fails
+    /// closed: a tunnel at a hostname other than `<name>.<base domain>` whose registration can't be
+    /// found counts as reached only through `up`. The one place this is decided: `publish` makes
+    /// the route table from it, and what people are shown follows it.
     pub(super) fn up_only(&self, base_domain: &str, row: &TunnelRow) -> bool {
-        !row.kind.is_http()
-            && row.hostname.strip_suffix(base_domain).and_then(|h| h.strip_suffix('.')) != Some(row.name.as_str())
-            && self.registration_for(&row.hostname).is_none_or(|r| r.private)
+        let elsewhere = row.hostname.strip_suffix(base_domain).and_then(|h| h.strip_suffix('.')) != Some(row.name.as_str());
+        let private_name = || elsewhere && self.registration_for(&row.hostname).is_none_or(|r| r.private);
+        match row.kind {
+            Kind::Http => row.client_only || private_name(),
+            _ => private_name(),
+        }
     }
 
     /// The registration that lets a tunnel serve `host`: its own, else the wildcard one label up.

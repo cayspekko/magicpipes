@@ -84,47 +84,51 @@ async fn proxy(dp: &Arc<DataPlane>, conn: &ConnInfo, mut req: Request<Incoming>)
     let mut route = dp
         .lookup(&host)
         .ok_or_else(|| error_page(ErrorCode::TunnelNotFound, "There is no tunnel at this address."))?;
-    let client_ip = dp.settings.trusted_proxies.client_ip(conn.peer.ip(), req.headers());
-    // Fails like an unknown hostname: a client outside the allowed networks learns nothing.
-    if !route.access.allows_network(client_ip) {
-        return Err(error_page(ErrorCode::TunnelNotFound, "There is no tunnel at this address."));
-    }
-    // MagicPipes answers its own sign-in paths, on public tunnels too: a name can turn private or
-    // pass to someone else's private tunnel, and what a public application put at these paths
-    // (a cached page, a service worker's script) must not be there for its sign-in.
-    if req.uri().path().starts_with(crate::tunnel_auth::RESERVED_PREFIX) {
-        return Err(gate::reserved(dp, req, &host).await);
-    }
-    // Public tunnels admit anyone; private ones a signed-in user who may connect.
-    let (mut admitted, changes) = match route.access.admits(&Principal::Anonymous, client_ip) {
-        true => (None, None),
-        // Subscribed, then the route looked up again and that one admitted: a publish since is
-        // either in the route checked or seen by the response's first frame, never missed between
-        // the lookup and the response head (SEC-048). Only private tunnels pay for it.
-        false => {
-            let changes = dp.generation.subscribe();
-            route = dp
-                .lookup(&host)
-                .filter(|r| r.access.allows_network(client_ip))
-                .ok_or_else(|| error_page(ErrorCode::TunnelNotFound, "There is no tunnel at this address."))?;
-            match route.access.admits(&Principal::Anonymous, client_ip) {
-                true => (None, None),
-                false => {
-                    let admitted = gate::check(dp, &req, &host, &route)?;
-                    // The edge rule (SEC-013): a page on a sibling tunnel or another site can make
-                    // the visitor's browser send this with their cookie, so an unsafe method or a
-                    // WebSocket from another origin is refused, unless the tunnel allows it.
-                    if !route.cross_site && gate::from_another_origin(&req) {
-                        return Err(error_page(
-                            ErrorCode::Forbidden,
-                            "This tunnel doesn't accept changes or WebSockets from pages on other sites or other tunnels.",
-                        ));
-                    }
-                    (Some(admitted), Some(changes))
-                }
+    let (admitted, changes, client_ip, trusted);
+    let untrusted = TrustedProxies::default();
+    match &conn.through {
+        // The public path's one test (step 15d-2): a website reached only through `magicpipes up`
+        // answers as an address with no tunnel, before anything else, sign-in paths included.
+        None if route.up_only => return Err(error_page(ErrorCode::TunnelNotFound, "There is no tunnel at this address.")),
+        None => {
+            client_ip = dp.settings.trusted_proxies.client_ip(conn.peer.ip(), req.headers());
+            trusted = &dp.settings.trusted_proxies;
+            // Fails like an unknown hostname: a client outside the allowed networks learns nothing.
+            if !route.access.allows_network(client_ip) {
+                return Err(error_page(ErrorCode::TunnelNotFound, "There is no tunnel at this address."));
             }
+            // MagicPipes answers its own sign-in paths, on public tunnels too: a name can turn private or
+            // pass to someone else's private tunnel, and what a public application put at these paths
+            // (a cached page, a service worker's script) must not be there for its sign-in.
+            if req.uri().path().starts_with(crate::tunnel_auth::RESERVED_PREFIX) {
+                return Err(gate::reserved(dp, req, &host).await);
+            }
+            (admitted, changes) = admit_public(dp, &req, &host, &mut route, client_ip).await?;
         }
-    };
+        // Through `up`: the person the pass says, from the address `connect` found; no PROXY header
+        // or forwarding header inside is believed. Only the website it was opened for, never
+        // another host; and nothing of the sign-in, which this connection has no use for.
+        Some(through) => {
+            (client_ip, trusted) = (through.client, &untrusted);
+            if req.uri().path().starts_with(crate::tunnel_auth::RESERVED_PREFIX) {
+                return Err(error_page(ErrorCode::NotFound, "There is nothing here."));
+            }
+            // Subscribed before the route is looked up again, as for a private tunnel (SEC-048).
+            let watching = dp.generation.subscribe();
+            let table = dp.table();
+            route = table.by_host.get(&host).cloned().ok_or_else(|| error_page(ErrorCode::TunnelNotFound, "There is no tunnel at this address."))?;
+            let who = gate::admit_through(&table, &route, through)
+                .ok_or_else(|| error_page(ErrorCode::TunnelNotFound, "There is no tunnel at this address."))?;
+            if !route.cross_site && gate::from_another_site_through_up(&req) {
+                return Err(error_page(
+                    ErrorCode::Forbidden,
+                    "This website doesn't accept requests from pages on other sites, except a link someone follows.",
+                ));
+            }
+            (admitted, changes) = (Some(who), Some(watching));
+        }
+    }
+    let mut admitted = admitted;
 
     let (route, agent) = match route.agent.clone().filter(|a| a.is_online()) {
         Some(a) => (route, a),
@@ -142,7 +146,7 @@ async fn proxy(dp: &Arc<DataPlane>, conn: &ConnInfo, mut req: Request<Incoming>)
     let probe = take_probe_nonce(req.headers_mut());
     let upgrade = is_upgrade(req.headers());
     let client_upgrade = upgrade.then(|| hyper::upgrade::on(&mut req));
-    prepare_request(&mut req, &host, conn.peer, upgrade, &dp.settings.trusted_proxies, &dp.settings.identity_headers)?;
+    prepare_request(&mut req, &host, conn.peer, upgrade, trusted, &dp.settings.identity_headers)?;
     // MagicPipes' own cookies are never the application's, public or private: a name can pass to
     // someone else, and a browser still sends what it was given for it.
     gate::strip_cookies(req.headers_mut());
@@ -253,6 +257,45 @@ async fn proxy(dp: &Arc<DataPlane>, conn: &ConnInfo, mut req: Request<Incoming>)
         }
         None => resp.map(|inner| inner.map_err(BodyError::from).boxed()),
     })
+}
+
+/// Who a request on a public listener, from a network `route` allows, is let in as (the route is
+/// looked up again for a private tunnel): nobody in particular for a public tunnel, the user a tunnel
+/// cookie names for a private one, with what ends that user's response (SEC-048); or the answer
+/// MagicPipes gives instead: a sign-in, or a refusal.
+async fn admit_public(
+    dp: &Arc<DataPlane>,
+    req: &Request<Incoming>,
+    host: &str,
+    route: &mut Arc<Route>,
+    client_ip: IpAddr,
+) -> Result<(Option<gate::Admitted>, Option<tokio::sync::watch::Receiver<u64>>), Response<ProxyBody>> {
+    // Public tunnels admit anyone; private ones a signed-in user who may connect.
+    if route.access.admits(&Principal::Anonymous, client_ip) {
+        return Ok((None, None));
+    }
+    // Subscribed, then the route looked up again and that one admitted: a publish since is
+    // either in the route checked or seen by the response's first frame, never missed between
+    // the lookup and the response head (SEC-048). Only private tunnels pay for it.
+    let changes = dp.generation.subscribe();
+    *route = dp
+        .lookup(host)
+        .filter(|r| r.access.allows_network(client_ip) && !r.up_only)
+        .ok_or_else(|| error_page(ErrorCode::TunnelNotFound, "There is no tunnel at this address."))?;
+    if route.access.admits(&Principal::Anonymous, client_ip) {
+        return Ok((None, None));
+    }
+    let admitted = gate::check(dp, req, host, route)?;
+    // The edge rule (SEC-013): a page on a sibling tunnel or another site can make
+    // the visitor's browser send this with their cookie, so an unsafe method or a
+    // WebSocket from another origin is refused, unless the tunnel allows it.
+    if !route.cross_site && gate::from_another_origin(req) {
+        return Err(error_page(
+            ErrorCode::Forbidden,
+            "This tunnel doesn't accept changes or WebSockets from pages on other sites or other tunnels.",
+        ));
+    }
+    Ok((Some(admitted), Some(changes)))
 }
 
 /// A private tunnel's response body, which ends (cutting the connection) at the first frame after

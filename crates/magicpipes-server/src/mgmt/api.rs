@@ -749,6 +749,20 @@ pub async fn connect(State(app): State<AppState>, Path(name): Path<String>, mut 
         return (StatusCode::BAD_REQUEST, "connection is not upgradable\n").into_response();
     };
     let name = found.name.clone();
+    // A website reached only through `up`: the server serves it on this connection itself, as the
+    // public listener would, and opens no agent stream until its requests do.
+    if found.is_website() {
+        let website = match dp.connect_website(person, found, ip) {
+            Ok(w) => w,
+            Err(Refused::Busy) => {
+                let message = format!("you have {MAX_PER_PERSON} connections open to private apps, or the server is at its limit");
+                return ApiError(ErrorBody::new(ErrorCode::Busy, message)).into_response();
+            }
+            Err(_) => return ApiError(ErrorBody::new(ErrorCode::AgentUnavailable, format!("{name} can't be served right now"))).into_response(),
+        };
+        dp.serve_website_after(async move { on_upgrade.await.ok().map(hyper_util::rt::TokioIo::new) }, website);
+        return switching_protocols();
+    }
     let opened = match dp.connect_open(person, found, ip).await {
         Ok(o) => o,
         Err(why) => {
@@ -767,6 +781,11 @@ pub async fn connect(State(app): State<AppState>, Path(name): Path<String>, mut 
             dp.connect_run(hyper_util::rt::TokioIo::new(upgraded), opened).await;
         })
     });
+    switching_protocols()
+}
+
+/// `101`, to [`CONNECT_PROTOCOL`].
+fn switching_protocols() -> Response {
     let mut resp = Response::new(axum::body::Body::empty());
     *resp.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
     let h = resp.headers_mut();
