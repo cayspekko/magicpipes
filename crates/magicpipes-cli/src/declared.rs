@@ -212,5 +212,10 @@ mod tests {
         assert_eq!(err("8080 --name a --allow-any"), "tunnels.txt, line 1: --remote-port, --allow-cidr and --allow-any can only be used with --tcp or --udp");
         assert!(err("8080 --name 'a").contains("isn't closed"));
         assert!(err("--serve /no/such/dir --name a").starts_with("tunnels.txt, line 1: cannot serve /no/such/dir"));
+        // A port at a private name (15d), and nothing public with it.
+        let got = parse("5432 --tcp --hostname db.home.example
+", "tunnels.txt").unwrap();
+        assert_eq!((got[0].label.as_str(), got[0].req.kind, got[0].req.hostname.as_deref()), ("db.home.example", Kind::Tcp, Some("db.home.example")));
+        assert!(err("5432 --tcp --hostname db.home.example --allow-any").contains("is private, reached with magicpipes up"));
     }
 }

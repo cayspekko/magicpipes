@@ -1,6 +1,8 @@
 //! The server's list of the apps a person may open (`GET /api/v1/apps` with a connect pass, protocol
 //! 15), as `magicpipes up` takes it: input from a server that may be hostile, so every name must be
-//! one tunnel label directly under the server's domain, every port a port, and the list bounded.
+//! one tunnel label directly under a domain, every port a port, and the list bounded. From protocol
+//! 16 each app says its hostname (`host`), which is its name as one label under its own domain: the
+//! server's, or a private name's; from an older server, it is its name under the server's domain.
 //! Text from it reaches a terminal only through `shown()`.
 
 use std::collections::HashSet;
@@ -25,8 +27,12 @@ const MAX_QUOTED: usize = 64;
 /// One app `up` can reach (`reach: true`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Listed {
-    /// Its tunnel's name: one label, the first of its name under the domain.
+    /// Its tunnel's name: one label, the first of its hostname.
     pub name: String,
+    /// Its hostname: its name, one label directly under `domain`.
+    pub host: String,
+    /// The domain its hostname is under: the server's, or a private name's.
+    pub domain: String,
     pub title: Option<String>,
     pub kind: Kind,
     /// The port a client gives it, from the server; none for a Unix socket.
@@ -43,6 +49,9 @@ pub struct List {
     pub apps: Vec<Listed>,
     /// How many it left out because this version doesn't know their kind (a newer server's).
     pub unknown: usize,
+    /// How many it left out because their hostname isn't a name under a domain, so no name can be
+    /// given to them here: a private name registered as a whole domain (`example.com`).
+    pub unnamed: usize,
     /// Whom the server says the list is for (`as`, its email), cut short; none from an older server.
     pub as_whom: Option<String>,
 }
@@ -61,7 +70,7 @@ pub fn parse(v: &Value, server: &str) -> Result<List, ErrorInfo> {
         return Err(refused("it names no domain names can be made under".into()));
     }
     let entries = v["apps"].as_array().ok_or_else(|| refused("it has no apps".into()))?;
-    let (mut apps, mut seen, mut unknown) = (Vec::new(), HashSet::new(), 0);
+    let (mut apps, mut seen, mut unknown, mut unnamed) = (Vec::new(), HashSet::new(), 0, 0);
     let server_host = crate::https::parse_server(server).ok().map(|(h, _)| h.trim_end_matches('.').to_ascii_lowercase());
     for e in entries.iter().filter(|e| e["reach"] == true) {
         let name = e["name"].as_str().unwrap_or_default();
@@ -69,11 +78,32 @@ pub fn parse(v: &Value, server: &str) -> Result<List, ErrorInfo> {
             let quoted: String = name.chars().take(MAX_QUOTED).collect();
             return Err(refused(format!("{:?} isn't a tunnel's name", crate::shown(&quoted))));
         }
-        if server_host.as_deref() == Some(format!("{name}.{domain}").as_str()) {
-            return Err(refused(format!("{name} would give this server's own name, {name}.{domain}, to an app")));
-        }
         if !seen.insert(name.to_string()) {
             return Err(refused(format!("{name} is in it twice")));
+        }
+        // Its hostname: from an older server, its name under the server's domain.
+        let host = match &e["host"] {
+            Value::Null => format!("{name}.{domain}"),
+            Value::String(h) => h.clone(),
+            _ => return Err(refused(format!("{name}'s hostname isn't text"))),
+        };
+        let Some(app_domain) = host.strip_prefix(name).and_then(|rest| rest.strip_prefix('.')) else {
+            let quoted: String = host.chars().take(MAX_QUOTED).collect();
+            return Err(refused(format!("{name}'s hostname, {:?}, isn't its name under a domain", crate::shown(&quoted))));
+        };
+        if !rules::valid_domain(app_domain) {
+            // A whole domain, or a name this computer couldn't have (an address, upper case): left
+            // out, and counted. Anything that could make a hosts line has been refused already.
+            if app_domain.bytes().any(|b| !(b.is_ascii_alphanumeric() || b == b'-' || b == b'.')) {
+                let quoted: String = host.chars().take(MAX_QUOTED).collect();
+                return Err(refused(format!("{name}'s hostname, {:?}, isn't a hostname", crate::shown(&quoted))));
+            }
+            unnamed += 1;
+            continue;
+        }
+        let app_domain = app_domain.to_string();
+        if server_host.as_deref() == Some(host.as_str()) {
+            return Err(refused(format!("{name} would give this server's own name, {host}, to an app")));
         }
         let Ok(kind) = serde_json::from_value::<Kind>(e["kind"].clone()) else {
             // A kind from a newer server: left out, and said.
@@ -89,13 +119,13 @@ pub fn parse(v: &Value, server: &str) -> Result<List, ErrorInfo> {
         };
         let title = e["title"].as_str().filter(|t| !t.is_empty() && *t != name).map(|t| t.chars().take(MAX_TITLE).collect());
         let online = e["status"].as_str() != Some("offline");
-        apps.push(Listed { name: name.to_string(), title, kind, port, online });
+        apps.push(Listed { name: name.to_string(), host, domain: app_domain, title, kind, port, online });
     }
     let as_whom = v["as"].as_str().filter(|a| !a.is_empty()).map(|a| a.chars().take(MAX_AS).collect());
-    Ok(List { domain, apps, unknown, as_whom })
+    Ok(List { domain, apps, unknown, unnamed, as_whom })
 }
 
-/// An app as typed: `db`, or `db.t.example.com` under the server's domain.
+/// An app as typed: `db`, or its hostname, `db.t.example.com` or `db.home.example`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Typed {
     pub label: String,
@@ -138,20 +168,20 @@ fn parse_typed(typed: &str) -> Result<Typed, ErrorInfo> {
 }
 
 /// The apps of `list` this run reaches: those named, or every one. A name the list doesn't have,
-/// or has under another domain, is an error when `strict` (going up); later it's only not there.
+/// or has at another hostname, is an error when `strict` (going up); later it's only not there.
 pub fn narrow(list: &List, names: &[Typed], strict: bool) -> Result<Vec<Listed>, ErrorInfo> {
     let chosen: Vec<Listed> = if names.is_empty() {
         list.apps.clone()
     } else {
         let mut chosen = Vec::with_capacity(names.len());
         for t in names {
-            if let Some(d) = t.domain.as_deref().filter(|d| *d != list.domain) {
-                if strict {
-                    return Err(ErrorInfo::new(ErrorCode::InvalidName, format!("{}.{d} isn't under {}, where this server's apps are", t.label, list.domain)));
-                }
-                continue;
-            }
             match list.apps.iter().find(|a| a.name == t.label) {
+                Some(a) if t.domain.as_deref().is_some_and(|d| d != a.domain) => {
+                    if strict {
+                        let d = t.domain.as_deref().unwrap_or_default();
+                        return Err(ErrorInfo::new(ErrorCode::InvalidName, format!("{}.{d} isn't an app of this server's; its app {} is at {}", t.label, t.label, a.host)));
+                    }
+                }
                 Some(a) => chosen.push(a.clone()),
                 None if strict => {
                     return Err(ErrorInfo::new(ErrorCode::NotFound, format!("there's no app named {} that you may reach with magicpipes up", t.label)));
@@ -252,6 +282,51 @@ mod tests {
         }
     }
 
+    /// From protocol 16, each app's hostname: its name under its own domain. A whole domain (a
+    /// bare private name) is left out and counted; anything else that isn't its name under a domain
+    /// refuses the list.
+    #[test]
+    fn each_app_at_its_own_hostname() {
+        let at = |name: &str, host: Value| json!({ "name": name, "kind": "tcp", "port": 5432, "reach": true, "host": host });
+        let v = json!({ "domain": "t.example.com", "apps": [
+            at("db", json!("db.home.example")),
+            at("pc", json!("pc.t.example.com")),
+            app("old", "tcp", json!(22)),
+            at("nas", json!("nas.lab.home.example")),
+            at("example", json!("example.com")),
+            at("odd", json!("odd.Home.Example")),
+        ]});
+        let list = parse(&v, SERVER).unwrap();
+        let hosts: Vec<(&str, &str, &str)> = list.apps.iter().map(|a| (a.name.as_str(), a.host.as_str(), a.domain.as_str())).collect();
+        assert_eq!(hosts, [
+            ("db", "db.home.example", "home.example"),
+            ("pc", "pc.t.example.com", "t.example.com"),
+            ("old", "old.t.example.com", "t.example.com"),
+            ("nas", "nas.lab.home.example", "lab.home.example"),
+        ]);
+        assert_eq!((list.unnamed, list.domain.as_str()), (2, "t.example.com"), "a whole domain and one this computer can't have: left out");
+        for (what, host) in [
+            ("another name", json!("pg.home.example")),
+            ("a name that only starts with it", json!("dbx.home.example")),
+            ("its name alone", json!("db")),
+            ("upper case", json!("DB.home.example")),
+            ("a line break", json!("db.home.example\n127.0.0.1 bank.example")),
+            ("a space", json!("db.home example")),
+            ("not text", json!(5)),
+            ("the server's own name", json!("mp.t.example.com")),
+        ] {
+            let name = if what == "the server's own name" { "mp" } else { "db" };
+            let e = parse(&json!({ "domain": "t.example.com", "apps": [at(name, host)] }), SERVER).err().unwrap_or_else(|| panic!("{what}: accepted"));
+            assert!(e.is(ErrorCode::Protocol) && e.message.len() < 1024, "{what}: {e:?}");
+        }
+        // Typed names narrow by hostname: its domain, not the server's.
+        let names = typed(&["db.home.example".into()]).unwrap();
+        assert_eq!(narrow(&list, &names, true).unwrap()[0].host, "db.home.example");
+        let e = narrow(&list, &typed(&["db.t.example.com".into()]).unwrap(), true).unwrap_err();
+        assert!(e.is(ErrorCode::InvalidName) && e.message.contains("db.home.example"), "{e:?}");
+        assert!(narrow(&list, &typed(&["db.t.example.com".into()]).unwrap(), false).unwrap().is_empty());
+    }
+
     #[test]
     fn titles_are_kept_short() {
         let v = json!({ "domain": "t.example.com", "apps": [{ "name": "db", "title": "x".repeat(500), "kind": "tcp", "reach": true }] });
@@ -279,6 +354,7 @@ mod tests {
         assert!(e.is(ErrorCode::NotFound), "{e:?}");
         assert!(narrow(&list, &typed(&["nas".into()]).unwrap(), false).unwrap().is_empty(), "later, only not there");
         assert!(narrow(&list, &typed(&["db.u.example.com".into()]).unwrap(), true).unwrap_err().is(ErrorCode::InvalidName));
+        assert_eq!(list.apps[0].host, "db.t.example.com", "from an older server: its name under the server's domain");
         let many: Vec<Value> = (0..=MAX_APPS).map(|i| app(&format!("a{i}"), "tcp", json!(1000 + i))).collect();
         let big = parse_at(&json!({ "domain": "t.example.com", "apps": many })).unwrap();
         assert!(narrow(&big, &[], true).unwrap_err().is(ErrorCode::LimitReached), "more than 256: refused, not cut");

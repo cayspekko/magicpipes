@@ -40,7 +40,7 @@ use tokio_util::sync::CancellationToken;
 use super::book::{Book, Spot};
 use super::helper::Helper;
 use super::list::{self, Listed, Typed};
-use super::rules::{Mode, NameEntry, Protocol, Redirect, RedirectEntry, Request};
+use super::rules::{self, MAX_DOMAINS, Mode, NameEntry, Protocol, Redirect, RedirectEntry, Request};
 use super::{App, Listener, port_free};
 use crate::connect::{self, Link, LinkOptions, Say, Serving};
 use crate::ipc::{self, ErrorInfo, IpcEvent, UpRequest};
@@ -108,9 +108,11 @@ type Refusal = (Arc<str>, ErrorInfo);
 /// An `up` that's up.
 struct Running {
     server: String,
-    /// The domain the person approved for names, when names are made: the server must keep saying
-    /// it, or the list isn't followed.
-    domain: Option<String>,
+    /// The domains the person approved for names, when names are made: an app under any other is
+    /// left out, and said, since a new domain is never approved while up.
+    domains: Vec<String>,
+    /// The domains whose apps were left out last time, so that's said once until it changes.
+    left_out: Mutex<Vec<String>>,
     /// The names typed, which narrow the list (as typed, for a new agent taking over).
     #[cfg(up_unix)]
     names: Vec<String>,
@@ -170,7 +172,7 @@ fn busy() -> ErrorInfo {
 /// What a new `Running` starts with, apart from its apps.
 struct Start {
     server: String,
-    domain: Option<String>,
+    domains: Vec<String>,
     names: Vec<String>,
     since: i64,
     detach: bool,
@@ -187,7 +189,8 @@ impl Running {
         let filter = list::typed(&s.names).unwrap_or_default();
         Arc::new(Running {
             server: s.server,
-            domain: s.domain,
+            domains: s.domains,
+            left_out: Mutex::default(),
             #[cfg(up_unix)]
             names: s.names,
             filter,
@@ -219,14 +222,21 @@ impl Running {
         notify(&self.attached, text);
     }
 
-    /// Whether names are made: with the helper, under the domain the person approved.
+    /// Whether names are made: with the helper, under the domains the person approved.
     fn names_wanted(&self) -> bool {
-        self.helper.is_some() && self.domain.is_some()
+        self.helper.is_some() && !self.domains.is_empty()
     }
 
     fn listed(&self) -> Value {
         let apps: Vec<Value> = self.apps.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|e| e.app.json()).collect();
-        let mut v = json!({ "server": self.server, "domain": self.domain, "signed_in": !self.signed_out.load(Ordering::SeqCst), "apps": apps });
+        // `domain`, the first approved, as before private names; `domains`, all of them.
+        let mut v = json!({
+            "server": self.server,
+            "domain": self.domains.first(),
+            "domains": self.domains,
+            "signed_in": !self.signed_out.load(Ordering::SeqCst),
+            "apps": apps,
+        });
         if let Some(a) = self.as_whom.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
             v["as"] = json!(a);
         }
@@ -735,17 +745,20 @@ async fn follow(r: &Arc<Running>, got: Result<list::List, ErrorInfo>) {
         r.notice("Signed in again: connections go through.".into());
     }
     *r.as_whom.lock().unwrap_or_else(|e| e.into_inner()) = listed.as_whom.clone();
-    if let Some(approved) = r.domain.as_deref().filter(|d| *d != listed.domain) {
-        return r.refuse(format!(
-            "The server now says its apps' names are under {}, not {approved}, which you approved; the list isn't followed until you approve it (magicpipes down, then magicpipes up).",
-            listed.domain
-        ));
-    }
     let chosen = match list::narrow(&listed, &r.filter, false) {
         Ok(c) => c,
         Err(e) => return r.refuse(format!("The list of apps isn't followed: {}.", e.message)),
     };
     *r.refused.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    // A new domain is never approved while up: its apps wait for the next `up`.
+    let (chosen, left_out) = if r.names_wanted() { approved_only(chosen, &r.domains) } else { (chosen, Vec::new()) };
+    let said = {
+        let mut said = r.left_out.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::replace(&mut *said, left_out.clone()) == left_out
+    };
+    if !said && !left_out.is_empty() {
+        r.notice(left_out_words(&left_out, true));
+    }
     changes(r, chosen).await;
 }
 
@@ -754,9 +767,11 @@ async fn changes(r: &Arc<Running>, chosen: Vec<Listed>) {
     let (gone, new, keep) = {
         let mut apps = r.apps.lock().unwrap_or_else(|e| e.into_inner());
         let mut gone = Vec::new();
+        // An app at another hostname now (removed, and added again elsewhere) goes, and comes again.
+        // One carried by an agent before private names says only the name it was given, if any.
         apps.retain_mut(|e| match chosen.iter().find(|c| c.name == e.app.label) {
-            Some(c) if c.kind == e.app.kind && c.port == e.app.usual => {
-                (e.app.online, e.app.title) = (c.online, c.title.clone());
+            Some(c) if c.kind == e.app.kind && c.port == e.app.usual && e.app.host.as_deref().or(e.app.hostname.as_deref()).is_none_or(|h| h == c.host) => {
+                (e.app.online, e.app.title, e.app.host) = (c.online, c.title.clone(), Some(c.host.clone()));
                 true
             }
             _ => {
@@ -782,13 +797,13 @@ async fn changes(r: &Arc<Running>, chosen: Vec<Listed>) {
     }
     let mut warn = Vec::new();
     if !new.is_empty() {
-        match place(&r.server, &new, &keep, None).await {
+        match place(&r.server, &new, &keep, Vec::new()).await {
             Ok((spots, _)) => {
                 let opened = open_apps(&new, &spots, r.helper.as_ref(), &mut warn).await;
                 let mut apps = r.apps.lock().unwrap_or_else(|e| e.into_inner());
                 for (mut app, listener) in opened {
                     if r.names_wanted() && app.nameable {
-                        app.hostname = r.domain.as_ref().map(|d| format!("{}.{d}", app.label));
+                        app.hostname = app.host.clone();
                     }
                     let stop = CancellationToken::new();
                     r.serve_app(&app.label, listener.0, stop.clone());
@@ -811,6 +826,28 @@ async fn changes(r: &Arc<Running>, chosen: Vec<Listed>) {
     for w in warn {
         r.notice(w);
     }
+}
+
+/// The apps of `chosen` under one of the approved `domains`, and the domains of those left out.
+fn approved_only(chosen: Vec<Listed>, domains: &[String]) -> (Vec<Listed>, Vec<String>) {
+    let (kept, out): (Vec<Listed>, Vec<Listed>) = chosen.into_iter().partition(|a| domains.contains(&a.domain));
+    let mut left_out: Vec<String> = out.into_iter().map(|a| a.domain).collect();
+    left_out.sort();
+    left_out.dedup();
+    (kept, left_out)
+}
+
+/// What's said of the apps left out under `domains`, which weren't approved, with the command that
+/// approves them: while up (`running`), after going down first.
+fn left_out_words(domains: &[String], running: bool) -> String {
+    let flags: Vec<String> = domains.iter().map(|d| format!("--domain {d}")).collect();
+    let how = if running { "magicpipes down, then magicpipes up" } else { "magicpipes up" };
+    format!(
+        "Apps under {} are left out: names under {} weren't approved for this computer. To approve them, run {how} {}.",
+        domains.join(", "),
+        if domains.len() == 1 { "it" } else { "them" },
+        flags.join(" ")
+    )
 }
 
 fn stopped_early() -> ErrorInfo {
@@ -872,17 +909,17 @@ async fn link_for(server: Option<String>, ca_pem: Option<String>, api_token: Opt
 /// the list, and those to show after it.
 type SetUp = (Arc<Running>, Vec<Listener>, Vec<String>, Vec<String>);
 
-/// Each app's place, kept for next time (one job for the file and the ports looked at), and, when
-/// `approve` says so, the domain the person approved for the server's names. `keep` are this run's
-/// apps already placed, which a full book doesn't give up.
-async fn place(server: &str, apps: &[Listed], keep: &[String], approve: Option<String>) -> Result<(Vec<Spot>, Option<String>), ErrorInfo> {
+/// Each app's place, kept for next time (one job for the file and the ports looked at), and the
+/// domains the person approved for the server's names (`approve`), beside those approved before.
+/// `keep` are this run's apps already placed, which a full book doesn't give up.
+async fn place(server: &str, apps: &[Listed], keep: &[String], approve: Vec<String>) -> Result<(Vec<Spot>, Option<String>), ErrorInfo> {
     let server = server.to_string();
     let labels: Vec<String> = apps.iter().map(|a| a.name.clone()).collect();
     let keep: HashSet<(String, String)> = labels.iter().chain(keep).map(|l| (server.clone(), l.clone())).collect();
     tokio::task::spawn_blocking(move || {
         let mut book = Book::load();
-        if let Some(d) = &approve {
-            book.pin_domain(&server, Some(d), true).map_err(|e| ErrorInfo::new(ErrorCode::DomainNotApproved, e))?;
+        if !approve.is_empty() {
+            book.approve(&server, &approve).map_err(|e| ErrorInfo::new(ErrorCode::DomainNotApproved, e))?;
         }
         let now = magicpipes_core::unix_now();
         let mut spots = Vec::with_capacity(labels.len());
@@ -912,23 +949,32 @@ async fn set_up(req: UpRequest, stream: &mut IpcConn, held: &mut Option<Helper>,
     // is asked for a password.
     let listed = list::parse(&link.apps(list::MAX_LIST_BYTES).await?, link.server())?;
     let chosen = list::narrow(&listed, &typed, true)?;
-    let domain = req.domain.clone().filter(|_| req.helper && !req.no_names);
-    if let Some(d) = domain.as_deref().filter(|d| *d != listed.domain) {
-        return Err(ErrorInfo::new(ErrorCode::DomainNotApproved, format!("the server says its apps' names are under {}, not {d}, which was approved", listed.domain)));
+    // The domains the command approved (or, from a command of IPC 15, the one), when names are made.
+    let asked: Vec<String> = if req.domains.is_empty() { req.domain.clone().into_iter().collect() } else { req.domains.clone() };
+    if !rules::valid_domains(&asked) {
+        return Err(ErrorInfo::new(ErrorCode::InvalidRequest, format!("at most {MAX_DOMAINS} domains names can be made under, none twice")));
     }
+    let domains = if req.helper && !req.no_names { asked } else { Vec::new() };
+    let (chosen, left_out) = if domains.is_empty() { (chosen, Vec::new()) } else { approved_only(chosen, &domains) };
     platform::raise_open_files(OPEN_FILES);
     let mut before = Vec::new();
-    let (spots, saved) = place(&server, &chosen, &[], domain.clone()).await?;
+    let (spots, saved) = place(&server, &chosen, &[], domains.clone()).await?;
     before.extend(saved);
-    if chosen.is_empty() {
+    if !left_out.is_empty() {
+        before.push(left_out_words(&left_out, false));
+    }
+    if chosen.is_empty() && left_out.is_empty() {
         before.push("No apps to reach yet. When one is shared with you, it appears here.".into());
     }
     if listed.unknown > 0 {
         before.push(format!("{} of your apps are of a kind this version of magicpipes can't reach; upgrade it to reach them.", listed.unknown));
     }
+    if listed.unnamed > 0 {
+        before.push(format!("{} of your apps are at a whole domain rather than a name under one, which magicpipes up can't give them; they're left out.", listed.unnamed));
+    }
 
     if req.helper {
-        *held = Some(Helper::receive(stream, domain.clone()).await?);
+        *held = Some(Helper::receive(stream, domains.clone()).await?);
     }
     let helper = held.as_ref();
     if helper.is_some_and(|h| h.mode() == Mode::Redirect) {
@@ -953,9 +999,9 @@ async fn set_up(req: UpRequest, stream: &mut IpcConn, held: &mut Option<Helper>,
                 (app.redirect, app.port, app.nameable) = (None, app.spot.port, false);
             }
         }
-        if let Some(d) = domain.as_deref() {
+        if !domains.is_empty() {
             for app in apps.iter_mut().filter(|a| a.nameable) {
-                app.hostname = Some(format!("{}.{d}", app.label));
+                app.hostname = app.host.clone();
             }
             if let Err(e) = set_names(h, &apps).await {
                 before.push(format!("Names are unavailable ({e}); the apps still work at their addresses."));
@@ -972,8 +1018,9 @@ async fn set_up(req: UpRequest, stream: &mut IpcConn, held: &mut Option<Helper>,
     let helper = held.take();
     let (listeners, handed): (Vec<Listener>, Vec<Option<Handed>>) = listeners.into_iter().unzip();
     let entries = apps.into_iter().zip(handed).map(|(app, handed)| Entry { app, stop: CancellationToken::new(), handed }).collect();
-    let start = Start { server, domain, names: req.names, since: magicpipes_core::unix_now(), detach: req.detach, link, helper, down, awaiting: false };
+    let start = Start { server, domains, names: req.names, since: magicpipes_core::unix_now(), detach: req.detach, link, helper, down, awaiting: false };
     let running = Running::new(start, entries);
+    *running.left_out.lock().unwrap_or_else(|e| e.into_inner()) = left_out;
     *running.as_whom.lock().unwrap_or_else(|e| e.into_inner()) = listed.as_whom;
     Ok((running, listeners, before, after))
 }
@@ -987,6 +1034,7 @@ async fn open_apps(chosen: &[Listed], spots: &[Spot], helper: Option<&Helper>, w
         let protocol = if a.kind == Kind::Udp { Protocol::Udp } else { Protocol::Tcp };
         let mut app = App {
             label: a.name.clone(),
+            host: Some(a.host.clone()),
             title: a.title.clone(),
             kind: a.kind,
             online: a.online,
@@ -1058,6 +1106,29 @@ async fn open_apps(chosen: &[Listed], spots: &[Spot], helper: Option<&Helper>, w
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// With names, an app under a domain the person didn't approve is left out, and what's said
+    /// gives the command that approves it; a new domain is never approved while up.
+    #[test]
+    fn apps_under_a_domain_not_approved_are_left_out() {
+        let app = |name: &str, domain: &str| Listed {
+            name: name.into(),
+            host: format!("{name}.{domain}"),
+            domain: domain.into(),
+            title: None,
+            kind: Kind::Tcp,
+            port: Some(5432),
+            online: true,
+        };
+        let chosen = vec![app("db", "t.test"), app("pg", "home.example"), app("nas", "lab.example"), app("pc", "home.example")];
+        let (kept, out) = approved_only(chosen, &["t.test".to_string(), "lab.example".to_string()]);
+        assert_eq!(kept.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["db", "nas"]);
+        assert_eq!(out, ["home.example"]);
+        let said = left_out_words(&out, true);
+        assert!(said.contains("Apps under home.example are left out") && said.contains("magicpipes down, then magicpipes up --domain home.example"), "{said}");
+        let said = left_out_words(&["a.example".into(), "b.example".into()], false);
+        assert!(said.contains("run magicpipes up --domain a.example --domain b.example."), "{said}");
+    }
 
     /// An attached command's lines, however they arrive: `down` goes down, anything else reads the
     /// list again, and a line that never ends holds no more than [`MAX_SAID`].

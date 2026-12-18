@@ -12,9 +12,10 @@
 //! each app is at a port of its own above 1024, on its address where the system allows that
 //! (Linux) and on `127.0.0.1` where it doesn't (macOS).
 //!
-//! Names lead to this server only under a domain the person approved for it: the first `up` that
-//! makes names shows the server's domain and asks (or takes `--domain` as a script's answer), the
-//! answer is kept per server, and a server that later says another is refused until approved again.
+//! Names lead to this server only under domains the person approved for it: the server's own, and
+//! those of private names (phase 15d). The first `up` that makes names under a domain shows it and
+//! asks (or takes `--domain` as a script's answer), the answers are kept per server (at most
+//! [`MAX_DOMAINS`]), and an app under a domain not approved is left out, saying how to approve it.
 //!
 //! The agent does the reaching ([`reach`]), as one of its two roles, and keeps the list current:
 //! the command makes sure an agent runs (on a machine not enrolled too), signs in, asks about the
@@ -39,6 +40,7 @@ mod reach;
 mod rules;
 
 pub use reach::Reach;
+pub use rules::MAX_DOMAINS;
 #[cfg(unix)]
 pub use reach::{FD_PREFIX, MAX_CARRIED};
 
@@ -88,7 +90,7 @@ pub struct Options {
     pub api_token: Option<String>,
     pub json: bool,
     pub quiet: bool,
-    pub domain: Option<String>,
+    pub domains: Vec<String>,
     pub no_admin: bool,
     pub no_names: bool,
     pub detach: bool,
@@ -112,6 +114,9 @@ impl Listener {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct App {
     label: String,
+    /// Its hostname, as the server says (none from an agent before private names, which carried it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    host: Option<String>,
     /// Its title in Apps, when it has one other than its name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     title: Option<String>,
@@ -140,6 +145,10 @@ impl App {
         let mut v = json!({ "name": self.label, "kind": self.kind, "address": self.address.to_string(), "port": self.port, "online": self.online });
         if let Some(h) = &self.hostname {
             v["hostname"] = json!(h);
+        }
+        // Its hostname, as the server says, written on this computer (`hostname`) or not.
+        if let Some(h) = &self.host {
+            v["host"] = json!(h);
         }
         if let Some(t) = &self.title {
             v["title"] = json!(t);
@@ -174,9 +183,17 @@ pub async fn run(o: Options) -> Result<(), ErrorInfo> {
         return Err(no_admin());
     }
     let typed = list::typed(&o.names)?;
-    let flag = o.domain.as_deref().map(|d| d.trim().trim_end_matches('.').to_ascii_lowercase());
-    if let Some(d) = flag.as_deref().filter(|d| !rules::valid_domain(d)) {
-        return Err(ErrorInfo::new(ErrorCode::InvalidName, format!("--domain {} isn't a domain names can be made under", shown(d))));
+    let mut flags: Vec<String> = Vec::new();
+    for d in o.domains.iter().map(|d| d.trim().trim_end_matches('.').to_ascii_lowercase()) {
+        if !rules::valid_domain(&d) {
+            return Err(ErrorInfo::new(ErrorCode::InvalidName, format!("--domain {} isn't a domain names can be made under", shown(&d))));
+        }
+        if !flags.contains(&d) {
+            flags.push(d);
+        }
+    }
+    if flags.len() > MAX_DOMAINS {
+        return Err(ErrorInfo::new(ErrorCode::LimitReached, format!("at most {MAX_DOMAINS} domains per server")));
     }
     if o.detach && !o.no_admin {
         return Err(ErrorInfo::new(
@@ -203,20 +220,26 @@ pub async fn run(o: Options) -> Result<(), ErrorInfo> {
     // What there is to reach, and under which domain: an older server, a name it doesn't list or
     // a domain not approved ends it here, before anyone is asked for a password.
     let listed = list::parse(&link.apps(list::MAX_LIST_BYTES).await?, link.server())?;
-    list::narrow(&listed, &typed, true)?;
-    if let Some(f) = flag.as_deref().filter(|f| *f != listed.domain) {
-        return Err(ErrorInfo::new(ErrorCode::DomainNotApproved, format!("the server says its apps' names are under {}, not {f}; nothing was changed", listed.domain)));
+    let chosen = list::narrow(&listed, &typed, true)?;
+    let mut offered = vec![listed.domain.clone()];
+    offered.extend(domains_of(&listed.domain, &listed.apps).into_iter().filter(|d| *d != listed.domain));
+    if let Some(f) = flags.iter().find(|f| !offered.contains(f)) {
+        return Err(ErrorInfo::new(
+            ErrorCode::DomainNotApproved,
+            format!("the server's apps' names are under {}, not {f}; nothing was changed", offered.join(", ")),
+        ));
     }
-    let domain = match !o.no_admin && !o.no_names {
-        true => Some(approve(link.server(), &listed.domain, flag.is_some()).await?),
-        false => None,
+    let domains = match !o.no_admin && !o.no_names {
+        true => approve(link.server(), &domains_of(&listed.domain, &chosen), &flags).await?,
+        false => Vec::new(),
     };
     let request = UpRequest {
         names: o.names.clone(),
         server: Some(link.server().to_string()),
         ca_pem,
         api_token: o.api_token.clone(),
-        domain,
+        domain: domains.first().cloned(),
+        domains,
         helper: !o.no_admin,
         no_names: o.no_names,
         detach: o.detach,
@@ -241,34 +264,74 @@ pub async fn run(o: Options) -> Result<(), ErrorInfo> {
     }
 }
 
-/// The domain the person approves for the server's names: `--domain` (`given`, already compared),
-/// the one approved before, or the answer to a question asked here. Kept by the agent once up.
-async fn approve(server: &str, domain: &str, given: bool) -> Result<String, ErrorInfo> {
-    let server = server.to_string();
-    let kept = match given {
-        true => None,
-        false => tokio::task::spawn_blocking(move || Book::load().servers.remove(&server).and_then(|s| s.domain)).await.ok().flatten(),
-    };
-    let ask = match approval(domain, given, kept.as_deref(), std::io::stdin().is_terminal()) {
-        Approval::Approved => return Ok(domain.to_string()),
-        Approval::Refused(e) => return Err(e),
-        Approval::Ask(question) => question,
-    };
-    eprint!("{}", shown(&ask));
-    let answer = tokio::task::spawn_blocking(|| {
-        let mut line = String::new();
-        let _ = std::io::stdin().lock().take(MAX_ANSWER).read_line(&mut line);
-        line
-    })
-    .await
-    .unwrap_or_default();
-    match answer.trim().to_ascii_lowercase().as_str() {
-        "y" | "yes" => Ok(domain.to_string()),
-        _ => Err(not_approved(domain, kept.as_deref())),
+/// The domains of `apps`' names, the server's own first; with no apps, the server's own, which the
+/// apps shared later are most likely under.
+fn domains_of(server_domain: &str, apps: &[list::Listed]) -> Vec<String> {
+    let mut domains = vec![server_domain.to_string()];
+    let mut others: Vec<String> = apps.iter().map(|a| a.domain.clone()).filter(|d| d != server_domain).collect();
+    others.sort();
+    others.dedup();
+    if !apps.is_empty() && !apps.iter().any(|a| a.domain == server_domain) {
+        domains.clear();
+    }
+    domains.extend(others);
+    domains
+}
+
+/// The domains the person approves for the server's names, of those `wanted`: those approved before,
+/// those given with `--domain` (`given`, already compared with the server's), and those approved in
+/// answer to a question asked here. All of them, `given` too, are kept by the agent once up, at most
+/// [`MAX_DOMAINS`]. The rest are left out, with their apps; none approved at all is an error.
+async fn approve(server: &str, wanted: &[String], given: &[String]) -> Result<Vec<String>, ErrorInfo> {
+    let server_url = server.to_string();
+    let kept = tokio::task::spawn_blocking(move || Book::load().servers.remove(&server_url).map(|s| s.domains).unwrap_or_default()).await.unwrap_or_default();
+    let terminal = std::io::stdin().is_terminal();
+    let mut approved: Vec<String> = kept.clone();
+    let mut refused: Option<ErrorInfo> = None;
+    for d in given.iter().chain(wanted) {
+        if approved.contains(d) {
+            continue;
+        }
+        if approved.len() >= MAX_DOMAINS {
+            let e = ErrorInfo::new(ErrorCode::LimitReached, format!("names under {d} weren't approved: at most {MAX_DOMAINS} domains are kept for a server"));
+            refused.get_or_insert(e);
+            continue;
+        }
+        let yes = match approval(d, given.contains(d), &kept, terminal) {
+            Approval::Approved => true,
+            Approval::Refused(e) => {
+                refused.get_or_insert(e);
+                false
+            }
+            Approval::Ask(question) => {
+                eprint!("{}", shown(&question));
+                let answer = tokio::task::spawn_blocking(|| {
+                    let mut line = String::new();
+                    let _ = std::io::stdin().lock().take(MAX_ANSWER).read_line(&mut line);
+                    line
+                })
+                .await
+                .unwrap_or_default();
+                let yes = matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes");
+                if !yes {
+                    refused.get_or_insert(not_approved(d, &kept));
+                }
+                yes
+            }
+        };
+        if yes {
+            approved.push(d.clone());
+        }
+    }
+    // An app is left out, and said, when its domain wasn't approved; with none approved, nothing
+    // could have a name.
+    match refused {
+        Some(e) if !wanted.iter().any(|d| approved.contains(d)) => Err(e),
+        _ => Ok(approved),
     }
 }
 
-/// What approving the server's `domain` comes to, before anyone is asked.
+/// What approving the domain `domain` comes to, before anyone is asked.
 #[derive(Debug)]
 enum Approval {
     Approved,
@@ -277,25 +340,30 @@ enum Approval {
     Refused(ErrorInfo),
 }
 
-/// `--domain` naming the server's domain (`given`) is the person's approval, the only one that
-/// changes what's kept; the domain kept for the server is approved already; anything else is asked
-/// at a terminal and refused without one.
-fn approval(domain: &str, given: bool, kept: Option<&str>, terminal: bool) -> Approval {
-    if given || kept == Some(domain) {
+/// `--domain` naming one of the server's domains (`given`) is the person's approval; a domain kept
+/// for the server is approved already; anything else is asked at a terminal and refused without one.
+fn approval(domain: &str, given: bool, kept: &[String], terminal: bool) -> Approval {
+    if given || kept.iter().any(|k| k == domain) {
         return Approval::Approved;
     }
     if !terminal {
         return Approval::Refused(not_approved(domain, kept));
     }
-    let before = kept.map(|k| format!("This server's names were under {k}; it now says {domain}. ")).unwrap_or_default();
-    Approval::Ask(format!("{before}Names under {domain} will lead to this server's apps on this computer. Continue? [y/N] "))
+    Approval::Ask(format!("{}Names under {domain} will lead to this server's apps on this computer. Continue? [y/N] ", so_far(kept)))
 }
 
-fn not_approved(domain: &str, kept: Option<&str>) -> ErrorInfo {
-    let before = kept.map(|k| format!("This server's names were under {k}; it now says {domain}. ")).unwrap_or_default();
+/// What the person approved before, said before a new domain.
+fn so_far(kept: &[String]) -> String {
+    match kept {
+        [] => String::new(),
+        _ => format!("So far, this server's names are under {}. ", kept.join(", ")),
+    }
+}
+
+fn not_approved(domain: &str, kept: &[String]) -> ErrorInfo {
     ErrorInfo::new(
         ErrorCode::DomainNotApproved,
-        format!("{before}Names under {domain} weren't approved for this computer. To approve them, run magicpipes up --domain {domain}; to go without names, --no-names."),
+        format!("{}Names under {domain} weren't approved for this computer. To approve them, run magicpipes up --domain {domain}; to go without names, --no-names.", so_far(kept)),
     )
 }
 
@@ -325,13 +393,15 @@ async fn go_up(o: &Options, request: &UpRequest, link: &Link) -> Result<(), Fail
         let mut line = Vec::new();
         let data = loop {
             match ipc::read_event(&mut reader, &mut line).await.map_err(Failed::Before)? {
-                Some(IpcEvent::Helper { domain }) => {
-                    if !request.helper || sudo.is_some() || domain.as_deref().is_some_and(|d| !rules::valid_domain(d)) {
+                Some(IpcEvent::Helper { domain, domains }) => {
+                    let domains = if domains.is_empty() { domain.into_iter().collect() } else { domains };
+                    // Only domains this command approved, which the agent was given.
+                    if !request.helper || sudo.is_some() || !rules::valid_domains(&domains) || domains.iter().any(|d| !request.domains.contains(d)) {
                         return Err(Failed::Before(odd()));
                     }
                     // Its own copy closed once handed: from now on the agent's is the only one.
-                    let domain = if request.no_names { None } else { domain.as_deref() };
-                    sudo = Some(helper::hand_to_agent(&w, domain).await.map_err(Failed::Before)?);
+                    let domains = if request.no_names { Vec::new() } else { domains };
+                    sudo = Some(helper::hand_to_agent(&w, &domains).await.map_err(Failed::Before)?);
                 }
                 Some(IpcEvent::Notice { text, .. }) => notice(o, &text),
                 Some(IpcEvent::Up { data }) => break data,
@@ -601,7 +671,7 @@ pub async fn may_open() -> Option<Value> {
         .apps
         .iter()
         .map(|a| {
-            let mut v = json!({ "name": a.name, "kind": a.kind, "hostname": format!("{}.{}", a.name, listed.domain), "online": a.online });
+            let mut v = json!({ "name": a.name, "kind": a.kind, "hostname": a.host, "online": a.online });
             if let Some(p) = a.port {
                 v["port"] = json!(p);
             }
@@ -619,8 +689,8 @@ pub async fn may_open() -> Option<Value> {
 }
 
 /// `magicpipes up-helper`, the hidden command `up` runs through `sudo`.
-pub fn helper_main(domain: Option<String>) -> std::process::ExitCode {
-    helper::main(domain)
+pub fn helper_main(domains: Vec<String>) -> std::process::ExitCode {
+    helper::main(domains)
 }
 
 #[cfg(test)]
@@ -628,23 +698,44 @@ mod tests {
     use super::*;
 
     /// The control the names rest on: nothing the server says becomes a name without the person's
-    /// yes. Approved only by `--domain` naming the server's domain or by what's kept for it; asked
-    /// at a terminal, refused without one; a domain that changed says what it was.
+    /// yes. Approved only by `--domain` naming one of the server's domains or by what's kept for it;
+    /// asked at a terminal, refused without one; a new domain says what was approved before.
     #[test]
     fn a_domain_is_approved_only_by_the_person() {
-        assert!(matches!(approval("t.test", false, Some("t.test"), false), Approval::Approved), "kept for the server");
-        assert!(matches!(approval("evil.example", true, Some("t.test"), false), Approval::Approved), "--domain naming it: the person's approval");
-        match approval("t.test", false, None, false) {
+        let kept = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(matches!(approval("t.test", false, &kept(&["t.test"]), false), Approval::Approved), "kept for the server");
+        assert!(matches!(approval("home.example", false, &kept(&["t.test", "home.example"]), false), Approval::Approved), "any of those kept");
+        assert!(matches!(approval("evil.example", true, &kept(&["t.test"]), false), Approval::Approved), "--domain naming it: the person's approval");
+        match approval("t.test", false, &[], false) {
             Approval::Refused(e) => assert!(e.is(ErrorCode::DomainNotApproved) && e.message.contains("--domain t.test"), "{e:?}"),
             other => panic!("nothing kept, no terminal: {other:?}"),
         }
-        match approval("evil.example", false, Some("t.test"), false) {
-            Approval::Refused(e) => assert!(e.is(ErrorCode::DomainNotApproved) && e.message.contains("were under t.test"), "{e:?}"),
+        match approval("evil.example", false, &kept(&["t.test"]), false) {
+            Approval::Refused(e) => assert!(e.is(ErrorCode::DomainNotApproved) && e.message.contains("are under t.test") && e.message.contains("--domain evil.example"), "{e:?}"),
             other => panic!("another domain, no terminal: {other:?}"),
         }
-        match approval("evil.example", false, Some("t.test"), true) {
-            Approval::Ask(q) => assert!(q.contains("were under t.test") && q.contains("evil.example") && q.ends_with("[y/N] "), "{q}"),
+        match approval("evil.example", false, &kept(&["t.test"]), true) {
+            Approval::Ask(q) => assert!(q.contains("are under t.test") && q.contains("evil.example") && q.ends_with("[y/N] "), "{q}"),
             other => panic!("another domain at a terminal: {other:?}"),
         }
+    }
+
+    /// The domains asked about: those of the apps chosen, the server's first; with none, the
+    /// server's, as before private names.
+    #[test]
+    fn the_domains_asked_about_are_the_apps() {
+        let app = |name: &str, domain: &str| list::Listed {
+            name: name.into(),
+            host: format!("{name}.{domain}"),
+            domain: domain.into(),
+            title: None,
+            kind: Kind::Tcp,
+            port: None,
+            online: true,
+        };
+        assert_eq!(domains_of("t.test", &[]), ["t.test"]);
+        assert_eq!(domains_of("t.test", &[app("db", "t.test")]), ["t.test"]);
+        assert_eq!(domains_of("t.test", &[app("nas", "lab.example"), app("db", "home.example"), app("pc", "home.example")]), ["home.example", "lab.example"]);
+        assert_eq!(domains_of("t.test", &[app("nas", "lab.example"), app("db", "t.test")]), ["t.test", "lab.example"]);
     }
 }

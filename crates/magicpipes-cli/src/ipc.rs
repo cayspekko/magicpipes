@@ -34,11 +34,13 @@ pub const MAX_ANSWER: usize = 4 << 20;
 /// would ignore and leave the server refusing what the tunnel's owner allowed. 14: `up` and
 /// `down`, and the `up` part of `list` and `status`; an older agent answers `bad_request`. 15: `up`
 /// reaches the server's list (names only narrow it, and `domain` is the one the person approved),
-/// keeps it current, and stays up when the sign-in ends (`Notice::sign_in`).
-pub const IPC_VERSION: u32 = 15;
+/// keeps it current, and stays up when the sign-in ends (`Notice::sign_in`). 16: private names:
+/// `up` takes several approved domains (`domains`), and gives each app the hostname the server
+/// says; an older agent would read only `domain`, and leave out every app under another.
+pub const IPC_VERSION: u32 = 16;
 
 /// The first [`IPC_VERSION`] whose agent reaches apps as this command asks (`Up`, `Down`).
-pub const UP_VERSION: u32 = 15;
+pub const UP_VERSION: u32 = 16;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -80,10 +82,14 @@ pub struct UpRequest {
     /// An API token to trade for passes, instead of the pass in `connect.json`.
     #[serde(default)]
     pub api_token: Option<String>,
-    /// The domain names are made under, as the person approved it for the server; given to the
-    /// helper. The server must say the same, now and at every refresh.
+    /// The first of `domains`, which is all an agent of IPC 15 reads.
     #[serde(default)]
     pub domain: Option<String>,
+    /// The domains names are made under, as the person approved them for the server (at most
+    /// 16); given to the helper. An app under any other is
+    /// left out, now and at every refresh. Empty from a command of IPC 15: `domain` alone.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub domains: Vec<String>,
     /// A helper's socket comes with this request, when the agent asks for it.
     #[serde(default)]
     pub helper: bool,
@@ -107,6 +113,7 @@ impl std::fmt::Debug for UpRequest {
             .field("ca_pem", &self.ca_pem.as_ref().map(|_| "…"))
             .field("api_token", &self.api_token.as_ref().map(|_| "…"))
             .field("domain", &self.domain)
+            .field("domains", &self.domains)
             .field("helper", &self.helper)
             .field("no_names", &self.no_names)
             .field("detach", &self.detach)
@@ -256,12 +263,15 @@ pub enum IpcEvent {
     Step { step: Step, state: StepState },
     Ok { data: Value },
     Error(ErrorInfo),
-    /// `Up`: start the helper, allowed to write names under `domain`, and send its socket now, as
-    /// one byte with the descriptor. Asked once the server has said what each app is, so a name it
-    /// refuses costs no password.
+    /// `Up`: start the helper, allowed to write names under `domains` (from IPC 16; else under
+    /// `domain`, which is also the first of them for a command of IPC 15), and send its socket now,
+    /// as one byte with the descriptor. Asked once the server has said what each app is, so a name
+    /// it refuses costs no password.
     Helper {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         domain: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        domains: Vec<String>,
     },
     /// `Up`: up, and where the apps are (what `up --json` prints).
     Up { data: Value },
@@ -428,8 +438,12 @@ mod tests {
         assert!(serde_json::from_str::<Before14>(&text).is_err() && serde_json::from_str::<Before14>(r#"{"op":"down"}"#).is_err());
         // The events, both ways.
         for (event, line) in [
-            (IpcEvent::Helper { domain: None }, r#"{"event":"helper"}"#),
-            (IpcEvent::Helper { domain: Some("t.example.com".into()) }, r#"{"event":"helper","domain":"t.example.com"}"#),
+            (IpcEvent::Helper { domain: None, domains: vec![] }, r#"{"event":"helper"}"#),
+            (IpcEvent::Helper { domain: Some("t.example.com".into()), domains: vec![] }, r#"{"event":"helper","domain":"t.example.com"}"#),
+            (
+                IpcEvent::Helper { domain: Some("t.example.com".into()), domains: vec!["t.example.com".into(), "home.example".into()] },
+                r#"{"event":"helper","domain":"t.example.com","domains":["t.example.com","home.example"]}"#,
+            ),
             (IpcEvent::Moved, r#"{"event":"moved"}"#),
             (IpcEvent::Notice { text: "db: closed".into(), sign_in: false }, r#"{"event":"notice","text":"db: closed"}"#),
             (IpcEvent::Notice { text: "signed out".into(), sign_in: true }, r#"{"event":"notice","text":"signed out","sign_in":true}"#),

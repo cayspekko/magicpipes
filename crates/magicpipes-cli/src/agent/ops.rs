@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use magicpipes_core::cidr;
 use magicpipes_core::error::ErrorCode;
-use magicpipes_core::proto::{CertState, Kind, RegisterTunnel, Request as Rpc, Response as RpcResponse, TunnelInfo, Visibility};
+use magicpipes_core::proto::{self, CertState, Kind, RegisterTunnel, Request as Rpc, Response as RpcResponse, TunnelInfo, Visibility};
 use rustls::ClientConfig;
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
@@ -258,6 +258,14 @@ impl Agent {
         // An older server would ignore the hostname and serve it at <name>.<base domain>.
         if hostname.is_some() && self.session()?.server_protocol().is_some_and(|v| v < 4) {
             return Err(ErrorInfo::new(ErrorCode::ServerOutdated, "the server does not support custom hostnames; it needs a newer magicpipesd"));
+        }
+        // An older server refuses a hostname for anything but a website, or, before protocol 4,
+        // ignores it.
+        if hostname.is_some() && !req.kind.is_http() && self.session()?.server_protocol().is_some_and(|v| v < proto::PRIVATE_NAMES_PROTOCOL) {
+            return Err(ErrorInfo::new(
+                ErrorCode::ServerOutdated,
+                format!("the server does not support hostnames for {} tunnels; it needs a newer magicpipesd", req.kind),
+            ));
         }
         // An older server can't read this kind of tunnel at all.
         if req.kind == Kind::Ssh && self.session()?.server_protocol().is_some_and(|v| v < 5) {

@@ -127,6 +127,7 @@ enum Command {
   magicpipes add --shell -- htop              Let people watch a program
   magicpipes add 5432 --tcp --allow-cidr 203.0.113.0/24
   magicpipes add 5432 --tcp --tag team:dev    No public port: they use `magicpipes up`
+  magicpipes add 5432 --tcp --hostname db.home.example   At a private name, through `magicpipes up`
   magicpipes add 22 --ssh --tag team:dev      Log in with `ssh -J`, with people sharing that tag
   magicpipes add 3389 --rdp --tag team:dev    A remote desktop in the browser, for people with that tag
   magicpipes add 5900 --vnc --tag team:dev    The same for a VNC server: Linux, a Mac, a Raspberry Pi
@@ -151,17 +152,17 @@ Run it again with other options to change a tunnel.")]
         tcp: bool,
         /// Reach this machine's sshd through the server's SSH gateway (`ssh -J`). Always private:
         /// you, and people sharing a --tag with it, who then log in to sshd as usual.
-        #[arg(long, conflicts_with_all = ["serve", "shell", "udp", "tcp", "unix", "public", "hostname", "no_verify"])]
+        #[arg(long, conflicts_with_all = ["serve", "shell", "udp", "tcp", "unix", "public", "no_verify"])]
         ssh: bool,
         /// Open this machine's (or --host's) Remote Desktop in the browser, from the server's
         /// management page. Always private: you, and people sharing a --tag with it, who then sign in
         /// to Windows as usual. Remote Desktop clients reach it with `magicpipes up`.
-        #[arg(long, conflicts_with_all = ["serve", "shell", "udp", "tcp", "ssh", "unix", "public", "hostname", "no_verify"])]
+        #[arg(long, conflicts_with_all = ["serve", "shell", "udp", "tcp", "ssh", "unix", "public", "no_verify"])]
         rdp: bool,
         /// Open this machine's (or --host's) VNC server in the browser, from the server's
         /// management page. Always private: you, and people sharing a --tag with it, then the VNC
         /// server's own password if it has one. VNC viewers reach it with `magicpipes up`.
-        #[arg(long, conflicts_with_all = ["serve", "shell", "udp", "tcp", "ssh", "rdp", "unix", "public", "hostname", "no_verify"])]
+        #[arg(long, conflicts_with_all = ["serve", "shell", "udp", "tcp", "ssh", "rdp", "unix", "public", "no_verify"])]
         vnc: bool,
         /// Publish a UDP port (udp://host:port); datagrams go to the local UDP port.
         #[arg(long, conflicts_with_all = ["serve", "shell"])]
@@ -226,7 +227,9 @@ Run it again with other options to change a tunnel.")]
         name: Option<String>,
         /// Serve it at this hostname instead of <name>.<base domain>. An administrator must have
         /// assigned the hostname to this machine (or to you), and its DNS must point at the server.
-        #[arg(long, value_name = "HOSTNAME", conflicts_with_all = ["tcp", "udp"])]
+        /// With --tcp, --udp, --ssh, --rdp or --vnc: a name under a hostname registered as private,
+        /// which `magicpipes up` gives it; its first label is the tunnel's name.
+        #[arg(long, value_name = "HOSTNAME")]
         hostname: Option<String>,
         /// Register without waiting for the certificate or checking the public address, for
         /// example before DNS points here. The local service is still checked.
@@ -295,8 +298,8 @@ Run it again with other options to change a tunnel.")]
   magicpipes up db --no-admin --detach   Return at once; the agent stays up
   magicpipes down                        Disconnect, from another terminal
 
-The server lists the apps you may open, with their kinds and ports, and the domain their names are
-under; the first time, you're asked to approve that domain for this computer. Names and usual ports
+The server lists the apps you may open, with their kinds, ports and names; the first time names come
+under a domain, you're asked to approve it for this computer. Names and usual ports
 need administrator rights: it asks for your password through sudo, and only a small helper holds
 them. Apps shared with you later appear by themselves, and those no longer shared go. The first
 time, it signs you in: approve it in a browser on this computer, or on any other device with the
@@ -306,10 +309,11 @@ address and code it prints. The agent starts if it isn't running, on a machine n
         /// app you may open.
         #[arg(value_name = "NAME")]
         names: Vec<String>,
-        /// Approve the domain the server's names are under, such as t.example.com, without being
-        /// asked (for scripts). Kept for the server; asked again only if the server names another.
-        #[arg(long, value_name = "DOMAIN")]
-        domain: Option<String>,
+        /// Approve a domain the server's names are under, such as t.example.com or a private one
+        /// such as home.example, without being asked (for scripts; repeatable). Kept for the server;
+        /// asked about only for a domain not approved before.
+        #[arg(long = "domain", value_name = "DOMAIN")]
+        domains: Vec<String>,
         /// No administrator rights: no names, and each app at a port of its own above 1024 (on
         /// 127.0.0.1 on macOS), for containers, CI and scripts.
         #[arg(long)]
@@ -349,8 +353,8 @@ address and code it prints. The agent starts if it isn't running, on a machine n
     /// The helper `magicpipes up` runs with administrator rights. Not for direct use.
     #[command(hide = true)]
     UpHelper {
-        #[arg(long)]
-        domain: Option<String>,
+        #[arg(long = "domain")]
+        domains: Vec<String>,
     },
     /// Check your tunnels' public addresses from this computer, as a visitor would, and tell the server.
     #[command(after_help = "Run it outside the server's network, on a schedule, with an API token from your Account page:
@@ -492,8 +496,8 @@ fn main() -> ExitCode {
         return run_agent(detached);
     }
     // The helper runs as root: nothing else of the CLI's, no runtime, no files under the home.
-    if let Command::UpHelper { domain } = command {
-        return up::helper_main(domain);
+    if let Command::UpHelper { domains } = command {
+        return up::helper_main(domains);
     }
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("tokio runtime");
     rt.block_on(dispatch(command))
@@ -514,7 +518,7 @@ fn check_add_args(cmd: &Command) {
 /// What's wrong with an `add` command's arguments that clap can't tell, if anything.
 fn add_args_problem(cmd: &Command) -> Option<(clap::error::ErrorKind, &'static str)> {
     use clap::error::ErrorKind;
-    let Command::Add { port, unix, allow_sensitive_socket, tcp, udp, ssh, rdp, vnc, remote_port, allow_cidr, allow_any, serve, no_list, list, site, allow_sensitive_root, shell, write, max_clients, command, .. } = cmd
+    let Command::Add { port, unix, allow_sensitive_socket, tcp, udp, ssh, rdp, vnc, remote_port, allow_cidr, allow_any, serve, no_list, list, site, allow_sensitive_root, shell, write, max_clients, command, public, hostname, .. } = cmd
     else {
         return None;
     };
@@ -545,6 +549,13 @@ fn add_args_problem(cmd: &Command) -> Option<(clap::error::ErrorKind, &'static s
     }
     if remote_port == &Some(0) {
         return Some((ErrorKind::InvalidValue, "--remote-port must be between 1 and 65535"));
+    }
+    // A port, SSH or desktop tunnel on a hostname is private: reached only with `magicpipes up`.
+    if hostname.is_some() && (*tcp || *udp || *ssh || *rdp || *vnc) && (*public || remote_port.is_some() || !allow_cidr.is_empty() || *allow_any) {
+        return Some((
+            ErrorKind::ArgumentConflict,
+            "with --hostname, a --tcp, --udp, --ssh, --rdp or --vnc tunnel is private, reached with magicpipes up: leave out --public, --remote-port, --allow-cidr and --allow-any",
+        ));
     }
     None
 }
@@ -722,14 +733,14 @@ async fn dispatch(cmd: Command) -> ExitCode {
             (out, add(req, out).await)
         }
         Command::Connect { tunnel, local, out, .. } => (out, Err(connect_is_gone(&tunnel, local.is_some()))),
-        Command::Up { names, domain, no_admin, no_names, detach, server, ca_cert, no_browser, api_token, api_token_file, out } => {
+        Command::Up { names, domains, no_admin, no_names, detach, server, ca_cert, no_browser, api_token, api_token_file, out } => {
             let api_token = match api_token_file {
                 Some(path) => std::fs::read_to_string(&path).map(Some).map_err(|e| ErrorInfo::new(ErrorCode::ConfigError, format!("reading {}: {e}", path.display()))),
                 None => Ok(api_token),
             };
             let result = match api_token {
                 Ok(api_token) => {
-                    let o = up::Options { names, server, ca_cert, no_browser, api_token, json: out.json, quiet: out.quiet, domain, no_admin, no_names, detach };
+                    let o = up::Options { names, server, ca_cert, no_browser, api_token, json: out.json, quiet: out.quiet, domains, no_admin, no_names, detach };
                     up::run(o).await
                 }
                 Err(e) => Err(e),
@@ -1516,6 +1527,21 @@ mod tests {
         assert!(!add.upgrade && !add.json && matches!(add.command, Some(Command::Add { out: Output { json: true, .. }, .. })), "a command's own --json");
         for bad in [&["--check"][..], &["--json"], &["--upgrade", "--check", "--restart"], &["--upgrade", "--allow-remote", "--deny-remote"], &["--upgrade", "--rollback", "--allow-remote"]] {
             assert!(parse(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    /// A port, SSH or desktop tunnel takes --hostname (a private name), and then nothing public.
+    #[test]
+    fn a_hostname_for_a_port_is_private() {
+        let problem = |args: &[&str]| {
+            let cli = Cli::try_parse_from(["magicpipes", "add"].iter().chain(args).copied()).map_err(|e| e.to_string())?;
+            Ok::<_, String>(add_args_problem(cli.command.as_ref().unwrap()).map(|(_, m)| m))
+        };
+        for ok in [&["5432", "--tcp", "--hostname", "db.home.example"][..], &["53", "--udp", "--hostname", "dns.home.example", "--tag", "team:ops"], &["22", "--ssh", "--hostname", "box.home.example"], &["3389", "--rdp", "--hostname", "pc.home.example"], &["5900", "--vnc", "--hostname", "pi.home.example", "--private"], &["8080", "--hostname", "shop.example.com", "--public"]] {
+            assert_eq!(problem(ok), Ok(None), "{ok:?}");
+        }
+        for bad in [&["5432", "--tcp", "--hostname", "db.home.example", "--public"][..], &["5432", "--tcp", "--hostname", "db.home.example", "--allow-any"], &["53", "--udp", "--hostname", "dns.home.example", "--allow-cidr", "10.0.0.0/8"], &["5432", "--tcp", "--hostname", "db.home.example", "--remote-port", "21000"]] {
+            assert!(problem(bad).unwrap().is_some_and(|m| m.contains("--hostname")), "{bad:?}");
         }
     }
 

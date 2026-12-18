@@ -95,9 +95,18 @@ impl Reach {
             listeners.push(listener);
         }
         crate::platform::raise_open_files(OPEN_FILES);
+        // From an agent before private names, its one domain. A helper it started was given only
+        // that one, so names under any other would be refused anyway.
+        let domains: Vec<String> = if c.domains.is_empty() { c.domain.into_iter().collect() } else { c.domains };
+        if !crate::up::rules::valid_domains(&domains) {
+            if let Some(h) = &helper {
+                let_go(h).await;
+            }
+            return Err(ErrorInfo::new(ErrorCode::AgentProtocol, "the agent before carried domains names can't be made under"));
+        }
         let start = Start {
             server: c.server,
-            domain: c.domain,
+            domains,
             names: c.names,
             since: c.since,
             detach: c.detach,
@@ -153,7 +162,8 @@ impl Reach {
             server: running.server.clone(),
             ca_pem: ca_pem.map(str::to_string),
             api_token: api_token.map(str::to_string),
-            domain: running.domain.clone(),
+            domain: running.domains.first().cloned(),
+            domains: running.domains.clone(),
             since: running.since,
             admin: running.helper.is_some(),
             detach: running.detach,
@@ -194,8 +204,12 @@ struct Carried {
     ca_pem: Option<String>,
     #[serde(default)]
     api_token: Option<String>,
+    /// The first of `domains`, all an agent before private names reads.
     #[serde(default)]
     domain: Option<String>,
+    /// The domains approved for names (IPC 16); an agent before them carries only `domain`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    domains: Vec<String>,
     since: i64,
     #[serde(default)]
     admin: bool,
@@ -239,6 +253,7 @@ mod tests {
         let spot = Spot { address: Ipv4Addr::new(127, 77, 0, 10), port: 20000, used: 1 };
         let app = App {
             label: "db".into(),
+            host: Some("db.t.example.com".into()),
             title: Some("Postgres".into()),
             usual: Some(5432),
             kind: Kind::Tcp,
@@ -257,6 +272,7 @@ mod tests {
             ca_pem: None,
             api_token: Some("tok_x".into()),
             domain: Some("t.example.com".into()),
+            domains: vec!["t.example.com".into(), "home.example".into()],
             since: 5,
             admin: true,
             detach: false,
@@ -280,7 +296,14 @@ mod tests {
         // An app as an agent at IPC 14 carried it, without a title or the server's port.
         let old = r#"{"label":"db","kind":"tcp","online":true,"protocol":"tcp","spot":{"address":"127.77.0.10","port":20000},"address":"127.77.0.10","port":20000,"hostname":null,"redirect":null,"added":false,"nameable":false}"#;
         let app: App = serde_json::from_str(old).unwrap();
-        assert_eq!((app.title, app.usual), (None, None));
+        assert_eq!((app.title, app.usual, app.host), (None, None, None));
+        // Private names (IPC 16): the domains, and each app's hostname, which an agent before them
+        // ignores; one carried by it has its one domain.
+        assert_eq!(back.domains, ["t.example.com", "home.example"]);
+        let written = serde_json::to_value(&c).unwrap();
+        assert_eq!((written["domain"].as_str(), written["apps"][0]["host"].as_str()), (Some("t.example.com"), Some("db.t.example.com")));
+        let before: Carried = serde_json::from_str(r#"{"server":"https://mp.example.com","since":1,"domain":"t.example.com","apps":[]}"#).unwrap();
+        assert_eq!((before.domain.as_deref(), before.domains.len()), (Some("t.example.com"), 0));
     }
 
     /// An agent that isn't reaching apps carries nothing to a new agent, and isn't kept from

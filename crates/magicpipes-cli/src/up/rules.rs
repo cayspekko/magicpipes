@@ -15,7 +15,7 @@
 //! | `remove_address` | `address` | removes an address it added |
 //! | `listen` | `address`, `port`, `protocol` | opens a listening socket there and passes it back with the answer (`SCM_RIGHTS`) |
 //! | `redirects` | `entries`: `address`, `protocol`, `port`, `to` | replaces its nftables table: each app's port leads to the client's listener at `to` on the same address, and every other port in the range is refused |
-//! | `names` | `entries`: `address`, `name` | replaces its marked block in the hosts file |
+//! | `names` | `entries`: `address`, `name` | replaces its marked block in the hosts file; each name one tunnel label under one of the domains it was started with |
 //! | `undo` | | removes everything it did |
 
 use std::collections::HashSet;
@@ -44,8 +44,11 @@ pub const EXIT_NO_SOCKET: i32 = 78;
 pub const EXIT_NOT_ROOT: i32 = 77;
 /// The helper's exit status for a request line longer than [`MAX_LINE`].
 pub const EXIT_TOO_LONG: i32 = 65;
-/// The helper's exit status for a bad domain argument.
+/// The helper's exit status for a bad domain argument, or too many.
 pub const EXIT_USAGE: i32 = 64;
+/// The most domains approved for one server's names, and given to the helper: a server's private
+/// names may be under several (docs/PRIVATE-CLIENT.md, phase 15d).
+pub const MAX_DOMAINS: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -184,9 +187,24 @@ pub fn name_under(name: &str, domain: &str) -> Result<(), String> {
     }
 }
 
-/// Parses and checks one request line. `domain` is the one the helper was started with, if any;
-/// names are refused without one.
-pub fn check(line: &[u8], domain: Option<&str>) -> Result<Checked, String> {
+/// Whether `name` is exactly one valid tunnel label directly under one of `domains`.
+pub fn name_under_one(name: &str, domains: &[String]) -> Result<(), String> {
+    if domains.iter().any(|d| name_under(name, d).is_ok()) {
+        return Ok(());
+    }
+    Err(format!("{name:?} isn't one tunnel name directly under {}", domains.join(" or ")))
+}
+
+/// The domains a helper may be started with: each one names may be made under, at most
+/// [`MAX_DOMAINS`], none twice.
+pub fn valid_domains(domains: &[String]) -> bool {
+    let unique: HashSet<&str> = domains.iter().map(String::as_str).collect();
+    domains.len() <= MAX_DOMAINS && unique.len() == domains.len() && domains.iter().all(|d| valid_domain(d))
+}
+
+/// Parses and checks one request line. `domains` are those the helper was started with; names are
+/// refused without one.
+pub fn check(line: &[u8], domains: &[String]) -> Result<Checked, String> {
     if line.len() > MAX_LINE {
         return Err("the request is too long".into());
     }
@@ -223,16 +241,14 @@ pub fn check(line: &[u8], domain: Option<&str>) -> Result<Checked, String> {
             if entries.len() > MAX_APPS {
                 return Err(format!("more than {MAX_APPS} names"));
             }
-            let domain = match domain {
-                Some(d) => d,
-                None if entries.is_empty() => "",
-                None => return Err("this helper was started without a domain, so it writes no names".into()),
-            };
+            if domains.is_empty() && !entries.is_empty() {
+                return Err("this helper was started without a domain, so it writes no names".into());
+            }
             let (mut names, mut addresses) = (HashSet::new(), HashSet::new());
             let mut out = Vec::with_capacity(entries.len());
             for e in entries {
                 let address = app_address(&e.address)?;
-                name_under(&e.name, domain)?;
+                name_under_one(&e.name, domains)?;
                 if !names.insert(e.name.clone()) || !addresses.insert(address) {
                     return Err(format!("{:?} or {address} is named twice", e.name));
                 }
@@ -292,8 +308,12 @@ mod tests {
 
     const DOMAIN: &str = "t.example.com";
 
+    fn domains() -> Vec<String> {
+        vec![DOMAIN.to_string()]
+    }
+
     fn check_json(v: serde_json::Value) -> Result<Checked, String> {
-        check(v.to_string().as_bytes(), Some(DOMAIN))
+        check(v.to_string().as_bytes(), &domains())
     }
 
     #[test]
@@ -353,15 +373,15 @@ mod tests {
         for bad in [json!({ "op": "run", "command": "sh" }), json!({ "op": "undo", "and": "more" }), json!({ "op": "add_address", "address": "127.77.0.12", "interface": "en0" }), json!(["undo"]), json!("undo"), json!({})] {
             assert!(check_json(bad.clone()).is_err(), "{bad}");
         }
-        assert!(check(b"{\"op\":\"undo\"", Some(DOMAIN)).is_err() && check(b"\xff\xfe", Some(DOMAIN)).is_err());
-        assert!(check(&[b' '; MAX_LINE + 1], Some(DOMAIN)).is_err());
+        assert!(check(b"{\"op\":\"undo\"", &domains()).is_err() && check(b"\xff\xfe", &domains()).is_err());
+        assert!(check(&[b' '; MAX_LINE + 1], &domains()).is_err());
         // Too many, names twice, and names without a domain.
         let many: Vec<_> = (0..=MAX_APPS).map(|i| json!({ "address": format!("127.77.1.{}", i % 250 + 1), "name": format!("a{i}.{DOMAIN}") })).collect();
         assert!(check_json(json!({ "op": "names", "entries": many })).is_err());
         let one = json!({ "address": "127.77.0.12", "name": "db.t.example.com" });
         assert!(check_json(json!({ "op": "names", "entries": [one, one] })).is_err());
-        assert!(check(json!({ "op": "names", "entries": [one] }).to_string().as_bytes(), None).is_err());
-        assert_eq!(check(br#"{"op":"names","entries":[]}"#, None), Ok(Checked::Names(Vec::new())), "clearing needs no domain");
+        assert!(check(json!({ "op": "names", "entries": [one] }).to_string().as_bytes(), &[]).is_err());
+        assert_eq!(check(br#"{"op":"names","entries":[]}"#, &[]), Ok(Checked::Names(Vec::new())), "clearing needs no domain");
     }
 
     #[test]
@@ -379,7 +399,29 @@ mod tests {
         assert_eq!(n, Ok(Checked::Names(vec![(a, "db.t.example.com".to_string())])));
         // What the client sends is what the helper reads.
         let line = serde_json::to_string(&Request::Listen { address: a.to_string(), port: 5432, protocol: Protocol::Tcp }).unwrap();
-        assert_eq!(check(line.as_bytes(), None), Ok(Checked::Listen(SocketAddrV4::new(a, 5432), Protocol::Tcp)));
+        assert_eq!(check(line.as_bytes(), &[]), Ok(Checked::Listen(SocketAddrV4::new(a, 5432), Protocol::Tcp)));
+    }
+
+    /// Started with several domains (private names), the helper writes a name under any one of
+    /// them, and still nothing else: one label directly under one of them, never above, beside or
+    /// two below.
+    #[test]
+    fn names_under_any_of_the_domains_and_nowhere_else() {
+        use serde_json::json;
+        let domains: Vec<String> = ["t.example.com", "home.example", "lab.home.example"].map(String::from).to_vec();
+        let names = |n: &[&str]| {
+            let entries: Vec<_> = n.iter().enumerate().map(|(i, n)| json!({ "address": format!("127.77.0.{}", 10 + i), "name": n })).collect();
+            check(json!({ "op": "names", "entries": entries }).to_string().as_bytes(), &domains)
+        };
+        assert!(names(&["db.t.example.com", "pg.home.example", "nas.lab.home.example"]).is_ok());
+        for bad in ["home.example", "a.nas.lab.home.example", "db.example.com", "pg.home.example.evil", "pg.other.example", "pg.home.example\n127.0.0.1 bank.example"] {
+            assert!(names(&[bad]).is_err(), "{bad:?}");
+        }
+        assert!(names(&["db.t.example.com", "db.t.example.com"]).is_err(), "twice");
+        assert!(valid_domains(&domains) && valid_domains(&[]));
+        let many: Vec<String> = (0..=MAX_DOMAINS).map(|i| format!("d{i}.example")).collect();
+        assert!(!valid_domains(&many) && valid_domains(&many[..MAX_DOMAINS]));
+        assert!(!valid_domains(&["home.example".into(), "home.example".into()]) && !valid_domains(&["com".into()]) && !valid_domains(&["Home.example".into()]));
     }
 
     #[test]

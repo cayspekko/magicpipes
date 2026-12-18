@@ -5,7 +5,7 @@
 //! hands its end to the agent over the IPC socket (`SCM_RIGHTS`), closing its own copy: from then
 //! on the agent talks to it, and the helper sees the agent's end close however the agent ends.
 //!
-//! `up` starts this same binary as `magicpipes up-helper [--domain D]` through `sudo`, with one end
+//! `up` starts this same binary as `magicpipes up-helper [--domain D]...` through `sudo`, with one end
 //! of a socket pair as its standard input. The helper takes one request per line ([`super::rules`]
 //! lists them and checks each), answers each with one line, and does nothing else: it opens no
 //! network connection, reads nothing under the MagicPipes home, no pass and no configuration, and
@@ -144,8 +144,9 @@ fn clear_leftovers() {
     }
 }
 
-/// `magicpipes up-helper`: serves requests on standard input until it ends, then undoes.
-pub fn main(domain: Option<String>) -> ExitCode {
+/// `magicpipes up-helper`: serves requests on standard input until it ends, then undoes. It writes
+/// names only under `domains`, the ones the person approved.
+pub fn main(domains: Vec<String>) -> ExitCode {
     let exit = |code: i32| ExitCode::from(code as u8);
     if !access::stdin_is_socket() {
         eprintln!("magicpipes up-helper: its standard input isn't the socket `magicpipes up` gives it");
@@ -155,8 +156,8 @@ pub fn main(domain: Option<String>) -> ExitCode {
         eprintln!("magicpipes up-helper: it needs administrator rights; `magicpipes up` starts it through sudo");
         return exit(rules::EXIT_NOT_ROOT);
     }
-    if domain.as_deref().is_some_and(|d| !rules::valid_domain(d)) {
-        eprintln!("magicpipes up-helper: --domain isn't a domain names can be made under");
+    if !rules::valid_domains(&domains) {
+        eprintln!("magicpipes up-helper: each --domain must be a domain names can be made under, at most {}, none twice", rules::MAX_DOMAINS);
         return exit(rules::EXIT_USAGE);
     }
     let mode = if access::nft_path().is_some() && access::nft(&["list", "tables"], None).is_ok() { Mode::Redirect } else { Mode::Listen };
@@ -179,13 +180,13 @@ pub fn main(domain: Option<String>) -> ExitCode {
         clear_leftovers();
     }
     let stream = access::stdin_socket();
-    let code = serve(&stream, &state, domain.as_deref());
+    let code = serve(&stream, &state, &domains);
     state.lock().unwrap_or_else(|e| e.into_inner()).undo();
     exit(code)
 }
 
 /// Answers requests until end of file (0), or a line longer than allowed ([`rules::EXIT_TOO_LONG`]).
-fn serve(stream: &UnixStream, state: &Mutex<State>, domain: Option<&str>) -> i32 {
+fn serve(stream: &UnixStream, state: &Mutex<State>, domains: &[String]) -> i32 {
     let mut pending: Vec<u8> = Vec::new();
     let mut chunk = vec![0u8; 16 * 1024];
     loop {
@@ -209,7 +210,7 @@ fn serve(stream: &UnixStream, state: &Mutex<State>, domain: Option<&str>) -> i32
         if line.len() > rules::MAX_LINE {
             return rules::EXIT_TOO_LONG;
         }
-        let (answer, fd) = match rules::check(&line, domain) {
+        let (answer, fd) = match rules::check(&line, domains) {
             Ok(request) => state.lock().unwrap_or_else(|e| e.into_inner()).handle(request),
             Err(why) => (Answer::refused(why), None),
         };
@@ -297,13 +298,13 @@ fn unavailable(message: impl Into<String>) -> ErrorInfo {
 
 impl Helper {
     /// Starts the helper through `sudo` (which may ask for a password on the terminal), allowed to
-    /// write names under `domain` if given, and waits for it to answer.
-    pub async fn start(domain: Option<&str>) -> Result<Helper, ErrorInfo> {
+    /// write names under `domains`, and waits for it to answer.
+    pub async fn start(domains: &[String]) -> Result<Helper, ErrorInfo> {
         let exe = magicpipes_core::upgrade::exe().ok_or_else(|| unavailable("can't tell where this program is, to run its helper"))?;
         let (mine, theirs) = access::socket_pair().map_err(|e| unavailable(format!("can't set up the helper: {e}")))?;
         let mut args = vec!["up-helper"];
-        if let Some(d) = domain {
-            args.extend(["--domain", d]);
+        for d in domains {
+            args.extend(["--domain", d.as_str()]);
         }
         let child = access::spawn_as_root(exe, &args, PROMPT, OwnedFd::from(theirs)).map_err(|e| unavailable(format!("can't start the helper through sudo: {e}")))?;
         let sock = mine.as_fd().try_clone_to_owned().map_err(|e| unavailable(format!("can't set up the helper: {e}")))?;
@@ -428,9 +429,11 @@ impl Helper {
     /// In the agent: asks the command attached on `stream` for the helper's socket and takes it, one
     /// byte with one descriptor, which must be a local stream socket a helper answers on before it
     /// is trusted with anything. The command may take [`HELPER_WITHIN`] to start it.
-    pub async fn receive(stream: &mut tokio::net::UnixStream, domain: Option<String>) -> Result<Helper, ErrorInfo> {
+    pub async fn receive(stream: &mut tokio::net::UnixStream, domains: Vec<String>) -> Result<Helper, ErrorInfo> {
         let gone = |e: io::Error| unavailable(format!("the command didn't hand over the helper: {e}"));
-        crate::ipc::write_line(stream, &crate::ipc::IpcEvent::Helper { domain }).await.map_err(gone)?;
+        // `domain` too, for a command of IPC 15, which reads only that.
+        let event = crate::ipc::IpcEvent::Helper { domain: domains.first().cloned(), domains };
+        crate::ipc::write_line(stream, &event).await.map_err(gone)?;
         let received = async {
             loop {
                 stream.readable().await?;
@@ -454,11 +457,11 @@ impl Helper {
 /// password.
 const HELPER_WITHIN: Duration = Duration::from_secs(330);
 
-/// In the command, when the agent asks: starts the helper, allowed to write names under `domain`,
+/// In the command, when the agent asks: starts the helper, allowed to write names under `domains`,
 /// and hands its socket to the agent on `w`, closing this process's copy. Returns `sudo`, to wait
 /// for at the end.
-pub async fn hand_to_agent(w: &crate::platform::IpcClientWrite, domain: Option<&str>) -> Result<Option<std::process::Child>, ErrorInfo> {
-    let h = Helper::start(domain).await?;
+pub async fn hand_to_agent(w: &crate::platform::IpcClientWrite, domains: &[String]) -> Result<Option<std::process::Child>, ErrorInfo> {
+    let h = Helper::start(domains).await?;
     let fd = h.socket().map_err(super::unavailable)?;
     send_fd(w, fd).await.map_err(super::unavailable)?;
     Ok(h.into_child())
@@ -485,7 +488,7 @@ pub async fn clear_what_was_left() -> Result<bool, ErrorInfo> {
     if !tokio::task::spawn_blocking(move || leftovers(table)).await.unwrap_or(false) {
         return Ok(false);
     }
-    Helper::start(None).await?.finish().await;
+    Helper::start(&[]).await?.finish().await;
     let _ = tokio::task::spawn_blocking(|| {
         let mut book = Book::load();
         book.table = false;
@@ -528,7 +531,7 @@ mod tests {
     fn the_helper_answers_each_line_and_ends_with_its_socket() {
         let (client, helper_end) = access::socket_pair().unwrap();
         let state = Mutex::new(State { mode: Mode::Listen, added: BTreeSet::new() });
-        let served = std::thread::spawn(move || serve(&helper_end, &state, Some("t.example.com")));
+        let served = std::thread::spawn(move || serve(&helper_end, &state, &["t.example.com".to_string()]));
         let mut conn = Conn { stream: client, pending: Vec::new(), dead: false };
         let (hello, fds) = conn.call(&Request::Hello {}, CALL_TIMEOUT).unwrap();
         assert!(hello.ok && hello.mode == Some(Mode::Listen) && fds.is_empty());
@@ -573,7 +576,7 @@ mod tests {
         let (client, helper_end) = access::socket_pair().unwrap();
         let served = std::thread::spawn(move || {
             let state = Mutex::new(State { mode: Mode::Listen, added: BTreeSet::new() });
-            serve(&helper_end, &state, None)
+            serve(&helper_end, &state, &[])
         });
         let helper = Helper::adopt(OwnedFd::from(client)).await.unwrap();
         assert_eq!(helper.mode, Mode::Listen);
@@ -610,7 +613,7 @@ mod tests {
     fn a_line_too_long_ends_the_helper() {
         let (client, helper_end) = access::socket_pair().unwrap();
         let state = Mutex::new(State { mode: Mode::Listen, added: BTreeSet::new() });
-        let served = std::thread::spawn(move || serve(&helper_end, &state, None));
+        let served = std::thread::spawn(move || serve(&helper_end, &state, &[]));
         let writer = std::thread::spawn(move || {
             let chunk = vec![b'x'; 16 * 1024];
             for _ in 0..8 {
@@ -643,8 +646,8 @@ mod tests {
                     let i = (x as usize) % line.len();
                     line[i] = (x >> 32) as u8;
                 }
-                let _ = rules::check(&line, Some("t.example.com"));
-                let _ = rules::check(&line[..(x as usize) % line.len()], None);
+                let _ = rules::check(&line, &["t.example.com".to_string(), "home.example".to_string()]);
+                let _ = rules::check(&line[..(x as usize) % line.len()], &[]);
             }
         }
     }

@@ -35,12 +35,12 @@ impl Helper {
         match *self {}
     }
 
-    pub async fn receive(_: &mut crate::platform::IpcConn, _: Option<String>) -> Result<Helper, ErrorInfo> {
+    pub async fn receive(_: &mut crate::platform::IpcConn, _: Vec<String>) -> Result<Helper, ErrorInfo> {
         Err(no_admin())
     }
 }
 
-pub async fn hand_to_agent(_: &crate::platform::IpcClientWrite, _: Option<&str>) -> Result<Option<Child>, ErrorInfo> {
+pub async fn hand_to_agent(_: &crate::platform::IpcClientWrite, _: &[String]) -> Result<Option<Child>, ErrorInfo> {
     Err(no_admin())
 }
 
@@ -51,7 +51,7 @@ pub async fn clear_what_was_left() -> Result<bool, ErrorInfo> {
 
 pub async fn wait_for(_: Option<Child>) {}
 
-pub fn main(_: Option<String>) -> ExitCode {
+pub fn main(_: Vec<String>) -> ExitCode {
     eprintln!("magicpipes: {}", no_admin().message);
     ExitCode::from(ErrorCode::Unsupported.exit_code())
 }
