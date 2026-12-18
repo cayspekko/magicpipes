@@ -104,6 +104,12 @@ pub struct AppView {
     /// Its hostname, whoever asks.
     #[serde(skip)]
     pub hostname: String,
+    /// A website reached only through `up` whose certificate is from one of the server's own
+    /// `[[tls.authorities]]`: that authority's domain, which a computer must trust for a browser to
+    /// open the website without a warning (the server offers it at `/ca/<domain>.crt`). For a client
+    /// of protocol 17 or more ([`for_protocol`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub authority: Option<String>,
     /// A terminal anyone may type into opens only from the full link its machine prints.
     pub needs_link: bool,
     pub status: AppStatus,
@@ -197,6 +203,7 @@ impl ControlPlane {
             reach: reachable(row.kind, row.public_port) || (row.kind.is_http() && up_only),
             host: None,
             hostname: row.hostname.clone(),
+            authority: if row.kind.is_http() && up_only { self.certs.authority_of(&row.hostname) } else { None },
             needs_link: writable_shell,
             status,
             mine: me.is_some() && owner == me,
@@ -248,7 +255,7 @@ impl ControlPlane {
 pub fn for_protocol(apps: &mut [AppView], protocol: u32, base_domain: &str) {
     for a in apps {
         if protocol < PRIVATE_WEBSITES_PROTOCOL && a.kind.is_http() {
-            (a.reach, a.port) = (false, None);
+            (a.reach, a.port, a.authority) = (false, None, None);
         }
         if protocol >= PRIVATE_NAMES_PROTOCOL {
             a.host = Some(a.hostname.clone());
@@ -329,6 +336,7 @@ mod tests {
             reach: true,
             host: None,
             hostname: hostname.into(),
+            authority: None,
             needs_link: false,
             status: AppStatus::Ok,
             mine: true,
@@ -366,6 +374,7 @@ mod tests {
             reach: true,
             host: None,
             hostname: "wiki.home.example".into(),
+            authority: Some("home.example".into()),
             needs_link: false,
             status: AppStatus::Ok,
             mine: true,
@@ -376,11 +385,13 @@ mod tests {
         let mut new = vec![site.clone()];
         for_protocol(&mut new, PRIVATE_WEBSITES_PROTOCOL, "t.example.com");
         assert_eq!((new[0].reach, new[0].port, new[0].host.as_deref()), (true, Some(443), Some("wiki.home.example")));
+        assert_eq!(serde_json::to_value(&new[0]).unwrap()["authority"].as_str(), Some("home.example"), "the authority its certificate is from");
         for protocol in [1, 15, PRIVATE_NAMES_PROTOCOL] {
             let mut old = vec![site.clone()];
             for_protocol(&mut old, protocol, "t.example.com");
             assert_eq!((old[0].reach, old[0].port), (false, None), "{protocol}");
-            assert!(serde_json::to_value(&old[0]).unwrap().get("port").is_none());
+            let json = serde_json::to_value(&old[0]).unwrap();
+            assert!(json.get("port").is_none() && json.get("authority").is_none(), "{json}");
         }
     }
 
