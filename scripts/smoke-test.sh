@@ -3,7 +3,8 @@
 # via Git Bash): starts magicpipesd with a development CA, enrolls, creates a tunnel to a local
 # HTTP server, fetches it through the public HTTPS listener, serves a directory, types into a web
 # terminal, echoes through TCP and UDP port tunnels, public and (with `magicpipes up`)
-# private, registers an SSH tunnel and remote desktops (RDP and VNC), reaches an app that only
+# private, opens a private website through `magicpipes up` and checks the words public, protected
+# and private, registers an SSH tunnel and remote desktops (RDP and VNC), reaches an app that only
 # speaks HTTPS and an application on a Unix socket (or, on Windows, is told that isn't
 # supported), checks for an upgrade and has a new agent take over (where it can), and stops the
 # agent.
@@ -449,10 +450,37 @@ step "private tunnel that takes changes from other sites"
 # The edge rule refuses a sibling's or another site's POST and WebSocket to a private tunnel (in a
 # browser: the end-to-end and trust tests); `--allow-cross-site` turns that off, and the API says so.
 run "$MP" add "$APP" --tag smoke --name smoke-wiki --allow-cross-site --json --timeout 60
-grep -q '"visibility": "private"' cmd.out
+grep -q '"visibility": "protected"' cmd.out
 run api "$MGMT_URL/api/v1/tunnels"
 grep -q '"cross_site":true' cmd.out
 run "$MP" remove smoke-wiki
+
+step "a private website through magicpipes up, and the words"
+# `--protected` is behind a sign-in; `--private` on a website is reached only through `magicpipes
+# up`, which without administrator rights puts it at an address and port that a program told the
+# name opens (a browser needs the name: in an ignored end-to-end test). A port can't be protected.
+run "$MP" add "$APP" --protected --name smoke-prot --json --timeout 60
+grep -q '"visibility": "protected"' cmd.out
+rc=0
+run "$MP" add "$ECHO_TCP" --tcp --protected --name smoke-nope --json || rc=$?
+[[ $rc -ne 0 ]] || { echo "--protected on a port was accepted"; exit 1; }
+grep -q -e 'use --private' cmd.out
+run "$MP" add "$APP" --private --tag smoke --name smoke-site --json --timeout 60
+grep -q '"visibility": "private"' cmd.out
+grep -q '"up_only": true' cmd.out
+grep -q '"public_url": "https://smoke-site.t.test"' cmd.out
+rc=0
+run "$MP" add "$APP" --protected --name smoke-site --json || rc=$?
+[[ $rc -ne 0 ]] || { echo "--protected opened a private website"; exit 1; }
+grep -q 'remove it first' cmd.out
+MAGICPIPES_API_TOKEN=$SMOKE_TOKEN run "$MP" up smoke-site --no-admin --detach --json
+cp cmd.out up-smoke-site.out
+grep -q '"needs_name":true' up-smoke-site.out
+run "${CURL[@]}" --cacert server/dev-ca/ca.crt --connect-to "smoke-site.t.test:443:$(at smoke-site up-smoke-site.out)" https://smoke-site.t.test/
+grep -q 'hello from smoke test' cmd.out
+run "$MP" down --json
+run "$MP" remove smoke-site --json
+run "$MP" remove smoke-prot --json
 
 step "ssh tunnel"
 # Registered and checked through the agent, with the echo service standing in for sshd: logging in
@@ -469,7 +497,7 @@ step "remote desktop"
 # the end-to-end tests; this checks the release binary carries its client.
 run "$MP" add "$ECHO_TCP" --rdp --tag smoke --name smoke-pc --json --timeout 60
 grep -q '"kind": "rdp"' cmd.out
-grep -q '"visibility": "private"' cmd.out
+grep -q '"visibility": "protected"' cmd.out
 grep -q "\"public_url\": \"$MGMT_URL/desktop/smoke-pc\"" cmd.out
 cat > desktop.py <<'PYEOF'
 import http.client, re, ssl, sys, urllib.parse
@@ -506,7 +534,7 @@ step "vnc desktop"
 # The same for VNC, which the server only relays: the echo service stands in for a VNC server.
 run "$MP" add "$ECHO_TCP" --vnc --tag smoke --name smoke-vnc --json --timeout 60
 grep -q '"kind": "vnc"' cmd.out
-grep -q '"visibility": "private"' cmd.out
+grep -q '"visibility": "protected"' cmd.out
 grep -q "\"public_url\": \"$MGMT_URL/desktop/smoke-vnc\"" cmd.out
 run "$PY" desktop.py localhost "$MGMT" "$CA" smoke@example.com "another horse battery staple" smoke-vnc novnc/core/rfb.js 50000
 MAGICPIPES_API_TOKEN=$SMOKE_TOKEN run "$MP" up smoke-vnc --no-admin --detach --json
