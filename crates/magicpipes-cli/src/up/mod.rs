@@ -34,6 +34,7 @@ mod helper;
 #[cfg(up_unix)]
 mod hosts;
 mod list;
+mod plain;
 mod reach;
 // The helper's half of its protocol isn't used where there's no helper.
 #[cfg_attr(not(up_unix), allow(dead_code))]
@@ -138,6 +139,21 @@ struct App {
     added: bool,
     /// Whether it's at its address and usual port as planned, so a name may lead there.
     nameable: bool,
+    /// A private website's certificate is from this server authority's domain, as the server says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    authority: Option<String>,
+    /// A private website's port 80, which the agent answers itself with a redirect to `https://`,
+    /// with administrator rights.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    plain: Option<Plain>,
+}
+
+/// A private website's port 80, answered with a redirect to its `https://` address.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+struct Plain {
+    /// Its redirect to the agent's own listener, on Linux; none where the helper opened port 80.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    redirect: Option<Redirect>,
 }
 
 impl App {
@@ -153,12 +169,25 @@ impl App {
         if let Some(t) = &self.title {
             v["title"] = json!(t);
         }
+        // A website is its name (the certificate, the `Host`): at an address alone, a browser can't
+        // open it, and a program must be told the name (`curl --connect-to`).
+        if self.kind == Kind::Http && self.hostname.is_none() {
+            v["needs_name"] = json!(true);
+        }
+        if let Some(a) = &self.authority {
+            v["authority"] = json!(a);
+        }
         v
     }
 
-    /// Where to point a client: its name, or its address, and its port.
+    /// Where to point a client: its name, or its address, and its port; a website at its name, its
+    /// `https://` address.
     fn at(&self) -> String {
-        format!("{}:{}", self.hostname.as_deref().map_or_else(|| self.address.to_string(), str::to_string), self.port)
+        match &self.hostname {
+            Some(h) if self.kind == Kind::Http && self.port == list::WEBSITE_PORT => format!("https://{h}"),
+            Some(h) => format!("{h}:{}", self.port),
+            None => format!("{}:{}", self.address, self.port),
+        }
     }
 }
 
@@ -471,11 +500,36 @@ fn print_list(o: &Options, data: &Value) {
     for line in crate::app_lines(&apps) {
         println!("{line}");
     }
+    for line in authority_lines(data["server"].as_str().unwrap_or_default(), &apps) {
+        println!("{line}");
+    }
     if o.detach {
         println!("\nRun magicpipes down to disconnect.");
     } else {
         println!("\nPress Ctrl+C to disconnect.");
     }
+}
+
+/// One line per server authority that vouches for a private website listed: a browser warns until
+/// this computer trusts it, and the server offers its certificate at `/ca/<domain>.crt`. Nothing is
+/// installed. A few are named, the rest counted, whatever the server lists.
+pub(crate) fn authority_lines(server: &str, apps: &[Value]) -> Vec<String> {
+    let mut domains: Vec<&str> = apps.iter().filter_map(|a| a["authority"].as_str()).filter(|d| rules::valid_domain(d)).collect();
+    domains.sort_unstable();
+    domains.dedup();
+    let server = server.trim_end_matches('/');
+    let mut lines: Vec<String> = domains
+        .iter()
+        .take(MAX_DOMAINS)
+        .map(|d| shown(&format!("Websites under {d} have certificates from this server's own authority: a browser warns until this computer trusts it ({server}/ca/{d}.crt).")).into_owned())
+        .collect();
+    if domains.len() > MAX_DOMAINS {
+        lines.push(format!("And {} more authorities; the server's Certificates page lists them.", domains.len() - MAX_DOMAINS));
+    }
+    if !lines.is_empty() {
+        lines.insert(0, String::new());
+    }
+    lines
 }
 
 /// Signing in again, while attached.
@@ -786,6 +840,7 @@ mod tests {
             kind: Kind::Tcp,
             port: None,
             online: true,
+            authority: None,
         };
         assert_eq!(domains_of("t.test", &[]), ["t.test"]);
         assert_eq!(domains_of("t.test", &[app("db", "t.test")]), ["t.test"]);

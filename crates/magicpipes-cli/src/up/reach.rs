@@ -19,8 +19,9 @@
 //!
 //! What a command or the server can make the agent hold is bounded: one `up` at a time,
 //! [`rules::MAX_APPS`] apps, a list of at most [`list::MAX_LIST_BYTES`], [`connect::MAX_OPEN`]
-//! connections of its own (apart from what the agent publishes), [`FATAL`] refusals and [`NOTICES`]
-//! lines waiting, beyond which they are dropped rather than waited for.
+//! connections of its own (apart from what the agent publishes), [`plain::MAX_OPEN`] at private
+//! websites' port 80, [`FATAL`] refusals and [`NOTICES`] lines waiting, beyond which they are
+//! dropped rather than waited for.
 
 use std::collections::HashSet;
 use std::future::Future;
@@ -41,7 +42,7 @@ use super::book::{Book, Spot};
 use super::helper::Helper;
 use super::list::{self, Listed, Typed};
 use super::rules::{self, MAX_DOMAINS, Mode, NameEntry, Protocol, Redirect, RedirectEntry, Request};
-use super::{App, Listener, port_free};
+use super::{App, Listener, Plain, plain, port_free};
 use crate::connect::{self, Link, LinkOptions, Say, Serving};
 use crate::ipc::{self, ErrorInfo, IpcEvent, UpRequest};
 use crate::platform::{self, IpcConn, IpcConnRead, IpcConnWrite};
@@ -125,6 +126,8 @@ struct Running {
     apps: Mutex<Vec<Entry>>,
     /// Connections and UDP flows open through it ([`connect::MAX_OPEN`]).
     open: Arc<Semaphore>,
+    /// Connections open to private websites' port 80, answered here ([`plain::MAX_OPEN`]).
+    plain_open: Arc<Semaphore>,
     /// Ends the connections open through it.
     ended: CancellationToken,
     /// Asks it to go down, for [`why`](Self::why) if set.
@@ -160,6 +163,24 @@ struct Entry {
     stop: CancellationToken,
     /// Another descriptor for its listener, while it's open, to hand to a new agent taking over.
     handed: Option<Handed>,
+    /// The same for a private website's port 80.
+    plain_handed: Option<Handed>,
+}
+
+/// An app's listeners as opened: its own, and a private website's port 80, each with another
+/// descriptor to hand to a new agent taking over.
+pub(super) struct Opened {
+    main: Listener,
+    handed: Option<Handed>,
+    plain: Option<Listener>,
+    plain_handed: Option<Handed>,
+}
+
+impl Opened {
+    fn new(main: Listener, plain: Option<Listener>) -> Self {
+        let (handed, plain_handed) = (main.handed(), plain.as_ref().and_then(Listener::handed));
+        Opened { main, handed, plain, plain_handed }
+    }
 }
 
 /// Why it went down, for the attached command: nothing if it was asked to.
@@ -201,6 +222,7 @@ impl Running {
             helper: s.helper,
             apps: Mutex::new(entries),
             open: Arc::new(Semaphore::new(connect::MAX_OPEN)),
+            plain_open: Arc::new(Semaphore::new(plain::MAX_OPEN)),
             ended: CancellationToken::new(),
             down: s.down,
             why: Mutex::default(),
@@ -243,8 +265,13 @@ impl Running {
         v
     }
 
-    /// Serves one app's listener on its own task until `stop`, or the `up` ends.
-    fn serve_app(self: &Arc<Self>, label: &str, listener: Listener, stop: CancellationToken) {
+    /// Serves one app's listener on its own task until `stop`, or the `up` ends; and a private
+    /// website's port 80 (`plain`), with redirects to its `host`.
+    fn serve_app(self: &Arc<Self>, label: &str, listener: Listener, plain: Option<(Listener, &str)>, stop: CancellationToken) {
+        // Its connections are short, and end with it: `stop` is cancelled when the `up` ends too.
+        if let Some((Listener::Tcp(l), host)) = plain {
+            tokio::spawn(plain::serve(l, host.into(), self.plain_open.clone(), stop.clone()));
+        }
         let attached = self.attached.clone();
         let say = Say(Arc::new(move |text| notify(&attached, text)));
         let s = Serving { link: self.link.clone(), name: label.into(), open: self.open.clone(), fatal: self.fatal.clone(), named: true, say, ended: self.ended.clone() };
@@ -629,14 +656,15 @@ fn command_said(pending: &mut Vec<u8>, bytes: &[u8]) -> Said {
 
 /// Serves the apps until it goes down or moves, then lets go of what it held: on going down, the
 /// connections open through it, and what the helper did.
-fn spawn_serving(reach: Arc<Reach>, running: Arc<Running>, listeners: Vec<Listener>, shutdown: CancellationToken) -> Finished {
+fn spawn_serving(reach: Arc<Reach>, running: Arc<Running>, listeners: Vec<(Listener, Option<Listener>)>, shutdown: CancellationToken) -> Finished {
     let (tx, rx) = oneshot::channel();
     {
         let entries = running.apps.lock().unwrap_or_else(|e| e.into_inner());
-        let started: Vec<(String, CancellationToken)> = entries.iter().map(|e| (e.app.label.clone(), e.stop.clone())).collect();
+        let started: Vec<(String, Option<String>, CancellationToken)> = entries.iter().map(|e| (e.app.label.clone(), e.app.host.clone(), e.stop.clone())).collect();
         drop(entries);
-        for ((label, stop), listener) in started.into_iter().zip(listeners) {
-            running.serve_app(&label, listener, stop);
+        for ((label, host, stop), (listener, plain)) in started.into_iter().zip(listeners) {
+            let plain = plain.zip(host.as_deref());
+            running.serve_app(&label, listener, plain, stop);
         }
     }
     tokio::spawn(async move {
@@ -650,7 +678,7 @@ fn spawn_serving(reach: Arc<Reach>, running: Arc<Running>, listeners: Vec<Listen
         // Its listeners, and their other descriptors too, so nothing accepts into them any more.
         for e in running.apps.lock().unwrap_or_else(|e| e.into_inner()).iter_mut() {
             e.stop.cancel();
-            e.handed = None;
+            (e.handed, e.plain_handed) = (None, None);
         }
         match &outcome {
             Outcome::Moved => tracing::info!("handed magicpipes up to the new agent"),
@@ -801,14 +829,14 @@ async fn changes(r: &Arc<Running>, chosen: Vec<Listed>) {
             Ok((spots, _)) => {
                 let opened = open_apps(&new, &spots, r.helper.as_ref(), &mut warn).await;
                 let mut apps = r.apps.lock().unwrap_or_else(|e| e.into_inner());
-                for (mut app, listener) in opened {
+                for (mut app, o) in opened {
                     if r.names_wanted() && app.nameable {
                         app.hostname = app.host.clone();
                     }
                     let stop = CancellationToken::new();
-                    r.serve_app(&app.label, listener.0, stop.clone());
+                    r.serve_app(&app.label, o.main, o.plain.zip(app.host.as_deref()), stop.clone());
                     r.notice(format!("{} is here now: {}.", app.label, app.at()));
-                    apps.push(Entry { app, stop, handed: listener.1 });
+                    apps.push(Entry { app, stop, handed: o.handed, plain_handed: o.plain_handed });
                 }
             }
             Err(e) => warn.push(e.message),
@@ -881,7 +909,8 @@ fn stopping() -> ErrorInfo {
 async fn set_redirects(h: &Helper, apps: &[App]) -> Result<(), String> {
     let entries = apps
         .iter()
-        .filter_map(|a| a.redirect)
+        .flat_map(|a| [a.redirect, a.plain.and_then(|p| p.redirect)])
+        .flatten()
         .map(|r| RedirectEntry { address: r.address.to_string(), protocol: r.protocol, port: r.port, to: r.to })
         .collect();
     h.ask(Request::Redirects { entries }).await
@@ -912,7 +941,7 @@ async fn link_for(server: Option<String>, ca_pem: Option<String>, api_token: Opt
 
 /// What `set_up` made: the `up`, its listeners in the order of its apps, the lines to show before
 /// the list, and those to show after it.
-type SetUp = (Arc<Running>, Vec<Listener>, Vec<String>, Vec<String>);
+type SetUp = (Arc<Running>, Vec<(Listener, Option<Listener>)>, Vec<String>, Vec<String>);
 
 /// Each app's place, kept for next time (one job for the file and the ports looked at), and the
 /// domains the person approved for the server's names (`approve`), beside those approved before.
@@ -974,9 +1003,6 @@ async fn set_up(req: UpRequest, stream: &mut IpcConn, held: &mut Option<Helper>,
     if listed.unknown > 0 {
         before.push(format!("{} of your apps are of a kind this version of magicpipes can't reach; upgrade it to reach them.", listed.unknown));
     }
-    if listed.websites > 0 {
-        before.push(format!("{} of your apps are private websites, which this version of magicpipes can't open yet; upgrade it to open them.", listed.websites));
-    }
     if listed.unnamed > 0 {
         before.push(format!("{} of your apps are at a whole domain rather than a name under one (or a name longer than DNS allows), which magicpipes up can't give them; they're left out.", listed.unnamed));
     }
@@ -998,13 +1024,16 @@ async fn set_up(req: UpRequest, stream: &mut IpcConn, held: &mut Option<Helper>,
     if opened.is_empty() && !chosen.is_empty() {
         return Err(ErrorInfo::new(ErrorCode::InvalidPort, "none of the apps could be given a listener here"));
     }
-    let (mut apps, listeners): (Vec<App>, Vec<(Listener, Option<Handed>)>) = opened.into_iter().unzip();
+    let (mut apps, listeners): (Vec<App>, Vec<Opened>) = opened.into_iter().unzip();
 
     if let Some(h) = helper {
         if h.mode() == Mode::Redirect && let Err(e) = set_redirects(h, &apps).await {
             before.push(format!("The redirect table couldn't be set ({e}); apps are at their own ports, without names."));
             for app in &mut apps {
                 (app.redirect, app.port, app.nameable) = (None, app.spot.port, false);
+                if let Some(p) = &mut app.plain {
+                    p.redirect = None;
+                }
             }
         }
         if !domains.is_empty() {
@@ -1024,19 +1053,25 @@ async fn set_up(req: UpRequest, stream: &mut IpcConn, held: &mut Option<Helper>,
         after.push("Without --no-admin, apps also get names and their usual ports.".to_string());
     }
     let helper = held.take();
-    let (listeners, handed): (Vec<Listener>, Vec<Option<Handed>>) = listeners.into_iter().unzip();
-    let entries = apps.into_iter().zip(handed).map(|(app, handed)| Entry { app, stop: CancellationToken::new(), handed }).collect();
+    let mut entries = Vec::with_capacity(apps.len());
+    let mut serving = Vec::with_capacity(apps.len());
+    for (app, o) in apps.into_iter().zip(listeners) {
+        entries.push(Entry { app, stop: CancellationToken::new(), handed: o.handed, plain_handed: o.plain_handed });
+        serving.push((o.main, o.plain));
+    }
     let start = Start { server, domains, names: req.names, since: magicpipes_core::unix_now(), detach: req.detach, link, helper, down, awaiting: false };
     let running = Running::new(start, entries);
     *running.left_out.lock().unwrap_or_else(|e| e.into_inner()) = left_out;
     *running.as_whom.lock().unwrap_or_else(|e| e.into_inner()) = listed.as_whom;
-    Ok((running, listeners, before, after))
+    Ok((running, serving, before, after))
 }
 
 /// Each app's listener, and another descriptor for it to hand on: where an ordinary user may listen
 /// without the helper; with it, at its address and usual port (macOS, which the helper opens) or
-/// redirected there (Linux, `nft`). An app that can't be given one is left out, saying why.
-async fn open_apps(chosen: &[Listed], spots: &[Spot], helper: Option<&Helper>, warn: &mut Vec<String>) -> Vec<(App, (Listener, Option<Handed>))> {
+/// redirected there (Linux, `nft`). A private website with the helper also gets port 80 of its
+/// address, which the agent answers with a redirect to `https://` ([`plain`]). An app that can't be
+/// given a listener is left out, saying why.
+async fn open_apps(chosen: &[Listed], spots: &[Spot], helper: Option<&Helper>, warn: &mut Vec<String>) -> Vec<(App, Opened)> {
     let mut opened = Vec::with_capacity(chosen.len());
     for (a, spot) in chosen.iter().zip(spots) {
         let protocol = if a.kind == Kind::Udp { Protocol::Udp } else { Protocol::Tcp };
@@ -1055,6 +1090,8 @@ async fn open_apps(chosen: &[Listed], spots: &[Spot], helper: Option<&Helper>, w
             redirect: None,
             added: false,
             nameable: false,
+            authority: a.authority.clone(),
+            plain: None,
         };
         let own = SocketAddrV4::new(app.spot.address, app.spot.port);
         let listener = match helper.map(|h| (h, h.mode())) {
@@ -1096,8 +1133,19 @@ async fn open_apps(chosen: &[Listed], spots: &[Spot], helper: Option<&Helper>, w
         };
         match listener {
             Ok(l) => {
-                let handed = l.handed();
-                opened.push((app, (l, handed)));
+                // A website at its name and port 443: port 80 too, so a name typed without
+                // `https://` opens. Without it the website still opens at `https://`.
+                let plain = match helper {
+                    Some(h) if app.kind == Kind::Http && app.nameable => match plain_listener(h, &mut app).await {
+                        Ok(p) => Some(p),
+                        Err(e) => {
+                            warn.push(format!("{}: port 80 can't be answered ({e}); it opens at https:// only.", app.label));
+                            None
+                        }
+                    },
+                    _ => None,
+                };
+                opened.push((app, Opened::new(l, plain)));
             }
             Err(e) => {
                 warn.push(format!("{}: {e}; left out.", app.label));
@@ -1111,6 +1159,32 @@ async fn open_apps(chosen: &[Listed], spots: &[Spot], helper: Option<&Helper>, w
     }
     opened
 }
+
+/// The port of a private website's address that plain HTTP comes to.
+const PLAIN_PORT: u16 = 80;
+
+/// A listener for a private website's port 80: opened by the helper (macOS), or on a free port of
+/// the website's own address that the redirect table leads port 80 to (Linux). Sets `app.plain`.
+async fn plain_listener(h: &Helper, app: &mut App) -> Result<Listener, String> {
+    match h.mode() {
+        Mode::Listen => {
+            let l = h.listen(app.spot.address, PLAIN_PORT, Protocol::Tcp).await?.map_err(|e| e.to_string())?;
+            app.plain = Some(Plain { redirect: None });
+            Ok(l)
+        }
+        Mode::Redirect => {
+            // The address is the website's own, so any free port on it will do.
+            let l = tokio::net::TcpListener::bind(SocketAddrV4::new(app.spot.address, 0)).await.map_err(|e| e.to_string())?;
+            let to = l.local_addr().map_err(|e| e.to_string())?.port();
+            if to < rules::MIN_OWN_PORT {
+                return Err(format!("the system gave port {to}"));
+            }
+            app.plain = Some(Plain { redirect: Some(Redirect { address: app.spot.address, protocol: Protocol::Tcp, port: PLAIN_PORT, to }) });
+            Ok(Listener::Tcp(l))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1127,6 +1201,7 @@ mod tests {
             kind: Kind::Tcp,
             port: Some(5432),
             online: true,
+            authority: None,
         };
         let chosen = vec![app("db", "t.test"), app("pg", "home.example"), app("nas", "lab.example"), app("pc", "home.example")];
         let (kept, out) = approved_only(chosen, &["t.test".to_string(), "lab.example".to_string()]);

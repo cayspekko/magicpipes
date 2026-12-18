@@ -1294,6 +1294,9 @@ async fn list(out: Output) -> Result<(), ErrorInfo> {
         let whom = up["as"].as_str().map(|a| format!(" as {}", shown(a))).unwrap_or_default();
         println!("Reaching from {}{whom} (magicpipes up){signed_out}:", shown_str(&up["server"]));
         print_apps(apps);
+        for line in up::authority_lines(up["server"].as_str().unwrap_or_default(), apps) {
+            println!("{line}");
+        }
     } else if let Some(apps) = may_open["apps"].as_array().filter(|a| !a.is_empty()) {
         if !tunnels.is_empty() {
             println!();
@@ -1327,6 +1330,8 @@ pub(crate) fn app_lines(apps: &[Value]) -> Vec<String> {
     let at = |a: &Value| {
         let host = shown(a["hostname"].as_str().or(a["address"].as_str()).unwrap_or("?")).into_owned();
         match a["port"].as_u64() {
+            // A website at its name opens at its `https://` address.
+            Some(443) if a["kind"] == "http" && a["hostname"].is_string() => format!("https://{host}"),
             Some(p) => format!("{host}:{p}"),
             None => host,
         }
@@ -1336,7 +1341,12 @@ pub(crate) fn app_lines(apps: &[Value]) -> Vec<String> {
     let (nw, aw) = (apps.iter().map(|a| name(a).chars().count()).max().unwrap_or(0), apps.iter().map(|a| at(a).chars().count()).max().unwrap_or(0));
     apps.iter()
         .map(|a| {
-            let state = if a["online"] == false { "offline" } else { "" };
+            let state = match (a["online"] == false, a["needs_name"] == true) {
+                (true, _) => "offline",
+                // A website at an address alone: what a browser needs, said once per line.
+                (_, true) => "needs its name: run up without --no-admin, or tell your program the name",
+                _ => "",
+            };
             let title = a["title"].as_str().map(shown).unwrap_or_default();
             let first = if named { format!("{:<nw$}  ", name(a)) } else { String::new() };
             format!("  {first}{:<aw$}  {:<4}  {title}  {state}", at(a), shown_str(&a["kind"]).to_uppercase()).trim_end().to_string()

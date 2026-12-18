@@ -14,7 +14,7 @@
 //! | `add_address` | `address` | adds the address to the loopback interface (macOS; nothing to do on Linux) |
 //! | `remove_address` | `address` | removes an address it added |
 //! | `listen` | `address`, `port`, `protocol` | opens a listening socket there and passes it back with the answer (`SCM_RIGHTS`) |
-//! | `redirects` | `entries`: `address`, `protocol`, `port`, `to` | replaces its nftables table: each app's port leads to the client's listener at `to` on the same address, and every other port in the range is refused |
+//! | `redirects` | `entries`: `address`, `protocol`, `port`, `to` | replaces its nftables table: each app's port (a private website's two) leads to the client's listener at `to` on the same address, and every other port in the range is refused |
 //! | `names` | `entries`: `address`, `name` | replaces its marked block in the hosts file; each name one tunnel label under one of the domains it was started with |
 //! | `undo` | | removes everything it did |
 
@@ -29,8 +29,11 @@ pub const NETWORK: Ipv4Addr = Ipv4Addr::new(127, 77, 0, 0);
 /// The first address given to an app. Those below it are kept for later uses (`127.77.0.1` for a
 /// resolver of our own).
 pub const FIRST_APP: Ipv4Addr = Ipv4Addr::new(127, 77, 0, 10);
-/// Apps at once, names in the hosts block and redirects in the table.
+/// Apps at once, and names in the hosts block.
 pub const MAX_APPS: usize = 256;
+/// Redirects in the table: two per app, since a private website has two ports on its one address
+/// (443, and 80 that the client answers with a redirect to `https://`); every other app has one.
+pub const MAX_REDIRECTS: usize = 2 * MAX_APPS;
 /// The longest request line; a longer one ends the helper, after it has undone everything.
 pub const MAX_LINE: usize = 64 * 1024;
 /// The lowest port the client listens on itself: below it, only root may.
@@ -227,8 +230,8 @@ pub fn check(line: &[u8], domains: &[String]) -> Result<Checked, String> {
         Request::RemoveAddress { address } => Checked::RemoveAddress(app_address(&address)?),
         Request::Listen { address, port: p, protocol } => Checked::Listen(SocketAddrV4::new(app_address(&address)?, port(p)?), protocol),
         Request::Redirects { entries } => {
-            if entries.len() > MAX_APPS {
-                return Err(format!("more than {MAX_APPS} redirects"));
+            if entries.len() > MAX_REDIRECTS {
+                return Err(format!("more than {MAX_REDIRECTS} redirects"));
             }
             let mut seen = HashSet::new();
             let mut out = Vec::with_capacity(entries.len());
@@ -443,6 +446,29 @@ mod tests {
         let many: Vec<String> = (0..=MAX_DOMAINS).map(|i| format!("d{i}.example")).collect();
         assert!(!valid_domains(&many) && valid_domains(&many[..MAX_DOMAINS]));
         assert!(!valid_domains(&["home.example".into(), "home.example".into()]) && !valid_domains(&["com".into()]) && !valid_domains(&["Home.example".into()]));
+    }
+
+    /// A private website has two redirects on its one address (443 and 80), so the table holds two
+    /// per app: [`MAX_REDIRECTS`] are taken, one more is refused, and one port twice still is.
+    #[test]
+    fn two_redirects_per_app_and_no_more() {
+        use serde_json::json;
+        let entries = |n: usize| -> Vec<serde_json::Value> {
+            (0..n)
+                .map(|i| {
+                    let address = format!("127.77.{}.{}", 1 + i / 2 / 250, 1 + i / 2 % 250);
+                    json!({ "address": address, "protocol": "tcp", "port": if i % 2 == 0 { 443 } else { 80 }, "to": 20000 + i })
+                })
+                .collect()
+        };
+        match check_json(json!({ "op": "redirects", "entries": entries(MAX_REDIRECTS) })) {
+            Ok(Checked::Redirects(r)) => assert_eq!((r.len(), r[0].port, r[1].port, r[0].address), (MAX_REDIRECTS, 443, 80, r[1].address)),
+            other => panic!("at the limit: {other:?}"),
+        }
+        assert!(check_json(json!({ "op": "redirects", "entries": entries(MAX_REDIRECTS + 1) })).is_err(), "one above it");
+        let twice = json!({ "address": "127.77.0.12", "protocol": "tcp", "port": 80, "to": 20080 });
+        let other = json!({ "address": "127.77.0.12", "protocol": "tcp", "port": 80, "to": 20081 });
+        assert!(check_json(json!({ "op": "redirects", "entries": [twice, other] })).is_err(), "port 80 of one address twice");
     }
 
     #[test]

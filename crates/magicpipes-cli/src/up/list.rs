@@ -3,6 +3,8 @@
 //! one tunnel label directly under a domain, every port a port, and the list bounded. From protocol
 //! 16 each app says its hostname (`host`), which is its name as one label under its own domain: the
 //! server's, or a private name's; from an older server, it is its name under the server's domain.
+//! From protocol 17 it may offer a private website (kind `http`, at port 443), and name the
+//! `[[tls.authorities]]` domain whose certificate authority vouches for it (`authority`).
 //! Text from it reaches a terminal only through `shown()`.
 
 use std::collections::HashSet;
@@ -23,6 +25,8 @@ const MAX_TITLE: usize = 80;
 pub(crate) const MAX_AS: usize = 254;
 /// The most of a name the server sent that a refusal quotes, in characters.
 const MAX_QUOTED: usize = 64;
+/// The port a private website is opened at: the one its name and certificate are for.
+pub const WEBSITE_PORT: u16 = 443;
 
 /// One app `up` can reach (`reach: true`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,6 +42,9 @@ pub struct Listed {
     /// The port a client gives it, from the server; none for a Unix socket.
     pub port: Option<u16>,
     pub online: bool,
+    /// A private website's certificate is from the server's own authority for this domain, which
+    /// this computer must trust for a browser to open it without a warning.
+    pub authority: Option<String>,
 }
 
 /// The list, checked.
@@ -49,8 +56,6 @@ pub struct List {
     pub apps: Vec<Listed>,
     /// How many it left out because this version doesn't know their kind (a newer server's).
     pub unknown: usize,
-    /// How many private websites it left out (protocol 17 offers them): this version can't open them.
-    pub websites: usize,
     /// How many it left out because no name can be given to them here: a private name registered as
     /// a whole domain (`example.com`), or a hostname longer than DNS allows.
     pub unnamed: usize,
@@ -62,7 +67,7 @@ fn refused(why: String) -> ErrorInfo {
     ErrorInfo::new(ErrorCode::Protocol, format!("the server's list of apps was refused: {why}"))
 }
 
-/// The server's answer, checked. Websites (`reach: false`, and private ones for now) are left out; anything wrong refuses the
+/// The server's answer, checked. Websites it doesn't offer (`reach: false`) are left out; anything wrong refuses the
 /// whole list, since only a broken or hostile server sends it. `server` is its management URL: an app
 /// whose name under the domain is the server's own host is refused, since that name on this computer
 /// would cut the agent off from its server.
@@ -72,7 +77,7 @@ pub fn parse(v: &Value, server: &str) -> Result<List, ErrorInfo> {
         return Err(refused("it names no domain names can be made under".into()));
     }
     let entries = v["apps"].as_array().ok_or_else(|| refused("it has no apps".into()))?;
-    let (mut apps, mut seen, mut hosts, mut unknown, mut unnamed, mut websites) = (Vec::new(), HashSet::new(), HashSet::new(), 0, 0, 0);
+    let (mut apps, mut seen, mut hosts, mut unknown, mut unnamed) = (Vec::new(), HashSet::new(), HashSet::new(), 0, 0);
     let server_host = crate::https::parse_server(server).ok().map(|(h, _)| h.trim_end_matches('.').to_ascii_lowercase());
     for e in entries.iter().filter(|e| e["reach"] == true) {
         let name = e["name"].as_str().unwrap_or_default();
@@ -118,21 +123,27 @@ pub fn parse(v: &Value, server: &str) -> Result<List, ErrorInfo> {
             unknown += 1;
             continue;
         };
-        // A private website (protocol 17): left out, and counted, until `up` can open websites.
-        if kind == Kind::Http {
-            websites += 1;
-            continue;
-        }
         let port = match &e["port"] {
             Value::Null => None,
             p => Some(p.as_u64().and_then(|p| u16::try_from(p).ok()).filter(|p| *p != 0).ok_or_else(|| refused(format!("{name}'s port isn't a port")))?),
         };
+        // A private website (protocol 17) is opened at its name and port 443, and nowhere else.
+        if kind == Kind::Http && port != Some(WEBSITE_PORT) {
+            return Err(refused(format!("{name} is a website, which is at port {WEBSITE_PORT}")));
+        }
+        // Its authority's domain, said to the person with the address of its certificate: a domain
+        // names are made under, nothing else.
+        let authority = match &e["authority"] {
+            Value::Null => None,
+            Value::String(d) if kind == Kind::Http && rules::valid_domain(d) => Some(d.clone()),
+            _ => return Err(refused(format!("{name}'s certificate authority isn't a domain"))),
+        };
         let title = e["title"].as_str().filter(|t| !t.is_empty() && *t != name).map(|t| t.chars().take(MAX_TITLE).collect());
         let online = e["status"].as_str() != Some("offline");
-        apps.push(Listed { name: name.to_string(), host, domain: app_domain, title, kind, port, online });
+        apps.push(Listed { name: name.to_string(), host, domain: app_domain, title, kind, port, online, authority });
     }
     let as_whom = v["as"].as_str().filter(|a| !a.is_empty()).map(|a| a.chars().take(MAX_AS).collect());
-    Ok(List { domain, apps, unknown, websites, unnamed, as_whom })
+    Ok(List { domain, apps, unknown, unnamed, as_whom })
 }
 
 /// An app as typed: `db`, or its hostname, `db.t.example.com` or `db.home.example`.
@@ -244,13 +255,17 @@ mod tests {
             app("sock", "tcp", Value::Null),
             { "name": "wiki", "kind": "http", "reach": false, "url": "https://wiki.t.example.com" },
             app("later", "quic", json!(443)),
-            // A private website (protocol 17): left out and counted, not refused, until `up` opens them.
-            { "name": "notes", "kind": "http", "reach": true, "port": 443, "host": "notes.home.example", "status": "ok" },
+            // A private website (protocol 17), with the authority its certificate is from.
+            { "name": "notes", "kind": "http", "reach": true, "port": 443, "host": "notes.home.example", "status": "ok", "authority": "home.example" },
         ]});
         let list = parse(&v, SERVER).unwrap();
-        assert_eq!(list.websites, 1);
         assert_eq!(list.domain, "t.example.com");
-        assert_eq!(list.apps.iter().map(|a| (a.name.as_str(), a.port)).collect::<Vec<_>>(), [("db", Some(5432)), ("box", Some(22)), ("sock", None)]);
+        assert_eq!(
+            list.apps.iter().map(|a| (a.name.as_str(), a.port)).collect::<Vec<_>>(),
+            [("db", Some(5432)), ("box", Some(22)), ("sock", None), ("notes", Some(443))]
+        );
+        assert_eq!((list.apps[3].kind, list.apps[3].host.as_str(), list.apps[3].authority.as_deref()), (Kind::Http, "notes.home.example", Some("home.example")));
+        assert_eq!(list.apps[0].authority, None);
         assert_eq!((list.apps[1].title.as_deref(), list.apps[1].online, list.apps[0].title.as_deref()), (Some("Build box"), false, None));
         assert_eq!(list.unknown, 1, "a newer server's kind is left out, not misread");
         assert_eq!(list.as_whom, None, "an older server says nobody");
@@ -299,6 +314,29 @@ mod tests {
             ("a negative port", with(json!("t.example.com"), vec![app("db", "tcp", json!(-1))])),
             ("a port as text", with(json!("t.example.com"), vec![app("db", "tcp", json!("22"))])),
             ("a name twice", with(json!("t.example.com"), vec![ok(), ok()])),
+        ] {
+            let e = parse(&v, SERVER).err().unwrap_or_else(|| panic!("{what}: accepted"));
+            assert!(e.is(ErrorCode::Protocol), "{what}: {e:?}");
+        }
+        // A private website: at port 443 and nowhere else, at a hostname like every app's, and with
+        // an authority that is a domain, or none.
+        let site = |port: Value, host: Value, authority: Value| {
+            json!({ "domain": "t.example.com", "apps": [{ "name": "wiki", "kind": "http", "reach": true, "port": port, "host": host, "authority": authority }] })
+        };
+        let fine = parse(&site(json!(443), json!("wiki.home.example"), Value::Null), SERVER).unwrap();
+        assert_eq!((fine.apps.len(), fine.apps[0].authority.as_deref()), (1, None));
+        for (what, v) in [
+            ("no port", site(Value::Null, json!("wiki.home.example"), Value::Null)),
+            ("port 80", site(json!(80), json!("wiki.home.example"), Value::Null)),
+            ("port 8443", site(json!(8443), json!("wiki.home.example"), Value::Null)),
+            ("a hostname that isn't one", site(json!(443), json!("wiki.home.example\n127.0.0.1 bank.example"), Value::Null)),
+            ("upper case", site(json!(443), json!("Wiki.home.example"), Value::Null)),
+            ("an authority with a line break", site(json!(443), json!("wiki.home.example"), json!("home.example\n"))),
+            ("an authority that's an address", site(json!(443), json!("wiki.home.example"), json!("10.0.0.1"))),
+            ("an authority that's a top-level domain", site(json!(443), json!("wiki.home.example"), json!("com"))),
+            ("an authority that isn't text", site(json!(443), json!("wiki.home.example"), json!(5))),
+            ("an authority far too long", site(json!(443), json!("wiki.home.example"), json!(format!("{}.example", "a.".repeat(150))))),
+            ("an authority for a port", json!({ "domain": "t.example.com", "apps": [{ "name": "db", "kind": "tcp", "reach": true, "port": 5432, "authority": "home.example" }] })),
         ] {
             let e = parse(&v, SERVER).err().unwrap_or_else(|| panic!("{what}: accepted"));
             assert!(e.is(ErrorCode::Protocol), "{what}: {e:?}");

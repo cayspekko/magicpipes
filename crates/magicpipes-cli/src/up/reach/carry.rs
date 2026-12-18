@@ -22,10 +22,12 @@ use crate::up::{App, Listener, list};
 const REJOIN_WITHIN: Duration = Duration::from_secs(10);
 /// The most a carried state may be, on the take-over channel.
 pub const MAX_CARRIED: usize = 1 << 20;
-/// How the listeners (`up-0`, `up-1`…) and the helper's socket (`up-helper`) are named when
-/// handed to a new agent.
+/// How the listeners (`up-0`, `up-1`…, and a private website's port 80 as `up-0-80`) and the
+/// helper's socket (`up-helper`) are named when handed to a new agent.
 pub const FD_PREFIX: &str = "up-";
 const FD_HELPER: &str = "helper";
+/// After an app's number, its port-80 listener's.
+const FD_PLAIN: &str = "-80";
 
 /// Another descriptor for a listener, kept while it's open to hand to a new agent taking over.
 pub type Handed = OwnedFd;
@@ -67,6 +69,7 @@ impl Reach {
         let mut handed: std::collections::HashMap<String, OwnedFd> = handed.into_iter().collect();
         let c: Carried = serde_json::from_slice(carried).map_err(|e| ErrorInfo::new(ErrorCode::AgentProtocol, format!("what the agent before carried: {e}")))?;
         let fds: Vec<Option<OwnedFd>> = (0..c.apps.len()).map(|i| handed.remove(&i.to_string())).collect();
+        let plain_fds: Vec<Option<OwnedFd>> = (0..c.apps.len()).map(|i| handed.remove(&format!("{i}{FD_PLAIN}"))).collect();
         let helper_fd = handed.remove(FD_HELPER);
         drop(handed);
         let link = link_for(Some(c.server.clone()), c.ca_pem.clone(), c.api_token.clone()).await?;
@@ -78,7 +81,7 @@ impl Reach {
         };
         let mut entries = Vec::with_capacity(c.apps.len());
         let mut listeners = Vec::with_capacity(c.apps.len());
-        for (app, fd) in c.apps.into_iter().zip(fds).take(crate::up::rules::MAX_APPS) {
+        for ((mut app, fd), plain_fd) in c.apps.into_iter().zip(fds).zip(plain_fds).take(crate::up::rules::MAX_APPS) {
             let listener = fd.ok_or_else(|| ErrorInfo::new(ErrorCode::AgentProtocol, "a listener wasn't handed over")).and_then(|fd| {
                 Listener::from_fd(fd, app.protocol).map_err(|e| ErrorInfo::new(ErrorCode::AgentProtocol, e.to_string()))
             });
@@ -91,8 +94,14 @@ impl Reach {
                     return Err(e);
                 }
             };
-            entries.push(Entry { handed: listener.handed(), app, stop: CancellationToken::new() });
-            listeners.push(listener);
+            // A website's port 80, if it was handed too; without it, it opens at https:// only.
+            let plain = plain_fd.and_then(|fd| Listener::from_fd(fd, Protocol::Tcp).ok()).filter(|_| app.plain.is_some());
+            if plain.is_none() {
+                app.plain = None;
+            }
+            let plain_handed = plain.as_ref().and_then(Listener::handed);
+            entries.push(Entry { handed: listener.handed(), plain_handed, app, stop: CancellationToken::new() });
+            listeners.push((listener, plain));
         }
         crate::platform::raise_open_files(OPEN_FILES);
         // From an agent before private names, its one domain. A helper it started was given only
@@ -151,6 +160,9 @@ impl Reach {
         for e in running.apps.lock().unwrap_or_else(|e| e.into_inner()).iter() {
             let Some(fd) = &e.handed else { continue };
             fds.push((format!("{FD_PREFIX}{}", apps.len()), fd.try_clone().map_err(failed)?));
+            if let Some(fd) = &e.plain_handed {
+                fds.push((format!("{FD_PREFIX}{}{FD_PLAIN}", apps.len()), fd.try_clone().map_err(failed)?));
+            }
             apps.push(e.app.clone());
         }
         if let Some(h) = &running.helper {
@@ -266,6 +278,8 @@ mod tests {
             redirect: Some(Redirect { address: spot.address, protocol: Protocol::Tcp, port: 5432, to: 20000 }),
             added: false,
             nameable: true,
+            authority: None,
+            plain: None,
         };
         let c = Carried {
             server: "https://mp.example.com".into(),
