@@ -374,7 +374,7 @@ pub async fn index(user: UiUser, State(app): State<AppState>) -> Response {
     let agent_name = |id: &str| agents.iter().find(|a| a.id == id).map(|a| a.name.clone()).unwrap_or_else(|| id.to_string());
     let tunnels = app.control.tunnels(&user.who);
     let people = app.control.people(&user.who);
-    let lede = r#"<p class="lede">Public tunnels open for anyone with the address; private ones ask people to sign in first.</p>"#;
+    let lede = r#"<p class="lede">Public tunnels open for anyone with the address, protected ones after signing in, and private ones only through <code>magicpipes up</code>.</p>"#;
     let shared = shared_section(&app, &user);
     if tunnels.is_empty() && agents.is_empty() {
         return page("Tunnels", Some(&user), &format!(r#"<h1>Tunnels</h1>{lede}{shared}{}"#, first_steps(&app, &user)));
@@ -606,11 +606,16 @@ fn detail_body(t: &TunnelView, agent: &str, csrf: &str, people: &HashMap<String,
     let mut dl = String::new();
     dl.push_str(&field("Target", &format!("<code>{}</code>", esc(&t.target))));
     dl.push_str(&field("Machine", &format!(r#"<a href="/machines/{id}">{}</a> <code class="sub">{id}</code>"#, esc(agent), id = esc(&t.agent_id))));
-    // SSH tunnels and desktops are always private: only their tags change.
-    let change = if t.kind == Kind::Ssh || t.kind.is_desktop() {
+    // SSH tunnels and desktops are never public, and what's on a private name is private: only
+    // their tags change. A website reached only through `up` opens no further in place.
+    let change = if t.kind == Kind::Ssh || t.kind.is_desktop() || (t.up_only && !t.kind.is_http()) {
         r#"<p class="note">To change it, run the same <code>magicpipes add</code> on that machine with <code>--tag</code>.</p>"#
-    } else {
+    } else if t.kind.has_port() {
         r#"<p class="note">To change it, run the same <code>magicpipes add</code> on that machine with <code>--private</code>, <code>--public</code> or <code>--tag</code>.</p>"#
+    } else if t.up_only {
+        r#"<p class="note">To change who, run the same <code>magicpipes add</code> on that machine with <code>--tag</code>. To let people sign in to it from anywhere, remove it first.</p>"#
+    } else {
+        r#"<p class="note">To change it, run the same <code>magicpipes add</code> on that machine with <code>--private</code>, <code>--protected</code>, <code>--public</code> or <code>--tag</code>.</p>"#
     };
     dl.push_str(&field("Who can open it", &format!("{}{change}", access_cell(t, people, false))));
     if t.kind.is_http() && t.up_only {
@@ -781,9 +786,11 @@ pub async fn revoke_agent(State(app): State<AppState>, Path(id): Path<String>, P
 /// Who can open a tunnel: anyone, or people with one of these tags; a personal tag shows as its
 /// person where `people` knows them. `in_a_row`: only the first few, with a link to the rest.
 fn access_cell(t: &TunnelView, people: &HashMap<String, String>, in_a_row: bool) -> String {
+    // Public, protected or private (`TunnelView::level`), said in words beside the icon.
+    let level = esc(t.level);
     match t.visibility {
-        Visibility::Public => format!(r#"<span class="status warn iconic">{GLOBE}anyone</span>"#),
-        Visibility::Private | Visibility::ClientOnly if t.access.is_empty() => format!(r#"<div class="access"><span class="status ok iconic">{LOCK}private</span><span class="sub">nobody: it has no tag that grants access</span></div>"#),
+        Visibility::Public => format!(r#"<span class="status warn iconic">{GLOBE}{level}</span>"#),
+        Visibility::Private | Visibility::ClientOnly if t.access.is_empty() => format!(r#"<div class="access"><span class="status ok iconic">{LOCK}{level}</span><span class="sub">nobody: it has no tag that grants access</span></div>"#),
         Visibility::Private | Visibility::ClientOnly => {
             // Whoever is looking first, then other people, then groups.
             let mut tags: Vec<(&str, Option<&str>)> = t
@@ -812,7 +819,7 @@ fn access_cell(t: &TunnelView, people: &HashMap<String, String>, in_a_row: bool)
                     n = rest.len(),
                 ));
             }
-            format!(r#"<div class="access"><span class="status ok iconic">{LOCK}private</span><span class="taglist">{}</span></div>"#, list.join(" "))
+            format!(r#"<div class="access"><span class="status ok iconic">{LOCK}{level}</span><span class="taglist">{}</span></div>"#, list.join(" "))
         }
     }
 }
@@ -840,7 +847,7 @@ fn shared_section(app: &AppState, user: &UiUser) -> String {
             let owner = t.owner_email.as_deref().map(esc).unwrap_or_else(|| r#"<span class="sub">service agent</span>"#.into());
             format!(r#"<tr><td>{link}<span class="sub">{name}</span></td><td>{owner}</td><td>{who}</td></tr>"#,
                 name = esc(&t.name),
-                who = if t.visibility == Visibility::Public { "anyone" } else { "private" })
+                who = esc(t.level))
         })
         .collect();
     format!(
@@ -870,7 +877,7 @@ fn enroll_panel(app: &AppState, user: &UiUser, attempt: Option<&EnrollAttempt>) 
 <label for="eo">Belongs to</label><select id="eo" name="owner"><option value="">Nobody (a service agent, managed by administrators)</option>{owners}</select>
 {tags}
 <label><input type="checkbox" name="allow_public"{allow_public}> Its tunnels may be public</label>
-<label><input type="checkbox" name="default_private"{private}> Its tunnels are private unless asked otherwise</label>
+<label><input type="checkbox" name="default_private"{private}> Its tunnels are protected unless asked otherwise (a port: private)</label>
 <button class="btn primary">Create enrollment token</button></form></div>"#,
         error = form_alert(attempt.map(|a| a.error)),
         mins = app.control.config().agents.enrollment_ttl_secs / 60,

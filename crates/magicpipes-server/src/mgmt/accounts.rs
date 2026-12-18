@@ -402,7 +402,7 @@ fn users_page(user: &UiUser, app: &AppState, error: Option<&str>, attempt: Optio
         (r#"<button class="btn primary spaced">Add user</button>"#.to_string(), "They sign in through the proxy, once it vouches for this address.".to_string())
     };
     let body = format!(
-        r#"<h1>Users</h1><p class="lede">People who can sign in, and the tags that decide which private tunnels they reach.</p>
+        r#"<h1>Users</h1><p class="lede">People who can sign in, and the tags that decide which tunnels they reach.</p>
 {err}<div class="spaced">{list}</div>
 {invitations}
 <div class="section" id="add"><h2>Add a user</h2></div>
@@ -729,11 +729,11 @@ pub struct TunnelQuery {
 /// extractor sees to that) and allowed, the browser goes back with a one-time code.
 pub async fn auth_tunnel(user: UiUser, State(app): State<AppState>, axum::extract::Query(q): axum::extract::Query<TunnelQuery>) -> Response {
     let Some(me) = &user.user else {
-        let body = r#"<div class="auth"><h1>Use your <em>account</em></h1><p class="lede">Private tunnels open for user accounts. You are signed in with an admin token; sign out and sign in with your email.</p></div>"#;
-        return (StatusCode::FORBIDDEN, page("Private tunnel", Some(&user), body)).into_response();
+        let body = r#"<div class="auth"><h1>Use your <em>account</em></h1><p class="lede">Protected tunnels open for user accounts. You are signed in with an admin token; sign out and sign in with your email.</p></div>"#;
+        return (StatusCode::FORBIDDEN, page("Protected tunnel", Some(&user), body)).into_response();
     };
     if !crate::tunnel_auth::token_safe(&q.state) {
-        return (StatusCode::BAD_REQUEST, page("Private tunnel", Some(&user), &alert(Some("This sign-in link is incomplete. Open the tunnel's address again.")))).into_response();
+        return (StatusCode::BAD_REQUEST, page("Protected tunnel", Some(&user), &alert(Some("This sign-in link is incomplete. Open the tunnel's address again.")))).into_response();
     }
     match app.control.tunnel_sign_in(&user.who, &q.host, &q.state) {
         TunnelSignIn::Allowed { callback } => {
@@ -741,12 +741,12 @@ pub async fn auth_tunnel(user: UiUser, State(app): State<AppState>, axum::extrac
             Redirect::to(&format!("{callback}&return={}", url::encode(back))).into_response()
         }
         TunnelSignIn::NotFound => {
-            let body = format!(r#"<div class="auth"><h1>Not found</h1><p class="lede">There is no private tunnel at <code>{}</code>.</p></div>"#, esc(&q.host));
-            (StatusCode::NOT_FOUND, page("Private tunnel", Some(&user), &body)).into_response()
+            let body = format!(r#"<div class="auth"><h1>Not found</h1><p class="lede">There is no protected tunnel at <code>{}</code>.</p></div>"#, esc(&q.host));
+            (StatusCode::NOT_FOUND, page("Protected tunnel", Some(&user), &body)).into_response()
         }
         TunnelSignIn::Denied => {
             let body = format!(
-                r#"<div class="auth"><div class="eyebrow">Private tunnel</div><h1>No <em>access</em></h1>
+                r#"<div class="auth"><div class="eyebrow">Protected tunnel</div><h1>No <em>access</em></h1>
 <p class="lede">You're signed in as {email}, but you don't have access to <code>{host}</code>. Ask its owner or an administrator.</p>
 {switch}</div>"#,
                 email = esc(&me.email),
@@ -822,7 +822,7 @@ pub async fn device(user: UiUser, State(app): State<AppState>, axum::extract::Qu
             "magicpipes login",
             format!("Approve <em>{}</em>?", esc(&req.agent_name)),
             "A machine asked to sign in as you",
-            "Its private tunnels are for you alone until it shares one with a tag you hold (<code>magicpipes add --tag</code>).".to_string(),
+            "Its protected and private tunnels are for you alone until it shares one with a tag you hold (<code>magicpipes add --tag</code>).".to_string(),
             "Only approve a request you just started yourself: an approved machine acts as you and can publish tunnels in your name.",
         )
     };
@@ -872,9 +872,9 @@ pub async fn answer_device(State(app): State<AppState>, Posted(user, f): Posted<
 
 /// What deleting a tag does, in the words of the question asked first.
 fn tag_reach(people: usize, tunnels: usize) -> String {
-    let (who, what) = (count(people, "person", "people"), count(tunnels, "private tunnel", "private tunnels"));
+    let (who, what) = (count(people, "person", "people"), count(tunnels, "shared tunnel", "shared tunnels"));
     match (people, tunnels) {
-        (0, 0) => "Nobody holds it, and no private tunnel relies on it.".to_string(),
+        (0, 0) => "Nobody holds it, and no tunnel relies on it.".to_string(),
         (_, 0) => format!("It leaves {who}."),
         (0, _) => format!("It leaves {what}, which stop admitting people through it."),
         _ => format!("It leaves {who} and {what}, which stop admitting people through it."),
@@ -999,7 +999,7 @@ fn tags_page(user: &UiUser, app: &AppState, error: Option<&str>, attempt: Option
         let holders = users.iter().filter(|u| u.tags.contains(&t.name) || u.rule_tags.contains(&t.name)).count();
         let tunnels = reach.by_tag.get(&t.name).copied().unwrap_or(0);
         let (state, flip, label, ask) = if t.access {
-            let ask = (tunnels > 0).then(|| format!("Turn off access for {}? {} stop admitting people through it.", t.name, count(tunnels, "private tunnel", "private tunnels")));
+            let ask = (tunnels > 0).then(|| format!("Turn off access for {}? {} stop admitting people through it.", t.name, count(tunnels, "shared tunnel", "shared tunnels")));
             (r#"<span class="status ok">grants access</span>"#, "off", "Turn off", ask)
         } else {
             (r#"<span class="when">label only</span>"#, "on", "Turn on", None)
@@ -1016,9 +1016,9 @@ fn tags_page(user: &UiUser, app: &AppState, error: Option<&str>, attempt: Option
     }
     let form_error = attempt.map(|(_, m)| m);
     let body = format!(
-        r#"<h1>Tags</h1><p class="lede">Tags decide who can open which private tunnel.</p>
+        r#"<h1>Tags</h1><p class="lede">Tags decide who can open which protected or private tunnel.</p>
 <details class="more"><summary>How access works</summary><div>
-<p>A person can open a private tunnel when they share a tag with it that grants access. A tag that doesn't is only a label. Matching is exact.</p>
+<p>A person can open a protected or private tunnel when they share a tag with it that grants access: a protected one after signing in, a private one through <code>magicpipes up</code>. A tag that doesn't is only a label. Matching is exact.</p>
 <p>Everyone also holds a personal tag (<code>user:…</code>), which the server puts on the tunnels of their machines. That's how people reach their own tunnels, and adding someone's personal tag to a tunnel shares it with just them.</p>
 <p>Deleting a tag removes it from everyone and everything at once.</p></div></details>
 {err}<div class="spaced">{list}</div>
@@ -1026,7 +1026,7 @@ fn tags_page(user: &UiUser, app: &AppState, error: Option<&str>, attempt: Option
 <div class="card form">{form_error}<form method="post" action="/tags">{csrf}
 <label for="tn">Name</label><input id="tn" name="name" placeholder="team:dev" maxlength="64" value="{name}"{name_invalid} required>
 <label for="td">Description</label><input id="td" name="description" maxlength="200" value="{description}">
-<label><input type="checkbox" name="access" value="on"{access}> Grants access: people and private tunnels sharing it connect</label>
+<label><input type="checkbox" name="access" value="on"{access}> Grants access: people and the tunnels sharing it connect</label>
 <button class="btn primary">Create tag</button></form>
 <p class="note">Lowercase <code>key</code> or <code>key:value</code> with a-z, 0-9 and <code>._-</code>; <code>user:</code> is for personal tags. Example tags: {examples}</p></div>
 {rules}"#,
@@ -1261,9 +1261,9 @@ mod tests {
 
     #[test]
     fn deleting_a_tag_says_what_it_leaves() {
-        assert_eq!(tag_reach(0, 0), "Nobody holds it, and no private tunnel relies on it.");
+        assert_eq!(tag_reach(0, 0), "Nobody holds it, and no tunnel relies on it.");
         assert_eq!(tag_reach(1, 0), "It leaves 1 person.");
-        assert_eq!(tag_reach(0, 2), "It leaves 2 private tunnels, which stop admitting people through it.");
-        assert_eq!(tag_reach(3, 1), "It leaves 3 people and 1 private tunnel, which stop admitting people through it.");
+        assert_eq!(tag_reach(0, 2), "It leaves 2 shared tunnels, which stop admitting people through it.");
+        assert_eq!(tag_reach(3, 1), "It leaves 3 people and 1 shared tunnel, which stop admitting people through it.");
     }
 }

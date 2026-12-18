@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 
+use magicpipes_core::level::Level;
 use magicpipes_core::proto::{Kind, Visibility};
 use magicpipes_core::rfc3339;
 use serde::Serialize;
@@ -36,7 +37,12 @@ pub struct TunnelView {
     pub allow: Vec<String>,
     pub target: String,
     pub agent_id: String,
+    /// As stored: `private` covers protected and private ([`Self::level`]).
+    #[serde(skip)]
     pub visibility: Visibility,
+    /// Public, protected or private (decision 11, [`Level::of`]), as `"visibility"` in the JSON.
+    #[serde(rename = "visibility")]
+    pub level: &'static str,
     /// Its tags, the owner's personal tag included.
     pub tags: Vec<String>,
     /// Private tunnels: the tags that let people in (those that grant access); empty = nobody.
@@ -136,7 +142,9 @@ pub struct SharedTunnelView {
     #[serde(skip)]
     pub up_only: bool,
     pub kind: Kind,
-    pub visibility: Visibility,
+    /// As [`TunnelView::level`].
+    #[serde(rename = "visibility")]
+    pub level: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub owner_email: Option<String>,
 }
@@ -194,6 +202,7 @@ impl ControlPlane {
             target: t.row.target.clone(),
             agent_id: t.row.agent_id.clone(),
             visibility: t.row.visibility,
+            level: Level::of(t.row.kind, t.row.visibility, st.up_only(&self.cfg.base_domain, &t.row)).as_str(),
             tags: t.row.tags.clone(),
             access: if t.row.visibility == Visibility::Private { st.tunnel_authz(t).access } else { Vec::new() },
             status,
@@ -236,7 +245,7 @@ impl ControlPlane {
                 public_url: self.public_url(&t.row, st.up_only(&self.cfg.base_domain, &t.row)),
                 up_only: st.up_only(&self.cfg.base_domain, &t.row),
                 kind: t.row.kind,
-                visibility: t.row.visibility,
+                level: Level::of(t.row.kind, t.row.visibility, st.up_only(&self.cfg.base_domain, &t.row)).as_str(),
                 owner_email: st.dir.owner(&t.row.agent_id).and_then(|o| st.dir.email(o)).map(str::to_string),
             })
             .collect();

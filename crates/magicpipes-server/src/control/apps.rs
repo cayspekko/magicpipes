@@ -1,7 +1,8 @@
 //! Apps: everything a person may open, and how each tunnel looks there (docs/ROADMAP.md, "Apps").
 
 use magicpipes_core::error::ErrorCode;
-use magicpipes_core::proto::{ErrorBody, Kind, PRIVATE_NAMES_PROTOCOL, PRIVATE_WEBSITES_PROTOCOL, Visibility};
+use magicpipes_core::level::Level;
+use magicpipes_core::proto::{ErrorBody, Kind, PRIVATE_NAMES_PROTOCOL, PRIVATE_WEBSITES_PROTOCOL};
 use serde::Serialize;
 
 use super::{ControlPlane, State, TunnelRecord, err, internal};
@@ -115,7 +116,9 @@ pub struct AppView {
     pub status: AppStatus,
     /// On a machine of yours.
     pub mine: bool,
-    pub visibility: Visibility,
+    /// Public, protected or private ([`Level::of`]).
+    #[serde(rename = "visibility")]
+    pub level: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub owner_email: Option<String>,
     #[serde(skip)]
@@ -207,7 +210,7 @@ impl ControlPlane {
             needs_link: writable_shell,
             status,
             mine: me.is_some() && owner == me,
-            visibility: row.visibility,
+            level: Level::of(row.kind, row.visibility, up_only).as_str(),
             owner_email: owner.and_then(|o| st.dir.email(o)).map(str::to_string),
             glyph,
         }
@@ -340,7 +343,7 @@ mod tests {
             needs_link: false,
             status: AppStatus::Ok,
             mine: true,
-            visibility: Visibility::Private,
+            level: "private",
             owner_email: None,
             glyph: Glyph::Tcp,
         };
@@ -378,7 +381,7 @@ mod tests {
             needs_link: false,
             status: AppStatus::Ok,
             mine: true,
-            visibility: Visibility::Private,
+            level: "private",
             owner_email: None,
             glyph: Glyph::Web,
         };
@@ -386,6 +389,7 @@ mod tests {
         for_protocol(&mut new, PRIVATE_WEBSITES_PROTOCOL, "t.example.com");
         assert_eq!((new[0].reach, new[0].port, new[0].host.as_deref()), (true, Some(443), Some("wiki.home.example")));
         assert_eq!(serde_json::to_value(&new[0]).unwrap()["authority"].as_str(), Some("home.example"), "the authority its certificate is from");
+        assert_eq!(serde_json::to_value(&new[0]).unwrap()["visibility"].as_str(), Some("private"), "in the words people are told");
         for protocol in [1, 15, PRIVATE_NAMES_PROTOCOL] {
             let mut old = vec![site.clone()];
             for_protocol(&mut old, protocol, "t.example.com");
