@@ -270,6 +270,10 @@ fn display_url(url: &str) -> &str {
 
 /// The public address: a link for HTTP tunnels; `tcp://` and `udp://` are not browsable.
 fn public_address(t: &TunnelView, class: &str) -> String {
+    // Reached only through `magicpipes up`: its address there, nothing to open.
+    if t.up_only {
+        return format!(r#"<code class="{class}">{}</code>"#, esc(&t.public_url));
+    }
     if t.kind.is_desktop() {
         return format!(r#"<a class="{class}" href="{}">Open desktop</a>"#, esc(&super::desktop::href(&t.name)));
     }
@@ -628,6 +632,14 @@ fn detail_body(t: &TunnelView, agent: &str, csrf: &str, people: &HashMap<String,
             let clients = if t.kind == Kind::Udp { "UDP clients" } else { "TCP clients" };
             dl.push_str(&field(clients, &up_address(&t.hostname, crate::control::apps::usual_port(t.kind, &t.target))));
         }
+    } else if t.up_only {
+        // An SSH machine or a desktop on a private name: only native clients, through `up`.
+        let clients = match t.kind {
+            Kind::Ssh => "SSH clients",
+            Kind::Vnc => "VNC viewers",
+            _ => "Remote Desktop clients",
+        };
+        dl.push_str(&field(clients, &up_address(&t.hostname, crate::control::apps::usual_port(t.kind, &t.target))));
     } else if let (Kind::Ssh, Some(ca)) = (t.kind, ssh_ca) {
         let open = format!(r#"<a href="{}">Open terminal</a>{}"#, esc(&super::terminal::href(&t.name)), super::terminal::setup(ca, viewer_email));
         dl.push_str(&field("Browser terminal", &open));
@@ -810,7 +822,9 @@ fn shared_section(app: &AppState, user: &UiUser) -> String {
     let rows: String = shared
         .iter()
         .map(|t| {
-            let link = if t.kind.is_http() {
+            let link = if t.up_only {
+                format!("<code>{}</code>", esc(&t.public_url))
+            } else if t.kind.is_http() {
                 format!(r#"<a class="name" href="{0}" target="_blank" rel="noopener noreferrer">{1} {OPENS_ELSEWHERE}</a>"#, esc(&t.public_url), esc(display_url(&t.public_url)))
             } else if t.kind == Kind::Ssh {
                 format!(r#"<code>{}</code><a class="sub" href="{}">Open terminal</a>"#, esc(&t.public_url), esc(&super::terminal::href(&t.name)))

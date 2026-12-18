@@ -392,7 +392,8 @@ impl ControlPlane {
             }
             let access = row.tags.iter().filter(|t| st.dir.grants_access(t)).cloned().collect();
             let replicas = st.dir.agent(agent_id).is_some_and(|a| a.replicas);
-            return Ok(self.info(&row, false, owner_tag, access, replicas));
+            let up_only = st.up_only(&self.cfg.base_domain, &row);
+            return Ok(self.info(&row, up_only, false, owner_tag, access, replicas));
         }
 
         self.spend_registration(&mut st, agent_id)?;
@@ -409,25 +410,12 @@ impl ControlPlane {
             return Err(err(ErrorCode::LimitReached, format!("you may have at most {max} tunnels on this server across your machines; remove one you no longer use")));
         }
         let taken = |n: &str| st.tunnels.values().any(|t| t.row.name == n);
-        let name = match (&req.name, custom.as_deref()) {
-            // A port, SSH or desktop tunnel on a hostname is named by its first label, which
-            // `magicpipes up` and `connect` find it by.
-            (asked, Some(h)) if !req.kind.is_http() => {
-                let label = h.split('.').next().unwrap_or_default();
-                let name = names::validate(label).ok().filter(|n| n == label).ok_or_else(|| {
-                    err(ErrorCode::InvalidName, format!("a {} tunnel on a hostname is named by its first label, and '{label}' can't be a tunnel's name; choose another hostname", req.kind))
-                })?;
-                if asked.as_deref().is_some_and(|a| names::validate(a).ok().as_deref() != Some(label)) {
-                    return Err(err(ErrorCode::InvalidName, format!("a {} tunnel on {h} is named {label}, its first label: leave out --name, or give that", req.kind)));
-                }
-                if taken(&name) {
-                    return Err(err(ErrorCode::NameTaken, format!("the name '{name}' (the first label of {h}) is used by another tunnel; choose a hostname whose first label is free")));
-                }
-                name
-            }
-            (Some(n), _) => names::validate(n).map_err(|m| err(ErrorCode::InvalidName, m))?,
-            // On a custom hostname, its first label when free (shop.example.com: `shop`).
-            (None, _) => custom
+        // One rule for every kind: `--name`, else a hostname's first label when free (shop.example.com:
+        // `shop`), else a made-up name. The hostname is where people find it; the name stays one per
+        // server.
+        let name = match &req.name {
+            Some(n) => names::validate(n).map_err(|m| err(ErrorCode::InvalidName, m))?,
+            None => custom
                 .as_deref()
                 .and_then(|h| h.split('.').next())
                 .and_then(|l| names::validate(l).ok())
@@ -517,8 +505,9 @@ impl ControlPlane {
         let detail = described(&row, &st.run_address(agent_id, conn));
         let access = row.tags.iter().filter(|t| st.dir.grants_access(t)).cloned().collect();
         let replicas = st.dir.agent(agent_id).is_some_and(|a| a.replicas);
+        let up_only = st.up_only(&self.cfg.base_domain, &row);
         drop(st);
-        let info = self.info(&row, true, owner_tag, access, replicas);
+        let info = self.info(&row, up_only, true, owner_tag, access, replicas);
         tracing::info!(tunnel = %row.id, url = %info.public_url, agent = %agent_id, "tunnel registered");
         self.audit(&who, "tunnel.create", &row.id, &detail);
         if row.kind.is_http() {
@@ -585,8 +574,11 @@ impl ControlPlane {
             .ok_or_else(|| err(ErrorCode::LimitReached, format!("no free {kind} port left in {}-{}", range.first, range.last)))
     }
 
-    pub(super) fn public_url(&self, row: &TunnelRow) -> String {
+    /// What people are shown as the tunnel's address. One reached only through `magicpipes up`
+    /// (`up_only`, [`State::up_only`]) is where `up` puts it, whatever its kind.
+    pub(super) fn public_url(&self, row: &TunnelRow, up_only: bool) -> String {
         match (row.kind, row.public_port) {
+            _ if up_only => reach_address(row),
             (Kind::Ssh, _) => match self.cfg.ssh_address() {
                 Some(gateway) => format!("ssh -J {gateway} {}", row.name),
                 None => row.name.clone(),
@@ -599,7 +591,7 @@ impl ControlPlane {
         }
     }
 
-    fn info(&self, row: &TunnelRow, created: bool, owner_tag: Option<String>, access: Vec<String>, replicas: bool) -> TunnelInfo {
+    fn info(&self, row: &TunnelRow, up_only: bool, created: bool, owner_tag: Option<String>, access: Vec<String>, replicas: bool) -> TunnelInfo {
         let authority = if row.kind.is_http() { self.certs.authority_of(&row.hostname) } else { None };
         TunnelInfo {
             authority_ca: authority.as_deref().and_then(|d| self.certs.authority_pem(d)),
@@ -607,7 +599,7 @@ impl ControlPlane {
             id: row.id.clone(),
             name: row.name.clone(),
             hostname: row.hostname.clone(),
-            public_url: self.public_url(row),
+            public_url: self.public_url(row, up_only),
             created,
             kind: row.kind,
             public_port: row.public_port,

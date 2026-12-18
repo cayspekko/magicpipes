@@ -495,10 +495,16 @@ impl ControlPlane {
             };
             let access = AccessPolicy { allow, authz: st.tunnel_authz(t) };
             let host_key = st.host_keys.get(&t.row.id).cloned();
-            let route = Arc::new(Route { tunnel_id: t.row.id.clone(), agent, stats: t.stats.clone(), access, version: t.version, host_key, cross_site: t.row.cross_site });
+            // On a private name: reached through the connect upgrade alone.
+            let up_only = st.up_only(&self.cfg.base_domain, &t.row);
+            let route = Arc::new(Route { tunnel_id: t.row.id.clone(), agent, stats: t.stats.clone(), access, version: t.version, host_key, cross_site: t.row.cross_site, up_only });
             match (t.row.kind, t.row.public_port) {
                 (Kind::Http, _) => {
                     table.by_host.insert(t.row.hostname.clone(), route);
+                }
+                // Not where the gateway and browser terminals look.
+                (Kind::Ssh, _) if up_only => {
+                    table.by_connect.insert(t.row.name.clone(), (Kind::Ssh, route));
                 }
                 (Kind::Ssh, _) => {
                     table.by_ssh.insert(t.row.name.clone(), route);

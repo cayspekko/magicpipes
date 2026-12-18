@@ -593,10 +593,12 @@ async fn a_wildcard_lets_its_owner_use_each_name_under_it() {
     assert_eq!(f.cp.hostnames(&admin).len(), 1);
 }
 
-/// A private registration (phase 15d-1) takes private port, SSH and desktop tunnels, named by
-/// their first label, and never a website (until 15d-2) or a public port; a public one takes
-/// websites only. Nothing on it is routed or given a certificate, a hostname is served by one
-/// tunnel of any kind, and removing the registration removes its tunnels whatever their kind.
+/// A private registration (phase 15d-1) takes private port, SSH and desktop tunnels, named as a
+/// website on a hostname is, and never a website (until 15d-2) or a public port; a public one takes
+/// websites only. Nothing on it is routed by hostname or given a certificate, and its SSH and desktop
+/// tunnels are reached only through `magicpipes up`: not the gateway, a browser terminal or a browser
+/// desktop. A hostname is served by one tunnel of any kind, and removing the registration removes
+/// its tunnels whatever their kind.
 #[tokio::test]
 async fn a_private_name_takes_what_up_reaches_and_nothing_public() {
     use magicpipes_core::proto::{Kind, Visibility};
@@ -638,9 +640,6 @@ async fn a_private_name_takes_what_up_reaches_and_nothing_public() {
     ] {
         assert!(f.cp.register(&anns, None, &public).unwrap_err().is(ErrorCode::InvalidRequest), "{public:?}");
     }
-    // Named by its first label, and nothing else.
-    let e = f.cp.register(&anns, None, &RegisterTunnel { name: Some("pg".into()), ..port(Kind::Tcp, "db.home.example") }).unwrap_err();
-    assert!(e.is(ErrorCode::InvalidName) && e.message.contains("first label"), "{e:?}");
 
     // Private without being asked, at its hostname, and reached through `up` only.
     let db = f.cp.register(&anns, None, &port(Kind::Tcp, "DB.home.example")).unwrap();
@@ -673,6 +672,72 @@ async fn a_private_name_takes_what_up_reaches_and_nothing_public() {
     assert!(f.cp.tunnel(&admin, &dns.id).is_some());
     assert!(f.cp.delete_hostname(&admin, "nas.lab.example").unwrap());
     assert!(f.cp.tunnel(&admin, &dns.id).is_none());
+}
+
+/// A tunnel's name is one per server, and a private name's first label needn't be: `db.home.example`
+/// and `db.work.example` both exist, named as a website on a hostname is (`--name`, else the first
+/// label when free, else a made-up name). An SSH machine and a desktop on a private name are reached
+/// only through `magicpipes up`: published where only the connect upgrade looks, shown at their name
+/// and usual port, and refused by browser terminals and desktops as a name nobody has.
+#[tokio::test]
+async fn private_names_share_first_labels_and_answer_only_up() {
+    use magicpipes_core::proto::Kind;
+
+    use crate::authz::Role;
+    use crate::control::EnrollmentOptions;
+    let f = fixture_in(fixture().stop(), "[ssh]\nlisten = \"127.0.0.1:0\"");
+    let admin = Principal::AdminToken;
+    let (ann, _) = f.cp.create_user(&admin, "ann@example.com", "", Role::Member, Some("correct horse battery")).await.unwrap();
+    // Her machines (the fixture lets each have two tunnels).
+    let machine = || {
+        let opts = EnrollmentOptions { owner_user_id: Some(ann.id.clone()), ..Default::default() };
+        f.cp.enroll(&EnrollRequest { enrollment_token: f.cp.create_enrollment(&admin, opts).unwrap(), agent_name: "m".into() }).unwrap().agent_id
+    };
+    let (anns, second, third, fourth) = (machine(), machine(), machine(), machine());
+    for w in ["*.home.example", "*.work.example"] {
+        f.cp.create_hostname(&admin, w, Some(&ann.id), None, true).unwrap();
+    }
+    let on = |kind: Kind, host: &str, name: Option<&str>| RegisterTunnel { name: name.map(str::to_string), kind, target: "tcp://127.0.0.1:5432".into(), hostname: Some(host.into()), ..http("x") };
+    let home = f.cp.register(&anns, None, &on(Kind::Tcp, "db.home.example", None)).unwrap();
+    let work = f.cp.register(&anns, None, &on(Kind::Tcp, "db.work.example", None)).unwrap();
+    assert_eq!(home.name, "db");
+    assert!(work.name != "db" && work.hostname == "db.work.example" && work.public_url == "db.work.example:5432", "{work:?}");
+    let named = f.cp.register(&second, None, &on(Kind::Tcp, "pg.work.example", Some("orders"))).unwrap();
+    assert_eq!((named.name.as_str(), named.hostname.as_str()), ("orders", "pg.work.example"), "--name is kept");
+    let shell = f.cp.register(&second, None, &RegisterTunnel { target: "127.0.0.1:22".into(), ..on(Kind::Ssh, "box.home.example", Some("shell")) }).unwrap();
+    let pc = f.cp.register(&third, None, &RegisterTunnel { target: "127.0.0.1:3389".into(), ..on(Kind::Rdp, "pc.work.example", None) }).unwrap();
+    assert_eq!((shell.public_url.as_str(), pc.public_url.as_str()), ("box.home.example:22", "pc.work.example:3389"), "no ssh -J, no browser desktop");
+
+    // Published where only the connect upgrade looks: not where the gateway and browser
+    // terminals look, and marked for browser desktops.
+    let table = f.data.table();
+    assert!(!table.by_ssh.contains_key("shell"), "the gateway's jump, its list and browser terminals read by_ssh");
+    assert!(matches!(table.by_connect.get("shell"), Some((Kind::Ssh, r)) if r.up_only));
+    assert!(matches!(table.by_connect.get("pc"), Some((Kind::Rdp, r)) if r.up_only));
+    assert!(matches!(table.by_connect.get("db"), Some((Kind::Tcp, r)) if r.up_only));
+    // The control: an SSH machine and a desktop under the base domain are where they always were.
+    let gw = f.cp.register(&third, None, &RegisterTunnel { name: Some("gw-box".into()), kind: Kind::Ssh, target: "127.0.0.1:22".into(), ..http("x") }).unwrap();
+    let desk = f.cp.register(&fourth, None, &RegisterTunnel { name: Some("desk".into()), kind: Kind::Rdp, target: "127.0.0.1:3389".into(), ..http("x") }).unwrap();
+    let table = f.data.table();
+    assert!(table.by_ssh.contains_key("gw-box") && matches!(table.by_connect.get("desk"), Some((_, r)) if !r.up_only));
+    assert!(gw.public_url.starts_with("ssh -J ") && desk.public_url.ends_with("/desktop/desk"), "{gw:?} {desk:?}");
+
+    // Browser terminals and desktops: as for a name nobody has. (The gateway's CA is on.)
+    let her = Principal::User { id: ann.id.clone(), role: Role::Member, tags: ann.personal_tag.clone().into_iter().collect() };
+    assert!(f.cp.desktop(&her, "desk").is_some(), "the control");
+    assert_eq!(f.cp.terminal(&her, "gw-box").is_some(), f.data.ssh_ca_public().is_some(), "the control: a terminal where the CA is on");
+    assert_eq!((f.cp.terminal(&her, "shell").is_none(), f.cp.terminal(&her, "ghost").is_none()), (true, true));
+    assert_eq!((f.cp.desktop(&her, "pc").is_none(), f.cp.desktop(&her, "ghost").is_none()), (true, true));
+    // Apps: an address to copy, nothing to open.
+    let apps = f.cp.apps(&her);
+    let app = |n: &str| apps.iter().find(|a| a.name == n).unwrap();
+    assert_eq!((app("shell").url.as_deref(), app("shell").command.as_deref()), (None, Some("box.home.example:22")));
+    assert_eq!((app("pc").url.as_deref(), app("pc").command.as_deref()), (None, Some("pc.work.example:3389")));
+    assert!(app("desk").url.is_some());
+    // The tunnel views say so too.
+    let views = f.cp.tunnels(&her);
+    let view = |n: &str| views.iter().find(|t| t.name == n).unwrap();
+    assert!(view("shell").up_only && view("pc").up_only && !view("desk").up_only && !view("gw-box").up_only);
 }
 
 #[tokio::test]

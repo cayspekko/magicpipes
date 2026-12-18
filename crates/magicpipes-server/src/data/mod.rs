@@ -78,6 +78,10 @@ pub struct Route {
     /// Private tunnels: pages of other origins may send unsafe requests and WebSocket handshakes
     /// as the visitor (`add --allow-cross-site`); off, [`gate::from_another_origin`] refuses them.
     pub cross_site: bool,
+    /// Reached only through `magicpipes up` (`data/connect.rs`): a tunnel on a private name. Set by
+    /// `ControlPlane::publish`; browser desktops refuse it, and such an SSH tunnel isn't in
+    /// [`RouteTable::by_ssh`] at all.
+    pub up_only: bool,
 }
 
 /// Who may use a route: the client's network first, then [`authz::authorize`]. The one check
@@ -196,10 +200,11 @@ pub struct RouteTable {
     pub by_host: HashMap<String, Arc<Route>>,
     /// Port tunnels, by protocol and public port.
     pub by_port: HashMap<(Kind, u16), Arc<Route>>,
-    /// SSH tunnels, by name, which the gateway, browser terminals and `magicpipes up` reach.
+    /// SSH tunnels, by name, which the gateway, browser terminals and `magicpipes up` reach. Not
+    /// one on a private name ([`Route::up_only`]): that one is in `by_connect`.
     pub by_ssh: HashMap<String, Arc<Route>>,
     /// Private TCP and UDP tunnels, which `magicpipes up` reaches, and desktops, which it and
-    /// browser desktops do, by name.
+    /// browser desktops do, by name; and SSH tunnels on a private name, which only `up` reaches.
     pub by_connect: HashMap<String, (Kind, Arc<Route>)>,
     /// Active users, by id, for private tunnels: who a tunnel cookie stands for now.
     pub users: HashMap<String, TunnelUser>,
@@ -436,7 +441,8 @@ impl DataPlane {
         f()
     }
 
-    fn table(&self) -> Arc<RouteTable> {
+    /// The published table. Crate-wide so the control plane's tests can see what was published.
+    pub(crate) fn table(&self) -> Arc<RouteTable> {
         self.routes.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 

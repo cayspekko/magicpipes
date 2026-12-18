@@ -26,7 +26,7 @@ use super::{ControlPlane, State, TunnelRecord, err, internal};
 use crate::certs::CertStatus;
 use crate::authz::{self, Action, HostnameAuthz, Principal, Resource};
 use crate::config::{Config, TlsMode};
-use crate::store::HostnameRow;
+use crate::store::{HostnameRow, TunnelRow};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct HostnameView {
@@ -125,6 +125,17 @@ impl State {
     /// What `authorize` needs about a registration.
     fn hostname_resource(h: &HostnameRow) -> Resource<'_> {
         Resource::Hostname(HostnameAuthz { owner_user_id: h.owner_user_id.as_deref(), agent_id: h.agent_id.as_deref() })
+    }
+
+    /// Whether a tunnel is reached only through `magicpipes up` (the connect upgrade,
+    /// `data/connect.rs`): a port, SSH or desktop tunnel on a private registration. Nothing else
+    /// answers for it: not the SSH gateway, a browser terminal or a browser desktop. Fails closed: such
+    /// a tunnel at a hostname other than `<name>.<base domain>` whose registration can't be found
+    /// counts as reached only through `up`. (15d-2 sets the same from a registration's level.)
+    pub(super) fn up_only(&self, base_domain: &str, row: &TunnelRow) -> bool {
+        !row.kind.is_http()
+            && row.hostname.strip_suffix(base_domain).and_then(|h| h.strip_suffix('.')) != Some(row.name.as_str())
+            && self.registration_for(&row.hostname).is_none_or(|r| r.private)
     }
 
     /// The registration that lets a tunnel serve `host`: its own, else the wildcard one label up.

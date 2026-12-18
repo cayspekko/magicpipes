@@ -244,7 +244,8 @@ impl ControlPlane {
         self.data.ssh_ca_public()?;
         let st = self.state.lock().unwrap();
         let t = st.tunnels.values().find(|t| t.row.name == name && t.row.kind == Kind::Ssh)?;
-        if !st.dir.agent_active(&t.row.agent_id) || !st.may(who, Action::Connect, t) {
+        // One on a private name is reached only through `magicpipes up`.
+        if !st.dir.agent_active(&t.row.agent_id) || !st.may(who, Action::Connect, t) || st.up_only(&self.cfg.base_domain, &t.row) {
             return None;
         }
         Some(TerminalTarget { user_id: id.clone(), email: st.dir.email(id)?.to_string(), tunnel_id: t.row.id.clone(), name: t.row.name.clone() })
@@ -256,7 +257,7 @@ impl ControlPlane {
         let Principal::User { id, .. } = who else { return None };
         let st = self.state.lock().unwrap();
         let t = st.tunnels.values().find(|t| t.row.name == name && t.row.kind.is_desktop())?;
-        if !st.dir.agent_active(&t.row.agent_id) || !st.may(who, Action::Connect, t) {
+        if !st.dir.agent_active(&t.row.agent_id) || !st.may(who, Action::Connect, t) || st.up_only(&self.cfg.base_domain, &t.row) {
             return None;
         }
         let target = TerminalTarget { user_id: id.clone(), email: st.dir.email(id)?.to_string(), tunnel_id: t.row.id.clone(), name: t.row.name.clone() };

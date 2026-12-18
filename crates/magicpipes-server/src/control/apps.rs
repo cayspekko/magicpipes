@@ -152,7 +152,8 @@ impl ControlPlane {
 
     fn app(&self, st: &State, t: &TunnelRecord, me: Option<&str>, terminals: bool) -> AppView {
         let row = &t.row;
-        let public_url = self.public_url(row);
+        let up_only = st.up_only(&self.cfg.base_domain, row);
+        let public_url = self.public_url(row, up_only);
         let writable_shell = row.target.starts_with("shell:") && row.target.ends_with("(read-write)");
         let (category, glyph) = match row.kind {
             Kind::Http if row.target.starts_with("static:") => (Category::Files, Glyph::Files),
@@ -166,6 +167,8 @@ impl ControlPlane {
             Kind::Udp => (Category::Port, Glyph::Udp),
         };
         let (url, command) = match row.kind {
+            // A private name's: nothing to open in a browser, an address for `up`'s clients.
+            _ if up_only => (None, Some(public_url)),
             Kind::Http if writable_shell => (None, None),
             Kind::Http => (Some(public_url), None),
             Kind::Ssh if terminals => (Some(format!("{}/terminal/{}", self.cfg.management_url(), row.name)), None),

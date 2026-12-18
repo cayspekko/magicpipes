@@ -23,6 +23,9 @@ pub struct TunnelView {
     pub description: Option<String>,
     pub hostname: String,
     pub public_url: String,
+    /// Reached only through `magicpipes up` (a private name's): no browser terminal or desktop.
+    #[serde(skip)]
+    pub up_only: bool,
     pub kind: Kind,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub public_port: Option<u16>,
@@ -127,6 +130,9 @@ pub struct AgentView {
 pub struct SharedTunnelView {
     pub name: String,
     pub public_url: String,
+    /// As [`TunnelView::up_only`].
+    #[serde(skip)]
+    pub up_only: bool,
     pub kind: Kind,
     pub visibility: Visibility,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -178,7 +184,8 @@ impl ControlPlane {
             title: t.row.title.clone(),
             description: t.row.description.clone(),
             hostname: t.row.hostname.clone(),
-            public_url: self.public_url(&t.row),
+            public_url: self.public_url(&t.row, st.up_only(&self.cfg.base_domain, &t.row)),
+            up_only: st.up_only(&self.cfg.base_domain, &t.row),
             kind: t.row.kind,
             public_port: t.row.public_port,
             allow: t.row.allow.clone(),
@@ -224,7 +231,8 @@ impl ControlPlane {
             .filter(|t| st.dir.agent_active(&t.row.agent_id) && !st.may(who, Action::Manage, t) && st.may(who, Action::Discover, t))
             .map(|t| SharedTunnelView {
                 name: t.row.name.clone(),
-                public_url: self.public_url(&t.row),
+                public_url: self.public_url(&t.row, st.up_only(&self.cfg.base_domain, &t.row)),
+                up_only: st.up_only(&self.cfg.base_domain, &t.row),
                 kind: t.row.kind,
                 visibility: t.row.visibility,
                 owner_email: st.dir.owner(&t.row.agent_id).and_then(|o| st.dir.email(o)).map(str::to_string),
