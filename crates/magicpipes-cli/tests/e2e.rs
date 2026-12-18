@@ -1361,7 +1361,10 @@ async fn private_names_lead_to_apps_only_through_up() {
     assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("magicpipes up"), "{out:?}");
     let out = env.cli(&["add", &echo.port.to_string(), "--tcp", "--hostname", "pg.elsewhere.example", "--json"]).await;
     assert_eq!(last_json(&out)["error"]["code"].as_str(), Some("not_found"), "{out:?}");
-    // A website there is for later (15d-2).
+    // A website there may not be public, and needs a certificate that takes no public check, which
+    // the development CA can't give (15d-2; `a_private_website_answers_only_through_up` has the rest).
+    let out = env.cli(&["add", &echo.port.to_string(), "--hostname", "www.home.example", "--public", "--no-verify", "--json"]).await;
+    assert_eq!(last_json(&out)["error"]["code"].as_str(), Some("invalid_request"), "{out:?}");
     let out = env.cli(&["add", &echo.port.to_string(), "--hostname", "www.home.example", "--no-verify", "--json"]).await;
     assert_eq!(last_json(&out)["error"]["code"].as_str(), Some("unsupported"), "{out:?}");
 
