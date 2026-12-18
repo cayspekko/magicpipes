@@ -1133,6 +1133,7 @@ fn hostname_removal(h: &HostnameView) -> String {
 /// `error`: about the list. `attempt`: the form that came back, and why.
 fn hostnames_page(user: &UiUser, app: &AppState, error: Option<&str>, attempt: Option<(&HostnameForm, &str)>) -> Response {
     let assigned = attempt.map_or("", |(f, _)| f.assign.as_str());
+    let private_checked = if attempt.is_some_and(|(f, _)| f.private.is_some()) { " checked" } else { "" };
     let selected = |value: String| if value == assigned { " selected" } else { "" };
     let mut rows = String::new();
     for h in app.control.hostnames(&user.who) {
@@ -1143,11 +1144,13 @@ fn hostnames_page(user: &UiUser, app: &AppState, error: Option<&str>, attempt: O
         };
         let tunnel = if h.hostname.starts_with("*.") { tunnels_cell(&h.tunnels) } else { tunnels_cell(h.tunnel.as_slice()) };
         let from_ca = if h.authority.is_some() { r#"<span class="sub">this server's CA</span>"# } else { "" };
+        // A private one has no certificate, and needs none.
+        let tls = if h.private { r#"<span class="sub">none needed</span>"#.to_string() } else { badge(h.tls) };
+        let private = if h.private { r#"<span class="sub">private: through magicpipes up</span>"# } else { "" };
         rows.push_str(&format!(
-            r#"<tr><td class="wrap"><span class="name">{host}</span></td><td>{served_by}</td><td class="wrap">{tunnel}</td><td>{tls}{from_ca}</td><td>{created}</td><td class="num"><form method="post" action="/hostnames/delete" data-confirm="{question}">{csrf}<input type="hidden" name="hostname" value="{host}"><button class="btn danger small" aria-label="Remove {host}">Remove</button></form></td></tr>"#,
+            r#"<tr><td class="wrap"><span class="name">{host}</span>{private}</td><td>{served_by}</td><td class="wrap">{tunnel}</td><td>{tls}{from_ca}</td><td>{created}</td><td class="num"><form method="post" action="/hostnames/delete" data-confirm="{question}">{csrf}<input type="hidden" name="hostname" value="{host}"><button class="btn danger small" aria-label="Remove {host}">Remove</button></form></td></tr>"#,
             host = esc(&h.hostname),
             question = esc(&hostname_removal(&h)),
-            tls = badge(h.tls),
             created = when(&h.created_at),
             csrf = user.csrf_field(),
         ));
@@ -1174,8 +1177,9 @@ fn hostnames_page(user: &UiUser, app: &AppState, error: Option<&str>, attempt: O
 <div class="card form">{form_error}<form method="post" action="/hostnames">{csrf}
 <label for="hn">Hostname</label><input id="hn" name="hostname" placeholder="shop.example.com or *.example.com" maxlength="253" value="{typed_host}"{host_invalid} required>
 <label for="ha">Served by</label><select id="ha" name="assign"{assign_invalid} required><option value="">Choose…</option>{users}{agents}</select>
+<label><input type="checkbox" name="private" value="on"{private_checked}> Private: reached only through <code>magicpipes up</code>; no public DNS</label>
 <button class="btn primary">Register</button></form>
-<p class="note">An exact name, or a wildcard such as <code>*.example.com</code> for every name one label under it, with DNS pointing at this server. An exact name's certificate is ordered as soon as you register it; a wildcard's names each get one when a tunnel takes them. If one can't be ordered, <a href="/settings#certificates">add your own</a>. Then serve a tunnel with <code>magicpipes add PORT --hostname NAME</code>. Removing a registration deletes the tunnels it allowed.</p></div>"#,
+<p class="note">An exact name, or a wildcard such as <code>*.example.com</code> for every name one label under it, with DNS pointing at this server. An exact name's certificate is ordered as soon as you register it; a wildcard's names each get one when a tunnel takes them. If one can't be ordered, <a href="/settings#certificates">add your own</a>. Then serve a tunnel with <code>magicpipes add PORT --hostname NAME</code>. Removing a registration deletes the tunnels it allowed. A private one is for port, SSH and desktop tunnels, such as <code>magicpipes add 5432 --tcp --hostname db.home.example</code>.</p></div>"#,
         base = esc(&app.control.config().base_domain),
         list = table(&[Text("Hostname"), Text("Served by"), Text("Tunnel"), Text("TLS"), Text("Registered"), Actions], &rows, "No custom hostnames yet. Register one below, or use names under the base domain."),
         err = alert(error),
@@ -1198,6 +1202,9 @@ pub struct HostnameForm {
     /// `user:<id>` or `agent:<id>`.
     #[serde(default)]
     assign: String,
+    /// The checkbox: present when ticked.
+    #[serde(default)]
+    private: Option<String>,
 }
 
 pub async fn create_hostname(State(app): State<AppState>, Posted(user, f): Posted<HostnameForm>) -> Response {
@@ -1206,7 +1213,8 @@ pub async fn create_hostname(State(app): State<AppState>, Posted(user, f): Poste
         Some(("agent", id)) => (None, Some(id)),
         _ => (None, None),
     };
-    match app.control.create_hostname(&user.who, &f.hostname, owner, agent) {
+    match app.control.create_hostname(&user.who, &f.hostname, owner, agent, f.private.is_some()) {
+        Ok(h) if h.private => done("/hostnames", Done::PrivateHostnameRegistered),
         Ok(h) if app.control.certificate_covers(&h.hostname) => done("/hostnames", Done::HostnameCovered),
         Ok(h) if h.hostname.starts_with("*.") => done("/hostnames", Done::WildcardRegistered),
         Ok(h) if h.authority.is_some() => done("/hostnames", Done::HostnameFromAuthority),

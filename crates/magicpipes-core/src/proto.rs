@@ -92,7 +92,17 @@ pub const PROTOCOL_HEADER: &str = "x-magicpipes-protocol";
 ///   `magicpipes up` carries. Its answers, refusals too, carry [`PROTOCOL_HEADER`], so a client
 ///   holding only a pass tells this from an older server (which answers without the header and
 ///   refuses the pass) and reports `server_outdated` rather than asking to sign in again.
-pub const PROTOCOL_VERSION: u32 = 15;
+/// * 16: private names. [`RegisterTunnel`] may carry a `hostname` for a TCP, UDP, SSH, RDP or VNC
+///   tunnel, under a hostname an administrator registered as private, which an older server
+///   refuses ("a custom hostname applies only to HTTP tunnels"), so the agent checks this first.
+///   `GET` [`APPS_PATH`] with [`PROTOCOL_HEADER`] at 16 or more answers with each app's full
+///   hostname (`host`); to a client that says less, or nothing, it offers (`reach`) only the apps
+///   whose hostname is `<name>.<domain>`, since it would give any other the wrong name.
+pub const PROTOCOL_VERSION: u32 = 16;
+
+/// The first protocol version that knows private names: a hostname for a port, SSH or desktop
+/// tunnel, and each app's `host` in the Apps list (see [`PROTOCOL_VERSION`]).
+pub const PRIVATE_NAMES_PROTOCOL: u32 = 16;
 
 /// The apps a caller may open (`GET`), with an API token, an admin token or (protocol 15,
 /// [`APPS_PROTOCOL`]) a connect pass as the bearer token.
@@ -692,6 +702,12 @@ mod tests {
         let t: TunnelInfo =
             serde_json::from_str(r#"{"id":"tn","name":"db","hostname":"db.t","public_url":"magicpipes connect db","created":true,"kind":"tcp","visibility":"private"}"#).unwrap();
         assert_eq!((t.kind, t.public_port, t.visibility), (Kind::Tcp, None, Some(Visibility::Private)));
+        // Protocol 16: a port tunnel with a hostname is the same request as before, with a field
+        // an older agent never sends (it has a hostname only for HTTP) and an older server reads,
+        // and refuses for a port, so the agent checks the version first.
+        let r = r_register(r#"{"op":"register","id":null,"name":"db","target":"x","kind":"tcp","visibility":"private","hostname":"db.home.example"}"#);
+        assert_eq!((r.kind, r.hostname.as_deref()), (Kind::Tcp, Some("db.home.example")));
+        const { assert!(PRIVATE_NAMES_PROTOCOL <= PROTOCOL_VERSION && PRIVATE_NAMES_PROTOCOL > APPS_PROTOCOL) };
         // Protocol 7: like SSH, an older peer can't read this kind.
         let r: Request = serde_json::from_str(r#"{"op":"register","id":null,"name":"pc","target":"x","kind":"rdp"}"#).unwrap();
         assert!(matches!(r, Request::Register(RegisterTunnel { kind: Kind::Rdp, .. })));

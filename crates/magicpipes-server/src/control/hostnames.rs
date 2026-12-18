@@ -10,6 +10,12 @@
 //! name one label under it (`tunnel.exhub.internal`) that has no registration of its own. Each
 //! name gets its own certificate when a tunnel takes it, from Let's Encrypt or, under a
 //! `[[tls.authorities]]` domain, from this server's CA.
+//!
+//! A registration may be marked private when it is made (never afterwards): its names are reached
+//! only through `magicpipes up`, so public DNS need not know them, nothing on them is answered on
+//! a public listener, and no certificate is ordered for them. It takes port, SSH and desktop
+//! tunnels (private ones), which a public registration doesn't; websites on it come later
+//! (docs/PRIVATE-CLIENT.md, step 15d-2) and are refused until then.
 
 use magicpipes_core::error::ErrorCode;
 use magicpipes_core::proto::ErrorBody;
@@ -40,12 +46,16 @@ pub struct HostnameView {
     /// For a wildcard: the tunnels on names under it.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub tunnels: Vec<String>,
-    /// `ready`, `pending` or `failed`; for a wildcard, the worst of its tunnels'.
+    /// `ready`, `pending` or `failed`; for a wildcard, the worst of its tunnels'. `none` for a
+    /// private registration, which needs no certificate.
     pub tls: &'static str,
     /// The `[[tls.authorities]]` domain whose CA issues its certificates, if one does.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub authority: Option<String>,
     pub created_at: String,
+    /// Reached only through `magicpipes up`, never publicly.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub private: bool,
 }
 
 /// `raw` lowercased, if it's a hostname of two labels or more (not an address).
@@ -73,8 +83,10 @@ pub fn tunnel_hostname(cfg: &Config, raw: &str) -> Result<String, String> {
 }
 
 /// Checks a hostname an administrator registers: an exact one, or a wildcard for the names one
-/// label under a domain (`*.exhub.internal`). Returns it lowercased.
-pub fn validate_registration(cfg: &Config, raw: &str) -> Result<String, String> {
+/// label under a domain (`*.exhub.internal`). Returns it lowercased. A `private` one needs no
+/// certificate, so it needn't be one this server can get.
+pub fn validate_registration(cfg: &Config, raw: &str, private: bool) -> Result<String, String> {
+    let issuable = |cfg: &Config, host: &str| if private { Ok(()) } else { issuable(cfg, host) };
     let Some(domain) = raw.trim().strip_prefix("*.") else {
         let h = tunnel_hostname(cfg, raw)?;
         issuable(cfg, &h)?;
@@ -155,6 +167,7 @@ impl ControlPlane {
                 let names: Vec<String> = on_it.iter().map(|t| t.row.name.clone()).collect();
                 let wildcard = wildcard_domain(&h.hostname);
                 let tls = match wildcard {
+                    _ if h.private => CertStatus::Ready,
                     // One certificate for them all, through DNS-01.
                     None => self.certs.status(&h.hostname),
                     Some(_) if self.cfg.tls.dns01_domain_for(&h.hostname).is_some() => self.certs.status(&h.hostname),
@@ -172,21 +185,22 @@ impl ControlPlane {
                     agent_name: h.agent_id.as_deref().and_then(|a| st.dir.agent(a)).map(|a| a.name.clone()),
                     tunnel: if wildcard.is_none() { names.first().cloned() } else { None },
                     tunnels: if wildcard.is_some() { names } else { Vec::new() },
-                    tls: tls.label(),
-                    authority: self.certs.authority_of(&h.hostname),
+                    tls: if h.private { "none" } else { tls.label() },
+                    authority: if h.private { None } else { self.certs.authority_of(&h.hostname) },
                     created_at: rfc3339(h.created_at),
+                    private: h.private,
                 }
             })
             .collect()
     }
 
     /// Registers `hostname` for a user's machines or for a service agent (administrators only),
-    /// and starts its certificate.
-    pub fn create_hostname(&self, who: &Principal, hostname: &str, owner_user_id: Option<&str>, agent_id: Option<&str>) -> Result<HostnameView, ErrorBody> {
+    /// and starts its certificate; or, `private`, orders none.
+    pub fn create_hostname(&self, who: &Principal, hostname: &str, owner_user_id: Option<&str>, agent_id: Option<&str>, private: bool) -> Result<HostnameView, ErrorBody> {
         if !authz::authorize(who, Action::Manage, Resource::Org) {
             return Err(err(ErrorCode::Forbidden, "only administrators register hostnames"));
         }
-        let hostname = validate_registration(&self.cfg, hostname).map_err(|m| err(ErrorCode::InvalidRequest, m))?;
+        let hostname = validate_registration(&self.cfg, hostname, private).map_err(|m| err(ErrorCode::InvalidRequest, m))?;
         match (owner_user_id, agent_id) {
             (Some(user), None) => {
                 if self.store.user(user).map_err(internal)?.is_none() {
@@ -217,16 +231,23 @@ impl ControlPlane {
                 if !same {
                     return Err(err(ErrorCode::InvalidRequest, format!("tunnel '{}' serves {hostname} already, under a wildcard; remove that tunnel first", t.row.name)));
                 }
+                // A website never comes under a private name, nor a port under a public one.
+                if t.row.kind.is_http() == private {
+                    let what = if private { "a website, which a private hostname can't take yet" } else { "through magicpipes up, under a private wildcard" };
+                    return Err(err(ErrorCode::InvalidRequest, format!("tunnel '{}' serves {hostname} already, as {what}; remove that tunnel first", t.row.name)));
+                }
             }
         }
         let created_by = matches!(who, Principal::User { .. }).then(|| who.actor());
-        if !self.store.create_hostname(&hostname, owner_user_id, agent_id, created_by).map_err(internal)? {
+        if !self.store.create_hostname(&hostname, owner_user_id, agent_id, created_by, private).map_err(internal)? {
             return Err(err(ErrorCode::InvalidRequest, format!("'{hostname}' is registered already, or there are {} hostnames", crate::store::MAX_HOSTNAMES)));
         }
-        self.audit(who, "hostname.create", &hostname, owner_user_id.or(agent_id).unwrap_or(""));
+        let detail = format!("{}{}", owner_user_id.or(agent_id).unwrap_or(""), if private { " private" } else { "" });
+        self.audit(who, "hostname.create", &hostname, &detail);
         self.refresh();
         // A wildcard's names get theirs as tunnels take them, unless DNS-01 gets one for them all.
-        if wildcard_domain(&hostname).is_none() || self.cfg.tls.dns01_domain_for(&hostname).is_some() {
+        // A private registration's names are never answered publicly, so they get none.
+        if !private && (wildcard_domain(&hostname).is_none() || self.cfg.tls.dns01_domain_for(&hostname).is_some()) {
             self.certs.ensure(&hostname);
         }
         self.hostnames(who).into_iter().find(|h| h.hostname == hostname).ok_or_else(|| err(ErrorCode::Internal, "hostname not found after creating it"))
@@ -275,37 +296,50 @@ mod tests {
     fn hostnames_are_checked() {
         let acme = cfg("acme", "");
         for (raw, want) in [("Shop.Example.org.", "shop.example.org"), ("sonasora.com", "sonasora.com"), ("a.b.t.example.com", "a.b.t.example.com")] {
-            assert_eq!(validate_registration(&acme, raw).unwrap(), want, "{raw}");
+            assert_eq!(validate_registration(&acme, raw, false).unwrap(), want, "{raw}");
         }
         for bad in ["localhost", "-x.example.org", "x-.example.org", "a..b", "1.2.3.4", "ex ample.org", "example.com", "t.example.com", "app.t.example.com", "é.example.org"] {
-            assert!(validate_registration(&acme, bad).is_err(), "{bad}");
+            assert!(validate_registration(&acme, bad, false).is_err(), "{bad}");
         }
-        assert!(validate_registration(&acme, &format!("{}.org", "a".repeat(64))).is_err());
+        assert!(validate_registration(&acme, &format!("{}.org", "a".repeat(64)), false).is_err());
         let dev = cfg("dev-ca", "");
-        assert!(validate_registration(&dev, "sonasora.com").is_err(), "the dev CA can't issue it");
-        assert!(validate_registration(&dev, "shop.app.t.example.com").is_ok());
+        assert!(validate_registration(&dev, "sonasora.com", false).is_err(), "the dev CA can't issue it");
+        assert!(validate_registration(&dev, "shop.app.t.example.com", false).is_ok());
     }
 
     #[test]
     fn wildcards_cover_a_domain_one_label_down() {
         let acme = cfg("acme", "");
-        assert_eq!(validate_registration(&acme, " *.Exhub.Example.ORG. ").unwrap(), "*.exhub.example.org");
-        assert_eq!(validate_registration(&acme, "*.app.t.example.com").unwrap(), "*.app.t.example.com", "names two labels under the base domain");
+        assert_eq!(validate_registration(&acme, " *.Exhub.Example.ORG. ", false).unwrap(), "*.exhub.example.org");
+        assert_eq!(validate_registration(&acme, "*.app.t.example.com", false).unwrap(), "*.app.t.example.com", "names two labels under the base domain");
         for bad in ["*.t.example.com", "*.org", "*.*.example.org", "*", "*.", "a.*.example.org", "*.1.2.3.4", "**.example.org"] {
-            assert!(validate_registration(&acme, bad).is_err(), "{bad}");
+            assert!(validate_registration(&acme, bad, false).is_err(), "{bad}");
         }
         // A tunnel asks for an exact name, never the wildcard itself.
         assert!(tunnel_hostname(&acme, "*.exhub.example.org").is_err());
         assert_eq!(tunnel_hostname(&acme, "Tunnel.Exhub.Example.org").unwrap(), "tunnel.exhub.example.org");
     }
 
+    /// A private registration needs no certificate, so any domain will do, but it is checked as
+    /// any registration is otherwise.
+    #[test]
+    fn a_private_registration_needs_no_certificate() {
+        let dev = cfg("dev-ca", "");
+        assert!(validate_registration(&dev, "*.home.example", false).is_err(), "the control: the dev CA can't issue it");
+        assert_eq!(validate_registration(&dev, "*.Home.Example", true).unwrap(), "*.home.example");
+        assert_eq!(validate_registration(&dev, "db.home.example", true).unwrap(), "db.home.example");
+        for bad in ["*.t.example.com", "app.t.example.com", "example.com", "*.org", "1.2.3.4", "localhost"] {
+            assert!(validate_registration(&dev, bad, true).is_err(), "{bad}");
+        }
+    }
+
     #[test]
     fn an_authority_issues_for_its_domain_whatever_the_mode() {
         let authority = "[[tls.authorities]]\ndomain = \"exhub.internal\"";
         let dev = cfg("dev-ca", authority);
-        assert!(validate_registration(&dev, "*.exhub.internal").is_ok(), "the authority issues, not the dev CA");
-        assert!(validate_registration(&dev, "a.b.exhub.internal").is_ok());
-        assert!(validate_registration(&dev, "*.other.internal").is_err());
+        assert!(validate_registration(&dev, "*.exhub.internal", false).is_ok(), "the authority issues, not the dev CA");
+        assert!(validate_registration(&dev, "a.b.exhub.internal", false).is_ok());
+        assert!(validate_registration(&dev, "*.other.internal", false).is_err());
         // A closed network: authorities for the server's own names, and no Let's Encrypt.
         let mut closed: Config = toml::from_str(
             "base_domain = \"t.exhub.internal\"\n[management]\nhostname = \"mp.exhub.internal\"\n[[tls.authorities]]\ndomain = \"exhub.internal\"",
@@ -313,8 +347,8 @@ mod tests {
         .unwrap();
         closed.public.http_listen = None;
         closed.validate().unwrap();
-        assert!(validate_registration(&closed, "*.lab.exhub.internal").is_ok());
-        let said = validate_registration(&closed, "shop.example.com").unwrap_err();
+        assert!(validate_registration(&closed, "*.lab.exhub.internal", false).is_ok());
+        let said = validate_registration(&closed, "shop.example.com", false).unwrap_err();
         assert!(said.contains("no certificates from Let's Encrypt"), "{said}");
     }
 }

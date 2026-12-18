@@ -1,7 +1,7 @@
 //! Apps: everything a person may open, and how each tunnel looks there (docs/ROADMAP.md, "Apps").
 
 use magicpipes_core::error::ErrorCode;
-use magicpipes_core::proto::{ErrorBody, Kind, Visibility};
+use magicpipes_core::proto::{ErrorBody, Kind, PRIVATE_NAMES_PROTOCOL, Visibility};
 use serde::Serialize;
 
 use super::{ControlPlane, State, TunnelRecord, err, internal};
@@ -93,8 +93,16 @@ pub struct AppView {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub port: Option<u16>,
     /// `magicpipes up` can carry it: a private TCP or UDP tunnel, a desktop or an SSH tunnel,
-    /// exactly what a connection with a connect pass is given (`data::connect`).
+    /// exactly what a connection with a connect pass is given (`data::connect`); see
+    /// [`for_protocol`] for what an older client is told.
     pub reach: bool,
+    /// Its full hostname, where `magicpipes up` names it, for a client of protocol 16 or more
+    /// ([`for_protocol`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    /// Its hostname, whoever asks.
+    #[serde(skip)]
+    pub hostname: String,
     /// A terminal anyone may type into opens only from the full link its machine prints.
     pub needs_link: bool,
     pub status: AppStatus,
@@ -183,6 +191,8 @@ impl ControlPlane {
             command,
             port: usual_port(row.kind, &row.target),
             reach: reachable(row.kind, row.public_port),
+            host: None,
+            hostname: row.hostname.clone(),
             needs_link: writable_shell,
             status,
             mine: me.is_some() && owner == me,
@@ -223,6 +233,19 @@ impl ControlPlane {
         let detail = format!("title={:?} description={:?}", title.as_deref().unwrap_or(""), description.as_deref().unwrap_or(""));
         self.audit(who, "tunnel.appearance", id, &detail);
         Ok(true)
+    }
+}
+
+/// The Apps list as a client that says `protocol` reads it (`X-MagicPipes-Protocol`, none: 1). From
+/// [`PRIVATE_NAMES_PROTOCOL`] on, each app's `host`. An older one (15c's `up`) names every app
+/// `<name>.<domain>`, so an app at any other hostname (a private name) isn't offered to it.
+pub fn for_protocol(apps: &mut [AppView], protocol: u32, base_domain: &str) {
+    for a in apps {
+        if protocol >= PRIVATE_NAMES_PROTOCOL {
+            a.host = Some(a.hostname.clone());
+        } else if a.hostname.strip_suffix(base_domain).and_then(|h| h.strip_suffix('.')) != Some(a.name.as_str()) {
+            a.reach = false;
+        }
     }
 }
 
@@ -279,6 +302,43 @@ mod tests {
         assert_eq!(target_port("unix:/run/pg.sock"), None);
         assert_eq!(Category::parse("desktop"), Some(Category::Desktop));
         assert_eq!(Category::parse("nope"), None);
+    }
+
+    /// A client of protocol 16 is told each app's hostname; an older one isn't offered an app it
+    /// would give the wrong name.
+    #[test]
+    fn an_older_client_isnt_offered_an_app_on_a_private_name() {
+        let app = |name: &str, hostname: &str| AppView {
+            name: name.into(),
+            title: name.into(),
+            description: None,
+            kind: Kind::Tcp,
+            category: Category::Port,
+            url: None,
+            command: None,
+            port: Some(5432),
+            reach: true,
+            host: None,
+            hostname: hostname.into(),
+            needs_link: false,
+            status: AppStatus::Ok,
+            mine: true,
+            visibility: Visibility::Private,
+            owner_email: None,
+            glyph: Glyph::Tcp,
+        };
+        let list = || vec![app("db", "db.t.example.com"), app("pg", "pg.home.example"), app("x", "x.t.example.com.evil")];
+        let mut new = list();
+        for_protocol(&mut new, PRIVATE_NAMES_PROTOCOL, "t.example.com");
+        assert!(new.iter().all(|a| a.reach && a.host.as_deref() == Some(a.hostname.as_str())));
+        let json = serde_json::to_value(&new[1]).unwrap();
+        assert_eq!((json["host"].as_str(), json.get("hostname")), (Some("pg.home.example"), None));
+        for protocol in [1, 15] {
+            let mut old = list();
+            for_protocol(&mut old, protocol, "t.example.com");
+            assert_eq!(old.iter().map(|a| a.reach).collect::<Vec<_>>(), [true, false, false], "{protocol}");
+            assert!(old.iter().all(|a| a.host.is_none()) && serde_json::to_value(&old[0]).unwrap().get("host").is_none());
+        }
     }
 
     #[test]

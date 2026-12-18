@@ -510,14 +510,14 @@ async fn custom_hostnames_are_assigned_by_administrators() {
 
     // Only administrators register, for one user or one service agent, and only real hostnames.
     let shop = "shop.app.t.example.test";
-    assert!(f.cp.create_hostname(&as_member(&ann), shop, Some(&ann.id), None).unwrap_err().is(ErrorCode::Forbidden));
-    assert!(f.cp.create_hostname(&admin, "app.t.example.test", Some(&ann.id), None).unwrap_err().is(ErrorCode::InvalidRequest), "a tunnel name");
-    assert!(f.cp.create_hostname(&admin, shop, None, None).unwrap_err().is(ErrorCode::InvalidRequest));
-    assert!(f.cp.create_hostname(&admin, shop, None, Some(&anns)).unwrap_err().is(ErrorCode::InvalidRequest), "a personal machine: assign its owner");
-    let view = f.cp.create_hostname(&admin, "Shop.App.T.Example.Test.", Some(&ann.id), None).unwrap();
+    assert!(f.cp.create_hostname(&as_member(&ann), shop, Some(&ann.id), None, false).unwrap_err().is(ErrorCode::Forbidden));
+    assert!(f.cp.create_hostname(&admin, "app.t.example.test", Some(&ann.id), None, false).unwrap_err().is(ErrorCode::InvalidRequest), "a tunnel name");
+    assert!(f.cp.create_hostname(&admin, shop, None, None, false).unwrap_err().is(ErrorCode::InvalidRequest));
+    assert!(f.cp.create_hostname(&admin, shop, None, Some(&anns), false).unwrap_err().is(ErrorCode::InvalidRequest), "a personal machine: assign its owner");
+    let view = f.cp.create_hostname(&admin, "Shop.App.T.Example.Test.", Some(&ann.id), None, false).unwrap();
     assert_eq!((view.hostname.as_str(), view.owner_email.as_deref(), view.tunnel.as_deref()), (shop, Some("ann@example.com"), None));
-    assert!(f.cp.create_hostname(&admin, shop, Some(&bob.id), None).unwrap_err().is(ErrorCode::InvalidRequest), "registered already");
-    f.cp.create_hostname(&admin, "api.app.t.example.test", None, Some(&ci)).unwrap();
+    assert!(f.cp.create_hostname(&admin, shop, Some(&bob.id), None, false).unwrap_err().is(ErrorCode::InvalidRequest), "registered already");
+    f.cp.create_hostname(&admin, "api.app.t.example.test", None, Some(&ci), false).unwrap();
     assert_eq!(f.cp.hostnames(&as_member(&ann)).len(), 1, "members see their own");
     assert_eq!(f.cp.hostnames(&admin).len(), 2);
 
@@ -564,7 +564,7 @@ async fn a_wildcard_lets_its_owner_use_each_name_under_it() {
     let (anns, bobs) = (enroll(laptop_of(&ann.id)), enroll(laptop_of(&bob.id)));
     let on = |host: &str| RegisterTunnel { name: None, hostname: Some(host.into()), visibility: Some(Visibility::Public), ..http("x") };
 
-    let view = f.cp.create_hostname(&admin, "*.Exhub.Internal", Some(&ann.id), None).unwrap();
+    let view = f.cp.create_hostname(&admin, "*.Exhub.Internal", Some(&ann.id), None, false).unwrap();
     assert_eq!((view.hostname.as_str(), view.authority.as_deref(), view.tls), ("*.exhub.internal", Some("exhub.internal"), "ready"));
 
     // Any name one label under it, for her machines only, each with its own certificate from the
@@ -581,8 +581,8 @@ async fn a_wildcard_lets_its_owner_use_each_name_under_it() {
     assert_eq!((listed[0].tunnels.as_slice(), listed[0].tunnel.as_deref()), (["tunnel".to_string(), "wiki".to_string()].as_slice(), None));
 
     // An exact registration under it wins, but can't take a name one of her tunnels has.
-    assert!(f.cp.create_hostname(&admin, "wiki.exhub.internal", Some(&bob.id), None).unwrap_err().is(ErrorCode::InvalidRequest));
-    f.cp.create_hostname(&admin, "shop.exhub.internal", Some(&bob.id), None).unwrap();
+    assert!(f.cp.create_hostname(&admin, "wiki.exhub.internal", Some(&bob.id), None, false).unwrap_err().is(ErrorCode::InvalidRequest));
+    f.cp.create_hostname(&admin, "shop.exhub.internal", Some(&bob.id), None, false).unwrap();
     assert!(f.cp.register(&anns, None, &on("shop.exhub.internal")).unwrap_err().is(ErrorCode::NotFound));
     let shop = f.cp.register(&bobs, None, &on("shop.exhub.internal")).unwrap();
 
@@ -591,6 +591,88 @@ async fn a_wildcard_lets_its_owner_use_each_name_under_it() {
     assert!(f.data.lookup("tunnel.exhub.internal").is_none() && f.data.lookup("wiki.exhub.internal").is_none());
     assert!(f.data.lookup("shop.exhub.internal").is_some() && f.cp.tunnel(&admin, &shop.id).is_some());
     assert_eq!(f.cp.hostnames(&admin).len(), 1);
+}
+
+/// A private registration (phase 15d-1) takes private port, SSH and desktop tunnels, named by
+/// their first label, and never a website (until 15d-2) or a public port; a public one takes
+/// websites only. Nothing on it is routed or given a certificate, a hostname is served by one
+/// tunnel of any kind, and removing the registration removes its tunnels whatever their kind.
+#[tokio::test]
+async fn a_private_name_takes_what_up_reaches_and_nothing_public() {
+    use magicpipes_core::proto::{Kind, Visibility};
+
+    use crate::authz::Role;
+    use crate::certs::CertStatus;
+    use crate::control::EnrollmentOptions;
+    let dir = std::env::temp_dir().join(format!("mp-control-{}", secret::random_string(8)));
+    std::fs::create_dir_all(&dir).unwrap();
+    // An authority that would issue for the private names at once, if anything ordered them.
+    let f = fixture_in(dir, "[[tls.authorities]]\ndomain = \"home.example\"");
+    let admin = Principal::AdminToken;
+    let (ann, _) = f.cp.create_user(&admin, "ann@example.com", "", Role::Member, Some("correct horse battery")).await.unwrap();
+    let (bob, _) = f.cp.create_user(&admin, "bob@example.com", "", Role::Member, Some("correct horse battery")).await.unwrap();
+    let laptop_of = |id: &str| EnrollmentOptions { owner_user_id: Some(id.to_string()), ..Default::default() };
+    let enroll = |opts| f.cp.enroll(&EnrollRequest { enrollment_token: f.cp.create_enrollment(&admin, opts).unwrap(), agent_name: "m".into() }).unwrap().agent_id;
+    let (anns, anns_pc, bobs) = (enroll(laptop_of(&ann.id)), enroll(laptop_of(&ann.id)), enroll(laptop_of(&bob.id)));
+
+    // Registered private, under any domain (no certificate is needed), and said so.
+    let view = f.cp.create_hostname(&admin, "*.Home.Example", Some(&ann.id), None, true).unwrap();
+    assert_eq!((view.hostname.as_str(), view.private, view.tls, view.authority.as_deref()), ("*.home.example", true, "none", None));
+    f.cp.create_hostname(&admin, "nas.lab.example", Some(&ann.id), None, true).unwrap();
+    f.cp.create_hostname(&admin, "shop.app.t.example.test", Some(&ann.id), None, false).unwrap();
+    let json = serde_json::to_value(f.cp.hostnames(&admin)).unwrap();
+    let private_of = |h: &str| json.as_array().unwrap().iter().find(|v| v["hostname"] == h).map(|v| v.get("private").cloned());
+    assert_eq!((private_of("*.home.example"), private_of("shop.app.t.example.test")), (Some(Some(serde_json::json!(true))), Some(None)), "a public one says nothing");
+
+    let port = |kind: Kind, host: &str| RegisterTunnel { name: None, kind, target: "tcp://127.0.0.1:5432".into(), hostname: Some(host.into()), ..http("x") };
+    // Not hers, and not registered: "not found", as for a website.
+    assert!(f.cp.register(&bobs, None, &port(Kind::Tcp, "db.home.example")).unwrap_err().is(ErrorCode::NotFound));
+    assert!(f.cp.register(&anns, None, &port(Kind::Tcp, "db.other.example")).unwrap_err().is(ErrorCode::NotFound));
+    // A website on it waits for 15d-2; a public port, or a port on a public name, is refused.
+    assert!(f.cp.register(&anns, None, &RegisterTunnel { name: None, hostname: Some("wiki.home.example".into()), ..http("x") }).unwrap_err().is(ErrorCode::Unsupported));
+    for public in [
+        RegisterTunnel { visibility: Some(Visibility::Public), ..port(Kind::Tcp, "db.home.example") },
+        RegisterTunnel { remote_port: Some(21000), ..port(Kind::Tcp, "db.home.example") },
+        RegisterTunnel { allow: vec!["10.0.0.0/8".into()], ..port(Kind::Udp, "db.home.example") },
+        port(Kind::Tcp, "shop.app.t.example.test"),
+    ] {
+        assert!(f.cp.register(&anns, None, &public).unwrap_err().is(ErrorCode::InvalidRequest), "{public:?}");
+    }
+    // Named by its first label, and nothing else.
+    let e = f.cp.register(&anns, None, &RegisterTunnel { name: Some("pg".into()), ..port(Kind::Tcp, "db.home.example") }).unwrap_err();
+    assert!(e.is(ErrorCode::InvalidName) && e.message.contains("first label"), "{e:?}");
+
+    // Private without being asked, at its hostname, and reached through `up` only.
+    let db = f.cp.register(&anns, None, &port(Kind::Tcp, "DB.home.example")).unwrap();
+    assert_eq!((db.name.as_str(), db.hostname.as_str(), db.visibility, db.public_port), ("db", "db.home.example", Some(Visibility::Private), None));
+    assert_eq!(db.public_url, "db.home.example:5432", "where `up` puts it");
+    let dns = f.cp.register(&anns, None, &RegisterTunnel { target: "udp://127.0.0.1:53".into(), ..port(Kind::Udp, "nas.lab.example") }).unwrap();
+    assert_eq!((dns.name.as_str(), dns.hostname.as_str()), ("nas", "nas.lab.example"));
+    let pc = f.cp.register(&anns_pc, None, &RegisterTunnel { target: "127.0.0.1:3389".into(), ..port(Kind::Rdp, "pc.home.example") }).unwrap();
+    assert_eq!(pc.visibility, Some(Visibility::Private));
+    assert!(!f.cp.register(&anns, None, &port(Kind::Tcp, "db.home.example")).unwrap().created, "adding it again finds it");
+    // Nothing on a private name is routed by hostname, and no certificate is ordered for it. The
+    // control: a public name the same authority issues for has its certificate by now.
+    f.cp.create_hostname(&admin, "www.home.example", Some(&bob.id), None, false).unwrap();
+    assert_eq!(f.cp.certs.wait("www.home.example", Duration::from_secs(10)).await, CertStatus::Ready);
+    for h in ["db.home.example", "nas.lab.example", "pc.home.example"] {
+        assert!(f.data.lookup(h).is_none() && f.cp.certs.resolver().lookup(h).is_none(), "{h}");
+    }
+    // One tunnel per hostname, of any kind; and its name is taken.
+    assert!(f.cp.register(&anns_pc, None, &RegisterTunnel { target: "127.0.0.1:5900".into(), ..port(Kind::Vnc, "db.home.example") }).is_err());
+    assert!(f.cp.register(&anns_pc, None, &RegisterTunnel { name: Some("db".into()), ..http("x") }).unwrap_err().is(ErrorCode::NameTaken));
+    // A public exact name can't be registered over a port's private one.
+    assert!(f.cp.create_hostname(&admin, "db.home.example", Some(&ann.id), None, false).unwrap_err().is(ErrorCode::InvalidRequest));
+    let apps = f.cp.apps(&Principal::User { id: ann.id.clone(), role: Role::Member, tags: ann.personal_tag.clone().into_iter().collect() });
+    let db_app = apps.iter().find(|a| a.name == "db").unwrap();
+    assert_eq!((db_app.hostname.as_str(), db_app.command.as_deref(), db_app.reach), ("db.home.example", Some("db.home.example:5432"), true));
+
+    // Removing the wildcard removes its port and desktop tunnels, not the exact name's.
+    assert!(f.cp.delete_hostname(&admin, "*.home.example").unwrap());
+    assert!(f.cp.tunnel(&admin, &db.id).is_none() && f.cp.tunnel(&admin, &pc.id).is_none());
+    assert!(f.cp.tunnel(&admin, &dns.id).is_some());
+    assert!(f.cp.delete_hostname(&admin, "nas.lab.example").unwrap());
+    assert!(f.cp.tunnel(&admin, &dns.id).is_none());
 }
 
 #[tokio::test]

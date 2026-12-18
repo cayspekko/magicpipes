@@ -524,8 +524,9 @@ impl ControlPlane {
         let mut wanted: std::collections::HashSet<&str> =
             st.tunnels.values().filter(|t| t.row.kind.is_http()).map(|t| t.row.hostname.as_str()).collect();
         // Registered hostnames keep their certificates without a tunnel, ready for one; a
-        // wildcard's names, only while a tunnel has them.
-        wanted.extend(st.dir.hostnames().map(|h| h.hostname.as_str()).filter(|h| !h.starts_with("*.")));
+        // wildcard's names, only while a tunnel has them. A private one's names are never answered
+        // publicly, so they have none.
+        wanted.extend(st.dir.hostnames().filter(|h| !h.private).map(|h| h.hostname.as_str()).filter(|h| !h.starts_with("*.")));
         wanted.insert(&self.cfg.management.hostname);
         self.certs.set_wanted(&wanted);
     }

@@ -78,6 +78,32 @@ pub(super) fn reach_address(row: &TunnelRow) -> String {
     }
 }
 
+/// What a tunnel on the custom hostname `h` may be, under a registration that is `private` or not
+/// (`no_allow`: it asks for no allow-list). Under a private one, what `magicpipes up` reaches: a
+/// private port, SSH or desktop tunnel, with no public port; a website there comes with step 15d-2.
+/// Under a public one, websites only: a public port is reached at the server's own address and port.
+fn name_rules(req: &RegisterTunnel, h: &str, private: bool, no_allow: bool) -> Result<(), ErrorBody> {
+    match (req.kind, private) {
+        (Kind::Http, false) => Ok(()),
+        (Kind::Http, true) => Err(err(
+            ErrorCode::Unsupported,
+            format!("{h} is a private hostname, and websites on private hostnames aren't supported yet; use it for a port, SSH or desktop tunnel"),
+        )),
+        (kind, false) => Err(err(
+            ErrorCode::InvalidRequest,
+            format!(
+                "{h} is a public hostname, which only websites take; a {kind} tunnel takes a hostname only under one an administrator registered as private, \
+                 since people reach it with `magicpipes up`"
+            ),
+        )),
+        (kind, true) if req.remote_port.is_some() || !no_allow => Err(err(
+            ErrorCode::InvalidRequest,
+            format!("a {kind} tunnel on a private hostname has no public port, so --remote-port and --allow-cidr don't apply; people reach it with `magicpipes up`"),
+        )),
+        (_, true) => Ok(()),
+    }
+}
+
 /// A private TCP or UDP tunnel's public port: none, so nothing that applies to one.
 fn private_port(allow: &[String], remote_port: Option<u16>) -> Result<Option<u16>, ErrorBody> {
     if remote_port.is_some() || !allow.is_empty() {
@@ -104,7 +130,10 @@ impl ControlPlane {
     /// agent's own), or anyone's personal tag, to share with that person. The registration then
     /// adds the owner's personal tag, so the owner can open it. That is this function's policy,
     /// not a rule of the model: `authorize` sees only the tunnel's tags.
-    fn requested_access(&self, st: &State, agent_id: &str, conn: Option<u64>, req: &RegisterTunnel, existing: Option<&TunnelRow>) -> Result<Access, ErrorBody> {
+    ///
+    /// On a private name (`private_name`) a new tunnel is private without being asked, and is
+    /// refused anything else: its name is reached only through `magicpipes up`.
+    fn requested_access(&self, st: &State, agent_id: &str, conn: Option<u64>, req: &RegisterTunnel, existing: Option<&TunnelRow>, private_name: bool) -> Result<Access, ErrorBody> {
         // An agent missing from the directory (it couldn't be reloaded) gets the narrowest
         // settings, never the widest.
         let (allow_public, default_private) = st.dir.agent(agent_id).map_or((false, true), |a| (a.allow_public, a.default_private));
@@ -127,8 +156,9 @@ impl ControlPlane {
                     "this machine's tunnels are private by default, which this version of magicpipes doesn't support; upgrade magicpipes on it",
                 ));
             }
-            // The gateway and remote desktops only let people in through a tag.
-            (None, None) if req.kind == Kind::Ssh || req.kind.is_desktop() => (Visibility::Private, Vec::new()),
+            // The gateway and remote desktops only let people in through a tag, and a private name
+            // only through `magicpipes up`.
+            (None, None) if req.kind == Kind::Ssh || req.kind.is_desktop() || private_name => (Visibility::Private, Vec::new()),
             // Agents from before private ports ask for an allow-list (or anyone) with every new port,
             // which they open to the public; and an allow-list is only for a public port.
             (None, None) if req.kind.has_port() && (protocol < 6 || !req.allow.is_empty()) => (Visibility::Public, Vec::new()),
@@ -148,6 +178,12 @@ impl ControlPlane {
             (Some(v), _) => (v, tags::normalize_list(&req.tags).map_err(invalid)?),
         };
         match visibility {
+            Visibility::Public if private_name => {
+                return Err(err(
+                    ErrorCode::InvalidRequest,
+                    "a tunnel on a private hostname is private: people reach it only with `magicpipes up`, so leave out --public",
+                ));
+            }
             Visibility::Public if req.kind == Kind::Ssh => {
                 return Err(err(ErrorCode::InvalidRequest, "SSH tunnels are always private. For a port anyone can reach, use --tcp"));
             }
@@ -194,9 +230,6 @@ impl ControlPlane {
         let allow: Vec<String> = asked.iter().map(ToString::to_string).collect();
         let custom = match &req.hostname {
             None => None,
-            Some(_) if !req.kind.is_http() => {
-                return Err(err(ErrorCode::InvalidRequest, "a custom hostname applies only to HTTP tunnels"));
-            }
             Some(h) => Some(super::hostnames::tunnel_hostname(&self.cfg, h).map_err(|m| err(ErrorCode::InvalidRequest, m))?),
         };
         match req.kind {
@@ -224,6 +257,16 @@ impl ControlPlane {
         {
             return Err(err(ErrorCode::NotFound, format!("the hostname '{h}' isn't assigned to this machine; an administrator assigns hostnames")));
         }
+        // Under a private registration: what `magicpipes up` reaches, and nothing on a public
+        // listener. Under a public one: websites only.
+        let private_name = match &custom {
+            Some(h) => {
+                let private = st.registration_for(h).is_none_or(|r| r.private);
+                name_rules(req, h, private, allow.is_empty())?;
+                private
+            }
+            None => false,
+        };
 
         let existing = match (&req.id, &req.name, &custom) {
             (Some(id), _, _) => match st.tunnels.get(id) {
@@ -256,7 +299,7 @@ impl ControlPlane {
                     format!("tunnel '{}' is served at {}; remove it first to move it to {h}", row.name, row.hostname),
                 ));
             }
-            let (visibility, tags) = self.requested_access(&st, agent_id, conn, req, Some(&row))?;
+            let (visibility, tags) = self.requested_access(&st, agent_id, conn, req, Some(&row), private_name)?;
             // A registration never widens a private tunnel to anyone: whoever holds a copy of the
             // machine's token could, and the people it's shared with trust its hostname as private.
             // Public to private narrows, so it stays allowed in place.
@@ -366,10 +409,25 @@ impl ControlPlane {
             return Err(err(ErrorCode::LimitReached, format!("you may have at most {max} tunnels on this server across your machines; remove one you no longer use")));
         }
         let taken = |n: &str| st.tunnels.values().any(|t| t.row.name == n);
-        let name = match &req.name {
-            Some(n) => names::validate(n).map_err(|m| err(ErrorCode::InvalidName, m))?,
+        let name = match (&req.name, custom.as_deref()) {
+            // A port, SSH or desktop tunnel on a hostname is named by its first label, which
+            // `magicpipes up` and `connect` find it by.
+            (asked, Some(h)) if !req.kind.is_http() => {
+                let label = h.split('.').next().unwrap_or_default();
+                let name = names::validate(label).ok().filter(|n| n == label).ok_or_else(|| {
+                    err(ErrorCode::InvalidName, format!("a {} tunnel on a hostname is named by its first label, and '{label}' can't be a tunnel's name; choose another hostname", req.kind))
+                })?;
+                if asked.as_deref().is_some_and(|a| names::validate(a).ok().as_deref() != Some(label)) {
+                    return Err(err(ErrorCode::InvalidName, format!("a {} tunnel on {h} is named {label}, its first label: leave out --name, or give that", req.kind)));
+                }
+                if taken(&name) {
+                    return Err(err(ErrorCode::NameTaken, format!("the name '{name}' (the first label of {h}) is used by another tunnel; choose a hostname whose first label is free")));
+                }
+                name
+            }
+            (Some(n), _) => names::validate(n).map_err(|m| err(ErrorCode::InvalidName, m))?,
             // On a custom hostname, its first label when free (shop.example.com: `shop`).
-            None => custom
+            (None, _) => custom
                 .as_deref()
                 .and_then(|h| h.split('.').next())
                 .and_then(|l| names::validate(l).ok())
@@ -411,7 +469,7 @@ impl ControlPlane {
                 }
             }
         }
-        let (visibility, tags) = self.requested_access(&st, agent_id, conn, req, None)?;
+        let (visibility, tags) = self.requested_access(&st, agent_id, conn, req, None, private_name)?;
         // A name removed lately is kept for whoever had it, and a private one stays private.
         self.check_holds(&st, agent_id, &name, &hostname, visibility)?;
         let public_port = match (req.kind.has_port(), visibility, req.remote_port) {

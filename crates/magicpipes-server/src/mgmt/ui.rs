@@ -83,6 +83,7 @@ done_messages! {
     HostnameCovered "hostname-covered" "Hostname registered. It uses the certificate you added.",
     HostnameFromAuthority "hostname-from-authority" "Hostname registered. Its certificate is from this server's CA.",
     WildcardRegistered "wildcard-registered" "Wildcard registered. Each name under it gets a certificate when a tunnel takes it.",
+    PrivateHostnameRegistered "private-hostname-registered" "Private hostname registered. Its names lead to tunnels only through magicpipes up.",
     HostnameRemoved "hostname-removed" "Registration removed, with the tunnels it allowed.",
     NameReleased "name-released" "Name released. Anyone may take it now.",
     SignInSaved "sign-in-saved" "Saved. It applies from the next sign-in.",

@@ -544,6 +544,14 @@ const MIGRATIONS: &[&str] = &[
     CREATE INDEX held_names_user ON held_names(holder_user_id);
     CREATE INDEX held_names_agent ON held_names(holder_agent_id);
     "#,
+    // 22: private names (docs/PRIVATE-CLIENT.md, phase 15d): a registration marked private when
+    // it is made, whose names are reached only through `magicpipes up`, and which takes port, SSH
+    // and desktop tunnels. Public for every registration already there. A release before this one
+    // ignores the column and treats every registration as public: it refuses a port tunnel on one
+    // and orders a certificate for an exact private name it registered nothing for.
+    r#"
+    ALTER TABLE hostnames ADD COLUMN private INTEGER NOT NULL DEFAULT 0;
+    "#,
 ];
 
 fn migrate(conn: &mut Connection) -> anyhow::Result<()> {
