@@ -1335,18 +1335,8 @@ async fn list(out: Output) -> Result<(), ErrorInfo> {
     } else if tunnels.is_empty() {
         println!("No tunnels. Create one with: magicpipes add <port>");
     } else {
-        let width = |field: &str, heading: &str| tunnels.iter().map(|t| shown_str(&t[field]).chars().count()).max().unwrap_or(0).max(heading.len());
-        let (w, u, l) = (width("name", "NAME"), width("public_url", "URL"), width("target", "TARGET"));
-        println!("{:<w$}  {:<u$}  {:<l$}  {:<7}  STATUS", "NAME", "URL", "TARGET", "ACCESS");
-        for t in &tunnels {
-            println!(
-                "{:<w$}  {:<u$}  {:<l$}  {:<7}  {}",
-                shown_str(&t["name"]),
-                shown_str(&t["public_url"]),
-                shown_str(&t["target"]),
-                shown(t["visibility"].as_str().unwrap_or("-")),
-                shown_str(&t["status"]),
-            );
+        for line in tunnel_lines(&tunnels) {
+            println!("{line}");
         }
     }
     if let Some(apps) = up["apps"].as_array() {
@@ -1379,6 +1369,27 @@ async fn list(out: Output) -> Result<(), ErrorInfo> {
 
 /// Apps as `list` shows them: where each is, its kind, its title, and whether it's offline. Not up,
 /// an app is at its name and the port it will have.
+/// `list`'s table of tunnels, a heading first: each column as wide as its widest value, the level
+/// ("protected" the longest) included.
+fn tunnel_lines(tunnels: &[Value]) -> Vec<String> {
+    let access = |t: &Value| shown(t["visibility"].as_str().unwrap_or("-")).into_owned();
+    let width = |field: &str, heading: &str| tunnels.iter().map(|t| shown_str(&t[field]).chars().count()).max().unwrap_or(0).max(heading.len());
+    let (w, u, l) = (width("name", "NAME"), width("public_url", "URL"), width("target", "TARGET"));
+    let a = tunnels.iter().map(|t| access(t).chars().count()).max().unwrap_or(0).max("ACCESS".len());
+    let mut lines = vec![format!("{:<w$}  {:<u$}  {:<l$}  {:<a$}  STATUS", "NAME", "URL", "TARGET", "ACCESS")];
+    for t in tunnels {
+        lines.push(format!(
+            "{:<w$}  {:<u$}  {:<l$}  {:<a$}  {}",
+            shown_str(&t["name"]),
+            shown_str(&t["public_url"]),
+            shown_str(&t["target"]),
+            access(t),
+            shown_str(&t["status"]),
+        ));
+    }
+    lines
+}
+
 fn print_apps(apps: &[Value]) {
     for line in app_lines(apps) {
         println!("{line}");
@@ -1574,6 +1585,16 @@ mod tests {
 
     /// Every line names its app: by its name under the domain, or, where an app has only an
     /// address, by its name first, in a column as wide as the longest.
+    #[test]
+    fn the_tunnel_table_keeps_its_columns_whatever_the_level() {
+        let t = |name: &str, level: &str| json!({ "name": name, "public_url": format!("https://{name}.t.example.com"), "target": "http://127.0.0.1:8080", "visibility": level, "status": "connected" });
+        let lines = tunnel_lines(&[t("wiki", "private"), t("board", "protected"), t("www", "public")]);
+        assert_eq!(lines.len(), 4);
+        let status_at: Vec<Option<usize>> = lines.iter().map(|l| l.find("connected").or_else(|| l.find("STATUS"))).collect();
+        assert!(status_at.iter().all(|at| at.is_some() && *at == status_at[0]), "{lines:#?}");
+        assert!(lines[2].contains("  protected  connected"), "{lines:#?}");
+    }
+
     #[test]
     fn every_app_line_names_its_app() {
         let long = "warehouse-reporting-replica-eu-central-1";
