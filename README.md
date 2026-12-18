@@ -977,7 +977,8 @@ open https://wiki.home.example while magicpipes up is running." Its certificate 
 somewhere that needs no public check, since nothing reaches the server under that name from
 outside: a `[tls.dns01]` wildcard, a `[[tls.authorities]]` domain or a certificate an administrator
 brought (otherwise `unsupported`, with the reason; the development CA vouches only for the server's
-own names). Such a site accepts from other sites a link someone follows and nothing else (no
+own names). Its name is never sent to a public CA: if that certificate is removed later, the site's
+certificate shows as failed, with the reason, until there is another. Such a site accepts from other sites a link someone follows and nothing else (no
 frames, images, scripts or requests in the background), unless it was added with
 `--allow-cross-site`. A connection to it counts among the person's 64 through `up` and ends with
 their access: the pass expiring, signing out everywhere, a tag taken away. This version of `up` lists

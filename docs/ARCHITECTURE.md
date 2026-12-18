@@ -679,7 +679,11 @@ registration never takes it away (`public_not_allowed`: removing and adding it a
 someone makes on purpose). A new one on a private name needs a certificate the server can present
 with no public check (`CertManager::presents_privately`: a `[tls.dns01]` wildcard, a
 `[[tls.authorities]]` domain, one people brought, `files` mode, or the development CA within its own
-names), else `unsupported`; nothing is ordered on demand.
+names), else `unsupported`; nothing is ordered on demand. Nor later, whatever asks (a registration,
+`refresh`, startup, removing a brought certificate): `publish` gives the certificate manager the
+tunnels' names on private registrations (`set_private_names`), and `ensure` never starts an ACME order
+of its own for one. Without an authority or DNS-01 wildcard for it, it gets a failed status saying
+why, which the pages and `add` show, and takes no order slot or daily allowance.
 
 * **One flag.** `State::up_only` decides it for every kind (a website: `client_only`, or a private
   name, failing closed) and `publish` puts such a website in `by_host` under its hostname, with
@@ -1505,7 +1509,9 @@ a connection to the public port that must arrive back at the agent (a warning, n
   requests on that tunnel run to completion; the agent also stops accepting new streams for it.
 * **Long-lived connections** (WebSockets, port connections) are checked again on every publish,
   public tunnels' included, and closed once the tunnel no longer admits them, for example when it
-  turns private, or is removed. A removed tunnel's WebSockets get 2 s for the agent to end them
+  turns private, or is removed. A website's also end when it stops being reached from the side they
+  came from (`gate::still_admitted`): one opened on a public listener when it turns reached only
+  through `up`, one through `up` if it stops being so. A removed tunnel's WebSockets get 2 s for the agent to end them
   first, so a web terminal can tell its viewers. Requests are short, and aren't interrupted.
 * **A removed tunnel's name is held** (`control/held.rs`, `store/held.rs`, migration 21; SEC-007
   and SEC-012's remainder). A tunnel's name is its address: colleagues come to know `wiki` as
@@ -1926,7 +1932,7 @@ place of that minute, so a test can ask past it without waiting.
 * Your own certificates (`certs/provided.rs`) sit alongside the mode. They come from
   `[[tls.certificates]]` or the Settings page, go before the usual source in the public listener's
   resolver, and a name one covers is noted but never ordered, so removing the certificate can start
-  an order at once. A handshake only reads a map that's replaced whole; files are read on the control
+  an order at once (never for a name on a private registration: "Private websites"). A handshake only reads a map that's replaced whole; files are read on the control
   threads, checked every 5 minutes for those in the configuration. When several cover a name, an
   exact name beats a wildcard, the configuration file beats the page, and then the one that lasts
   longest wins. One that has expired stays in use and shows as failed instead of falling back: it was
