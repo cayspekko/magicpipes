@@ -211,6 +211,12 @@ pub struct LocalTunnel {
     /// one of them instead of this agent.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub replicas: bool,
+    /// Reached only through `magicpipes up` (a website the server keeps `client_only`, under the
+    /// base domain or on a private name), as the server confirmed. `visibility` stays `private`
+    /// beside it, which an older release reads as it always did and which this narrows. Absent in
+    /// files from before.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub up_only: bool,
 }
 
 impl LocalTunnel {
@@ -422,6 +428,23 @@ mod tests {
         let labelled = r#"[{"id":"tn_1","name":"a","hostname":"a.t.test","public_url":"https://a.t.test","host":"127.0.0.1","port":8080,"created_at":1,"visibility":"private","labels":["env:dev"]}]"#;
         let labelled: Vec<LocalTunnel> = serde_json::from_str(labelled).unwrap();
         assert_eq!(labelled[0].visibility, Some(magicpipes_core::proto::Visibility::Private));
+        assert!(!labelled[0].up_only && !list[0].up_only, "a file from before says nothing of it");
+        // A website reached only through `up` keeps `private`, which every release reads, and says
+        // the level beside it.
+        let up_only = LocalTunnel { visibility: Some(magicpipes_core::proto::Visibility::Private), up_only: true, ..list[0].clone() };
+        let json = serde_json::to_value(&up_only).unwrap();
+        assert_eq!((json["visibility"].as_str(), json["up_only"].as_bool()), (Some("private"), Some(true)));
+        assert_eq!(serde_json::from_value::<LocalTunnel>(json.clone()).unwrap(), up_only);
+        assert!(serde_json::to_value(&list[0]).unwrap().get("up_only").is_none(), "left out when not");
+        // As an older release reads it: a struct without the field ignores it.
+        #[derive(serde::Deserialize)]
+        #[allow(dead_code)]
+        struct Before {
+            id: String,
+            visibility: Option<magicpipes_core::proto::Visibility>,
+        }
+        let before: Before = serde_json::from_value(json).unwrap();
+        assert_eq!(before.visibility, Some(magicpipes_core::proto::Visibility::Private));
 
         let t = LocalTunnel { target: Target::Static { serve: "/srv/site".into(), list: false, site: false }, ..list[0].clone() };
         let json = serde_json::to_value(&t).unwrap();

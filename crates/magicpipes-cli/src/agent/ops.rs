@@ -360,8 +360,10 @@ impl Agent {
         // copy may name tags deleted since); a new one gets the machine's default from the server.
         // If the server lost the tunnel, it is registered again with our copy, less the personal
         // tag, which the server adds itself.
+        // A website kept reached only through `up` is asked for at that level again, never protected.
         let kept = |t: &LocalTunnel| -> (Option<Visibility>, Vec<String>) {
-            (t.visibility, t.tags.iter().filter(|tag| Some(*tag) != t.owner_tag.as_ref()).cloned().collect())
+            let visibility = if t.up_only { Some(Visibility::ClientOnly) } else { t.visibility };
+            (visibility, t.tags.iter().filter(|tag| Some(*tag) != t.owner_tag.as_ref()).cloned().collect())
         };
         let (visibility, tags) = match req.visibility {
             Some(v) => (Some(v), req.tags.clone()),
@@ -372,8 +374,14 @@ impl Agent {
             None => (None, Vec::new()),
         };
         let expect_private = match (req.visibility, &existing) {
-            (Some(v), _) => v == Visibility::Private,
+            (Some(v), _) => v.is_private(),
             (None, Some(t)) => t.visibility == Some(Visibility::Private),
+            (None, None) => false,
+        };
+        // Reached only through `up`: asked for, or an existing website kept so and asked nothing.
+        let expect_up_only = match (req.visibility, &existing) {
+            (Some(v), _) => v == Visibility::ClientOnly,
+            (None, Some(t)) => t.up_only,
             (None, None) => false,
         };
         // An older server makes every tunnel public, so `--public` gets what it asks for there.
@@ -422,9 +430,12 @@ impl Agent {
             Some(format!("the server does not support {} tunnels; it needs a newer magicpipesd", req.kind))
         } else if hostname.as_ref().is_some_and(|h| *h != info.hostname) {
             Some("the server did not serve the tunnel at the hostname asked for; it needs a newer magicpipesd".to_string())
-        } else if (expect_private || rpc_req.visibility == Some(Visibility::Private)) && !info.visibility.is_some_and(Visibility::is_private) {
+        } else if (expect_private || rpc_req.visibility.is_some_and(Visibility::is_private)) && !info.visibility.is_some_and(Visibility::is_private) {
             // It predates private tunnels, so this one came out public: never leave that.
             Some("the server does not support private tunnels; it needs a newer magicpipesd".to_string())
+        } else if (expect_up_only || rpc_req.visibility == Some(Visibility::ClientOnly)) && info.visibility != Some(Visibility::ClientOnly) {
+            // Nor a website meant only for `up` left open to sign-ins from anywhere.
+            Some("the server did not keep the website reached only through magicpipes up; it needs a newer magicpipesd".to_string())
         } else {
             None
         };
@@ -461,6 +472,7 @@ impl Agent {
             custom_hostname: hostname.is_some() || existing.as_ref().is_some_and(|t| t.custom_hostname),
             owner_tag: info.owner_tag,
             replicas: info.replicas,
+            up_only,
         };
         self.tunnels.upsert(tunnel.clone(), Registration::Registered);
         Ok((tunnel, info.created, authority, up_only))

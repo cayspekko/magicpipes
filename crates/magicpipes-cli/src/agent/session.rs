@@ -556,6 +556,15 @@ impl Session {
                         tracing::warn!(tunnel = %t.name, error = %e, "could not remove the tunnel on the server");
                     }
                 }
+                // Nor a website kept reached only through `up` come back open to sign-ins from
+                // anywhere: nothing here asks to change its level, so the server changed it.
+                Ok(RpcResponse::Tunnel(info)) if t.up_only && info.visibility != Some(Visibility::ClientOnly) => {
+                    tracing::error!(tunnel = %t.name, "the server did not keep the website reached only through magicpipes up; no longer serving it");
+                    self.tunnels.withdraw(&t.id, "the server no longer keeps it reached only through magicpipes up".into());
+                    if let Err(e) = self.rpc(&Rpc::Unregister { id: info.id }, Duration::from_secs(10)).await {
+                        tracing::warn!(tunnel = %t.name, error = %e, "could not remove the tunnel on the server");
+                    }
+                }
                 Ok(RpcResponse::Tunnel(info)) if t.custom_hostname && info.hostname != t.hostname => {
                     tracing::error!(tunnel = %t.name, hostname = %t.hostname, "the server did not keep the tunnel's hostname; no longer serving it");
                     self.tunnels.withdraw(&t.id, format!("the server no longer serves {}", t.hostname));
@@ -582,6 +591,8 @@ impl Session {
                         access: info.access,
                         owner_tag: info.owner_tag,
                         replicas: info.replicas,
+                        // As the server keeps it: one kept so before can't be otherwise here (above).
+                        up_only: info.kind.is_http() && info.visibility == Some(Visibility::ClientOnly),
                         ..t
                     };
                     self.tunnels.upsert(updated, Registration::Registered);
