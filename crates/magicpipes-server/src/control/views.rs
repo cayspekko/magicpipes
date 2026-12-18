@@ -23,8 +23,10 @@ pub struct TunnelView {
     pub description: Option<String>,
     pub hostname: String,
     pub public_url: String,
-    /// Reached only through `magicpipes up` (a private name's): no browser terminal or desktop.
-    #[serde(skip)]
+    /// Reached only through `magicpipes up` (a private name's, or a website's at that level): no
+    /// browser terminal or desktop, and nothing to check from outside. In the JSON only when true,
+    /// as `add --json` says it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub up_only: bool,
     pub kind: Kind,
     #[serde(skip_serializing_if = "Option::is_none")]

@@ -63,7 +63,7 @@ impl Outside {
         self.last.insert(tunnel_id, OutsideResult { at, ok, said, failures });
     }
 
-    /// Forgets tunnels that are gone.
+    /// Forgets tunnels that are gone, or no longer checked from outside (reached only through `up`).
     pub fn keep(&mut self, present: impl Fn(&str) -> bool) {
         self.last.retain(|id, _| present(id));
     }
@@ -71,7 +71,9 @@ impl Outside {
 
 impl ControlPlane {
     /// Keeps a probe's results for the tunnels `who` manages, and says how many that was; others
-    /// are left out as if they didn't exist. One result per tunnel counts, the last.
+    /// are left out as if they didn't exist, and so are those reached only through `magicpipes up`,
+    /// which nobody outside reaches on purpose (an older probe still tries them). One result per
+    /// tunnel counts, the last.
     pub fn report_outside(&self, who: &Principal, results: Vec<ProbeResult>) -> Result<usize, ErrorBody> {
         if matches!(who, Principal::Anonymous) {
             return Err(denied(who));
@@ -85,7 +87,11 @@ impl ControlPlane {
         }
         let kept: Vec<ProbeResult> = {
             let st = self.state.lock().unwrap();
-            by_tunnel.into_values().filter(|r| st.tunnels.get(&r.tunnel).is_some_and(|t| st.may(who, Action::Manage, t))).collect()
+            let base = &self.cfg.base_domain;
+            by_tunnel
+                .into_values()
+                .filter(|r| st.tunnels.get(&r.tunnel).is_some_and(|t| st.may(who, Action::Manage, t) && !st.up_only(base, &t.row)))
+                .collect()
         };
         let now = unix_now();
         let mut outside = self.outside.lock().unwrap();
