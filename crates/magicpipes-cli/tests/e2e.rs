@@ -4038,6 +4038,172 @@ async fn browser_sign_in(with_code: bool, one_port: bool) {
     env.cli_ok(&["agent", "stop"]).await;
 }
 
+/// A website for the browser test of private websites: `/` a page, `/whoami` who is asking (as
+/// `user=<email>`), `/ws` a WebSocket that echoes, anything else 404. Its port, and the task serving it.
+async fn website_with_a_socket() -> (u16, tokio::task::JoinHandle<()>) {
+    use http_body_util::combinators::BoxBody;
+    use hyper::service::service_fn;
+    use tokio_tungstenite::tungstenite::{Message, handshake::derive_accept_key, protocol::Role};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let task = tokio::spawn(async move {
+        loop {
+            let Ok((tcp, _)) = listener.accept().await else { return };
+            tokio::spawn(async move {
+                let svc = service_fn(|mut req: Request<hyper::body::Incoming>| async move {
+                    let full = |s: String| Full::new(Bytes::from(s)).map_err(|never| match never {}).boxed();
+                    let resp: hyper::Response<BoxBody<Bytes, hyper::Error>> = match req.uri().path() {
+                        "/ws" => {
+                            let key = req.headers().get("sec-websocket-key").map(|k| derive_accept_key(k.as_bytes())).unwrap_or_default();
+                            let upgrade = hyper::upgrade::on(&mut req);
+                            tokio::spawn(async move {
+                                let Ok(io) = upgrade.await else { return };
+                                let mut ws = tokio_tungstenite::WebSocketStream::from_raw_socket(hyper_util::rt::TokioIo::new(io), Role::Server, None).await;
+                                while let Some(Ok(msg)) = ws.next().await {
+                                    if matches!(msg, Message::Text(_)) && ws.send(msg).await.is_err() {
+                                        return;
+                                    }
+                                }
+                            });
+                            hyper::Response::builder()
+                                .status(101)
+                                .header("upgrade", "websocket")
+                                .header("connection", "upgrade")
+                                .header("sec-websocket-accept", key)
+                                .body(full(String::new()))
+                                .unwrap()
+                        }
+                        "/whoami" => {
+                            let user = req.headers().get("x-magicpipes-user").and_then(|v| v.to_str().ok()).unwrap_or_default();
+                            hyper::Response::new(full(format!("user={user}")))
+                        }
+                        "/" => hyper::Response::builder()
+                            .header("content-type", "text/html")
+                            .body(full("<!doctype html><title>wiki</title><p>hello from the private website</p>".into()))
+                            .unwrap(),
+                        _ => hyper::Response::builder().status(404).body(full("app 404".into())).unwrap(),
+                    };
+                    Ok::<_, std::convert::Infallible>(resp)
+                });
+                let _ = hyper::server::conn::http1::Builder::new().serve_connection(hyper_util::rt::TokioIo::new(tcp), svc).with_upgrades().await;
+            });
+        }
+    });
+    (port, task)
+}
+
+/// A plain HTTP server that answers every request with `html`. Its port, and the task serving it.
+async fn page_server(html: String) -> (u16, tokio::task::JoinHandle<()>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let html = Arc::new(html);
+    let task = tokio::spawn(async move {
+        loop {
+            let Ok((mut tcp, _)) = listener.accept().await else { return };
+            let html = html.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let _ = tokio::time::timeout(Duration::from_secs(5), tcp.read(&mut buf)).await;
+                let answer = format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}", html.len());
+                let _ = tcp.write_all(answer.as_bytes()).await;
+            });
+        }
+    });
+    (port, task)
+}
+
+/// A forwarder from a port of its own on 127.0.0.1 to `to`, counting the connections it took.
+async fn counting_forwarder(to: std::net::SocketAddr) -> (u16, Arc<std::sync::atomic::AtomicUsize>, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = count.clone();
+    let task = tokio::spawn(async move {
+        loop {
+            let Ok((mut tcp, _)) = listener.accept().await else { return };
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            tokio::spawn(async move {
+                if let Ok(mut out) = tokio::net::TcpStream::connect(to).await {
+                    let _ = tokio::io::copy_bidirectional(&mut tcp, &mut out).await;
+                }
+            });
+        }
+    });
+    (port, count, task)
+}
+
+/// Step 15d-3. A private website in a real browser (headless Chrome via
+/// `scripts/browser-private-website.mjs`), through `magicpipes up --no-admin`, Chrome told where its
+/// name is: the page loads with no sign-in, its own fetch knows the person and its own WebSocket
+/// echoes; a page of another origin can link to it, and its image and background fetch get nothing.
+/// Prints how many connections Chrome opened to the website's address.
+///
+/// ```text
+/// cargo test -p magicpipes-cli --test e2e browser_opens_a_private_website_through_up -- --ignored --nocapture
+/// ```
+///
+/// `MAGICPIPES_CHROME` overrides the Chrome binary.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs Chrome and Node"]
+async fn browser_opens_a_private_website_through_up() {
+    let chrome = std::env::var("MAGICPIPES_CHROME").unwrap_or_else(|_| {
+        if cfg!(target_os = "macos") { "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome".into() } else { "google-chrome".into() }
+    });
+    let env = Env::with_config(Tls::DevCa, "[[tls.authorities]]\ndomain = \"home.example\"\n").await;
+    let admin = env.admin_token();
+    let (_, v) = env.api_json("POST", "/api/v1/users", Some(&admin), serde_json::json!({ "email": "ann@example.com", "password": "correct horse battery" })).await;
+    let ann_id = v["user"]["id"].as_str().unwrap().to_string();
+    let ann = sign_in(&env, "ann@example.com", "correct horse battery").await;
+    let (_, v) = env.api_json("POST", "/api/v1/enrollments", Some(&admin), serde_json::json!({ "owner_user_id": ann_id, "allow_public": false })).await;
+    let (url, ca) = (env.server_url(), env.ca_path.to_string_lossy().to_string());
+    env.cli_ok(&["login", "--server", &url, "--token", v["enrollment_token"].as_str().unwrap(), "--ca-cert", &ca, "--name", "anns-laptop"]).await;
+    let body = serde_json::json!({ "hostname": "*.home.example", "owner_user_id": ann_id, "private": true });
+    assert_eq!(env.api_json("POST", "/api/v1/hostnames", Some(&admin), body).await.0, StatusCode::CREATED);
+    let (app_port, _app) = website_with_a_socket().await;
+    let wiki = add_json(&env, &[&app_port.to_string(), "--hostname", "wiki.home.example"]).await;
+    assert_eq!(wiki["up_only"].as_bool(), Some(true), "{wiki}");
+    let token = api_token(&env, &ann).await;
+    let mut up = env.cli_spawn(&["up", "--no-admin", "--api-token", &token, "--json"]);
+    let line = up_line(&mut up).await;
+    let (forwarder, opened, _forwarding) = counting_forwarder(app_at(&line, "wiki")).await;
+    let site = "https://wiki.home.example";
+    let (other_port, _other) = page_server(format!(
+        r#"<!doctype html><title>other</title><a id="link" href="{site}/">wiki</a><img src="{site}/whoami?as=image"><script>fetch("{site}/whoami?as=fetch", {{ mode: "no-cors", credentials: "include" }}).catch(() => {{}});</script>"#
+    ))
+    .await;
+
+    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/browser-private-website.mjs");
+    let profile = std::env::temp_dir().join(format!("mp-chrome-{}-private-website", std::process::id()));
+    let opts = serde_json::json!({
+        "chrome": chrome,
+        "site": format!("{site}/"),
+        "other": format!("http://127.0.0.1:{other_port}/"),
+        "resolve": format!("MAP wiki.home.example:443 127.0.0.1:{forwarder}"),
+        "profile": profile,
+    });
+    let out = common::finished(tokio::process::Command::new("node").arg(&script).arg(opts.to_string())).await.expect("run node");
+    std::fs::remove_dir_all(&profile).ok();
+    let result: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&out.stderr)));
+    let connections = opened.load(std::sync::atomic::Ordering::SeqCst);
+    println!("15d-3 browser: {result}\nChrome opened {connections} connections to the website's address");
+    env.cli_ok(&["down"]).await;
+    let _ = tokio::time::timeout(Duration::from_secs(20), up.wait()).await;
+    env.cli_ok(&["agent", "stop"]).await;
+
+    // The page, at its own name, with no sign-in on the way.
+    assert_eq!((result["first"]["url"].as_str(), result["first"]["text"].as_str()), (Some("https://wiki.home.example/"), Some("hello from the private website")), "{result}");
+    assert_eq!(result["whoami"].as_str(), Some("user=ann@example.com"), "{result}");
+    assert_eq!(result["ws"].as_str(), Some("ping over up"), "{result}");
+    // Another origin: a link it may follow, and nothing in the background.
+    assert_eq!((result["linked"]["url"].as_str(), result["linked"]["text"].as_str()), (Some("https://wiki.home.example/"), Some("hello from the private website")), "{result}");
+    let background = result["background"].as_array().cloned().unwrap_or_default();
+    assert!(background.iter().any(|a| a["url"].as_str().is_some_and(|u| u.contains("as=image"))), "the control: the image was asked for: {result}");
+    assert!(background.iter().all(|a| a["status"].as_u64().is_none_or(|s| s == 403)), "another origin got something: {result}");
+    assert!(result["errors"].as_array().unwrap().is_empty(), "the browser reported errors: {result}");
+    assert!(connections >= 1, "the control: Chrome went through the forwarder");
+}
+
 /// A browser going to the fake provider and back: the sign-in link, the provider, the callback.
 /// Returns the callback's answer.
 async fn oidc_sign_in(env: &Env, next: Option<&str>) -> common::UiResponse {
