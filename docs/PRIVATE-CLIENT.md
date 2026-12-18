@@ -1,12 +1,14 @@
 # The private client: reaching private apps by name
 
-**Status, 2026-12-17: phases 15a, 15b and 15c are built and on the branch `private-client`, not on
+**Status, 2026-12-18: phases 15a, 15b and 15c are built and on the branch `private-client`, not on
 `main`; each has its record below ("Phase 15a: built and checked" and the two after it). The
 Windows part of 15c passes the smoke test on a Windows runner and has not been run by hand on a
 Windows machine. Phase 15d is designed ("Phase 15d: the design"); its first step, 15d-1 (private
-names), is built and checked on nine local commits that are not pushed ("Phase 15d-1: built and
-checked"); 15d-2 and 15d-3 (private websites, and the words) are not built. All fourteen
-decisions are made.** Written 2026-12-14 from the owner's architecture
+names), is built and checked, and pushed as the branch `private-names` with a draft pull request of its own
+("Phase 15d-1: built and checked"); its second, 15d-2 (private websites on the server), is built
+and checked on local commits, not pushed ("Phase 15d-2: built and checked"); 15d-3 (private
+websites in the client, and the words) is not built, so nothing opens a private website yet. All
+fourteen decisions are made.** Written 2026-12-14 from the owner's architecture
 conversation of 2026-12-12 and a reading of the code at `cc0a390`. "The trial (15-0)" has what was
 tried and what it changed; "Not yet proven" lists what is still an assumption.
 
@@ -396,8 +398,8 @@ working:
 
 | Step | What | Server | Checks |
 |---|---|---|---|
-| 15d-1 | **Built 2026-12-17, not pushed.** **Private names** for what `up` reaches today: the mark on a registration, `--hostname` for ports, SSH and desktops under one, hostnames in the Apps list, several approved domains in `up`, nothing on a private registration answered publicly (a website there is refused until 15d-2); the Hostnames page | yes: wire, a migration, pages | unit for the registration; e2e: `up` with names under two private domains, a public request for such a name; the page looked at |
-| 15d-2 | **Private websites on the server:** the level, the column, the route, "not found" on the public listener, serving through `connect`, the rule for other sites, the Apps list by protocol | yes: wire, a migration, the data path | unit and e2e; the browser sign-in test still passes; `scripts/bench` on both systems |
+| 15d-1 | **Built 2026-12-17; pushed as the branch `private-names`.** **Private names** for what `up` reaches today: the mark on a registration, `--hostname` for ports, SSH and desktops under one, hostnames in the Apps list, several approved domains in `up`, nothing on a private registration answered publicly (a website there is refused until 15d-2); the Hostnames page | yes: wire, a migration, pages | unit for the registration; e2e: `up` with names under two private domains, a public request for such a name; the page looked at |
+| 15d-2 | **Built 2026-12-18, not pushed.** **Private websites on the server:** the level, the column, the route, "not found" on the public listener, serving through `connect`, the rule for other sites, the Apps list by protocol | yes: wire, a migration, the data path | unit and e2e; the browser sign-in test still passes; `scripts/bench` on both systems |
 | 15d-3 | **Private websites in the client, and the words:** `up` on 443 and 80, `add --private` and `--protected`, the pages, `--json`, README, ARCHITECTURE.md, the skill | pages | e2e with a real browser through `up` (a new ignored test beside the sign-in one); the pages looked at; smoke test |
 
 ### Not in this phase
@@ -887,7 +889,7 @@ fixer and are reviewed, as during the audit.
 | 15a | **`magicpipes up <names…>` and `down`** on macOS and Linux, against today's servers. `connect.rs` split so one listener loop serves both commands; the `access` module (address book, hosts block, helper protocol); OS calls in `platform.rs` only. From the trial: redirect rules on Linux, with the rule that refuses an app address's other ports; the client raises its open-file limit; addresses added as apps appear. Foreground only. | none | unit: address book, hosts block (other content untouched, markers, sizes), every helper request's validation. e2e with `--no-admin`: two apps at once, TCP and UDP, one taken away while the other carries on. An ignored e2e test with sudo, run in the VM (CI doesn't run it yet): names resolve, a low port works, everything is gone after `down` and after a kill. Smoke test: `up --no-admin`. **Done 2026-12-14**, not pushed ("Phase 15a: built and checked") |
 | 15b | **One process.** Reaching apps becomes a role of the agent: IPC `Up` and `Down`, and the part of `List` and `Status`; the command signs in, starts the helper and hands it over; `up.lock` and stopping by pid go; the agent starts on a computer that was never enrolled and leaves when it has nothing to do; a take-over carries the listeners and the helper to the new agent; `--detach` with `--no-admin`. Names are still typed, so this phase is not released on its own. A short trial first, as 15-0 was: the helper's socket handed from a command to another process, and what happens to it when the terminal closes. | none | e2e: `up` and `down` through the agent; the command killed, and the agent goes down; `agent stop` while up leaves nothing; a computer never enrolled; an agent older than the command answers `agent_outdated`. Without a clock: a connection through `up` outlasts a take-over; reaching apps failing leaves a published tunnel serving. The ignored test with sudo, in the VM, again. Measured: "Performance". **Done 2026-12-16**, not pushed ("Phase 15b: built and checked") |
 | 15c | **One list, one wording.** Server: the Apps list answers a pass, with `port`, `reach` and `domain`; SSH tunnels through `connect`; the pages and messages in "What changes on the server". Client: `up` with nothing typed, the list kept current while up, both halves in `list`, the domain approval; `up --no-admin` on Windows; `:PORT` and `--domain` as a source removed; `connect` retired ("Commands"). | yes, small | e2e: what a pass reads is exactly what a connection is given (yours, shared by tag; another's absent; a web app listed with `reach: false`); an app shared while up appears and one taken away goes; an SSH tunnel is reached with `ssh` through its name; an older server gives `server_outdated`. trust: a server naming another domain, a name outside it, a bad port, an oversized list and terminal controls in a title are all refused. The pages at 1180, 1024 and 320 px, light and dark; the browser sign-in test. **Built 2026-12-16 ("Phase 15c: built and checked"): checked on macOS and Linux; the Windows part is written and has not been compiled or run on Windows.** |
-| 15d | **Level 3 for websites** ("Three levels of access"): the third value of `Visibility`, a website reached only through the client, and the words public, protected and private everywhere (decision 11): options, pages, `--json`, the README. With it, private names: a registered hostname or domain marked private, for any private app (decision 12). Designed 2026-12-17 in "Phase 15d: the design", in three steps (15d-1 to 15d-3); **15d-1, private names, built and checked 2026-12-17 on local commits, not pushed; 15d-2 and 15d-3 not built.** | yes: wire, a migration, the data path | with the design; `scripts/bench` on macOS and static Linux |
+| 15d | **Level 3 for websites** ("Three levels of access"): the third value of `Visibility`, a website reached only through the client, and the words public, protected and private everywhere (decision 11): options, pages, `--json`, the README. With it, private names: a registered hostname or domain marked private, for any private app (decision 12). Designed 2026-12-17 in "Phase 15d: the design", in three steps (15d-1 to 15d-3); **15d-1, private names, built and checked 2026-12-17 and pushed as the branch `private-names`; 15d-2, private websites on the server, built and checked 2026-12-18 on local commits, not pushed; 15d-3 not built.** | yes: wire, a migration, the data path | with the design; `scripts/bench` on macOS and static Linux |
 | 15e | **The helper as an installed service**, so no password each time, and `--detach` with names. | none | e2e for detach, down and status; the service by hand per system, then in CI where the runner allows |
 | 15f | **Names and usual ports on Windows.** | none | on the owner's Windows machine; smoke test |
 | 15g | **A resolver** with per-name rules, where the hosts file isn't enough; the phones need it. | none | unit for the wire format; per system by hand |
@@ -1825,7 +1827,10 @@ private names: no browser link for an SSH machine or a desktop, the address unde
 no sideways scroll. The Tunnels table is 3 px wider than its box at 1024 (977 in 974) and scrolls
 inside it; the page saved in 15c measures the same, so that is not new.
 
-**Windows:** nothing was run there. The first check is CI's Windows lint after a push.
+**Windows:** nothing was run there. It compiles: pushed 2026-12-17 as the branch `private-names`
+with a draft pull request onto `private-client`, CI passed on `12da90b`, all nine jobs, the Windows
+lint among them (run 50219940601). That is a compile and a lint, not a run; the release workflow's
+dry run, which runs the smoke test on a Windows runner, has not been started for this step.
 
 ### What it costs
 
@@ -1891,6 +1896,255 @@ session changed.
   it rebuilt by hand. Not looked into.
 - Not run by anyone: `up` with a password on macOS (so names under several domains there), and
   anything on Windows.
+
+## Phase 15d-2: built and checked
+
+Built 2026-12-18, after the owner said "Start 15d-2". A fixer wrote it; the auditor read every
+changed line, sent it back with the findings below, read the fixes, and ran what is below. Local
+commits on `12da90b`, **not pushed**: `f7d99bd`, `bd97473`, `c288ed9`, `f350e3a`; after the review
+`b66a502`, `dfd05e1`, `cc73c3b`; after the pages were looked at `78f6dfd`, `9cf2daf`, `143d1d2`,
+`28ed9ad`. What it is and how it works is in README.md ("Private websites")
+and ARCHITECTURE.md ("Private websites").
+
+This step is the server's half. **Nothing opens a private website yet:** the client that listens
+on 443 and 80 is 15d-3, and until then `magicpipes up` leaves private websites out and says how
+many. What can be seen today is that such a website exists, has its certificate, and answers
+nobody on the public side.
+
+### What was built
+
+- **A third level for websites**, `client_only` on the wire (`PROTOCOL_VERSION` is now 17) and one
+  column, `tunnels.client_only` (entry 23 of `MIGRATIONS`); a mark that can't be read counts as
+  set. Stored, such a tunnel is still `private`: everything that asks "who may use it" is
+  unchanged, and the level only decides *from where*.
+- **Every website on a private name is one**, without anything typed:
+  `add 8080 --hostname wiki.home.example` under a private registration. `--public` there is
+  refused, and so is the level for a port, for a website on a public hostname, and from an agent
+  older than protocol 17 (`agent_outdated`). An agent may also ask for it under the base domain;
+  the command for that (`add --private` with its new meaning) is 15d-3.
+- **It needs a certificate the server can present without a public check:** a `[tls.dns01]`
+  wildcard over it, a `[[tls.authorities]]` domain, a certificate someone brought, or the files
+  mode. Without one, `add` is refused with the reason. A private name is never sent to a public
+  CA, whoever asks for its certificate and whenever (finding 1).
+- **The public side answers as for a name nobody has**, before any other check: the HTTPS
+  listener (no certificate of its own is shown for it), port 80, the sign-in page, and the
+  browser terminal and desktop paths. One flag on the route decides it (`Route.up_only`, from
+  `State::up_only`, the function 15d-1 added), tested once per request.
+- **It is served through `connect`:** the upgrade on the management host that carries a private
+  port today, with the person's connect pass. Inside it the server expects a TLS handshake naming
+  exactly that website, presents the website's certificate, and serves HTTP with the same code as
+  the public listener. Each request is admitted again from the pass and the tunnel (expiry,
+  "sign out everywhere", the tags), so a change of access ends it at the next request, and an open
+  connection ends on the publish that takes access away. The client's address is the one
+  `connect` saw; nothing sent inside is believed about it.
+- **Bounded like everything through `connect`:** it holds one of the person's 64 places and one of
+  the server's connection permits for as long as it is open, with the public listener's timeouts.
+- **Requests from other sites:** besides the rule every tunnel has, a private website takes
+  requests that another origin started only when they are top-level navigations, by the
+  browser's own Fetch Metadata headers.
+- **The Apps list offers it to `up`** from protocol 17, at port 443. An older `up` is told it
+  can't reach it.
+- **In the client, only words:** `add` says "wiki is private: open https://wiki.home.example while
+  magicpipes up is running", `add --json` gains `"up_only": true`, and `up` says how many private
+  websites it left out. `tunnels.json` is unchanged (it keeps `private`).
+- **On a tunnel's page**, a row "Browsers" with the address and "while magicpipes up runs on your
+  computer"; no sign-in or sharing link.
+
+### Where it departs from what the design said
+
+- **One flag, not two.** The design spoke of a level beside the private-name mark. Built, a
+  website on a private name and a website asked to be `client_only` are the same thing to the data
+  plane: `up_only`. There is no website on a private name that is anything else.
+- **HTTP/1.1 only inside the connection.** The design left open whether a browser's HTTP/2 works
+  through it; this step offers only HTTP/1.1 there, with WebSockets. Whether HTTP/2 is worth
+  adding is for 15d-3 to measure with a real browser.
+- **The development CA vouches only for the server's own names.** A throwaway server with
+  `mode = "dev-ca"` refuses a private website unless the private domain has a
+  `[[tls.authorities]]` entry, which is what the tests use.
+- **The 65th connection of one person is `busy`**, as for a private port, not queued.
+- **`"up_only": true` in `add --json`** is a new field of the stable output. Whether the three
+  words replace it is 15d-3's to decide; until then it stays.
+
+### What the review found
+
+Five findings: four by reading, one by looking at a page. None was a way in from outside: each
+needed the machine's owner or an administrator to act first. All fixed; the fixes were read and
+tested.
+
+| | Finding | Now |
+|---|---|---|
+| 1 | **A private name could still be sent to a public CA.** The rule "a certificate without a public check" was tested only when the website was made. Later, the server asks for every website's certificate again (at startup, on every change, at renewal): once the certificate someone brought was removed, or a `[tls.dns01]` domain or an authority left the configuration, it would have ordered the name from Let's Encrypt. The order can't pass, is tried again after every wait, takes from the order budget every tunnel shares, and tells the CA a name the design says nobody outside knows. | The certificate manager itself never starts an order for a name on a private registration, whoever asks: `publish` gives it the names, and such a name with nothing to present gets a failed status that says what an administrator can set up. It doesn't count against the daily allowance either. Tested with an ACME address nothing answers: no order, no order slot taken; the same name registered as public is ordered. |
+| 2 | **Connections opened on the public side outlived the website turning private.** The check that ends a long response or a WebSocket when access changes didn't look at the flag, so what signed-in people had open went on from anywhere after the website became reached only through `up`. | That check knows which side a connection came in on and ends it when the website is no longer reached from that side, in both directions. Tested with no clock. |
+| 3 | **Registering an exact name over a website under a wildcard still followed 15d-1's rule:** a public registration over a private website was allowed (and asked for a public certificate for it), and a private one was refused with words that were no longer true. | Refused when the tunnel and the registration disagree about being reached only through `up`, with words that say which. Tested both ways. |
+| 4 | **Changing a private website by name was refused.** `add 8080 --name wiki --tag team:b`, without `--hostname`, was judged as if the website weren't on a private name: "remove it first", though nobody asked to open it up. | An existing tunnel is judged where it is. The same fix closed the reverse: by name, a website on a *public* hostname of its own could have been made `client_only`, which the rules refuse. Tested. |
+| 5 | **The check from outside treated a private website as broken.** Its page invited `magicpipes probe`, which requests every website's address from outside; for this one that can only fail, and two failures open an alert. | The server keeps no result from outside for a tunnel reached only through `up` (so an older probe can't open the alert), drops one kept from before, and shows no "From outside" row; the tunnel list says `"up_only": true` and the probe leaves such a tunnel out. Tested on the control plane, the page's row and the probe's list. |
+
+Read and found sound: on the public listener the flag is tested before the network check, the
+reserved paths and the gate, so nothing about the website shows there; port 80 answers alike for
+every name; a hidden certificate falls back to what an unknown name gets, and is hidden before
+the route is published; inside `connect` the name is checked on the ClientHello, before any
+certificate is chosen; each request is admitted from the tunnel id, the flag, the pass's expiry,
+"sign out everywhere" and the tags; the place is held until the last upgraded connection ends;
+the audit line for a connection is written once in a while per person and tunnel, not per
+connection; an agent reconnecting keeps the level; an older agent is told `agent_outdated`
+rather than given a level it would misread; the migration adds one column with a default.
+
+### What was run
+
+All at `28ed9ad`, the last commit, unless a line says otherwise.
+
+**macOS** (this Mac): the lint and dependency checks pass; the whole suite passes (core 55, server
+370 with 3 ignored, CLI 117, end to end 100 with 9 ignored, flood 1, trust 132 with 11 ignored,
+bench 1 and 2); the release smoke test passes; the Windows shape of `up` lints clean. The sign-in
+test that drives a real Chrome passes (the gate and the proxy changed, so it had to).
+Two runs of the suite before the one that passed did not: see "Known gaps" for both.
+
+**Static Linux** (the VM): core 55, server 370, CLI 117, end to end 100, flood 1, trust 132, and
+the test with administrator rights; afterwards the hosts file is byte for byte what it was, and
+no table, helper or address is left.
+
+**The new tests.** On the control plane: the level and every refusal, the route and the flag, the
+certificate hidden on the public side, the Apps list by protocol, no sign-in; a request inside
+counted against the computer that reached it; the certificate rule; the five findings. End to end
+(`a_private_website_answers_only_through_up`), with a real server, agent and application: on the
+public listener and the sign-in page the website's answer is compared with a name nobody has,
+without a certificate for it and with one brought for the whole domain, signed in or not; through
+`connect` with a pass and a TLS handshake inside, the application answers and is told who and
+from which address, whatever is written inside; another site may link to it and load nothing of
+it; another host on the connection, another name in the inner handshake, and people without the
+tag get what a name nobody has gets; a person's 65th connection is refused while another person
+still connects; a WebSocket and a held connection end when the tag is taken or the person signs
+out everywhere, and the pass from before is then worth nothing. A migration test opens a database
+from before entry 23.
+
+**By hand, on a throwaway server on this Mac** (development CA, an authority for `home.example`,
+at `cc73c3b`): `add 8080 --hostname wiki.home.example` answers "wiki is private: open
+https://wiki.home.example while magicpipes up is running"; `--public` there is refused with the
+reason; changing it by name works. On the public listener, `wiki.home.example` and
+`nobody.home.example` both end the handshake with the same alert; on port 80 both get the same
+redirect; the sign-in page answers 404 for both, and 303 for a protected website beside them.
+
+**The pages**, in a browser, light and dark, at 1180, 1024 and 320 px, with fourteen tunnels,
+twelve of them private websites and one at a name 63 characters long. A private website's page
+has the row "Browsers" with its address and "while magicpipes up runs on your computer", and no
+sharing link; the long address wraps inside its row at 320 px. Apps shows the address to copy,
+not a link (a link would open nothing without `up`). The Tunnels table is as wide as its box at
+1180 (1030) and scrolls inside it at 320; the page never scrolls sideways.
+
+**Windows:** nothing was run there, and nothing of this step is pushed, so CI has not compiled
+it for Windows either. The Windows shape of `up` lints clean on this Mac, which covers `up` only.
+
+### What it costs
+
+Measured 2026-12-18 with `scripts/bench`: release builds of 15d-1 (`d83c471`, the same code as
+`12da90b`) and of this step's last commit (`28ed9ad`) in turns, three rounds a run, in the VM
+(static Linux) and on this Mac. What the step adds to traffic that existed before: on the public
+listener one flag tested per request, and at a handshake one more read of a lock when a name has
+a certificate of its own. The path a private port takes through `up` has no changed line.
+
+**What a private website itself costs is not measured.** Nothing can open one until 15d-3, so the
+double encryption, a browser's connections through `up`, and the reaching agent's memory with
+websites are that step's to measure, as the design says.
+
+**Public traffic** (the `traffic` suite):
+
+| | macOS, 15d-1 to 15d-2 | Linux, 15d-1 to 15d-2 | Linux, other order |
+|---|---|---|---|
+| Small requests, 16 at once (req/s) | 49,039 ±1% to 49,298 ±1% | 63,361 ±2% to 65,777 ±3% | 60,988 ±4% to 59,728 ±7% |
+| 64 at once | 54,663 ±0% to 54,721 ±0% | 89,100 ±1% to 87,452 ±4% | 82,357 ±6% to 73,868 ±7% |
+| 150 at once | 55,223 ±0% to 54,993 ±1% | **93,492 ±6% to 100,760 ±2%** | 92,733 ±5% to 86,383 ±8% |
+| 400 at once | 54,325 ±0% to 54,223 ±0% | 102,221 ±2% to 103,510 ±4% | 101,975 ±5% to 92,450 ±11% |
+| New connections, 16 at once (req/s) | 14,967 ±1% to 15,041 ±0% | 11,338 ±1% to 10,919 ±5% | 10,671 ±4% to 10,584 ±4% |
+| 64 KiB responses (MB/s) | 1,488 ±1% to 1,479 ±1% | **924.8 ±2% to 963.2 ±2%** | 906.5 ±4% to 922.3 ±3% |
+| One download (MB/s) | 2,244 ±1% to 2,205 ±1% | 1,508 ±3% to 1,397 ±6% | 1,504 ±3% to 1,464 ±8% |
+| Four downloads (MB/s) | 2,709 ±1% to 2,739 ±1% | 2,219 ±9% to 2,278 ±6% | 2,314 ±2% to 2,311 ±5% |
+| A 1 GiB upload (ms) | 571.1 ±2% to 575.7 ±1% | 738.6 ±5% to 716.1 ±4% | 760.6 ±4% to 744.6 ±5% |
+| A small request while downloads run (ms, median) | 0.93 ±43% to 0.81 ±77% | 0.30 ±7% to 0.30 ±5% | 0.28 ±20% to 0.32 ±6% |
+| The management host, 8 at once (req/s) | 99,783 ±0% to 99,737 ±0% | **96,806 ±7% to 91,185 ±1%** | 87,736 ±7% to 88,987 ±2% |
+| Server CPU per small request (µs) | 63.1 ±1% to 62.5 ±0% | 15.8 ±2% to 15.2 ±3% | 16.4 ±4% to 16.8 ±7% |
+| Server memory after all of it (MB) | 87.9 ±18% to 112.4 ±35% | 38.5 ±3% to 37.4 ±1% | 38.3 ±2% to 38.1 ±2% |
+| Agent memory after all of it (MB) | 41.7 ±3% to 41.8 ±2% | 13.0 ±0% to 12.0 ±15% | 13.3 ±1% to 12.9 ±1% |
+
+**Public traffic is unchanged.** On macOS every line is within 2% and inside its ranges. On
+Linux the first run had three lines outside their ranges (in bold): two better, and the
+management host 6% worse. Run again with the builds in the other order, every line overlaps and
+the management host is equal. The Linux numbers are noisier than 15d-1's: this Mac was busy
+with something else while the VM ran (a load of 15 to 26, from file-watching services, not from
+these tests), which also failed twenty tests of a suite run at that time ("Known gaps"). The
+macOS run was made after the VM was stopped. The server's memory on macOS after the load, 88 MB
+against 112, is inside ranges of ±18% and ±35% and was not looked into; on Linux it is equal.
+
+**Private ports through `up`** (the `up` suite; no changed line on this path, measured because
+the step touches the upgrade it starts with):
+
+| Through `up` | macOS, four builds in turn: 15d-1, new server, new agent, 15d-2 | Linux, three runs: 15d-1 to 15d-2 |
+|---|---|---|
+| Small requests, 16 at once (req/s) | 39,456 ±0%, 39,436 ±0%, 39,479 ±1%, 39,459 ±0% | **66,246 ±1% to 62,027 ±5%**; 66,708 ±2% to 61,310 ±9%; 66,549 ±0% to 64,714 ±6% |
+| New connections, 16 at once (req/s) | 4,798 ±1%, 4,798 ±2%, 4,826 ±1%, 4,900 ±3% | **6,957 ±0% to 6,700 ±2%**; 7,054 ±0% to 6,881 ±3%; **7,071 ±1% to 6,478 ±4%** |
+| One download (MB/s) | 1,544 ±0%, 1,530 ±1%, 1,536 ±1%, 1,524 ±1% | 1,347 ±3% to 1,277 ±3%; 1,354 ±2% to 1,372 ±2%; 1,344 ±5% to 1,365 ±2% |
+| Four downloads (MB/s) | 2,262 ±2%, 2,265 ±2%, 2,276 ±2%, 2,268 ±2% | 1,804 ±4% to 1,833 ±7%; **1,819 ±1% to 1,714 ±3%**; 1,804 ±7% to 1,849 ±7% |
+| A 1 GiB upload (ms) | 594.7 ±9%, 543.4 ±7%, 531.5 ±3%, 563.8 ±7% | 1,020 ±12% to 1,121 ±16%; 1,221 ±49% to 1,041 ±9%; 938.3 ±12% to 891.3 ±12% |
+| Memory of the agent that reaches, idle (MB) | 9.43, 9.47, 9.37, 9.47 | 7.80 to 7.80; 7.80 to 7.77; 7.80 to 7.77 |
+| The same, reaching 50 apps (MB) | 14.4, 14.2, 14.4, 14.6 | 8.30 to 8.33; 8.27 to 8.23; 8.27 to 8.30 |
+
+**Through `up`, nothing changed either, but it took five runs to say so.** In the three Linux
+runs the new build was slower outside the ranges on four lines (in bold): small requests by up
+to 6%, new connections by 4% and 8%. Per round, the old build gave 65,500 to 67,700 small
+requests a second nine times out of nine, and the new one between 55,400 and 67,700, five rounds
+of nine below 63,000. That looked like the code, on a path with no changed line. Two more runs
+were made to find which program carried it, with the old and new server and agent mixed, four
+builds in turn. On Linux (four rounds, the Mac still busy) all four overlapped on every line and
+the old build dipped as well (60,594 and 61,878). On macOS, after the VM was stopped, the four
+builds gave 39,436 to 39,479 small requests a second, within 0.1% of each other, and new
+connections within 2%. So the dips were the busy machine, not the build. A first macOS run of two
+builds, made while a test agent left by a failed run was still running, had shown the new build
+2% slower on small requests; the four-build run after it does not.
+
+Not measured: a shaped link (nothing about a session changed), and everything about a private
+website itself, as said above.
+
+### Known gaps
+
+- **Nothing opens a private website yet.** Until 15d-3 one can be made, seen on the pages and
+  checked by the server through its agent, and that is all.
+- **Words.** `add --private` still means what it meant; the level has no option of its own. The
+  Tunnels page still says private tunnels "ask people to sign in first". After `add --no-verify`
+  on a private name the command still says "Once its DNS points at the server", which a private
+  name never does. All three are 15d-3's.
+- **The agent keeps `private`, not the level.** For a website on a private name that is enough
+  (the name decides). For one under the base domain that a machine asked to be `client_only`,
+  15d-3 has to keep what was asked in `tunnels.json`, or a later `add --private` would be read as
+  the old level and refused.
+- **An older release on the migrated database** doesn't know the column or the rule, and serves
+  a private website as an ordinary private one: on the public listener, after sign-in, from
+  anywhere, to the people it is shared with; and on a server that orders certificates it would
+  ask the public CA for the name. Read in 15d-1's code, not tried. No roll-back is designed
+  (decision 13); going back means removing private websites first.
+- **Browsers without Fetch Metadata** (old ones) get only the rule every tunnel has for requests
+  from other sites, not the stricter one.
+- **A `connect` upgrade for a website that never starts its handshake** holds one of the
+  person's 64 places for up to 10 seconds.
+- **Two test runs on this Mac failed for reasons outside this step**, and both passed when run
+  again:
+  - `up_reaches_several_private_apps_at_once` (from 15b) failed once. `up` prints "Press Ctrl+C
+    to disconnect." a moment before it starts listening for Ctrl+C, and the test presses it at
+    once: the command then ends by the signal instead of cleanly. A person quick enough would
+    see the same. Not fixed here; it belongs with 15b's code on the branch `private-client`.
+  - Twenty tests of the trust suite failed in one run because test servers took more than 15
+    seconds to start: the Mac was busy (see "What it costs"). With the VM stopped the suite
+    passed, 132 of 132. The fixer also saw one failure in that suite that it didn't capture.
+- **Every run of the trust suite leaves eight test agents running** (the hostile-server tests
+  from the audit don't stop theirs). They were stopped by process id after each run; the
+  harness should do it.
+- **The test with administrator rights on Linux took 0.6 seconds** here against 66 in 15d-1. It
+  did run (the system's log shows the helper started as root and the redirect table read);
+  why 15d-1's run was slow was not looked into.
+- Small things left in the code: two lines of README.md and ARCHITECTURE.md from the last fix are
+  longer than the 120 columns the rest keeps, and in `data/mod.rs` the comment of
+  `set_website_site` now sits above a test helper.
+- The fixer again rebuilt `magicpipesd` by hand before the suite, because the harness's own
+  build once ran an old server. Not looked into.
+- Not run by anyone: anything on Windows (and nothing of this step has been through CI).
 
 ## Not yet proven
 
