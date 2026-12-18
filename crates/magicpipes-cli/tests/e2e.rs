@@ -1501,6 +1501,106 @@ async fn private_names_lead_to_apps_only_through_up() {
     env.cli_ok(&["agent", "stop"]).await;
 }
 
+/// A GET for `path` on `host` at `at`, over TLS naming `host` and trusting only `ca`, as a program
+/// told the name opens a website through `up --no-admin` (`curl --connect-to`): the whole answer,
+/// or why there was none.
+async fn https_get_at(at: std::net::SocketAddr, host: &str, ca: &str, path: &str) -> Result<String, String> {
+    use rustls_pki_types::pem::PemObject;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut roots = rustls::RootCertStore::empty();
+    for c in rustls_pki_types::CertificateDer::pem_slice_iter(ca.as_bytes()) {
+        roots.add(c.unwrap()).unwrap();
+    }
+    let tls = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let exchange = async {
+        let tcp = tokio::net::TcpStream::connect(at).await.map_err(|e| format!("connect: {e}"))?;
+        let name = rustls_pki_types::ServerName::try_from(host.to_string()).unwrap();
+        let mut s = tokio_rustls::TlsConnector::from(Arc::new(tls)).connect(name, tcp).await.map_err(|e| format!("handshake: {e}"))?;
+        s.write_all(format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n").as_bytes()).await.map_err(|e| format!("write: {e}"))?;
+        let mut got = Vec::new();
+        let _ = s.read_to_end(&mut got).await;
+        if got.is_empty() {
+            return Err("no answer".to_string());
+        }
+        Ok(String::from_utf8_lossy(&got).into_owned())
+    };
+    tokio::time::timeout(Duration::from_secs(20), exchange).await.unwrap_or_else(|_| Err("timed out".into()))
+}
+
+/// Step 15d-3. Ann's website on a private name, shared with `team:dev`, opens through Bob's
+/// `magicpipes up --no-admin`: the list gives its address and port, says it needs its name, and
+/// names the authority its certificate is from; an HTTPS client told the name gets the application,
+/// which is told it is Bob, with no sign-in. Its machine keeps the level in `tunnels.json`. Carol,
+/// without the tag, isn't offered it; once the tag is taken from Bob, his next request fails.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_private_website_opens_through_up() {
+    let env = Env::with_config(Tls::DevCa, "[[tls.authorities]]\ndomain = \"home.example\"\n").await;
+    let admin = env.admin_token();
+    env.api_json("POST", "/api/v1/tags", Some(&admin), serde_json::json!({ "name": "team:dev" })).await;
+    let mut ids = std::collections::HashMap::new();
+    for (email, tags) in [("ann@example.com", vec!["team:dev"]), ("bob@example.com", vec!["team:dev"]), ("carol@example.com", vec![])] {
+        let (_, v) = env.api_json("POST", "/api/v1/users", Some(&admin), serde_json::json!({ "email": email, "password": "correct horse battery" })).await;
+        let id = v["user"]["id"].as_str().unwrap().to_string();
+        env.api_json("PATCH", &format!("/api/v1/users/{id}"), Some(&admin), serde_json::json!({ "tags": tags })).await;
+        ids.insert(email, id);
+    }
+    let body = serde_json::json!({ "owner_user_id": ids["ann@example.com"], "allow_public": false });
+    let (_, v) = env.api_json("POST", "/api/v1/enrollments", Some(&admin), body).await;
+    let (url, ca) = (env.server_url(), env.ca_path.to_string_lossy().to_string());
+    env.cli_ok(&["login", "--server", &url, "--token", v["enrollment_token"].as_str().unwrap(), "--ca-cert", &ca, "--name", "anns-laptop"]).await;
+    let body = serde_json::json!({ "hostname": "*.home.example", "owner_user_id": ids["ann@example.com"], "private": true });
+    assert_eq!(env.api_json("POST", "/api/v1/hostnames", Some(&admin), body).await.0, StatusCode::CREATED);
+    let app = common::http_app(Arc::new(tokio::sync::Notify::new())).await;
+    let wiki = add_json(&env, &[&app.port.to_string(), "--hostname", "wiki.home.example", "--tag", "team:dev"]).await;
+    assert_eq!((wiki["up_only"].as_bool(), wiki["public_url"].as_str()), (Some(true), Some("https://wiki.home.example")), "{wiki}");
+    // Kept as private, which every release reads, and as reached only through `up`.
+    let kept: Value = serde_json::from_str(&std::fs::read_to_string(env.home().join("tunnels.json")).unwrap()).unwrap();
+    let kept = kept.as_array().unwrap().iter().find(|t| t["name"] == "wiki").cloned().unwrap();
+    assert_eq!((kept["visibility"].as_str(), kept["up_only"].as_bool()), (Some("private"), Some(true)), "{kept}");
+    let (_, v) = env.api("GET", "/api/v1/authorities", Some(&admin)).await;
+    let home_ca = v["authorities"][0]["pem"].as_str().expect("the authority for home.example").to_string();
+    let (bob, carol) = (sign_in(&env, "bob@example.com", "correct horse battery").await, sign_in(&env, "carol@example.com", "correct horse battery").await);
+    let (bob_token, carol_token) = (api_token(&env, &bob).await, api_token(&env, &carol).await);
+
+    // Bob, through `up` without administrator rights: at an address and port, which a browser can't
+    // open without the name; a program told the name gets the application, as Bob.
+    let mut up = env.cli_spawn(&["up", "--no-admin", "--api-token", &bob_token, "--json"]);
+    let line = up_line(&mut up).await;
+    let site = line["apps"].as_array().unwrap().iter().find(|a| a["name"] == "wiki").cloned().unwrap_or_else(|| panic!("{line}"));
+    assert_eq!((site["kind"].as_str(), site["host"].as_str(), site["needs_name"].as_bool()), (Some("http"), Some("wiki.home.example"), Some(true)), "{site}");
+    assert_eq!((site["authority"].as_str(), site.get("hostname")), (Some("home.example"), None), "{site}");
+    let at = app_at(&line, "wiki");
+    let whoami = https_get_at(at, "wiki.home.example", &home_ca, "/whoami").await.unwrap();
+    assert!(whoami.starts_with("HTTP/1.1 200") && whoami.contains(&format!("user=bob@example.com id={} cookie=", ids["bob@example.com"])), "{whoami}");
+    // Another name in the handshake gets nothing; nor does a client that doesn't trust the authority.
+    assert!(https_get_at(at, "nobody.home.example", &home_ca, "/").await.is_err());
+    assert!(https_get_at(at, "wiki.home.example", &std::fs::read_to_string(&env.ca_path).unwrap(), "/").await.is_err());
+    // `list` says what a browser needs, and the authority to trust, with its address.
+    let text = String::from_utf8_lossy(&env.cli_ok(&["list"]).await.stdout).into_owned();
+    assert!(text.contains("needs its name: run up without --no-admin, or tell your program the name"), "{text}");
+    assert!(text.contains(&format!("Websites under home.example have certificates from this server's own authority: a browser warns until this computer trusts it ({url}/ca/home.example.crt).")), "{text}");
+    // Without the tag, his next request fails, and the website leaves his list.
+    let bob_id = ids["bob@example.com"].clone();
+    env.api_json("PATCH", &format!("/api/v1/users/{bob_id}"), Some(&admin), serde_json::json!({ "tags": [] })).await;
+    let refused = https_get_at(at, "wiki.home.example", &home_ca, "/whoami").await;
+    assert!(refused.as_ref().is_err_and(|e| e.starts_with("handshake")), "{refused:?}");
+    env.cli_ok(&["down"]).await;
+    let out = tokio::time::timeout(Duration::from_secs(20), up.wait_with_output()).await.unwrap().unwrap();
+    assert!(out.status.success(), "{out:?}");
+
+    // Carol has no tag that lets her in: it isn't in her list at all.
+    let mut up = env.cli_spawn(&["up", "--no-admin", "--api-token", &carol_token, "--json"]);
+    let line = up_line(&mut up).await;
+    assert!(!line.to_string().contains("wiki"), "{line}");
+    env.cli_ok(&["down"]).await;
+    let _ = tokio::time::timeout(Duration::from_secs(20), up.wait()).await;
+    env.cli_ok(&["agent", "stop"]).await;
+}
+
 /// The status line and MagicPipes' error code of a plain HTTP request for `host`.
 async fn plain_answer(env: &Env, host: &str) -> String {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1979,7 +2079,8 @@ async fn up_asks_an_older_agent_nothing() {
 /// the command starts the helper and hands it to the agent. Each app gets a name in the hosts file,
 /// at the port the server says: a TCP and a UDP app at their own apps' ports, and an SSH tunnel at
 /// 22, below 1024, which bytes reach by name even where sshd listens on every address (the redirect
-/// wins). Each name resolves through the system's resolver and is connected to at the port its
+/// wins), and a private website at 443, whose port 80 this computer answers with a redirect to
+/// https://. Each name resolves through the system's resolver and is connected to at the port its
 /// line gives. Another program's port on an app's address, and port 22 of an address no app has,
 /// are refused. Nothing is left after `down`, after the command is killed, or after the agent is
 /// killed (then the helper undoes when its socket closes, and `down` clears the redirect table only
@@ -2030,7 +2131,8 @@ async fn up_gives_apps_names_and_usual_ports_with_administrator_rights() {
     // A server with an SSH gateway, for an SSH tunnel in this test only: a stand-in that greets as
     // SSH servers do, then echoes.
     let gateway = common::free_port();
-    let (env, token, _echo, _dns) = two_private_apps_with(&format!("[ssh]\nlisten = \"127.0.0.1:{gateway}\"\n")).await;
+    let config = format!("[ssh]\nlisten = \"127.0.0.1:{gateway}\"\n\n[[tls.authorities]]\ndomain = \"home.example\"\n");
+    let (env, token, _echo, _dns) = two_private_apps_with(&config).await;
     let (ssh_port, _ssh) = vnc_stand_in(Arc::new(std::sync::atomic::AtomicBool::new(false))).await;
     let t = add_json(&env, &[&ssh_port.to_string(), "--ssh", "--name", "shell"]).await;
     assert_eq!((t["status"].as_str(), t["kind"].as_str()), (Some("ready"), Some("ssh")), "{t}");
@@ -2044,6 +2146,12 @@ async fn up_gives_apps_names_and_usual_ports_with_administrator_rights() {
     // An SSH machine at a private name too, named otherwise: reached through `up` alone, at port 22.
     let t = add_json(&env, &[&ssh_port.to_string(), "--ssh", "--hostname", "box.home.example", "--name", "pbox"]).await;
     assert_eq!(t["public_url"].as_str(), Some("box.home.example:22"), "{t}");
+    // And a private website (15d-3): at https://wiki.home.example on 443, and port 80 sends there.
+    let site = common::http_app(Arc::new(tokio::sync::Notify::new())).await;
+    let t = add_json(&env, &[&site.port.to_string(), "--hostname", "wiki.home.example"]).await;
+    assert_eq!(t["up_only"].as_bool(), Some(true), "{t}");
+    let (_, v) = env.api("GET", "/api/v1/authorities", Some(&admin)).await;
+    let home_ca = v["authorities"][0]["pem"].as_str().expect("the authority for home.example").to_string();
     // Bytes through `at`: the stand-in's greeting first (sshd's own would name its version), then
     // the echo.
     let through_ssh = |at: std::net::SocketAddr| async move {
@@ -2096,6 +2204,23 @@ async fn up_gives_apps_names_and_usual_ports_with_administrator_rights() {
         let resolved: Vec<std::net::SocketAddr> = ("box.home.example", 22).to_socket_addrs().unwrap().collect();
         assert!(resolved.contains(&pbox), "{resolved:?}");
         assert_eq!(through_ssh(pbox).await, b"SSH-2.0-OpenSSH\r\nby name", "an SSH machine at a private name, by name");
+        // The private website at its name and 443, through the resolver, as a browser opens it.
+        let wiki = app_at(&line, "wiki");
+        assert_eq!((hostname("wiki").as_deref(), wiki.port()), (Some("wiki.home.example"), 443), "{line}");
+        let resolved: Vec<std::net::SocketAddr> = ("wiki.home.example", 443).to_socket_addrs().unwrap().collect();
+        assert!(resolved.contains(&wiki), "{resolved:?}");
+        let got = https_get_at(resolved[0], "wiki.home.example", &home_ca, "/whoami").await.unwrap();
+        assert!(got.starts_with("HTTP/1.1 200") && got.contains("user=ann@example.com"), "{got}");
+        // Port 80 of its name answers on this computer: to the same path at https://, never further.
+        let plain = {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut s = tokio::net::TcpStream::connect((wiki.ip(), 80)).await.expect("port 80 of the website's name");
+            s.write_all(b"GET /x?y HTTP/1.1\r\nHost: elsewhere.example\r\n\r\n").await.unwrap();
+            let mut got = Vec::new();
+            let _ = tokio::time::timeout(Duration::from_secs(10), s.read_to_end(&mut got)).await;
+            String::from_utf8_lossy(&got).into_owned()
+        };
+        assert!(plain.starts_with("HTTP/1.1 308") && plain.contains("\r\nLocation: https://wiki.home.example/x?y\r\n"), "{plain}");
         // The hosts file was replaced, keeping its mode and owner.
         let (_, mode, uid, gid) = hosts();
         assert_eq!((mode, uid, gid), (hosts_before.1, hosts_before.2, hosts_before.3));
