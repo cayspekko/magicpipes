@@ -194,9 +194,11 @@ fn may_connect(route: &Route, user: &TunnelUser) -> bool {
 }
 
 /// Whether a long-lived connection to `tunnel` may go on in the current table: `who` is the user
-/// admitted to it, or `None` for an anonymous client of a public tunnel.
-pub(super) fn still_admitted(table: &RouteTable, host: &str, tunnel: &str, who: Option<&Admitted>, client: IpAddr) -> bool {
-    let Some(route) = table.by_host.get(host).filter(|r| r.tunnel_id == tunnel) else { return false };
+/// admitted to it, or `None` for an anonymous client of a public tunnel. `through`: it came through
+/// `magicpipes up` (step 15d-2). A website that turned reached only through `up` ends what was opened
+/// on a public listener, and one that stopped being so ends what came through `up`.
+pub(super) fn still_admitted(table: &RouteTable, host: &str, tunnel: &str, who: Option<&Admitted>, client: IpAddr, through: bool) -> bool {
+    let Some(route) = table.by_host.get(host).filter(|r| r.tunnel_id == tunnel && r.up_only == through) else { return false };
     match who {
         None => route.access.admits(&Principal::Anonymous, client),
         Some(a) => table.users.get(&a.user_id).is_some_and(|user| outlives(a.issued_at, user.valid_after) && may_connect(route, user)),

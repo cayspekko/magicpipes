@@ -348,6 +348,9 @@ pub struct CertManager {
     provided_dir: PathBuf,
     /// The server's own names, which these never apply to.
     own_names: Vec<String>,
+    /// Tunnels' names on private registrations, from the control plane on every publish: never
+    /// sent to a public CA, whatever asks for their certificate ([`Self::ensure`]).
+    private_names: Mutex<HashSet<String>>,
 }
 
 impl CertManager {
@@ -399,6 +402,7 @@ impl CertManager {
             provided,
             provided_dir,
             own_names: domains.iter().map(|d| d.to_ascii_lowercase()).collect(),
+            private_names: Mutex::new(HashSet::new()),
         });
         mgr.install_provided();
         if cfg.mode == TlsMode::Acme {
@@ -607,11 +611,28 @@ impl CertManager {
             return;
         }
         let covered = self.provided_covers(host);
+        // A private name is known to nobody outside: an ACME order of its own would publish it (and
+        // fail). With nothing here that issues it instead (an authority, a DNS-01 wildcard over it),
+        // it gets no certificate at all.
+        let never_ordered = !covered && self.orders_its_own(host) && self.is_private_name(host);
         let host = self.key(host);
         let backoff = Duration::from_secs(self.cfg.failure_backoff_secs);
         let mut hosts = self.hosts.lock().unwrap_or_else(PoisonError::into_inner);
         let entry = hosts.entry(host.clone()).or_insert_with(HostCert::new);
         if covered {
+            return;
+        }
+        if never_ordered {
+            if !matches!(*entry.status.borrow(), CertStatus::Ready) {
+                let why = format!(
+                    "{host} is a private name, which is never sent to a public CA: an administrator can set up [tls.dns01] or [[tls.authorities]] for its \
+                     domain, or add a certificate that covers it"
+                );
+                if *entry.status.borrow() != CertStatus::Failed(why.clone()) {
+                    tracing::warn!(%host, "no certificate for a private name: nothing here issues it");
+                    entry.status.send_replace(CertStatus::Failed(why));
+                }
+            }
             return;
         }
         let retry = entry.failed_at.is_none_or(|t| t.elapsed() >= backoff);
@@ -704,6 +725,23 @@ impl CertManager {
             Ok(Ok(s)) => s.clone(),
             _ => CertStatus::Pending,
         }
+    }
+
+    fn is_private_name(&self, host: &str) -> bool {
+        self.private_names.lock().unwrap_or_else(PoisonError::into_inner).contains(&host.to_ascii_lowercase())
+    }
+
+    /// For tests: whether an order for `host` is under way, and how many order slots are free.
+    #[cfg(test)]
+    pub(crate) fn ordering(&self, host: &str) -> (bool, usize) {
+        let issuing = self.hosts.lock().unwrap_or_else(PoisonError::into_inner).get(&self.key(host)).is_some_and(|h| h.issuing);
+        (issuing, self.order_slots.available_permits())
+    }
+
+    /// The tunnels' names on private registrations; called on every publish, before anything asks
+    /// for their certificates.
+    pub fn set_private_names(&self, names: HashSet<String>) {
+        *self.private_names.lock().unwrap_or_else(PoisonError::into_inner) = names;
     }
 
     /// The hostnames the control plane serves now (its tunnels and the management hostname);

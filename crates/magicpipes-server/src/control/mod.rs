@@ -536,8 +536,10 @@ impl ControlPlane {
         }
         let registered = st.dir.hostnames().map(|h| h.hostname.as_str());
         table.count_below(st.tunnels.values().filter(|t| t.row.kind.is_http()).map(|t| t.row.hostname.as_str()).chain(registered));
-        // Hidden first: a website turning up-only never shows its own certificate in between.
+        // Hidden first: a website turning up-only never shows its own certificate in between. And
+        // the names on private registrations, before anything asks for a certificate again.
         self.certs.resolver().set_hidden(hidden);
+        self.certs.set_private_names(st.tunnels.values().filter(|t| st.on_private_name(&self.cfg.base_domain, &t.row)).map(|t| t.row.hostname.clone()).collect());
         self.data.publish(table);
         let mut wanted: std::collections::HashSet<&str> =
             st.tunnels.values().filter(|t| t.row.kind.is_http()).map(|t| t.row.hostname.as_str()).collect();

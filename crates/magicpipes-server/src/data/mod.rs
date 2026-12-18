@@ -449,6 +449,23 @@ impl DataPlane {
 
     /// Lets websites reached only through `up` be served, with what they take from the public HTTPS
     /// listener (at startup, as it starts).
+    /// For the control plane's tests: whether a long-lived connection to the tunnel at `host`, opened
+    /// by `user` (signed in at `issued_at`) or by nobody in particular, on a public listener or
+    /// `through` `magicpipes up`, would go on in the published table ([`gate::still_admitted`]).
+    #[cfg(test)]
+    pub(crate) fn still_admitted(&self, host: &str, user: Option<(&str, i64)>, client: std::net::IpAddr, through: bool) -> bool {
+        let table = self.table();
+        let Some(tunnel) = table.by_host.get(host).map(|r| r.tunnel_id.clone()) else { return false };
+        let who = match user {
+            None => None,
+            Some((id, issued_at)) => match table.users.get(id) {
+                Some(u) => Some(gate::Admitted { user: u.clone(), user_id: id.to_string(), issued_at, expires_at: i64::MAX }),
+                None => return false,
+            },
+        };
+        gate::still_admitted(&table, host, &tunnel, who.as_ref(), client, through)
+    }
+
     pub fn set_website_site(&self, site: connect::WebsiteSite) {
         let _ = self.websites.set(site);
     }

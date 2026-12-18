@@ -351,7 +351,13 @@ impl ControlPlane {
                     format!("tunnel '{}' is served at {}; remove it first to move it to {h}", row.name, row.hostname),
                 ));
             }
-            let client_only = self.level(agent_protocol(&st, agent_id, conn), req, Some(&row), custom.as_deref(), private_name)?;
+            // Changed by name or id without `--hostname`: where it is, not where the request says.
+            let (at, private_name) = match &custom {
+                Some(h) => (Some(h.clone()), private_name),
+                None if State::elsewhere(&self.cfg.base_domain, &row) => (Some(row.hostname.clone()), st.on_private_name(&self.cfg.base_domain, &row)),
+                None => (None, false),
+            };
+            let client_only = self.level(agent_protocol(&st, agent_id, conn), req, Some(&row), at.as_deref(), private_name)?;
             let (visibility, tags) = self.requested_access(&st, agent_id, conn, req, Some(&row), private_name)?;
             row.client_only = client_only;
             // A registration never widens a private tunnel to anyone: whoever holds a copy of the
@@ -493,7 +499,8 @@ impl ControlPlane {
         // Every new hostname costs a certificate order, and the CA's limits are shared by all
         // agents (Let's Encrypt: 50 certificates per domain per week). This server's own CAs
         // have none.
-        let new_cert = req.kind.is_http() && self.certs.orders_its_own(&hostname) && self.certs.status(&hostname) != CertStatus::Ready;
+        // A private name is never ordered ([`crate::certs::CertManager::ensure`]), so it takes none.
+        let new_cert = req.kind.is_http() && !private_name && self.certs.orders_its_own(&hostname) && self.certs.status(&hostname) != CertStatus::Ready;
         if new_cert {
             let max = self.cfg.agents.max_new_certificates_per_day;
             let orders = st.cert_orders.entry(agent_id.to_string()).or_default();

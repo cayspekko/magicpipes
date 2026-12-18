@@ -14,8 +14,9 @@
 //! A registration may be marked private when it is made (never afterwards): its names are reached
 //! only through `magicpipes up`, so public DNS need not know them, nothing on them is answered on
 //! a public listener, and no certificate is ordered for them. It takes port, SSH and desktop
-//! tunnels (private ones), which a public registration doesn't; websites on it come later
-//! (docs/PRIVATE-CLIENT.md, step 15d-2) and are refused until then.
+//! tunnels (private ones), which a public registration doesn't, and websites, which are then
+//! reached only through `up` too (`client_only`, step 15d-2) and get a certificate only from
+//! something that needs no public check ([`crate::certs::CertManager::presents_privately`]).
 
 use magicpipes_core::error::ErrorCode;
 use magicpipes_core::proto::{ErrorBody, Kind};
@@ -135,12 +136,21 @@ impl State {
     /// found counts as reached only through `up`. The one place this is decided: `publish` makes
     /// the route table from it, and what people are shown follows it.
     pub(super) fn up_only(&self, base_domain: &str, row: &TunnelRow) -> bool {
-        let elsewhere = row.hostname.strip_suffix(base_domain).and_then(|h| h.strip_suffix('.')) != Some(row.name.as_str());
-        let private_name = || elsewhere && self.registration_for(&row.hostname).is_none_or(|r| r.private);
         match row.kind {
-            Kind::Http => row.client_only || private_name(),
-            _ => private_name(),
+            Kind::Http => row.client_only || self.on_private_name(base_domain, row),
+            _ => self.on_private_name(base_domain, row),
         }
+    }
+
+    /// Whether `row` is at a hostname of its own rather than `<name>.<base domain>`.
+    pub(super) fn elsewhere(base_domain: &str, row: &TunnelRow) -> bool {
+        row.hostname.strip_suffix(base_domain).and_then(|h| h.strip_suffix('.')) != Some(row.name.as_str())
+    }
+
+    /// Whether `row` is on a private name: at a hostname of its own whose registration is private,
+    /// or can't be found (failing closed).
+    pub(super) fn on_private_name(&self, base_domain: &str, row: &TunnelRow) -> bool {
+        Self::elsewhere(base_domain, row) && self.registration_for(&row.hostname).is_none_or(|r| r.private)
     }
 
     /// The registration that lets a tunnel serve `host`: its own, else the wildcard one label up.
@@ -247,9 +257,10 @@ impl ControlPlane {
                 if !same {
                     return Err(err(ErrorCode::InvalidRequest, format!("tunnel '{}' serves {hostname} already, under a wildcard; remove that tunnel first", t.row.name)));
                 }
-                // A website never comes under a private name, nor a port under a public one.
-                if t.row.kind.is_http() == private {
-                    let what = if private { "a website, which a private hostname can't take yet" } else { "through magicpipes up, under a private wildcard" };
+                // What is reached only through `up` stays under a private name, and what isn't under
+                // a public one.
+                if st.up_only(&self.cfg.base_domain, &t.row) != private {
+                    let what = if private { "a website people sign in to, under a public wildcard" } else { "reached only through magicpipes up, under a private wildcard" };
                     return Err(err(ErrorCode::InvalidRequest, format!("tunnel '{}' serves {hostname} already, as {what}; remove that tunnel first", t.row.name)));
                 }
             }

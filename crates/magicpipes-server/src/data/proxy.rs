@@ -216,10 +216,11 @@ async fn proxy(dp: &Arc<DataPlane>, conn: &ConnInfo, mut req: Request<Incoming>)
         // private. Close once access is gone.
         {
             let (dp, stop, host, tunnel, admitted) = (dp.clone(), stop.clone(), host.clone(), route.tunnel_id.clone(), admitted.take());
+            let through = conn.through.is_some();
             tokio::spawn(async move {
                 tokio::select! {
                     _ = stop.cancelled() => {}
-                    _ = revoked(&dp, &host, &tunnel, admitted.as_ref(), client_ip) => stop.cancel(),
+                    _ = revoked(&dp, &host, &tunnel, admitted.as_ref(), client_ip, through) => stop.cancel(),
                 }
             });
         }
@@ -253,7 +254,8 @@ async fn proxy(dp: &Arc<DataPlane>, conn: &ConnInfo, mut req: Request<Incoming>)
     // meanwhile.
     Ok(match admitted.zip(changes) {
         Some((who, changes)) => {
-            resp.map(|inner| Admitting { inner, dp: dp.clone(), host, route, who, client: client_ip, changes }.boxed())
+            let through = conn.through.is_some();
+            resp.map(|inner| Admitting { inner, dp: dp.clone(), host, route, who, client: client_ip, changes, through }.boxed())
         }
         None => resp.map(|inner| inner.map_err(BodyError::from).boxed()),
     })
@@ -311,6 +313,8 @@ struct Admitting<B> {
     who: gate::Admitted,
     client: IpAddr,
     changes: tokio::sync::watch::Receiver<u64>,
+    /// It came through `magicpipes up` ([`gate::still_admitted`]).
+    through: bool,
 }
 
 impl<B> Admitting<B> {
@@ -323,7 +327,7 @@ impl<B> Admitting<B> {
             return true;
         }
         self.changes.mark_unchanged();
-        gate::still_admitted(&self.dp.table(), &self.host, &self.route.tunnel_id, Some(&self.who), self.client)
+        gate::still_admitted(&self.dp.table(), &self.host, &self.route.tunnel_id, Some(&self.who), self.client, self.through)
     }
 }
 
@@ -362,23 +366,23 @@ where
 /// its access is gone, or when the tunnel cookie it was opened with expires (SEC-032). A removed
 /// tunnel's agent ends the connection itself, with a last word for the visitor if it has one (a
 /// web terminal's), so that gets a moment first.
-async fn revoked(dp: &DataPlane, host: &str, tunnel: &str, who: Option<&gate::Admitted>, client: IpAddr) {
+async fn revoked(dp: &DataPlane, host: &str, tunnel: &str, who: Option<&gate::Admitted>, client: IpAddr, through: bool) {
     match who {
         Some(a) => {
             tokio::select! {
-                _ = access_gone(dp, host, tunnel, who, client) => {}
+                _ = access_gone(dp, host, tunnel, who, client, through) => {}
                 _ = super::terminal::until(a.expires_at) => {}
             }
         }
-        None => access_gone(dp, host, tunnel, who, client).await,
+        None => access_gone(dp, host, tunnel, who, client, through).await,
     }
 }
 
-async fn access_gone(dp: &DataPlane, host: &str, tunnel: &str, who: Option<&gate::Admitted>, client: IpAddr) {
+async fn access_gone(dp: &DataPlane, host: &str, tunnel: &str, who: Option<&gate::Admitted>, client: IpAddr, through: bool) {
     let mut changes = dp.generation.subscribe();
     loop {
         let table = dp.table();
-        if !gate::still_admitted(&table, host, tunnel, who, client) {
+        if !gate::still_admitted(&table, host, tunnel, who, client, through) {
             if table.by_host.get(host).is_none_or(|r| r.tunnel_id != tunnel) {
                 tokio::time::sleep(REMOVAL_GRACE).await;
             }
