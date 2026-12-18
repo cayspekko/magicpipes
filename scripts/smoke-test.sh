@@ -359,6 +359,10 @@ run api -X POST -d "{\"hostname\":\"*.home.example\",\"agent_id\":\"$AGENT_ID\",
 grep -q '"private":true' cmd.out
 run "$MP" add "$ECHO_TCP" --tcp --tag smoke --hostname pg.home.example --json --timeout 60
 grep -q "\"public_url\": \"pg.home.example:$ECHO_TCP\"" cmd.out
+# An SSH machine there too (the echo service stands in for its sshd): at its name and port 22, no
+# `ssh -J`, and reached only through `up`.
+run "$MP" add "$ECHO_TCP" --ssh --tag smoke --hostname box.home.example --name pbox --json --timeout 60
+grep -q '"public_url": "box.home.example:22"' cmd.out
 # The person's API token, from their account page, after the password change a new account asks for.
 cat > account.py <<'PYEOF'
 import http.client, re, ssl, sys, urllib.parse
@@ -416,6 +420,8 @@ at() { "$PY" -c 'import json, sys; v = json.loads(open(sys.argv[2]).readline());
 run "$PY" ports.py tcp "$(at pdb)" "smoke over up"
 run "$PY" ports.py udp "$(at pdns)" "smoke over up"
 run "$PY" ports.py tcp "$(at pg)" "smoke over up at a private name"
+run "$PY" ports.py tcp "$(at pbox)" "smoke over up to ssh at a private name"
+grep -q '"host":"box.home.example"' up.out
 grep -q '"host":"pg.home.example"' up.out
 # The agent reaches them, and says so.
 run "$MP" status --json
@@ -437,6 +443,7 @@ grep -q '"stopped":true' cmd.out
 run "$MP" remove pdb
 run "$MP" remove pdns
 run "$MP" remove pg
+run "$MP" remove pbox
 
 step "private tunnel that takes changes from other sites"
 # The edge rule refuses a sibling's or another site's POST and WebSocket to a private tunnel (in a

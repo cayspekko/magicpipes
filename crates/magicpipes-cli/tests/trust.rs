@@ -5265,12 +5265,16 @@ async fn up_refuses_a_list_that_doesnt_make_sense() {
         refused(&format!("the port {port}"), answer("t.test", json!([app("db", port.clone())])), v15, &[], "protocol").await;
     }
     refused("a name twice", answer("t.test", json!([app("db", json!(1)), app("db", json!(2))])), v15, &[], "protocol").await;
-    // Private names (protocol 16): an app's hostname must be its own name under a domain.
-    for host in ["db.home.example\n127.0.0.1 bank.example", "pg.home.example", "DB.home.example", "db", "db.home example"] {
+    // Private names (protocol 16): an app's hostname is one label under a domain (not necessarily
+    // its name), lowercase, and nobody else's.
+    for host in ["db.home.example\n127.0.0.1 bank.example", "DB.home.example", "db", "db.home example"] {
         let mut a = app("db", json!(5432));
         a["host"] = json!(host);
         refused(&format!("the hostname {host:?}"), answer("t.test", json!([a])), v15, &[], "protocol").await;
     }
+    let (mut one, mut two) = (app("db", json!(5432)), app("pg", json!(5433)));
+    (one["host"], two["host"]) = (json!("db.home.example"), json!("db.home.example"));
+    refused("two apps at one hostname", answer("t.test", json!([one, two])), v15, &[], "protocol").await;
     let web = json!([{ "name": "site", "kind": "http", "status": "ok", "reach": true }]);
     refused("a website to reach like a port", answer("t.test", web), v15, &[], "protocol").await;
     let many: Vec<Value> = (0..300).map(|i| app(&format!("db{i}"), json!(1000 + i))).collect();

@@ -1340,12 +1340,14 @@ async fn up_reaches_what_the_apps_list_gives_a_pass() {
 }
 
 /// Private names (phase 15d): an administrator registers two private wildcards for Ann, and her
-/// machine serves a TCP app under one and a UDP app under the other. `up` reaches them at those
-/// names; `list` and `status` say so; a client older than protocol 16 isn't offered them; nothing
-/// on the public listeners answers for them.
+/// machine serves a TCP app under one and a UDP app with the same first label under the other, an
+/// SSH machine and a VNC desktop. `up` reaches each at its own name; `list` and `status` say so; a
+/// client older than protocol 16 isn't offered them; nothing else answers for them: not the public
+/// listeners, the SSH gateway, a browser terminal or a browser desktop.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn private_names_lead_to_apps_only_through_up() {
-    let (env, token, echo, dns) = two_private_apps().await;
+    let gateway = common::free_port();
+    let (env, token, echo, dns) = two_private_apps_with(&format!("[ssh]\nlisten = \"127.0.0.1:{gateway}\"\n")).await;
     let admin = env.admin_token();
     let (_, users) = env.api("GET", "/api/v1/users", Some(&admin)).await;
     let ann_id = users["users"].as_array().unwrap().iter().find(|u| u["email"] == "ann@example.com").unwrap()["id"].as_str().unwrap().to_string();
@@ -1359,8 +1361,6 @@ async fn private_names_lead_to_apps_only_through_up() {
     assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("magicpipes up"), "{out:?}");
     let out = env.cli(&["add", &echo.port.to_string(), "--tcp", "--hostname", "pg.elsewhere.example", "--json"]).await;
     assert_eq!(last_json(&out)["error"]["code"].as_str(), Some("not_found"), "{out:?}");
-    let out = env.cli(&["add", &echo.port.to_string(), "--tcp", "--hostname", "pg.home.example", "--name", "other", "--json"]).await;
-    assert_eq!(last_json(&out)["error"]["code"].as_str(), Some("invalid_name"), "{out:?}");
     // A website there is for later (15d-2).
     let out = env.cli(&["add", &echo.port.to_string(), "--hostname", "www.home.example", "--no-verify", "--json"]).await;
     assert_eq!(last_json(&out)["error"]["code"].as_str(), Some("unsupported"), "{out:?}");
@@ -1368,41 +1368,98 @@ async fn private_names_lead_to_apps_only_through_up() {
     let pg = add_json(&env, &[&echo.port.to_string(), "--tcp", "--hostname", "pg.home.example"]).await;
     assert_eq!((pg["name"].as_str(), pg["visibility"].as_str()), (Some("pg"), Some("private")), "{pg}");
     assert_eq!(pg["public_url"].as_str(), Some(format!("pg.home.example:{}", echo.port).as_str()), "{pg}");
-    let lookup = add_json(&env, &[&dns.port.to_string(), "--udp", "--hostname", "lookup.lab.example"]).await;
-    assert_eq!((lookup["name"].as_str(), lookup["public_url"].as_str()), (Some("lookup"), Some(format!("lookup.lab.example:{}", dns.port).as_str())), "{lookup}");
+    // The same first label under the other domain: a name of its own, since `pg` is taken.
+    let lab = add_json(&env, &[&dns.port.to_string(), "--udp", "--hostname", "pg.lab.example"]).await;
+    let lab_name = lab["name"].as_str().unwrap().to_string();
+    assert!(lab_name != "pg" && lab["public_url"].as_str() == Some(format!("pg.lab.example:{}", dns.port).as_str()), "{lab}");
+    // An SSH machine, named as asked, and a VNC desktop: at their names and usual ports, nothing to
+    // open in a browser and no `ssh -J`.
+    let (ssh_port, _ssh) = vnc_stand_in(Arc::new(std::sync::atomic::AtomicBool::new(false))).await;
+    let (vnc_port, _vnc) = vnc_stand_in(Arc::new(std::sync::atomic::AtomicBool::new(true))).await;
+    let shell = add_json(&env, &[&ssh_port.to_string(), "--ssh", "--hostname", "box.home.example", "--name", "shell"]).await;
+    assert_eq!((shell["name"].as_str(), shell["public_url"].as_str()), (Some("shell"), Some("box.home.example:22")), "{shell}");
+    let studio = add_json(&env, &[&vnc_port.to_string(), "--vnc", "--hostname", "studio.lab.example"]).await;
+    assert_eq!((studio["name"].as_str(), studio["public_url"].as_str()), (Some("studio"), Some("studio.lab.example:5900")), "{studio}");
     // Kept in tunnels.json, so the next agent asks for the same names.
     let tunnels = std::fs::read_to_string(env.home().join("tunnels.json")).unwrap();
-    assert!(tunnels.contains("pg.home.example") && tunnels.contains("lookup.lab.example"), "{tunnels}");
+    assert!(tunnels.contains("pg.home.example") && tunnels.contains("pg.lab.example"), "{tunnels}");
 
     // A client that says protocol 16 or more gets each app's hostname; one that says less, or
-    // nothing, isn't offered apps at names it couldn't give them.
+    // nothing, isn't offered apps at names it couldn't give them. Nothing on a private name has a
+    // `url`: there's nothing to open in a browser.
     let older = env.api("GET", "/api/v1/apps", Some(&token)).await.1;
     let reach = |list: &Value, name: &str| list["apps"].as_array().unwrap().iter().find(|a| a["name"] == name).map(|a| (a["reach"].clone(), a.get("host").cloned()));
     assert_eq!(reach(&older, "db"), Some((Value::Bool(true), None)), "{older}");
-    for name in ["pg", "lookup"] {
+    for name in ["pg", lab_name.as_str(), "shell", "studio"] {
         assert_eq!(reach(&older, name), Some((Value::Bool(false), None)), "{older}");
     }
+    let listed = |name: &str| older["apps"].as_array().unwrap().iter().find(|a| a["name"] == name).cloned().unwrap();
+    assert_eq!((listed("shell").get("url"), listed("shell")["command"].as_str()), (None, Some("box.home.example:22")), "{older}");
+    assert_eq!((listed("studio").get("url"), listed("studio")["command"].as_str()), (None, Some("studio.lab.example:5900")), "{older}");
     assert_eq!(older["domain"].as_str(), Some(BASE), "{older}");
 
-    // `up` reaches all four, each at its own hostname, and the two on private names work.
+    // `up` reaches all six, each at its own hostname, and the four on private names work.
     let mut up = env.cli_spawn(&["up", "--no-admin", "--api-token", &token, "--json"]);
     let line = up_line(&mut up).await;
     let host = |v: &Value, name: &str| v["apps"].as_array().unwrap().iter().find(|a| a["name"] == name).and_then(|a| a["host"].as_str().map(str::to_string));
     assert_eq!(host(&line, "pg").as_deref(), Some("pg.home.example"), "{line}");
-    assert_eq!(host(&line, "lookup").as_deref(), Some("lookup.lab.example"), "{line}");
+    assert_eq!(host(&line, &lab_name).as_deref(), Some("pg.lab.example"), "{line}");
+    assert_eq!(host(&line, "shell").as_deref(), Some("box.home.example"), "{line}");
     assert_eq!(host(&line, "db"), Some(format!("db.{BASE}")), "{line}");
     assert_eq!(tcp_roundtrip_at(app_at(&line, "pg"), b"private name").await, b"private name");
-    assert_eq!(udp_roundtrip_at(app_at(&line, "lookup"), b"lab").await, b"echo:lab");
+    assert_eq!(udp_roundtrip_at(app_at(&line, &lab_name), b"lab").await, b"echo:lab");
+    let greeting = |at: std::net::SocketAddr| async move {
+        use tokio::io::AsyncReadExt;
+        let mut c = tokio::net::TcpStream::connect(at).await.unwrap();
+        let mut got = [0u8; 12];
+        tokio::time::timeout(Duration::from_secs(20), c.read_exact(&mut got)).await.unwrap().unwrap();
+        got
+    };
+    assert_eq!(&greeting(app_at(&line, "shell")).await, b"SSH-2.0-Open");
+    assert_eq!(&greeting(app_at(&line, "studio")).await, b"RFB 003.008\n");
     let list = env.cli_json(&["list", "--json"]).await;
     assert_eq!(host(&list["up"], "pg").as_deref(), Some("pg.home.example"), "{list}");
     let tunnel = |name: &str| list["tunnels"].as_array().unwrap().iter().find(|t| t["name"] == name).cloned().unwrap();
-    assert_eq!(tunnel("lookup")["public_url"].as_str(), Some(format!("lookup.lab.example:{}", dns.port).as_str()), "{list}");
+    assert_eq!(tunnel(&lab_name)["public_url"].as_str(), Some(format!("pg.lab.example:{}", dns.port).as_str()), "{list}");
+    assert_eq!(tunnel("shell")["public_url"].as_str(), Some("box.home.example:22"), "{list}");
     let text = String::from_utf8_lossy(&env.cli_ok(&["list"]).await.stdout).into_owned();
-    assert!(text.contains("pg.home.example") && text.contains("lookup.lab.example"), "{text}");
+    assert!(text.contains("pg.home.example") && text.contains("pg.lab.example") && text.contains("box.home.example") && !text.contains("ssh -J"), "{text}");
     let status = env.cli_json(&["status", "--json"]).await;
-    assert_eq!(status["up"]["apps"].as_u64(), Some(4), "{status}");
+    assert_eq!(status["up"]["apps"].as_u64(), Some(6), "{status}");
     env.cli_ok(&["down"]).await;
     tokio::time::timeout(Duration::from_secs(20), up.wait()).await.unwrap().unwrap();
+
+    // In a browser, the SSH machine and the desktop are as a name nobody has: no terminal, no
+    // desktop, pages and sockets alike, and the Apps page links neither.
+    // (`two_private_apps` signed her in once, changing the password as a new account must.)
+    let ann = sign_in(&env, "ann@example.com", "correct horse battery again").await;
+    for (path, nobody) in [("/terminal/shell", "/terminal/ghost"), ("/desktop/studio", "/desktop/ghost")] {
+        let (page, none) = (env.ui(path, Some(&ann), None).await, env.ui(nobody, Some(&ann), None).await);
+        let said = |html: &str| html.split("<p class=\"lede\">").nth(1).and_then(|r| r.split("</p>").next()).map(str::to_string);
+        assert_eq!((page.status, said(&page.html)), (none.status, said(&none.html)), "{path}: {}", page.html);
+        assert_eq!(page.status, StatusCode::NOT_FOUND);
+    }
+    assert_eq!(open_terminal(&env, &ann, "shell", None).await.err(), open_terminal(&env, &ann, "ghost", None).await.err());
+    assert_eq!(open_desktop(&env, &ann, "studio", None).await.err(), open_desktop(&env, &ann, "ghost", None).await.err());
+    assert!(open_desktop(&env, &ann, "studio", None).await.is_err());
+    let apps = env.ui("/", Some(&ann), None).await.html;
+    assert!(!apps.contains("/terminal/shell") && !apps.contains("/desktop/studio") && apps.contains("box.home.example:22"), "{apps}");
+    let tunnels_page = env.ui("/tunnels", Some(&ann), None).await.html;
+    assert!(!tunnels_page.contains("/desktop/studio") && !tunnels_page.contains("/terminal/shell"), "{tunnels_page}");
+    // Through the SSH gateway, as a name nobody has: not reached, not listed.
+    if let Some(sshd) = common::Sshd::start(&env.root, "").await {
+        let person = sshd.person("ann", gateway, true).await;
+        assert_eq!(add_ssh_key(&env, &ann, "laptop", &person.public).await.status, StatusCode::SEE_OTHER);
+        let (_, shell_err, ok) = person.ssh(&["shell", "true"]).await;
+        let (_, ghost_err, _) = person.ssh(&["ghost", "true"]).await;
+        assert!(!ok && shell_err.contains("no such machine") && ghost_err.contains("no such machine"), "{shell_err} {ghost_err}");
+        assert!(!person.ssh(&["box.home.example", "true"]).await.2);
+        let (out, err, ok) = person.ssh(&["gw"]).await;
+        assert!(ok && !out.contains("shell") && out.contains("No machines are shared with you"), "{out} {err}");
+    } else {
+        assert!(std::env::var_os("CI").is_none(), "CI needs OpenSSH's server and client for this test");
+        eprintln!("no OpenSSH here: the gateway part is skipped");
+    }
 
     // Nothing public answers for a private name: no certificate, and plain HTTP gets what a name
     // nobody registered gets.
@@ -1429,7 +1486,7 @@ async fn private_names_lead_to_apps_only_through_up() {
     let (s, _) = env.api("DELETE", "/api/v1/hostnames/*.lab.example", Some(&admin)).await;
     assert_eq!(s, StatusCode::NO_CONTENT);
     let (_, v) = env.api("GET", "/api/v1/tunnels", Some(&admin)).await;
-    assert!(!v.to_string().contains("lookup.lab.example") && v.to_string().contains("pg.home.example"), "{v}");
+    assert!(!v.to_string().contains("pg.lab.example") && !v.to_string().contains("studio.lab.example") && v.to_string().contains("pg.home.example"), "{v}");
     env.cli_ok(&["agent", "stop"]).await;
 }
 
@@ -1973,6 +2030,9 @@ async fn up_gives_apps_names_and_usual_ports_with_administrator_rights() {
     let body = serde_json::json!({ "hostname": "*.home.example", "owner_user_id": ann_id, "private": true });
     assert_eq!(env.api_json("POST", "/api/v1/hostnames", Some(&admin), body).await.0, StatusCode::CREATED);
     add_json(&env, &[&_echo.port.to_string(), "--tcp", "--hostname", "pg.home.example"]).await;
+    // An SSH machine at a private name too, named otherwise: reached through `up` alone, at port 22.
+    let t = add_json(&env, &[&ssh_port.to_string(), "--ssh", "--hostname", "box.home.example", "--name", "pbox"]).await;
+    assert_eq!(t["public_url"].as_str(), Some("box.home.example:22"), "{t}");
     // Bytes through `at`: the stand-in's greeting first (sshd's own would name its version), then
     // the echo.
     let through_ssh = |at: std::net::SocketAddr| async move {
@@ -2020,6 +2080,11 @@ async fn up_gives_apps_names_and_usual_ports_with_administrator_rights() {
         let resolved: Vec<std::net::SocketAddr> = ("pg.home.example", pg.port()).to_socket_addrs().unwrap().collect();
         assert!(resolved.contains(&pg), "{resolved:?}");
         assert_eq!(tcp_roundtrip_at(pg, b"private").await, b"private");
+        let pbox = app_at(&line, "pbox");
+        assert_eq!((hostname("pbox").as_deref(), pbox.port()), (Some("box.home.example"), 22), "{line}");
+        let resolved: Vec<std::net::SocketAddr> = ("box.home.example", 22).to_socket_addrs().unwrap().collect();
+        assert!(resolved.contains(&pbox), "{resolved:?}");
+        assert_eq!(through_ssh(pbox).await, b"SSH-2.0-OpenSSH\r\nby name", "an SSH machine at a private name, by name");
         // The hosts file was replaced, keeping its mode and owner.
         let (_, mode, uid, gid) = hosts();
         assert_eq!((mode, uid, gid), (hosts_before.1, hosts_before.2, hosts_before.3));
