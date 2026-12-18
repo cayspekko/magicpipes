@@ -523,6 +523,9 @@ pub struct HostileServer {
     http_paths: Arc<Mutex<Vec<(String, u16, String)>>>,
     /// Each other request's path and `Authorization` header, as it came.
     pub requests: Arc<Mutex<Vec<(String, String)>>>,
+    /// Every agent seen running for [`HostileServer::home`] after a command, by process id: stopped
+    /// when this is dropped, even if a test removed the directory (and `agent.pid`) first.
+    agents: Mutex<Vec<i32>>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -532,9 +535,10 @@ impl Drop for HostileServer {
         for h in self.sessions.lock().unwrap().iter() {
             h.close();
         }
-        let pid = std::fs::read_to_string(self.home.join("agent.pid")).ok().and_then(|p| p.trim().parse::<i32>().ok());
-        if let Some(pid) = pid {
-            unsafe { libc::kill(pid, libc::SIGTERM) };
+        self.note_agent();
+        for pid in self.agents.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+            // SAFETY: a signal to a process this test's commands started.
+            unsafe { libc::kill(*pid, libc::SIGTERM) };
         }
     }
 }
@@ -583,6 +587,7 @@ impl HostileServer {
             http_protocol: Arc::default(),
             http_paths: Arc::default(),
             requests: Arc::default(),
+            agents: Mutex::default(),
             task: tokio::spawn(async {}),
         };
         let (sessions, rpcs, hellos, other, answer, http) = (s.sessions.clone(), s.rpcs.clone(), s.hellos.clone(), s.other.clone(), s.answer.clone(), (s.http.clone(), s.http_protocol.clone(), s.http_paths.clone(), s.requests.clone()));
@@ -684,9 +689,22 @@ impl HostileServer {
     pub async fn cli_with(&self, exe: &std::path::Path, vars: &[(&str, &str)], args: &[&str]) -> std::process::Output {
         let mut cmd = tokio::process::Command::new(exe);
         cmd.args(args).envs(self.vars()).envs(vars.iter().copied()).env_remove("MAGICPIPES_TOKEN").stdin(std::process::Stdio::null()).kill_on_drop(true);
-        match tokio::time::timeout(super::STEP_TIMEOUT, super::finished(&mut cmd)).await {
+        let out = match tokio::time::timeout(super::STEP_TIMEOUT, super::finished(&mut cmd)).await {
             Ok(out) => out.unwrap(),
             Err(_) => panic!("magicpipes {args:?} didn't finish\nagent log:\n{}", self.agent_log()),
+        };
+        self.note_agent();
+        out
+    }
+
+    /// Remembers the agent running for this server's home now, if any, to stop it when dropped.
+    fn note_agent(&self) {
+        let pid = std::fs::read_to_string(self.home.join("agent.pid")).ok().and_then(|p| p.trim().parse::<i32>().ok()).filter(|p| *p > 1);
+        if let Some(pid) = pid {
+            let mut agents = self.agents.lock().unwrap_or_else(|e| e.into_inner());
+            if !agents.contains(&pid) {
+                agents.push(pid);
+            }
         }
     }
 
