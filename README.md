@@ -963,8 +963,25 @@ machine it is assigned to serves TCP, UDP, SSH, RDP and VNC tunnels, always priv
 only through `up`: not through the SSH gateway, a browser terminal or a browser desktop.
 `--public`, `--remote-port`, `--allow-cidr` and `--allow-any` are refused. The tunnel is named as
 a website on a hostname is: `--name` if given, else the hostname's first label when no other tunnel
-has it, else a made-up name; so `db.home.example` and `db.lab.example` can both exist. Websites on a private name come later (`unsupported` for now). The Hostnames
+has it, else a made-up name; so `db.home.example` and `db.lab.example` can both exist. The Hostnames
 page and `GET /api/v1/hostnames` mark it (`"private": true`, with `"tls": "none"`).
+
+**Private websites.** A website on a private name (`magicpipes add 8080 --hostname wiki.home.example`)
+is reached only through `magicpipes up` too: from anywhere else its address answers exactly as an
+address with no tunnel, its sign-in included. Through `up`, the server ends the browser's TLS itself,
+for that hostname only, and serves the site as any website, knowing the person from their connect
+pass: there is no sign-in page, and the app gets `X-MagicPipes-User` and `X-MagicPipes-User-Id` as
+usual. `--public` is refused there; asking nothing or `--private` gives this level, which `add`,
+`list` and `--json` show as `private` (with `"up_only": true` in `add --json`): "wiki is private:
+open https://wiki.home.example while magicpipes up is running." Its certificate must come from
+somewhere that needs no public check, since nothing reaches the server under that name from
+outside: a `[tls.dns01]` wildcard, a `[[tls.authorities]]` domain or a certificate an administrator
+brought (otherwise `unsupported`, with the reason; the development CA vouches only for the server's
+own names). Such a site accepts from other sites a link someone follows and nothing else (no
+frames, images, scripts or requests in the background), unless it was added with
+`--allow-cross-site`. A connection to it counts among the person's 64 through `up` and ends with
+their access: the pass expiring, signing out everywhere, a tag taken away. This version of `up` lists
+private websites but can't open them yet (it says how many it left out).
 
 ```bash
 magicpipes add 5432 --tcp --hostname db.home.example       # under a private *.home.example assigned to you
@@ -1815,7 +1832,7 @@ answer `403 forbidden` to members.
 | POST | `/api/v1/enroll` | Exchange an enrollment token for agent credentials (used by `login`) |
 | GET | `/api/v1/me` | `{"kind": "admin_token"}` or `{"kind": "user", "user": {...}}` |
 | GET | `/api/v1/shared` | Tunnels you can reach but don't manage (`name`, `public_url`, `kind`, `visibility`, `owner_email`) |
-| GET | `/api/v1/apps` | `{"domain", "as", "apps": [...]}`: everything you may open, as Apps shows it: `name`, `title`, `description`, `kind`, `category` (`web`, `files`, `terminal`, `desktop`, `port`), `url` (what opens it in a browser) or `command` (what to copy: for a private TCP or UDP tunnel, or anything on a private name, its address; such an app has no `url`), `needs_link`, `status` (`ok`, `offline`, `app_unreachable`, `port_closed`), `mine`, `visibility`, `owner_email`, `reach` (whether `magicpipes up` reaches it), `port` (where it does, when the app has one) and `host` (its hostname: `<name>.<domain>`, or a [private name](#your-own-hostnames), whose first label needn't be the name; only for a client that sends `X-MagicPipes-Protocol: 16` or more, and for one that sends less or nothing, `reach` is `false` for an app on a private name). `domain` is the base domain; `as` is whom the list is for (the account's email; left out for the admin token). Takes an API token or a connect pass (used by `up`), and answers with `X-MagicPipes-Protocol` |
+| GET | `/api/v1/apps` | `{"domain", "as", "apps": [...]}`: everything you may open, as Apps shows it: `name`, `title`, `description`, `kind`, `category` (`web`, `files`, `terminal`, `desktop`, `port`), `url` (what opens it in a browser) or `command` (what to copy: for a private TCP or UDP tunnel, or anything on a private name, its address; such an app has no `url`), `needs_link`, `status` (`ok`, `offline`, `app_unreachable`, `port_closed`), `mine`, `visibility`, `owner_email`, `reach` (whether `magicpipes up` reaches it), `port` (where it does, when the app has one) and `host` (its hostname: `<name>.<domain>`, or a [private name](#your-own-hostnames), whose first label needn't be the name; only for a client that sends `X-MagicPipes-Protocol: 16` or more, and for one that sends less or nothing, `reach` is `false` for an app on a private name; a [private website](#your-own-hostnames) has `reach: true` and `port` 443 for a client that sends 17 or more, and `reach: false` for one that sends less). `domain` is the base domain; `as` is whom the list is for (the account's email; left out for the admin token). Takes an API token or a connect pass (used by `up`), and answers with `X-MagicPipes-Protocol` |
 | PATCH | `/api/v1/agents/{id}` | `{"tags"?, "replicas"?}`; a service agent's tags (administrators); `replicas`: several runs of the machine may serve at once, each the tunnels it registered (whoever manages it). Turning it off keeps the newest run |
 | GET | `/api/v1/tags` | `{"tags": [{"name", "description", "access", "created_at"}]}` (administrators; personal tags not listed) |
 | POST | `/api/v1/tags` | 201; body `{"name", "description"?, "access"?}` (`access` defaults to true; `user:` names are reserved) |
@@ -1836,7 +1853,7 @@ answer `403 forbidden` to members.
 | POST | `/api/v1/passes` | 201 `{"pass", "expires_at"}`: a connect pass for 8 hours, or until your API token expires if that is sooner, for the token's user (used by `up`) |
 | POST | `/api/v1/passes/device` | Starts a browser-approved sign-in for `magicpipes up`; body `{"machine"}` |
 | POST | `/api/v1/probes` | `{"kept": n}`; body `{"results": [{"tunnel", "ok", "said"?}]}`, at most 200: what `magicpipes probe` found from outside. Results for tunnels you don't manage are left out |
-| GET | `/api/v1/connect/{name}` | With a connect pass: `{"name", "kind", "online"}` for a private TCP or UDP tunnel, an SSH machine or a remote desktop you can reach, else 404; with `Upgrade: magicpipes-connect/1`, a connection to it (used by `up`) |
+| GET | `/api/v1/connect/{name}` | With a connect pass: `{"name", "kind", "online"}` for a private TCP or UDP tunnel, an SSH machine, a remote desktop or a [private website](#your-own-hostnames) you can reach, else 404; with `Upgrade: magicpipes-connect/1`, a connection to it (used by `up`): for a website, TLS to its hostname inside, then HTTP/1.1 |
 | GET | `/api/v1/users` | `{"users": [...]}`: every account for administrators, your own for members |
 | POST | `/api/v1/users` | 201 `{"user", "password"?}`; body `{"email", "display_name"?, "role"?, "password"?, "sign_in"?}`. Without `password` one is generated and returned once. `"sign_in": "sso"` makes an account with no password, which the first single sign-on through a provider with `link_by_email` (or the proxy) opens; `400 invalid_request` with a `password`, or where no provider would open it. `409 email_taken` if the email has an account |
 | GET | `/api/v1/users/{id}` | One user |

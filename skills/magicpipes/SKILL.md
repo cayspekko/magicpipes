@@ -46,6 +46,15 @@ wait and public check (the JSON then has `"verified": false`); use it only when 
 DNS doesn't point at the server yet. Running
 the same `add` again is safe: it returns the existing tunnel (`"created": false`).
 
+A website on a private name an administrator registered (`--hostname wiki.home.example` under a
+private `*.home.example`) is reached only through `magicpipes up`: the JSON has
+`"visibility": "private"` and `"up_only": true`, and `public_url` is `https://wiki.home.example`.
+Tell the user it opens at that address in a browser while `magicpipes up` runs on the computer, for
+them and people with its tags, with no sign-in; from anywhere else it doesn't exist. (This version
+of `up` lists such sites but can't open them yet, and says so.) `--public` is
+refused there (`invalid_request`), and `unsupported` means the server has no certificate for that
+name that needs no public check (an administrator's to set up).
+
 The server then checks the app once a minute through this machine (`GET` on `--probe-path` for
 HTTP, any answer counting). If the app shouldn't get those requests, add `--no-check`; running the
 same `add` without it turns checks back on.

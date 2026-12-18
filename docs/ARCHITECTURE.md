@@ -644,8 +644,8 @@ fails and backs off: harmless, and only while both run.
 **Private registrations** (15d, migration 22: `hostnames.private`, default 0, set when the row is
 made and never changed) are names reached only through `magicpipes up`. Under one, a machine it is
 assigned to serves TCP, UDP, SSH, RDP and VNC tunnels, which are then always private (no public
-port, no allow-list, no public visibility); a website there is `unsupported` until 15d-2, and a port
-tunnel on a public registration is refused. Such a tunnel is named as a website on a hostname is
+port, no allow-list, no public visibility); a website there is reached only through `up` too
+("Private websites", below), and a port tunnel on a public registration is refused. Such a tunnel is named as a website on a hostname is
 (`--name`, else the first label when free, else a made-up name): the name stays one per server and
 the hostname is where people find it, so the Apps list gives both (`name`, `host`) and `up` keys on
 the name and makes the hostname. Its row has that hostname where `<name>.<base domain>` would be.
@@ -665,6 +665,68 @@ wants certificates for. An older client (protocol below 16) can't give an app a 
 the server's protocol before sending a hostname for a port tunnel (`server_outdated`). An older
 release reading the table during an upgrade sees a private registration as a public one, and may
 order its certificate, which fails and backs off.
+
+**Private websites** (step 15d-2) are websites at the level "only through `magicpipes up`":
+`Visibility::ClientOnly` on the wire (`client_only`, protocol 17), stored as `visibility = private`
+with `tunnels.client_only = 1` (migration 23; a value that can't be read counts as set). Every
+website on a private registration has it, whatever was asked except `public`, which is refused; a
+machine may also ask for it under the base domain. It is refused for a port, SSH or desktop tunnel
+(they already are reached only through `up` when private), under a public registration (its name
+is in public DNS and its certificate is ordered publicly; nothing in the code would break if it were
+allowed, but the level would promise more than such a name keeps), and for an agent below 17, which
+is never sent the word (`agent_outdated`, also when it registers such a tunnel again by id). A
+registration never takes it away (`public_not_allowed`: removing and adding it again is a decision
+someone makes on purpose). A new one on a private name needs a certificate the server can present
+with no public check (`CertManager::presents_privately`: a `[tls.dns01]` wildcard, a
+`[[tls.authorities]]` domain, one people brought, `files` mode, or the development CA within its own
+names), else `unsupported`; nothing is ordered on demand.
+
+* **One flag.** `State::up_only` decides it for every kind (a website: `client_only`, or a private
+  name, failing closed) and `publish` puts such a website in `by_host` under its hostname, with
+  `Route::up_only`, and in `by_connect` under its name. The public listeners' only new work is one
+  test of that flag in `proxy`, straight after the lookup and before the network check, the reserved
+  `/.magicpipes/` paths and the cookie: the answer is the unknown host's, byte for byte. The
+  management host's tunnel sign-in finds no such tunnel either, and the certificate resolver hides
+  the exact certificate of such a name from the public listener (`CertResolver::set_hidden`, set
+  before each publish), which then presents what it presents for a name nobody has (a wildcard over
+  it, or nothing). ACME's HTTP-01 check, on port 80, works for any name as before.
+* **The inner connection.** `connect` checks the pass, the rate limit, `connect_find` and the
+  person's slot as for a port, and opens nothing on the agent. On the traffic threads, among the
+  public listener's tasks (its `Stop` and the tracker shutdown waits for), the upgraded connection
+  gets a TLS handshake within the listener's 10 seconds, with the tunnels' certificates hidden names
+  included (`certs::ThroughUp`), refused on the ClientHello before any certificate is sent unless the
+  name is exactly this tunnel's hostname, published now and still up-only. Then the public
+  listener's own HTTP/1.1 (`listen::serve_through`: its header and idle timeouts, `Stop` at shutdown
+  and handover) with `proxy`, whose `ConnInfo::through` names the person, the tunnel and the client
+  address. Each request is admitted from that, not a cookie, against the current table
+  (`gate::admit_through`: the same tunnel id, still up-only, the pass not expired, the person valid
+  after "sign out everywhere" and admitted by `authorize` Connect); anything else, another host
+  included, is the unknown host's answer (or the SNI check's, as on any connection). No sign-in
+  redirect and no cookie: MagicPipes' cookies are still stripped, the reserved paths get a plain
+  not-found of our own, and the app gets `x-magicpipes-user` and `x-magicpipes-user-id`. The client
+  address is `connect`'s for everything (allow-list, `open_data`'s per-client budget, the
+  X-Forwarded-For the app sees, logs): nothing inside is believed, whatever `trusted_proxies` says.
+  It ends when either side closes, on the listener's timeouts, when the pass expires, at the first
+  publish after which the person isn't admitted, and at `Stop`; WebSockets and downloads with it.
+* **Its limits.** It holds the person's place among their 64 (`MAX_PER_PERSON`) and one of the
+  shared `[ports] max_connections` until it and anything upgraded from it end
+  (`ConnLimits::holding`), and nothing of the public listener's places or per-client counts, which
+  stay public clients'. So one person can hold no more than a port through `connect` lets them, and
+  public clients lose nothing to it. Its requests use the agent's streams as public requests do
+  (`open_data` and pooled connections under the reaching computer's key).
+* **Other sites.** Every request on such a connection is the person's, whatever page caused it, so
+  unless the site allows cross-site requests it takes from another site a top-level navigation and
+  nothing else (`gate::from_another_site_through_up`): what the edge rule refuses, plus, with Fetch
+  Metadata, any `same-site` or `cross-site` request that isn't a `GET` or `HEAD` with `navigate` and
+  `document` (frames, embeds and objects are refused). Without Fetch Metadata only the edge rule's
+  `Origin` test applies, for unsafe methods and upgrades.
+* **The Apps list** gives a client of protocol 17 such a website with its `host`, `reach: true` and
+  port 443; an older one gets it as websites always were (`reach: false`), since 15c's `up` refuses a
+  whole list that says a website can be reached. 15d-2's `up` leaves them out, counted, and says so.
+* **An older release on the migrated database** doesn't know the column and serves such a website as
+  a private (protected) one: signed in to from anywhere, by the same people. It may order its
+  certificate as for any website. Writing such a row it keeps the mark (its updates don't name the
+  column).
 
 **DNS-01** (`[tls.dns01]`, `certs/dns.rs`, `AcmeClient::order_wildcard`) gets one certificate for a
 domain `D` and `*.D` from the ACME CA:
@@ -1054,7 +1116,8 @@ would pass on, end to end to the machine's sshd.
   connect pass as well as an API token or the admin token, checked exactly as a connection's pass is
   (`ControlPlane::pass_principal`, against the published table), and answers on the control threads
   with `control.apps` for that person. Each app gains `reach` (whether `up` reaches it: a TCP or UDP
-  tunnel with no public port, SSH, RDP, VNC; never a web app) and `port` (its usual one: SSH 22, RDP
+  tunnel with no public port, SSH, RDP, VNC; a web app only when it is a private website, from
+  protocol 17) and `port` (its usual one: SSH 22, RDP
   3389, VNC 5900, a TCP or UDP tunnel the app's own port), and the answer gains `domain`, the base
   domain, and `as`, the person's email from the published table (an optional field, so older agents
   ignore it; absent for the admin token). Every answer carries `X-MagicPipes-Protocol`, which is how `up` tells this server (15)
@@ -1312,7 +1375,7 @@ connect-pass connection (above), through `connect::Link` and its loops (`connect
 Defined in `magicpipes-core/src/proto.rs`. It is a yamux session over the upgraded connection.
 
 * **Handshake**: the agent's upgrade request and the server's `101` carry
-  `X-MagicPipes-Protocol: <version>` (`PROTOCOL_VERSION`, now 16: 2 added the handshake and
+  `X-MagicPipes-Protocol: <version>` (`PROTOCOL_VERSION`, now 17: 2 added the handshake and
   answers to unknown messages, 3 visibility and tags, 4 custom hostnames, 5 SSH tunnels, 6 private TCP
   and UDP tunnels, 7 RDP tunnels, 8 VNC tunnels, 9 several connections per agent, 10 why an app
   couldn't be reached, 11 replicas, 12 upgrades: see "Upgrades without downtime", 13 the CA that issues a
@@ -1320,7 +1383,9 @@ Defined in `magicpipes-core/src/proto.rs`. It is a yamux session over the upgrad
   the Apps list for a connect pass, with `domain`, `reach` and `port`, which `GET /api/v1/apps`
   says by carrying the header on every answer: see "Reaching private apps", 16 private names: a
   hostname for TCP, UDP, SSH, RDP and VNC tunnels, and `host` in the Apps list for a client that
-  says 16, see "Private registrations"). A peer without the header is
+  says 16, see "Private registrations", 17 private websites: `Visibility::ClientOnly`, which the
+  server never sends to an agent below 17, and a website with `reach` and port 443 in the Apps list
+  for a client that says 17, see "Private websites"). A peer without the header is
   version 1. Each side knows the other's version before sending anything, so a new feature can
   be skipped or refused with `server_outdated` / `agent_outdated` instead of misbehaving. Bump
   the version when a peer must know about a new request, stream type or field before using it,
