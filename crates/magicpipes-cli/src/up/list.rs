@@ -49,6 +49,8 @@ pub struct List {
     pub apps: Vec<Listed>,
     /// How many it left out because this version doesn't know their kind (a newer server's).
     pub unknown: usize,
+    /// How many private websites it left out (protocol 17 offers them): this version can't open them.
+    pub websites: usize,
     /// How many it left out because no name can be given to them here: a private name registered as
     /// a whole domain (`example.com`), or a hostname longer than DNS allows.
     pub unnamed: usize,
@@ -60,7 +62,7 @@ fn refused(why: String) -> ErrorInfo {
     ErrorInfo::new(ErrorCode::Protocol, format!("the server's list of apps was refused: {why}"))
 }
 
-/// The server's answer, checked. Websites (`reach: false`) are left out; anything wrong refuses the
+/// The server's answer, checked. Websites (`reach: false`, and private ones for now) are left out; anything wrong refuses the
 /// whole list, since only a broken or hostile server sends it. `server` is its management URL: an app
 /// whose name under the domain is the server's own host is refused, since that name on this computer
 /// would cut the agent off from its server.
@@ -70,7 +72,7 @@ pub fn parse(v: &Value, server: &str) -> Result<List, ErrorInfo> {
         return Err(refused("it names no domain names can be made under".into()));
     }
     let entries = v["apps"].as_array().ok_or_else(|| refused("it has no apps".into()))?;
-    let (mut apps, mut seen, mut hosts, mut unknown, mut unnamed) = (Vec::new(), HashSet::new(), HashSet::new(), 0, 0);
+    let (mut apps, mut seen, mut hosts, mut unknown, mut unnamed, mut websites) = (Vec::new(), HashSet::new(), HashSet::new(), 0, 0, 0);
     let server_host = crate::https::parse_server(server).ok().map(|(h, _)| h.trim_end_matches('.').to_ascii_lowercase());
     for e in entries.iter().filter(|e| e["reach"] == true) {
         let name = e["name"].as_str().unwrap_or_default();
@@ -116,8 +118,10 @@ pub fn parse(v: &Value, server: &str) -> Result<List, ErrorInfo> {
             unknown += 1;
             continue;
         };
+        // A private website (protocol 17): left out, and counted, until `up` can open websites.
         if kind == Kind::Http {
-            return Err(refused(format!("it says the website {name} can be reached like a port")));
+            websites += 1;
+            continue;
         }
         let port = match &e["port"] {
             Value::Null => None,
@@ -128,7 +132,7 @@ pub fn parse(v: &Value, server: &str) -> Result<List, ErrorInfo> {
         apps.push(Listed { name: name.to_string(), host, domain: app_domain, title, kind, port, online });
     }
     let as_whom = v["as"].as_str().filter(|a| !a.is_empty()).map(|a| a.chars().take(MAX_AS).collect());
-    Ok(List { domain, apps, unknown, unnamed, as_whom })
+    Ok(List { domain, apps, unknown, websites, unnamed, as_whom })
 }
 
 /// An app as typed: `db`, or its hostname, `db.t.example.com` or `db.home.example`.
@@ -240,8 +244,11 @@ mod tests {
             app("sock", "tcp", Value::Null),
             { "name": "wiki", "kind": "http", "reach": false, "url": "https://wiki.t.example.com" },
             app("later", "quic", json!(443)),
+            // A private website (protocol 17): left out and counted, not refused, until `up` opens them.
+            { "name": "notes", "kind": "http", "reach": true, "port": 443, "host": "notes.home.example", "status": "ok" },
         ]});
         let list = parse(&v, SERVER).unwrap();
+        assert_eq!(list.websites, 1);
         assert_eq!(list.domain, "t.example.com");
         assert_eq!(list.apps.iter().map(|a| (a.name.as_str(), a.port)).collect::<Vec<_>>(), [("db", Some(5432)), ("box", Some(22)), ("sock", None)]);
         assert_eq!((list.apps[1].title.as_deref(), list.apps[1].online, list.apps[0].title.as_deref()), (Some("Build box"), false, None));
@@ -291,7 +298,6 @@ mod tests {
             ("port 65536", with(json!("t.example.com"), vec![app("db", "tcp", json!(65536))])),
             ("a negative port", with(json!("t.example.com"), vec![app("db", "tcp", json!(-1))])),
             ("a port as text", with(json!("t.example.com"), vec![app("db", "tcp", json!("22"))])),
-            ("a website to reach", with(json!("t.example.com"), vec![app("db", "http", json!(80))])),
             ("a name twice", with(json!("t.example.com"), vec![ok(), ok()])),
         ] {
             let e = parse(&v, SERVER).err().unwrap_or_else(|| panic!("{what}: accepted"));

@@ -141,7 +141,7 @@ impl Agent {
 
         // 3. Registration (find-or-create, serialized).
         ev.step(Step::Register, StepState::Running).await;
-        let (tunnel, created, authority) = match self.register(&req, target).await {
+        let (tunnel, created, authority, up_only) = match self.register(&req, target).await {
             Ok(v) => v,
             Err(e) => {
                 ev.step(Step::Register, StepState::Failed).await;
@@ -191,6 +191,10 @@ impl Agent {
                 out["replaced_certificate"] = json!(old);
             }
         }
+        // A website only through `magicpipes up` (step 15d-2): private, and opened at its address there.
+        if up_only {
+            out["up_only"] = json!(true);
+        }
         if tunnel.visibility == Some(Visibility::Private) {
             out["tags"] = json!(tunnel.tags);
             out["access"] = json!(tunnel.access);
@@ -224,8 +228,8 @@ impl Agent {
     }
 
     /// Also returns the domain and certificate of the server's CA that issues its certificate,
-    /// if one does.
-    async fn register(&self, req: &AddRequest, mut target: Target) -> Result<(LocalTunnel, bool, Option<(String, String)>), ErrorInfo> {
+    /// if one does, and whether it is a website reached only through `magicpipes up`.
+    async fn register(&self, req: &AddRequest, mut target: Target) -> Result<(LocalTunnel, bool, Option<(String, String)>, bool), ErrorInfo> {
         // Serializes the find-or-register step so concurrent `add`s of one port don't duplicate,
         // and keeps it apart from restoring tunnels after a reconnect.
         let _lock = self.session()?.register_lock.lock().await;
@@ -418,7 +422,7 @@ impl Agent {
             Some(format!("the server does not support {} tunnels; it needs a newer magicpipesd", req.kind))
         } else if hostname.as_ref().is_some_and(|h| *h != info.hostname) {
             Some("the server did not serve the tunnel at the hostname asked for; it needs a newer magicpipesd".to_string())
-        } else if (expect_private || rpc_req.visibility == Some(Visibility::Private)) && info.visibility != Some(Visibility::Private) {
+        } else if (expect_private || rpc_req.visibility == Some(Visibility::Private)) && !info.visibility.is_some_and(Visibility::is_private) {
             // It predates private tunnels, so this one came out public: never leave that.
             Some("the server does not support private tunnels; it needs a newer magicpipesd".to_string())
         } else {
@@ -428,7 +432,10 @@ impl Agent {
         // never an address (SEC-049): only the tunnel's own hostname will do.
         let kept_hostname = existing.as_ref().filter(|t| t.custom_hostname).map(|t| t.hostname.as_str());
         let (custom, base_domain) = (hostname.as_deref().or(kept_hostname), &self.session()?.config().base_domain);
-        let public_port = self.session()?.public_port();
+        // A website only through `up` is opened at 443 on the computer reaching it, whatever port the
+        // server's own listener uses.
+        let up_only = info.kind.is_http() && info.visibility == Some(Visibility::ClientOnly);
+        let public_port = self.session()?.public_port().filter(|_| !up_only);
         let foreign = req.kind.is_http().then(|| foreign_address(&info, custom, base_domain, public_port)).flatten();
         if let Some(message) = differs.as_ref().or(foreign.as_ref()) {
             if info.created {
@@ -448,7 +455,7 @@ impl Agent {
             kind: info.kind,
             public_port: info.public_port,
             allow,
-            visibility: info.visibility,
+            visibility: info.visibility.map(Visibility::kept),
             tags: info.tags,
             access: info.access,
             custom_hostname: hostname.is_some() || existing.as_ref().is_some_and(|t| t.custom_hostname),
@@ -456,7 +463,7 @@ impl Agent {
             replicas: info.replicas,
         };
         self.tunnels.upsert(tunnel.clone(), Registration::Registered);
-        Ok((tunnel, info.created, authority))
+        Ok((tunnel, info.created, authority, up_only))
     }
 
     /// `authority`: the server's CA that issues its certificate, which the probe trusts instead.

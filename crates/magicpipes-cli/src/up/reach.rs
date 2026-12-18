@@ -974,6 +974,9 @@ async fn set_up(req: UpRequest, stream: &mut IpcConn, held: &mut Option<Helper>,
     if listed.unknown > 0 {
         before.push(format!("{} of your apps are of a kind this version of magicpipes can't reach; upgrade it to reach them.", listed.unknown));
     }
+    if listed.websites > 0 {
+        before.push(format!("{} of your apps are private websites, which this version of magicpipes can't open yet; upgrade it to open them.", listed.websites));
+    }
     if listed.unnamed > 0 {
         before.push(format!("{} of your apps are at a whole domain rather than a name under one (or a name longer than DNS allows), which magicpipes up can't give them; they're left out.", listed.unnamed));
     }

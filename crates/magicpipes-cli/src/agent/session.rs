@@ -548,7 +548,8 @@ impl Session {
                 // Never serve something other than what was added: a private tunnel the server made
                 // public (after a server downgrade), or a raw port it made an HTTPS hostname. The
                 // agent stops serving it even if removing it on the server fails.
-                Ok(RpcResponse::Tunnel(info)) if t.visibility == Some(Visibility::Private) && info.visibility != Some(Visibility::Private) => {
+                // A more closed level (a website only through `up`) is kept: it is still private.
+                Ok(RpcResponse::Tunnel(info)) if t.visibility == Some(Visibility::Private) && !info.visibility.is_some_and(Visibility::is_private) => {
                     tracing::error!(tunnel = %t.name, "the server did not keep the tunnel private; no longer serving it");
                     self.tunnels.withdraw(&t.id, "the server no longer supports private tunnels".into());
                     if let Err(e) = self.rpc(&Rpc::Unregister { id: info.id }, Duration::from_secs(10)).await {
@@ -576,7 +577,7 @@ impl Session {
                         hostname: info.hostname,
                         name: info.name,
                         public_port: info.public_port.or(t.public_port),
-                        visibility: info.visibility,
+                        visibility: info.visibility.map(Visibility::kept),
                         tags: info.tags,
                         access: info.access,
                         owner_tag: info.owner_tag,

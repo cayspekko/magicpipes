@@ -1149,6 +1149,10 @@ async fn add(mut req: AddRequest, out: Output) -> Result<(), ErrorInfo> {
                     println!("VNC viewers reach it at {} while magicpipes up runs on their computer.", up_address(&data, 5900));
                 } else if by_command {
                     println!("Tunnel active in background. Private: only {who} can reach it, at that address while magicpipes up runs on their computer.");
+                } else if data["up_only"] == true {
+                    let name = data["name"].as_str().unwrap_or_default();
+                    println!("Tunnel active in background. {} is private: open {} while magicpipes up is running.", shown(name), shown_str(&data["public_url"]));
+                    println!("Only {who} can open it.");
                 } else {
                     println!("Tunnel active in background. Private: only {who} can open it, after signing in.");
                 }
