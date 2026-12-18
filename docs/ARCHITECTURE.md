@@ -644,17 +644,27 @@ fails and backs off: harmless, and only while both run.
 **Private registrations** (15d, migration 22: `hostnames.private`, default 0, set when the row is
 made and never changed) are names reached only through `magicpipes up`. Under one, a machine it is
 assigned to serves TCP, UDP, SSH, RDP and VNC tunnels, which are then always private (no public
-port, no allow-list, no public visibility) and named by the hostname's first label, so the Apps list
-can give `host` as `<name>.<domain>` and `up` can check that; a website there is `unsupported` until
-15d-2, and a port tunnel on a public registration is refused. Such a tunnel's row simply has that
-hostname where `<name>.<base domain>` would be, so `public_url`, the Apps page and `up` show it, and
-the data plane needs nothing new: only HTTP tunnels are in `by_host`, so nothing on a public
+port, no allow-list, no public visibility); a website there is `unsupported` until 15d-2, and a port
+tunnel on a public registration is refused. Such a tunnel is named as a website on a hostname is
+(`--name`, else the first label when free, else a made-up name): the name stays one per server and
+the hostname is where people find it, so the Apps list gives both (`name`, `host`) and `up` keys on
+the name and makes the hostname. Its row has that hostname where `<name>.<base domain>` would be.
+Whether a tunnel is reached only through `up` is decided in one place, `State::up_only`, from the
+registration (failing closed: a port, SSH or desktop tunnel at a hostname other than `<name>.<base
+domain>` whose registration can't be found counts as one; 15d-2 sets the same from the level), and
+`publish` turns it into the table: such an SSH tunnel goes into `by_connect` with its kind instead
+of `by_ssh`, so the gateway's jump, its list of machines and browser terminals, which read only
+`by_ssh`, can't find it; a desktop carries `Route::up_only`, which browser desktops refuse; and the
+control plane's `terminal` and `desktop` lookups refuse it too, so the pages answer as for a name
+nobody has. The data plane reads a map or a bool, nothing more. What people are shown follows
+(`public_url`, the Apps list's `command`, the tunnel's page): the hostname at the port `up` gives it,
+with no browser link and no `ssh -J`. Only HTTP tunnels are in `by_host`, so nothing on a public
 listener answers for a private name, and `publish` leaves private registrations out of the names it
-wants certificates for. A mark that can't be read counts as private. An older client (protocol below
-16) can't give an app a name other than `<name>.<base domain>`, so `GET /api/v1/apps` gives it
-`reach: false` for the others; an agent checks the server's protocol before sending a hostname for
-a port tunnel (`server_outdated`). An older release reading the table during an upgrade sees a
-private registration as a public one, and may order its certificate, which fails and backs off.
+wants certificates for. An older client (protocol below 16) can't give an app a name other than
+`<name>.<base domain>`, so `GET /api/v1/apps` gives it `reach: false` for the others; an agent checks
+the server's protocol before sending a hostname for a port tunnel (`server_outdated`). An older
+release reading the table during an upgrade sees a private registration as a public one, and may
+order its certificate, which fails and backs off.
 
 **DNS-01** (`[tls.dns01]`, `certs/dns.rs`, `AcmeClient::order_wildcard`) gets one certificate for a
 domain `D` and `*.D` from the ACME CA:
@@ -1112,16 +1122,19 @@ connect-pass connection (above), through `connect::Link` and its loops (`connect
   256 apps is refused, not cut. The list gives ports and names, never an address or a command: the
   agent still dials only the server, and what the list says only decides where on loopback the
   person's own listeners are, and under which approved name. From protocol 16 each app has `host`,
-  which must be its name as one label under a domain `valid_domain` accepts (lowercase, no address);
-  anything else refuses the list, except a whole domain (an exact private registration such as
-  `example.com`), which is left out and counted. Without `host` an app is `<name>.<domain>`.
+  which must be one valid tunnel label directly under a domain `valid_domain` accepts, not
+  necessarily the app's name; anything that isn't a lowercase hostname, the server's own name, or a
+  hostname twice refuses the list, and a whole domain (`example.com`) or a label no name is made with
+  (`www`) is left out and counted. Without `host` an app is `<name>.<domain>`.
 * **Each domain is approved by the person** (15c; several since 15d): the first `up` that makes
   names under a domain (the server's, or a private name's) shows it and asks (`--domain`, repeated,
   is a script's answer). The agent keeps the answers per server in `addresses.json`
   (`Book::approve`, at most 16; `domain` keeps the first, for the version before, which reads only
   that), and gives the helper only those domains, as arguments. An app under a domain not approved
   is left out, with the command that approves it; none approved at all is `domain_not_approved`.
-  While up, a new domain is never approved: its apps wait for the next `up`, said once. So the
+  One run asks at most 16 questions, and what is said of a long list names three domains and counts
+  the rest, so a server listing 256 domains gets neither. While up, a new domain is never approved:
+  its apps wait for the next `up`, said once. Nothing forgets an approved domain but editing the file. So the
   server proposes the domains, and nothing it says becomes a name on the computer without the
   person's yes.
 * **The list is kept current** (15c, `up/reach.rs`): the agent reads it again every 30 s and when

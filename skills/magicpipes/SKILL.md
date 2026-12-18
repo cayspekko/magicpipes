@@ -120,10 +120,12 @@ by default on a machine whose tunnels are private, it gets no public port: `publ
 address, `<name>.<domain>:<port>` (the app's own port), where people reach it while `magicpipes up`
 runs on their own computer. (Before 15c it was the command `magicpipes connect <name>`.) With
 `--hostname db.home.example` (also for `--ssh`, `--rdp`, `--vnc`), it is at a private name an
-administrator registered for the user or this machine: the tunnel is named by the first label
-(`db`; leave out `--name`), is always private, and `--public`, `--remote-port`, `--allow-cidr` and
-`--allow-any` are refused; `public_url` is `db.home.example:5432`. `server_outdated` means the
-server is too old for that. A public port
+administrator registered for the user or this machine: always private, reached only through
+`magicpipes up` (no SSH gateway, browser terminal or browser desktop), and `--public`,
+`--remote-port`, `--allow-cidr` and `--allow-any` are refused. It is named by `--name`, else the
+hostname's first label if free, else a made-up name: read `name` from the JSON. `public_url` is the
+hostname at the port `up` gives it: `db.home.example:5432`, or `:22`, `:3389`, `:5900` for SSH, RDP
+and VNC. `server_outdated` means the server is too old for that. A public port
 needs `--allow-cidr <network>` or `--allow-any`; only use `--allow-any` if the user asked for the
 whole internet. A port that has a list is never widened in place (`invalid_request`, "remove it
 first"): a re-add's `--allow-cidr` may only narrow it, and `--allow-any` or a wider network takes
@@ -142,7 +144,8 @@ magicpipes up db dns --no-admin --detach --json
 
 It prints `{"server","domain","domains","signed_in","as","apps":[{"name","kind","address","port","host","online","title"}]}`
 (`title` only when the tunnel has one; `as` is the account it reaches them as; `host` is the app's
-name as the server gives it, such as `db.t.example.com` or a private `db.home.example`): connect each client to its app's `address` and `port` (each
+hostname as the server gives it, such as `db.t.example.com` or a private `db.home.example`, whose
+first label needn't be `name`; `up` takes either a name or a full hostname): connect each client to its app's `address` and `port` (each
 app keeps them between runs). Without `--detach` it prints the same line first and stays attached
 (run it in the background); stopping it, however, takes the apps away. A name with a port
 (`db:5432`) is `invalid_name`: ports are the server's to say. `not_found` means no app by that name

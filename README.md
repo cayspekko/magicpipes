@@ -959,9 +959,11 @@ exact name, or those under a wildcard that have no registration of their own.
 API; it can't be changed afterwards) is reached only through [`magicpipes up`](#private-ones-with-magicpipes-up):
 it needs no public DNS and orders no certificate, and nothing on the server's public listeners
 answers for it (a request for one of its names gets what an unknown name gets). Under it, a
-machine it is assigned to serves TCP, UDP, SSH, RDP and VNC tunnels, always private: the tunnel is
-named by the hostname's first label, and `--public`, `--remote-port`, `--allow-cidr` and
-`--allow-any` are refused. Websites on a private name come later (`unsupported` for now). The Hostnames
+machine it is assigned to serves TCP, UDP, SSH, RDP and VNC tunnels, always private, and reached
+only through `up`: not through the SSH gateway, a browser terminal or a browser desktop.
+`--public`, `--remote-port`, `--allow-cidr` and `--allow-any` are refused. The tunnel is named as
+a website on a hostname is: `--name` if given, else the hostname's first label when no other tunnel
+has it, else a made-up name; so `db.home.example` and `db.lab.example` can both exist. Websites on a private name come later (`unsupported` for now). The Hostnames
 page and `GET /api/v1/hostnames` mark it (`"private": true`, with `"tls": "none"`).
 
 ```bash
@@ -969,8 +971,10 @@ magicpipes add 5432 --tcp --hostname db.home.example       # under a private *.h
 magicpipes add 3389 --rdp --hostname office.home.example --tag team:it
 ```
 
-Its address is that hostname at the app's port (`db.home.example:5432`), in `add`, `list`, `status`
-and on the Apps page. An agent asks a server too old for this before sending it
+Its address is that hostname at the port `up` gives it, the app's own for TCP and UDP
+(`db.home.example:5432`), 22 for SSH, 3389 for RDP and 5900 for VNC (`office.home.example:3389`), in
+`add`, `list`, `status`, the tunnel's page and the Apps page, with nothing to open in a browser and
+no `ssh -J` line. An agent asks a server too old for this before sending it
 (`server_outdated`).
 
 * Opening a private tunnel in a browser without being signed in shows the sign-in page, then
@@ -1476,16 +1480,19 @@ psql -h db.t.example.com -U me mydb     # in another terminal: no port to rememb
 ssh nas.t.example.com                   # an SSH machine, with your key on your account
 ```
 
-* **Names only narrow the list**: `magicpipes up db office-pc` reaches just those (a name, or the
-  name under the domain). A name you can't reach stops `up` before anything is set up
+* **Names only narrow the list**: `magicpipes up db office-pc` reaches just those (a tunnel's
+  name, or an app's hostname in full, such as `db.home.example`). A name you can't reach stops `up` before anything is set up
   (`not_found`), and so does one with a port (`invalid_name`): ports are the server's to say. Web
   apps open in a browser instead, from the Apps page. At most 256 apps at once.
 * **Each domain is approved once.** The first `up` that makes names under a domain (the server's,
   or a private name's such as `home.example`) shows it and asks; the answer is kept for that
   server, up to 16 domains (`--domain`, which may be repeated, gives them without asking, for
   scripts). Apps under a domain you didn't approve are left out, with a line giving the command
-  that approves it; with none approved at all, `up` stops (`domain_not_approved`). While `up` runs,
-  a new domain is never approved: its apps are left out, saying so once, until the next `up`.
+  that approves it; with none approved at all, `up` stops (`domain_not_approved`). One run asks
+  about at most 16 domains, however many the server lists. While `up` runs, a new domain is never
+  approved: its apps are left out, saying so once, until the next `up`. An approved domain stays
+  approved until it is taken out of `~/.magicpipes/addresses.json` by hand: there's no command that
+  forgets one.
   Names are only ever made under approved domains, and every name is one label under one of them.
 * **The list is kept current.** While `up` runs, the agent reads it again every 30 seconds, and at
   once (at most every 10 seconds) when a connection is refused: an app shared with you appears,
@@ -1808,7 +1815,7 @@ answer `403 forbidden` to members.
 | POST | `/api/v1/enroll` | Exchange an enrollment token for agent credentials (used by `login`) |
 | GET | `/api/v1/me` | `{"kind": "admin_token"}` or `{"kind": "user", "user": {...}}` |
 | GET | `/api/v1/shared` | Tunnels you can reach but don't manage (`name`, `public_url`, `kind`, `visibility`, `owner_email`) |
-| GET | `/api/v1/apps` | `{"domain", "as", "apps": [...]}`: everything you may open, as Apps shows it: `name`, `title`, `description`, `kind`, `category` (`web`, `files`, `terminal`, `desktop`, `port`), `url` (what opens it in a browser) or `command` (what to copy: for a private TCP or UDP tunnel, its address), `needs_link`, `status` (`ok`, `offline`, `app_unreachable`, `port_closed`), `mine`, `visibility`, `owner_email`, `reach` (whether `magicpipes up` reaches it), `port` (where it does, when the app has one) and `host` (its hostname: `<name>.<domain>`, or a [private name](#your-own-hostnames); only for a client that sends `X-MagicPipes-Protocol: 16` or more, and for one that sends less or nothing, `reach` is `false` for an app on a private name). `domain` is the base domain; `as` is whom the list is for (the account's email; left out for the admin token). Takes an API token or a connect pass (used by `up`), and answers with `X-MagicPipes-Protocol` |
+| GET | `/api/v1/apps` | `{"domain", "as", "apps": [...]}`: everything you may open, as Apps shows it: `name`, `title`, `description`, `kind`, `category` (`web`, `files`, `terminal`, `desktop`, `port`), `url` (what opens it in a browser) or `command` (what to copy: for a private TCP or UDP tunnel, or anything on a private name, its address; such an app has no `url`), `needs_link`, `status` (`ok`, `offline`, `app_unreachable`, `port_closed`), `mine`, `visibility`, `owner_email`, `reach` (whether `magicpipes up` reaches it), `port` (where it does, when the app has one) and `host` (its hostname: `<name>.<domain>`, or a [private name](#your-own-hostnames), whose first label needn't be the name; only for a client that sends `X-MagicPipes-Protocol: 16` or more, and for one that sends less or nothing, `reach` is `false` for an app on a private name). `domain` is the base domain; `as` is whom the list is for (the account's email; left out for the admin token). Takes an API token or a connect pass (used by `up`), and answers with `X-MagicPipes-Protocol` |
 | PATCH | `/api/v1/agents/{id}` | `{"tags"?, "replicas"?}`; a service agent's tags (administrators); `replicas`: several runs of the machine may serve at once, each the tunnels it registered (whoever manages it). Turning it off keeps the newest run |
 | GET | `/api/v1/tags` | `{"tags": [{"name", "description", "access", "created_at"}]}` (administrators; personal tags not listed) |
 | POST | `/api/v1/tags` | 201; body `{"name", "description"?, "access"?}` (`access` defaults to true; `user:` names are reserved) |
