@@ -5003,7 +5003,7 @@ async fn a_hostile_server_cannot_write_lines_into_the_agents_log() {
 }
 
 /// ISO-A6, S6. The agent withdraws a tunnel the server registered differently from what was asked,
-/// at `add` and when it registers its tunnels again after reconnecting: a protected tunnel answered
+/// at `add` and when it registers its tunnels again after reconnecting: a private port answered
 /// as public, a TCP tunnel answered as HTTP, and a private website (reached only through `up`)
 /// answered as protected or public. Afterwards the server can't reach it (a stream for it answers
 /// `unknown_tunnel`), the agent asks the server to remove it, and `add` says `server_outdated`.
@@ -5017,7 +5017,7 @@ async fn the_agent_withdraws_a_tunnel_the_server_registered_otherwise() {
     // At `add`.
     type Twist = fn(&mut magicpipes_core::proto::TunnelInfo);
     let twists: [(&str, &[&str], Twist); 4] = [
-        ("protected, answered public", &["--tcp", "--private"], |t| t.visibility = Some(Visibility::Public)),
+        ("a private port, answered public", &["--tcp", "--private"], |t| t.visibility = Some(Visibility::Public)),
         ("TCP, answered HTTP", &["--tcp", "--allow-any"], |t| t.kind = Kind::Http),
         ("a private website, answered protected", &["--private"], |t| t.visibility = Some(Visibility::Private)),
         ("a private website, answered public", &["--private"], |t| t.visibility = Some(Visibility::Public)),
@@ -5051,7 +5051,7 @@ async fn the_agent_withdraws_a_tunnel_the_server_registered_otherwise() {
             wrong.push(format!("{what}: a stream for it reached the target"));
         }
     }
-    // On reconnecting: a protected tunnel that was fine comes back public, and a private website
+    // On reconnecting: a private port that was fine comes back public, and a private website
     // comes back protected.
     s.answer_with(std::sync::Arc::new(|_, a| a));
     let mut kept = Vec::new();
@@ -5537,8 +5537,10 @@ async fn up_doesnt_follow_a_list_that_turns_bad() {
 }
 
 /// 15d-3 review. Ctrl+C or SIGTERM while `up` is still starting (here: the agent waiting for the
-/// server's list, which the server holds back) ends the command at once, as a stop does once it's
-/// up: it says so and exits 0, and its connection to the agent closes. The agent, finding nobody to
+/// server's list, which the server holds back) ends the command at once: it says so, prints nothing
+/// on stdout, and exits with the status a shell reports for a command that signal ended (130,
+/// 143), so `up --detach && …` stops there; and its connection to the agent closes (a death by the
+/// signal itself would have no exit code). The agent, finding nobody to
 /// tell when the list comes, leaves nothing up, attached or `--detach`. The control: the same `up`
 /// not stopped goes up.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -5549,7 +5551,8 @@ async fn up_stopped_while_starting_ends_at_once_and_leaves_nothing_up() {
     let base = ["up", "--no-admin", "--server", server.as_str(), "--ca-cert", ca.to_str().unwrap(), "--api-token", "mpt_tok", "--json"];
     let said_down = |s: &hostile::HostileServer| s.agent_log().matches("stopped reaching apps").count();
     let mut wrong = Vec::new();
-    for (n, (what, signal, detach)) in [("Ctrl+C", libc::SIGINT, false), ("SIGTERM", libc::SIGTERM, false), ("Ctrl+C with --detach", libc::SIGINT, true)].into_iter().enumerate() {
+    let cases = [("Ctrl+C", libc::SIGINT, false, 130), ("SIGTERM", libc::SIGTERM, false, 143), ("Ctrl+C with --detach", libc::SIGINT, true, 130)];
+    for (n, (what, signal, detach, code)) in cases.into_iter().enumerate() {
         // From here, `up`'s requests: the command's trade of its token and its list, then the
         // agent's, which waits.
         let (before, downs) = (s.requests.lock().unwrap().len(), said_down(&s));
@@ -5583,10 +5586,10 @@ async fn up_stopped_while_starting_ends_at_once_and_leaves_nothing_up() {
         // SAFETY: a signal to the command this test started, still running (`kill_on_drop`).
         unsafe { libc::kill(child.id().unwrap() as i32, signal) };
         let status = tokio::time::timeout(Duration::from_secs(10), child.wait()).await;
-        let text = std::fs::read_to_string(&err).unwrap_or_default();
+        let (text, printed) = (std::fs::read_to_string(&err).unwrap_or_default(), std::fs::read(&out).unwrap_or_default());
         match status {
-            Ok(Ok(st)) if st.success() && text.contains("Stopped before the apps were up") => {}
-            other => wrong.push(format!("{what}: didn't end at once, as stopped: {other:?} {text}")),
+            Ok(Ok(st)) if st.code() == Some(code) && printed.is_empty() && text.contains("Stopped before the apps were up") => {}
+            other => wrong.push(format!("{what}: didn't end at once with {code}, as stopped: {other:?} {text} {}", String::from_utf8_lossy(&printed))),
         }
         // The list comes now: the agent, nobody listening, goes down again.
         s.hold_after(None);

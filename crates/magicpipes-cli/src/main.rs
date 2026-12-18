@@ -792,7 +792,13 @@ async fn dispatch(cmd: Command) -> ExitCode {
             let result = match api_token {
                 Ok(api_token) => {
                     let o = up::Options { names, server, ca_cert, no_browser, api_token, json: out.json, quiet: out.quiet, domains, no_admin, no_names, detach };
-                    up::run(o).await
+                    match up::run(o).await {
+                        // Stopped before the apps were up: the status a shell reports for a
+                        // command that signal ended, with nothing on stdout.
+                        Ok(Some(status)) => return ExitCode::from(status),
+                        Ok(None) => Ok(()),
+                        Err(e) => Err(e),
+                    }
                 }
                 Err(e) => Err(e),
             };

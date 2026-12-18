@@ -170,20 +170,30 @@ fn disinherit_std_handles() {
 /// Starts watching for Ctrl+C, SIGTERM and SIGHUP now, before the future is first polled, and
 /// resolves on the first of them: a command that says "Press Ctrl+C" calls this first, so a Ctrl+C
 /// right after the words ends it cleanly instead of by the signal's default action. A handler that
-/// can't be installed is left out (never resolving for it), as [`interrupt`] does.
-pub fn stop_signals() -> impl std::future::Future<Output = ()> + Send + 'static {
+/// can't be installed is left out (never resolving for it), as [`interrupt`] does. It resolves to
+/// the status a shell reports for a command that signal ended (128 and its number: 130 for Ctrl+C,
+/// 143 for SIGTERM, 129 for SIGHUP; 130 for Ctrl+C on Windows), for a command stopped before it
+/// could do what it was asked.
+pub fn stop_signals() -> impl std::future::Future<Output = u8> + Send + 'static {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};
         // `signal` installs the handler when called, not when first awaited.
-        let mut watched: Vec<tokio::signal::unix::Signal> =
-            [SignalKind::interrupt(), SignalKind::terminate(), SignalKind::hangup()].into_iter().filter_map(|k| signal(k).ok()).collect();
+        let kinds = [(SignalKind::interrupt(), libc::SIGINT), (SignalKind::terminate(), libc::SIGTERM), (SignalKind::hangup(), libc::SIGHUP)];
+        let mut watched: Vec<(tokio::signal::unix::Signal, u8)> =
+            kinds.into_iter().filter_map(|(k, n)| Some((signal(k).ok()?, u8::try_from(128 + n).ok()?))).collect();
         async move {
             if watched.is_empty() {
                 return std::future::pending().await;
             }
-            let any = futures_util::future::select_all(watched.iter_mut().map(|s| Box::pin(s.recv())));
-            let _ = any.await;
+            let any = futures_util::future::select_all(watched.iter_mut().map(|(s, status)| {
+                let status = *status;
+                Box::pin(async move {
+                    s.recv().await;
+                    status
+                })
+            }));
+            any.await.0
         }
     }
     #[cfg(not(unix))]
@@ -194,6 +204,7 @@ pub fn stop_signals() -> impl std::future::Future<Output = ()> + Send + 'static 
             match ctrl_c {
                 Some(mut c) => {
                     c.recv().await;
+                    130
                 }
                 None => std::future::pending().await,
             }
@@ -985,7 +996,8 @@ mod tests {
         let stop = stop_signals();
         // SAFETY: raises a signal at this process, whose handler `stop_signals` installed.
         assert_eq!(unsafe { libc::raise(libc::SIGHUP) }, 0);
-        tokio::time::timeout(std::time::Duration::from_secs(30), stop).await.expect("the signal raised before the first poll is seen");
+        let status = tokio::time::timeout(std::time::Duration::from_secs(30), stop).await.expect("the signal raised before the first poll is seen");
+        assert_eq!(status, 129, "the status a shell gives a command SIGHUP ended");
     }
 
     #[tokio::test]

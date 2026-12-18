@@ -206,7 +206,10 @@ enum Failed {
     After(ErrorInfo),
 }
 
-pub async fn run(o: Options) -> Result<(), ErrorInfo> {
+/// `Some(status)`: stopped before the apps were up, ending with the status a shell reports for a
+/// command that signal ended, as `up` did before it watched for signals, so `up --detach && …`
+/// doesn't carry on with nothing connected.
+pub async fn run(o: Options) -> Result<Option<u8>, ErrorInfo> {
     // Said rather than going without names: the person asked for them.
     if !o.no_admin && !NAMES_HERE {
         return Err(no_admin());
@@ -288,22 +291,16 @@ pub async fn run(o: Options) -> Result<(), ErrorInfo> {
             started = client::ensure_agent_for(false) => {
                 started?;
             }
-            () = stop.as_mut() => {
-                stopped_before_up(&o);
-                return Ok(());
-            }
+            status = stop.as_mut() => return Ok(Some(stopped_before_up(&o, status))),
         }
         match go_up(&o, &request, &link, stop.as_mut()).await {
-            Ok(()) => return Ok(()),
+            Ok(stopped) => return Ok(stopped),
             // The server no longer takes the pass the agent read: once more, signed in again.
             Err(Failed::Before(e)) if again && e.is(ErrorCode::Unauthenticated) && o.api_token.is_none() => {
                 again = false;
                 tokio::select! {
                     signed = link.sign_in_again() => signed?,
-                    () = stop.as_mut() => {
-                        stopped_before_up(&o);
-                        return Ok(());
-                    }
+                    status = stop.as_mut() => return Ok(Some(stopped_before_up(&o, status))),
                 }
             }
             // It stopped just as this connected.
@@ -459,21 +456,24 @@ fn odd() -> ErrorInfo {
     ErrorInfo::new(ErrorCode::AgentProtocol, "the agent answered `up` in a way this command doesn't know")
 }
 
-/// Stopped (Ctrl+C, or a termination request) before the apps were up: as a stop while attached,
-/// it isn't a failure; nothing is left connected.
-fn stopped_before_up(o: &Options) {
-    notice(o, "Stopped before the apps were up; nothing is connected.");
+/// Stopped (Ctrl+C, or a termination request) before the apps were up: says so, and gives back
+/// `status`. Attached, nothing is left connected: the agent, its connection closed, undoes what it
+/// began. A detached `up` the agent finished just as this stopped stays, so that isn't promised.
+fn stopped_before_up(o: &Options, status: u8) -> u8 {
+    match o.detach {
+        false => notice(o, "Stopped before the apps were up; nothing is connected."),
+        true => notice(o, "Stopped before the apps were up; if magicpipes list shows any, magicpipes down disconnects them."),
+    }
+    status
 }
 
 /// 3 and 4: asks the agent to go up, starting the helper when it asks; then 5: prints where the
-/// apps are and stays attached until stopped. `stop` ends any of it.
-async fn go_up<S: std::future::Future<Output = ()>>(o: &Options, request: &UpRequest, link: &Link, mut stop: std::pin::Pin<&mut S>) -> Result<(), Failed> {
+/// apps are and stays attached until stopped. `stop` ends any of it; stopped before the list was
+/// printed, the status to end with ([`run`]).
+async fn go_up<S: std::future::Future<Output = u8>>(o: &Options, request: &UpRequest, link: &Link, mut stop: std::pin::Pin<&mut S>) -> Result<Option<u8>, Failed> {
     let stream = tokio::select! {
         stream = client::connect() => stream.ok_or_else(|| Failed::Before(ErrorInfo::new(ErrorCode::AgentUnavailable, "the agent stopped")))?,
-        () = stop.as_mut() => {
-            stopped_before_up(o);
-            return Ok(());
-        }
+        status = stop.as_mut() => return Ok(Some(stopped_before_up(o, status))),
     };
     let (r, mut w) = platform::split_client(stream);
     ipc::write_line(&mut w, &IpcRequest::Up(Box::new(request.clone()))).await.map_err(|e| Failed::Before(unavailable(e)))?;
@@ -507,15 +507,13 @@ async fn go_up<S: std::future::Future<Output = ()>>(o: &Options, request: &UpReq
         // Ctrl+C at sudo's password prompt ends sudo and this together, as before.
         let data = tokio::select! {
             data = until_up => data?,
-            () = stop.as_mut() => {
-                stopped_before_up(o);
-                return Ok(());
-            }
+            status = stop.as_mut() => return Ok(Some(stopped_before_up(o, status))),
         };
         print_list(o, &data);
         if request.detach {
             // Up until `magicpipes down`: the agent says so, and this returns. Stopped meanwhile,
-            // the apps stay up as asked; `magicpipes down` disconnects them.
+            // the apps stay up as asked and as the list says (exit 0); `magicpipes down`
+            // disconnects them.
             let said = async {
                 loop {
                     match ipc::read_event(&mut reader, &mut line).await.map_err(Failed::After)? {
@@ -527,11 +525,11 @@ async fn go_up<S: std::future::Future<Output = ()>>(o: &Options, request: &UpReq
                 }
             };
             return tokio::select! {
-                said = said => said,
-                () = stop.as_mut() => Ok(()),
+                said = said => said.map(|()| None),
+                _ = stop.as_mut() => Ok(None),
             };
         }
-        attached(o, link, reader, w, stop).await.map_err(Failed::After)
+        attached(o, link, reader, w, stop).await.map(|()| None).map_err(Failed::After)
     }
     .await;
     helper::wait_for(sudo.flatten()).await;
@@ -594,7 +592,7 @@ async fn attached(
     link: &Link,
     mut reader: BufReader<IpcClientRead>,
     mut w: IpcClientWrite,
-    stop: impl std::future::Future<Output = ()>,
+    stop: impl std::future::Future<Output = u8>,
 ) -> Result<(), ErrorInfo> {
     // Watched once for the whole run (from before the list was printed), so no signal falls
     // between two turns of the loop.

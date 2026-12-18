@@ -1722,6 +1722,7 @@ On failure:
 | 7 | `tls_failed`, `tls_timeout` | Certificate not ready |
 | 8 | `probe_failed` | Public URL did not reach the application |
 | 9 | `release_unreachable`, `release_invalid`, `upgrade_not_possible`, `upgrade_failed` | `--upgrade`: no release to be read, one whose signature or checksum doesn't match (nothing installed), an install that can't replace itself (a package manager or a container owns it, its directory isn't writable, or the build trusts no release key), or a new version that didn't take over (the old one carries on, its binary back) |
+| 129, 130, 143 | | `magicpipes up` stopped by SIGHUP, Ctrl+C or SIGTERM before the apps were up (128 and the signal's number, as a shell reports it); stopped once they are up, `up` exits 0 |
 
 `name_conflict`: one of your own tunnels already uses the name for another target. `name_taken`:
 another machine's agent owns it, or it is kept for whoever had it until lately. `busy`: the local agent is in the middle of a conflicting operation.

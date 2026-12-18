@@ -166,7 +166,9 @@ It prints `{"server","domain","domains","signed_in","as","apps":[{"name","kind",
 hostname as the server gives it, such as `db.t.example.com` or a private `db.home.example`, whose
 first label needn't be `name`; `up` takes either a name or a full hostname): connect each client to its app's `address` and `port` (each
 app keeps them between runs). Without `--detach` it prints the same line first and stays attached
-(run it in the background); stopping it, however, takes the apps away. A name with a port
+(run it in the background); stopping it, however, takes the apps away. Stopped (Ctrl+C, SIGTERM,
+SIGHUP) before it printed the list, it exits 130, 143 or 129 with nothing on stdout: nothing is up
+(with `--detach`, check `list --json`). A name with a port
 (`db:5432`) is `invalid_name`: ports are the server's to say. `not_found` means no app by that name
 is shared with the user.
 
