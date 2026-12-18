@@ -225,6 +225,14 @@ impl LocalTunnel {
         self.target.describe(self.kind)
     }
 
+    /// Its level in the words people are told (public, protected, private); `None` when the server
+    /// predates private tunnels (then it is public). Anything but a website at a hostname of its own
+    /// is on a private name, which only `magicpipes up` reaches.
+    pub fn level(&self) -> Option<magicpipes_core::level::Level> {
+        let up_only = self.up_only || (self.custom_hostname && !self.kind.is_http());
+        self.visibility.map(|v| magicpipes_core::level::Level::of(self.kind, v, up_only))
+    }
+
     /// What the server stores and shows its administrators (see [`Target::server_description`]).
     pub fn server_description(&self) -> String {
         self.target.server_description(self.kind)

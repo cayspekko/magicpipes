@@ -36,8 +36,11 @@ pub const MAX_ANSWER: usize = 4 << 20;
 /// reaches the server's list (names only narrow it, and `domain` is the one the person approved),
 /// keeps it current, and stays up when the sign-in ends (`Notice::sign_in`). 16: private names:
 /// `up` takes several approved domains (`domains`), and gives each app the hostname the server
-/// says; an older agent would read only `domain`, and leave out every app under another.
-pub const IPC_VERSION: u32 = 16;
+/// says; an older agent would read only `domain`, and leave out every app under another. 17: the
+/// words public, protected and private (step 15d-3): `visibility` `client_only` for a website
+/// `--private` asks for, and `protected`, which an older agent would ignore and let a private name
+/// make a website private that was asked to be protected.
+pub const IPC_VERSION: u32 = 17;
 
 /// The first [`IPC_VERSION`] whose agent reaches apps as this command asks (`Up`, `Down`).
 pub const UP_VERSION: u32 = 16;
@@ -183,6 +186,11 @@ pub struct AddRequest {
     /// `None`: the server's default for this machine (or no change for an existing tunnel).
     #[serde(default)]
     pub visibility: Option<magicpipes_core::proto::Visibility>,
+    /// `--protected` was typed: behind a sign-in, so a website the server keeps reached only
+    /// through `magicpipes up` (on a private name) is refused, not made private. `visibility` is
+    /// then `private`, as the wire says it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub protected: bool,
     #[serde(default)]
     pub tags: Vec<String>,
     /// A custom hostname an administrator assigned to this machine.
@@ -211,6 +219,7 @@ impl AddRequest {
             || self.remote_port.is_some()
             || !self.allow.is_empty()
             || self.visibility.is_some()
+            || self.protected
             || !self.tags.is_empty()
             || self.hostname.is_some()
             || self.no_verify

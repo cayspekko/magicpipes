@@ -119,8 +119,9 @@ enum Command {
     /// Expose a local port or Unix socket, serve a directory or share a terminal; returns once the public address is verified to work.
     #[command(after_help = "Examples:
   magicpipes add 8080                         Anyone with the address can reach it
-  magicpipes add 8080 --private               Only you, after signing in
-  magicpipes add 8080 --tag team:dev          You and people with that tag
+  magicpipes add 8080 --protected             Only you, after signing in
+  magicpipes add 8080 --tag team:dev          You and people with that tag, after signing in
+  magicpipes add 8080 --private               Only you, and only through `magicpipes up`
   magicpipes add 8080 --hostname shop.example.com
   magicpipes add --unix /run/app.sock         An application on a Unix socket
   magicpipes add --serve ./public             Share a folder
@@ -210,16 +211,21 @@ Run it again with other options to change a tunnel.")]
         /// With --shell: the program (and its arguments) to run instead of your login shell.
         #[arg(last = true, value_name = "PROGRAM")]
         command: Vec<String>,
-        /// Only you, and people sharing a --tag with it, can open it, after signing in. A private
-        /// --tcp/--udp tunnel has no public port: people reach it with `magicpipes up`. Default
-        /// for machines enrolled once the server has user accounts.
-        #[arg(long, conflicts_with_all = ["public", "remote_port", "allow_cidr", "allow_any"])]
+        /// Only you, and people sharing a --tag with it, and only through `magicpipes up`: a
+        /// website's address answers nobody else, signed in or not. A --tcp/--udp tunnel gets no
+        /// public port. (Before 15d, --private on a website meant what --protected means now.)
+        #[arg(long, conflicts_with_all = ["public", "protected", "remote_port", "allow_cidr", "allow_any"])]
         private: bool,
+        /// Only you, and people sharing a --tag with it, after signing in: a website, --serve,
+        /// --shell, --ssh, --rdp or --vnc. Default for machines enrolled once the server has user
+        /// accounts. A --tcp/--udp port has no sign-in: use --private.
+        #[arg(long, conflicts_with_all = ["public", "remote_port", "allow_cidr", "allow_any"])]
+        protected: bool,
         /// Anyone with the address can open it (if this machine's enrollment allows it).
         #[arg(long, conflicts_with = "tags")]
         public: bool,
-        /// With --private (implied): share it with people holding this tag (repeatable or
-        /// comma-separated; only tags you hold).
+        /// Share it with people holding this tag (repeatable or comma-separated; only tags you
+        /// hold). Without --private, a website is protected, as before.
         #[arg(long = "tag", value_name = "TAG", value_parser = parse_tag, value_delimiter = ',', conflicts_with_all = ["remote_port", "allow_cidr", "allow_any"])]
         tags: Vec<String>,
         /// Tunnel name, one per server: it is at <name>.<base domain> unless --hostname says
@@ -519,7 +525,32 @@ fn check_add_args(cmd: &Command) {
 /// What's wrong with an `add` command's arguments that clap can't tell, if anything.
 fn add_args_problem(cmd: &Command) -> Option<(clap::error::ErrorKind, &'static str)> {
     use clap::error::ErrorKind;
-    let Command::Add { port, unix, allow_sensitive_socket, tcp, udp, ssh, rdp, vnc, remote_port, allow_cidr, allow_any, serve, no_list, list, site, allow_sensitive_root, shell, write, max_clients, command, public, hostname, .. } = cmd
+    let Command::Add {
+        port,
+        unix,
+        allow_sensitive_socket,
+        tcp,
+        udp,
+        ssh,
+        rdp,
+        vnc,
+        remote_port,
+        allow_cidr,
+        allow_any,
+        serve,
+        no_list,
+        list,
+        site,
+        allow_sensitive_root,
+        shell,
+        write,
+        max_clients,
+        command,
+        public,
+        protected,
+        hostname,
+        ..
+    } = cmd
     else {
         return None;
     };
@@ -551,11 +582,18 @@ fn add_args_problem(cmd: &Command) -> Option<(clap::error::ErrorKind, &'static s
     if remote_port == &Some(0) {
         return Some((ErrorKind::InvalidValue, "--remote-port must be between 1 and 65535"));
     }
-    // A port, SSH or desktop tunnel on a hostname is private: reached only with `magicpipes up`.
-    if hostname.is_some() && (*tcp || *udp || *ssh || *rdp || *vnc) && (*public || remote_port.is_some() || !allow_cidr.is_empty() || *allow_any) {
+    // A raw port has nothing to show a sign-in page with.
+    if *protected && (*tcp || *udp) {
         return Some((
             ErrorKind::ArgumentConflict,
-            "with --hostname, a --tcp, --udp, --ssh, --rdp or --vnc tunnel is private, reached with magicpipes up: leave out --public, --remote-port, --allow-cidr and --allow-any",
+            "--protected means behind a sign-in, and a --tcp or --udp port can't show one: use --private, and people reach it with magicpipes up",
+        ));
+    }
+    // A port, SSH or desktop tunnel on a hostname is private: reached only with `magicpipes up`.
+    if hostname.is_some() && (*tcp || *udp || *ssh || *rdp || *vnc) && (*public || *protected || remote_port.is_some() || !allow_cidr.is_empty() || *allow_any) {
+        return Some((
+            ErrorKind::ArgumentConflict,
+            "with --hostname, a --tcp, --udp, --ssh, --rdp or --vnc tunnel is private, reached with magicpipes up: leave out --public, --protected, --remote-port, --allow-cidr and --allow-any",
         ));
     }
     None
@@ -585,6 +623,7 @@ fn add_request(cmd: Command) -> Option<(AddRequest, Output)> {
         max_clients,
         command,
         private,
+        protected,
         public,
         tags,
         name,
@@ -601,11 +640,6 @@ fn add_request(cmd: Command) -> Option<(AddRequest, Output)> {
     else {
         return None;
     };
-    let visibility = match (private || !tags.is_empty(), public) {
-        (true, _) => Some(Visibility::Private),
-        (_, true) => Some(Visibility::Public),
-        _ => None,
-    };
     let kind = match (tcp, udp, ssh, rdp, vnc) {
         (true, ..) => Kind::Tcp,
         (_, true, ..) => Kind::Udp,
@@ -614,6 +648,7 @@ fn add_request(cmd: Command) -> Option<(AddRequest, Output)> {
         (.., true) => Kind::Vnc,
         _ => Kind::Http,
     };
+    let visibility = level_asked(kind, private, protected, public, !tags.is_empty());
     let req = AddRequest {
         port,
         unix,
@@ -637,6 +672,7 @@ fn add_request(cmd: Command) -> Option<(AddRequest, Output)> {
         probe_path,
         timeout_secs: timeout,
         visibility,
+        protected,
         tags,
         hostname,
         no_verify,
@@ -644,6 +680,20 @@ fn add_request(cmd: Command) -> Option<(AddRequest, Output)> {
         allow_cross_site,
     };
     Some((req, out))
+}
+
+/// The level an `add` asks the agent for, in the wire's words (decision 11): `--private` on a website
+/// is only through `magicpipes up` (`client_only`); on a port, SSH or a desktop it is `private`, as
+/// before. `--protected` is `private` on the wire, behind a sign-in. A `--tag` alone asks for
+/// `private` too: saying nothing more keeps the level a website had (the agent keeps one reached
+/// only through `up` so). Nothing: the server's default, or no change.
+fn level_asked(kind: Kind, private: bool, protected: bool, public: bool, tagged: bool) -> Option<Visibility> {
+    match () {
+        _ if private && kind.is_http() => Some(Visibility::ClientOnly),
+        _ if private || protected || tagged => Some(Visibility::Private),
+        _ if public => Some(Visibility::Public),
+        _ => None,
+    }
 }
 
 /// Paths in a request made absolute, as the agent needs them: it runs in another directory.
@@ -1118,9 +1168,10 @@ async fn add(mut req: AddRequest, out: Output) -> Result<(), ErrorInfo> {
             _ => println!("  Local:  {}", shown_str(&data["target"])),
         }
         println!();
-        let private = data["visibility"] == "private";
+        // Shared with people (protected or private, in the words of decision 11), not anyone.
+        let shared = matches!(data["visibility"].as_str(), Some("protected" | "private"));
         match &shell {
-            _ if private => {
+            _ if shared => {
                 // `access`: the tags that let people in. `owner_tag` is the owner's personal tag;
                 // other `user:` tags share it with one person each.
                 let owner = data["owner_tag"].as_str();
@@ -1139,13 +1190,16 @@ async fn add(mut req: AddRequest, out: Output) -> Result<(), ErrorInfo> {
                     who.push(format!("people with {}", shown(&groups.join(" or "))));
                 }
                 let who = if who.is_empty() { "nobody (give it a --tag)".to_string() } else { who.join(", ") };
-                if kind == Kind::Ssh {
-                    println!("Tunnel active in background. Private: only {who} can reach it, using an SSH key on an account.");
+                if (kind == Kind::Ssh || kind.is_desktop()) && data["visibility"] == "private" {
+                    // On a private name: no gateway and no browser, only `magicpipes up`.
+                    println!("Tunnel active in background. Private: only {who} can reach it, at {} while magicpipes up runs on their computer.", shown_str(&data["public_url"]));
+                } else if kind == Kind::Ssh {
+                    println!("Tunnel active in background. Protected: only {who} can reach it, using an SSH key on an account.");
                 } else if kind == Kind::Rdp {
-                    println!("Tunnel active in background. Private: only {who} can open it, after signing in here and then to Windows.");
+                    println!("Tunnel active in background. Protected: only {who} can open it, after signing in here and then to Windows.");
                     println!("Remote Desktop clients reach it at {} while magicpipes up runs on their computer.", up_address(&data, 3389));
                 } else if kind == Kind::Vnc {
-                    println!("Tunnel active in background. Private: only {who} can open it, after signing in here, then to the VNC server if it asks.");
+                    println!("Tunnel active in background. Protected: only {who} can open it, after signing in here, then to the VNC server if it asks.");
                     println!("VNC viewers reach it at {} while magicpipes up runs on their computer.", up_address(&data, 5900));
                 } else if by_command {
                     println!("Tunnel active in background. Private: only {who} can reach it, at that address while magicpipes up runs on their computer.");
@@ -1154,7 +1208,7 @@ async fn add(mut req: AddRequest, out: Output) -> Result<(), ErrorInfo> {
                     println!("Tunnel active in background. {} is private: open {} while magicpipes up is running.", shown(name), shown_str(&data["public_url"]));
                     println!("Only {who} can open it.");
                 } else {
-                    println!("Tunnel active in background. Private: only {who} can open it, after signing in.");
+                    println!("Tunnel active in background. Protected: only {who} can open it, after signing in.");
                 }
             }
             Some((_, true, _)) => println!("Tunnel active in background. Anyone with this link can type into the terminal."),
@@ -1171,7 +1225,10 @@ async fn add(mut req: AddRequest, out: Output) -> Result<(), ErrorInfo> {
                 println!("After the app gets a new certificate, run this command again.");
             }
         }
-        if kind.is_http() && data["verified"] == false {
+        if kind.is_http() && data["verified"] == false && data["up_only"] == true {
+            // Nothing outside answers for it, and its name needs no DNS: there is nothing to wait for.
+            println!("Not verified (--no-verify): open it through magicpipes up to check it.");
+        } else if kind.is_http() && data["verified"] == false {
             println!("Not verified (--no-verify). Once its DNS points at the server, run the same command without --no-verify to check it.");
         }
         if let Some(domain) = data["authority"].as_str().map(shown) {
@@ -1214,10 +1271,10 @@ async fn add(mut req: AddRequest, out: Output) -> Result<(), ErrorInfo> {
             eprintln!("clients. Use --allow-cidr to limit who can connect.");
         }
     }
-    if socket && data["visibility"] != "private" && !out.quiet {
+    if socket && !matches!(data["visibility"].as_str(), Some("protected" | "private")) && !out.quiet {
         eprintln!();
         eprintln!("Connections reach this socket as you. Its file permissions don't apply to them, and they get");
-        eprintln!("anything the service behind it trusts your user for. Use --private to require signing in.");
+        eprintln!("anything the service behind it trusts your user for. Use --protected to require signing in.");
     }
     if listing && !out.quiet {
         eprintln!();
@@ -1248,7 +1305,7 @@ async fn list(out: Output) -> Result<(), ErrorInfo> {
                     json!({ "id": t.id, "name": t.name, "kind": t.kind, "public_url": t.public_url, "target": t.describe(),
                             "share_url": t.share_url(), "status": "stopped", "error": null,
                             "created_at": magicpipes_core::rfc3339(t.created_at),
-                            "visibility": t.visibility, "tags": t.tags })
+                            "visibility": t.level().map(magicpipes_core::level::Level::as_str), "tags": t.tags })
                 })
                 .collect();
             json!({ "agent_running": false, "connection": "stopped", "tunnels": tunnels, "up": null })

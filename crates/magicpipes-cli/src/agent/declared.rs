@@ -174,9 +174,12 @@ async fn keep_trying(agent: &Arc<Agent>, label: &str, req: AddRequest, waiting: 
             (result, ()) = async { tokio::join!(add, drain) } => result,
         };
         match result {
-            Ok(_) => {
+            Ok(out) => {
                 *waiting.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                tracing::info!(tunnel = %label, "declared tunnel ready");
+                // Which level it got, in the words its line is typed in: `--private` on a website
+                // means only through `magicpipes up` from 15d on.
+                let level = out["visibility"].as_str().unwrap_or("public");
+                tracing::info!(tunnel = %label, level, "declared tunnel ready");
                 return;
             }
             Err(e) => {

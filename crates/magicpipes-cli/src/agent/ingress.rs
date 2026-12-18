@@ -12,8 +12,8 @@
 //!   number or name. The agent reaches it at its cluster IP (a headless one at
 //!   `<service>.<namespace>.svc`), and checks the Service again every minute.
 //!
-//! Annotations: `magicpipes.io/visibility` (`public` or `private`), `magicpipes.io/tags` (a
-//! comma-separated list; private), `magicpipes.io/check-path`, `magicpipes.io/checks: off`, and
+//! Annotations: `magicpipes.io/visibility` (`public`, `protected` or `private`, as `add` takes
+//! them), `magicpipes.io/tags` (a comma-separated list), `magicpipes.io/check-path`, `magicpipes.io/checks: off`, and
 //! `magicpipes.io/cross-site: allow` (`add --allow-cross-site`).
 //! What can't be served is logged, once per change. Once a rule's tunnel works, the Ingress's
 //! status says where (`status.loadBalancer.ingress[].hostname`), which `kubectl get ingress` shows.
@@ -189,8 +189,11 @@ fn words(ing: &Ingress, want: &Want, svc: &Service) -> Result<Vec<String>, Strin
     match note("visibility").as_deref() {
         None => {}
         Some("public") => w.push("--public".into()),
+        // Typed words, as a line of MAGICPIPES_TUNNELS: from 15d `private` is only through
+        // `magicpipes up`, and `protected` behind a sign-in.
+        Some("protected") => w.push("--protected".into()),
         Some("private") => w.push("--private".into()),
-        Some(other) => return Err(format!("magicpipes.io/visibility is '{other}', not public or private")),
+        Some(other) => return Err(format!("magicpipes.io/visibility is '{other}', not public, protected or private")),
     }
     if let Some(tags) = note("tags").filter(|t| !t.is_empty()) {
         w.extend(["--tag".into(), tags]);
@@ -529,7 +532,7 @@ mod tests {
         let want = wants(&named, "t.test")[0].clone().unwrap();
         assert_eq!(want.address, Address::Name("docs".into()));
         let svc: Service = serde_json::from_str(r#"{"spec":{"clusterIP":"10.0.0.8"}}"#).unwrap();
-        assert!(words(&named, &want, &svc).unwrap_err().contains("not public or private"));
+        assert!(words(&named, &want, &svc).unwrap_err().contains("not public, protected or private"));
         let notes = |extra: &str| ingress(&format!(r#"{{"metadata":{{"name":"d","namespace":"n","annotations":{{"magicpipes.io/name":"docs"{extra}}}}},"spec":{{"defaultBackend":{{"service":{{"name":"s","port":{{"number":80}}}}}}}}}}"#));
         let allowed = words(&notes(r#","magicpipes.io/cross-site":"allow""#), &want, &svc).unwrap();
         assert!(allowed.ends_with(&["--allow-cross-site".to_string()]), "{allowed:?}");
