@@ -838,13 +838,18 @@ fn approved_only(chosen: Vec<Listed>, domains: &[String]) -> (Vec<Listed>, Vec<S
 }
 
 /// What's said of the apps left out under `domains`, which weren't approved, with the command that
-/// approves them: while up (`running`), after going down first.
+/// approves them: while up (`running`), after going down first. A few are named, the rest counted.
 fn left_out_words(domains: &[String], running: bool) -> String {
-    let flags: Vec<String> = domains.iter().map(|d| format!("--domain {d}")).collect();
+    const SHOWN: usize = 3;
+    let flags: Vec<String> = domains.iter().take(SHOWN).map(|d| format!("--domain {d}")).collect();
+    let more = match domains.len().saturating_sub(SHOWN) {
+        0 => String::new(),
+        n => format!(" (and --domain for {n} more)"),
+    };
     let how = if running { "magicpipes down, then magicpipes up" } else { "magicpipes up" };
     format!(
-        "Apps under {} are left out: names under {} weren't approved for this computer. To approve them, run {how} {}.",
-        domains.join(", "),
+        "Apps under {} are left out: names under {} weren't approved for this computer. To approve them, run {how} {}{more}.",
+        super::few(domains),
         if domains.len() == 1 { "it" } else { "them" },
         flags.join(" ")
     )
@@ -1128,6 +1133,10 @@ mod tests {
         assert!(said.contains("Apps under home.example are left out") && said.contains("magicpipes down, then magicpipes up --domain home.example"), "{said}");
         let said = left_out_words(&["a.example".into(), "b.example".into()], false);
         assert!(said.contains("run magicpipes up --domain a.example --domain b.example."), "{said}");
+        // A server may list 256 domains: a few are named, the rest counted.
+        let many: Vec<String> = (0..256).map(|i| format!("d{i}.{}.example", "x".repeat(200))).collect();
+        let said = left_out_words(&many, true);
+        assert!(said.len() < 2048 && said.contains("and 253 more") && said.contains("(and --domain for 253 more)."), "{said}");
     }
 
     /// An attached command's lines, however they arrive: `down` goes down, anything else reads the

@@ -226,7 +226,7 @@ pub async fn run(o: Options) -> Result<(), ErrorInfo> {
     if let Some(f) = flags.iter().find(|f| !offered.contains(f)) {
         return Err(ErrorInfo::new(
             ErrorCode::DomainNotApproved,
-            format!("the server's apps' names are under {}, not {f}; nothing was changed", offered.join(", ")),
+            format!("the server's apps' names are under {}, not {f}; nothing was changed", few(&offered)),
         ));
     }
     let domains = match !o.no_admin && !o.no_names {
@@ -283,13 +283,34 @@ fn domains_of(server_domain: &str, apps: &[list::Listed]) -> Vec<String> {
 /// answer to a question asked here. All of them, `given` too, are kept by the agent once up, at most
 /// [`MAX_DOMAINS`]. The rest are left out, with their apps; none approved at all is an error.
 async fn approve(server: &str, wanted: &[String], given: &[String]) -> Result<Vec<String>, ErrorInfo> {
-    let server_url = server.to_string();
-    let kept = tokio::task::spawn_blocking(move || Book::load().servers.remove(&server_url).map(|s| s.domains).unwrap_or_default()).await.unwrap_or_default();
-    let terminal = std::io::stdin().is_terminal();
-    let mut approved: Vec<String> = kept.clone();
-    let mut refused: Option<ErrorInfo> = None;
+    let (server, wanted, given) = (server.to_string(), wanted.to_vec(), given.to_vec());
+    tokio::task::spawn_blocking(move || {
+        let kept = Book::load().servers.remove(&server).map(|s| s.domains).unwrap_or_default();
+        let terminal = std::io::stdin().is_terminal();
+        let ask = |question: &str| {
+            eprint!("{}", shown(question));
+            let mut line = String::new();
+            let _ = std::io::stdin().lock().take(MAX_ANSWER).read_line(&mut line);
+            matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+        };
+        let (approved, unasked) = approving(&wanted, &given, &kept, terminal, ask);
+        if !unasked.is_empty() {
+            eprintln!("{}", shown(&format!("Not asked about names under {}: their apps are left out.", few(&unasked))));
+        }
+        approved
+    })
+    .await
+    .unwrap_or_else(|_| Err(ErrorInfo::new(ErrorCode::DomainNotApproved, "the approval was cut short; nothing was changed")))
+}
+
+/// [`approve`], answered by `ask`: the domains approved, or the reason none of `wanted` was; and the
+/// domains not asked about, past [`MAX_DOMAINS`] questions in one run, since a server may list 256
+/// apps under 256 domains.
+fn approving(wanted: &[String], given: &[String], kept: &[String], terminal: bool, mut ask: impl FnMut(&str) -> bool) -> (Result<Vec<String>, ErrorInfo>, Vec<String>) {
+    let mut approved: Vec<String> = kept.to_vec();
+    let (mut refused, mut asked, mut unasked) = (None, 0, Vec::new());
     for d in given.iter().chain(wanted) {
-        if approved.contains(d) {
+        if approved.contains(d) || unasked.contains(d) {
             continue;
         }
         if approved.len() >= MAX_DOMAINS {
@@ -297,24 +318,22 @@ async fn approve(server: &str, wanted: &[String], given: &[String]) -> Result<Ve
             refused.get_or_insert(e);
             continue;
         }
-        let yes = match approval(d, given.contains(d), &kept, terminal) {
+        let yes = match approval(d, given.contains(d), kept, terminal) {
             Approval::Approved => true,
             Approval::Refused(e) => {
                 refused.get_or_insert(e);
                 false
             }
+            Approval::Ask(_) if asked >= MAX_DOMAINS => {
+                refused.get_or_insert(not_approved(d, kept));
+                unasked.push(d.clone());
+                false
+            }
             Approval::Ask(question) => {
-                eprint!("{}", shown(&question));
-                let answer = tokio::task::spawn_blocking(|| {
-                    let mut line = String::new();
-                    let _ = std::io::stdin().lock().take(MAX_ANSWER).read_line(&mut line);
-                    line
-                })
-                .await
-                .unwrap_or_default();
-                let yes = matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes");
+                asked += 1;
+                let yes = ask(&question);
                 if !yes {
-                    refused.get_or_insert(not_approved(d, &kept));
+                    refused.get_or_insert(not_approved(d, kept));
                 }
                 yes
             }
@@ -325,9 +344,19 @@ async fn approve(server: &str, wanted: &[String], given: &[String]) -> Result<Ve
     }
     // An app is left out, and said, when its domain wasn't approved; with none approved, nothing
     // could have a name.
-    match refused {
+    let result = match refused {
         Some(e) if !wanted.iter().any(|d| approved.contains(d)) => Err(e),
         _ => Ok(approved),
+    };
+    (result, unasked)
+}
+
+/// A few of `domains`, and how many more: what's said of a list a server may make long.
+pub(crate) fn few(domains: &[String]) -> String {
+    const SHOWN: usize = 3;
+    match domains.len() {
+        n if n <= SHOWN => domains.join(", "),
+        n => format!("{} and {} more", domains[..SHOWN].join(", "), n - SHOWN),
     }
 }
 
@@ -356,7 +385,7 @@ fn approval(domain: &str, given: bool, kept: &[String], terminal: bool) -> Appro
 fn so_far(kept: &[String]) -> String {
     match kept {
         [] => String::new(),
-        _ => format!("So far, this server's names are under {}. ", kept.join(", ")),
+        _ => format!("So far, this server's names are under {}. ", few(kept)),
     }
 }
 
@@ -718,6 +747,31 @@ mod tests {
             Approval::Ask(q) => assert!(q.contains("are under t.test") && q.contains("evil.example") && q.ends_with("[y/N] "), "{q}"),
             other => panic!("another domain at a terminal: {other:?}"),
         }
+    }
+
+    /// A server listing 256 apps under 256 domains gets at most 16 questions in one run, whatever
+    /// the answers; the rest are left out, and what's said of them stays short.
+    #[test]
+    fn a_server_gets_few_questions_and_short_words() {
+        let many: Vec<String> = (0..256).map(|i| format!("d{i}.{}.example", "x".repeat(60))).collect();
+        for answer in [false, true] {
+            let mut asked = 0;
+            let (result, unasked) = approving(&many, &[], &[], true, |q| {
+                asked += 1;
+                assert!(q.len() < 1024, "{q}");
+                answer
+            });
+            assert_eq!(asked, MAX_DOMAINS, "answering {answer}");
+            match (answer, result) {
+                (false, Err(e)) => assert!(e.is(ErrorCode::DomainNotApproved) && e.message.len() < 1024, "{e:?}"),
+                (true, Ok(approved)) => assert_eq!(approved.len(), MAX_DOMAINS),
+                (_, other) => panic!("answering {answer}: {other:?}"),
+            }
+            assert_eq!(unasked.len(), if answer { 0 } else { 256 - MAX_DOMAINS }, "past 16 yeses nothing more is approved, so nothing is asked");
+        }
+        let said = few(&many);
+        assert!(said.ends_with("and 253 more") && said.len() < 300, "{said}");
+        assert_eq!(few(&many[..2]), format!("{}, {}", many[0], many[1]));
     }
 
     /// The domains asked about: those of the apps chosen, the server's first; with none, the

@@ -228,7 +228,7 @@ Run it again with other options to change a tunnel.")]
         /// Serve it at this hostname instead of <name>.<base domain>. An administrator must have
         /// assigned the hostname to this machine (or to you), and its DNS must point at the server.
         /// With --tcp, --udp, --ssh, --rdp or --vnc: a name under a hostname registered as private,
-        /// which `magicpipes up` gives it; its first label is the tunnel's name.
+        /// which `magicpipes up` gives it.
         #[arg(long, value_name = "HOSTNAME")]
         hostname: Option<String>,
         /// Register without waiting for the certificate or checking the public address, for
@@ -1537,7 +1537,7 @@ mod tests {
             let cli = Cli::try_parse_from(["magicpipes", "add"].iter().chain(args).copied()).map_err(|e| e.to_string())?;
             Ok::<_, String>(add_args_problem(cli.command.as_ref().unwrap()).map(|(_, m)| m))
         };
-        for ok in [&["5432", "--tcp", "--hostname", "db.home.example"][..], &["53", "--udp", "--hostname", "dns.home.example", "--tag", "team:ops"], &["22", "--ssh", "--hostname", "box.home.example"], &["3389", "--rdp", "--hostname", "pc.home.example"], &["5900", "--vnc", "--hostname", "pi.home.example", "--private"], &["8080", "--hostname", "shop.example.com", "--public"]] {
+        for ok in [&["5432", "--tcp", "--hostname", "db.home.example"][..], &["5432", "--tcp", "--hostname", "db.home.example", "--name", "orders"], &["53", "--udp", "--hostname", "dns.home.example", "--tag", "team:ops"], &["22", "--ssh", "--hostname", "box.home.example"], &["3389", "--rdp", "--hostname", "pc.home.example"], &["5900", "--vnc", "--hostname", "pi.home.example", "--private"], &["8080", "--hostname", "shop.example.com", "--public"]] {
             assert_eq!(problem(ok), Ok(None), "{ok:?}");
         }
         for bad in [&["5432", "--tcp", "--hostname", "db.home.example", "--public"][..], &["5432", "--tcp", "--hostname", "db.home.example", "--allow-any"], &["53", "--udp", "--hostname", "dns.home.example", "--allow-cidr", "10.0.0.0/8"], &["5432", "--tcp", "--hostname", "db.home.example", "--remote-port", "21000"]] {
