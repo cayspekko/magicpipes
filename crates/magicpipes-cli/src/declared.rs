@@ -229,5 +229,10 @@ mod tests {
         assert_eq!(asked, [(Some(Visibility::ClientOnly), false), (private, true), (private, false), (private, false)]);
         assert!(err("5432 --tcp --name db --protected").contains("a --tcp or --udp port can't show one: use --private"));
         assert!(err("22 --ssh --hostname box.home.example --protected").contains("leave out --public, --protected"));
+        // An SSH machine or a desktop is private only at a private name: the gateway and the
+        // browser reach it otherwise.
+        assert!(err("22 --ssh --name box --private").contains("use --protected, or --hostname"));
+        let got = parse("22 --ssh --name box --protected\n3389 --rdp --name pc --tag team:a\n5900 --vnc --hostname pi.home.example --private\n", "t").unwrap();
+        assert_eq!(got.len(), 3);
     }
 }

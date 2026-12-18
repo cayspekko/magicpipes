@@ -1073,8 +1073,10 @@ sessions; `magicpipes up` with a native client stays end to end. ROADMAP.md has 
 client and not a fork that would keep the server to ciphertext.
 
 * **The agent changes nothing** beyond accepting the kind (protocol 7, IPC 9): it dials the target its
-  user configured, as for a TCP tunnel. RDP tunnels are always private and have no port on the server;
-  they're in `by_connect`, so `magicpipes up` reaches them like a private TCP tunnel.
+  user configured, as for a TCP tunnel. RDP tunnels are never public (protected, or private on a
+  private name; `add --rdp --private` without one is refused, since the browser reaches it) and have
+  no port on the server; they're in `by_connect`, so `magicpipes up` reaches them like a private TCP
+  tunnel.
 * **Where to go** comes from the tunnel. The client's `destination` and `proxy_auth` are ignored
   (the session cookie is the authentication), and a preconnection blob (Hyper-V's console) is refused.
 * **The machine's certificate** is checked against the first one seen: the SHA-256 of its public key

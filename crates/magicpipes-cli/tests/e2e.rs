@@ -1662,6 +1662,16 @@ async fn the_words_are_public_protected_and_private() {
     assert!(!out.status.success() && said.contains("use --private"), "{out:?}");
     let db = add_json(&env, &[&echo.port.to_string(), "--tcp", "--name", "db", "--private"]).await;
     assert_eq!(db["visibility"].as_str(), Some("private"), "{db}");
+    // Nor can an SSH machine or a desktop under the server's own domain be private, since the
+    // gateway or the browser reaches it: refused as a usage error (exit 2, nothing on stdout) before
+    // anything is registered, naming both ways out.
+    for kind in ["--ssh", "--rdp", "--vnc"] {
+        let out = env.cli(&["add", &echo.port.to_string(), kind, "--private", "--name", "box", "--json"]).await;
+        let said = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(out.status.code() == Some(2) && out.stdout.is_empty() && said.contains("use --protected, or --hostname"), "{kind}: {out:?}");
+    }
+    let list: Value = serde_json::from_slice(&env.cli_ok(&["list", "--json"]).await.stdout).unwrap();
+    assert!(list["tunnels"].as_array().unwrap().iter().all(|t| t["name"] != "box"), "nothing registered: {list}");
     env.cli_ok(&["agent", "stop"]).await;
 }
 

@@ -115,20 +115,21 @@ prefer `--private`. `invalid_socket` means the path isn't a socket, or is one th
 machine or the user's keys (Docker's, an SSH agent's). Only pass `--allow-sensitive-socket` if the
 user asked for that exact socket after being told what it gives away.
 
-To reach this machine's sshd through the server, use `magicpipes add 22 --ssh --json`. It is always
-private, and `public_url` is the `ssh -J` command to give people. They also need a public key on their
+To reach this machine's sshd through the server, use `magicpipes add 22 --ssh --json`. It is
+protected (`--private` is refused without a private `--hostname`; `--public` always), and
+`public_url` is the `ssh -J` command to give people. They also need a public key on their
 account, and the machine's own `authorized_keys` still applies. `ssh_disabled` means the server has no
 gateway: tell the user, and don't fall back to `--tcp --allow-any` unless they ask.
 
 To open a Windows machine's Remote Desktop in the browser, use `magicpipes add 3389 --rdp --json`
 (with `--host <address>` for another machine on this network, and `--tag` for who may open it). It
-is always private, and `public_url` is the page that opens the desktop: people sign in there, then
+is protected, as for SSH, and `public_url` is the page that opens the desktop: people sign in there, then
 to Windows with its own account. Native Remote Desktop clients reach it at `<name>.<domain>:3389`
 while `magicpipes up` runs on their computer (see below). Windows must have Remote Desktop turned on, or the `add` fails with
 `local_unreachable`. `server_outdated` means the server doesn't know RDP tunnels yet.
 
 For a VNC server (Linux desktops, Macs with Screen Sharing on, Raspberry Pis), use
-`magicpipes add 5900 --vnc --json` the same way: always private, `public_url` is the page that
+`magicpipes add 5900 --vnc --json` the same way: protected, `public_url` is the page that
 opens it, the VNC server's own password (if any) is typed there, and viewers reach it at
 `<name>.<domain>:5900` while `magicpipes up` runs on their computer.
 

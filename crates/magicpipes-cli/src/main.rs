@@ -34,7 +34,7 @@ use crate::state::AgentConfig;
     after_help = "Examples:
   magicpipes login --server https://mp.example.com   Enroll this machine
   magicpipes add 8080                                Give a local port its own address
-  magicpipes add 8080 --private                      Only for people who sign in and are allowed
+  magicpipes add 8080 --protected                    Only for people who sign in and are allowed
   magicpipes add --unix /run/app.sock                Give a local Unix socket its own address
   magicpipes add --serve ./public                    Share a folder
   magicpipes add 22 --tcp --allow-cidr 203.0.113.0/24   Open a raw TCP port to one network
@@ -151,18 +151,21 @@ Run it again with other options to change a tunnel.")]
         /// game servers, anything that speaks TCP.
         #[arg(long, conflicts_with_all = ["serve", "shell", "udp"])]
         tcp: bool,
-        /// Reach this machine's sshd through the server's SSH gateway (`ssh -J`). Always private:
-        /// you, and people sharing a --tag with it, who then log in to sshd as usual.
+        /// Reach this machine's sshd through the server's SSH gateway (`ssh -J`). Protected: you,
+        /// and people sharing a --tag with it, who then log in to sshd as usual. Private (only
+        /// through `magicpipes up`) at a private --hostname.
         #[arg(long, conflicts_with_all = ["serve", "shell", "udp", "tcp", "unix", "public", "no_verify"])]
         ssh: bool,
         /// Open this machine's (or --host's) Remote Desktop in the browser, from the server's
-        /// management page. Always private: you, and people sharing a --tag with it, who then sign in
-        /// to Windows as usual. Remote Desktop clients reach it with `magicpipes up`.
+        /// management page. Protected: you, and people sharing a --tag with it, who then sign in to
+        /// Windows as usual. Remote Desktop clients reach it with `magicpipes up`. Private (only
+        /// through `magicpipes up`) at a private --hostname.
         #[arg(long, conflicts_with_all = ["serve", "shell", "udp", "tcp", "ssh", "unix", "public", "no_verify"])]
         rdp: bool,
         /// Open this machine's (or --host's) VNC server in the browser, from the server's
-        /// management page. Always private: you, and people sharing a --tag with it, then the VNC
-        /// server's own password if it has one. VNC viewers reach it with `magicpipes up`.
+        /// management page. Protected: you, and people sharing a --tag with it, then the VNC
+        /// server's own password if it has one. VNC viewers reach it with `magicpipes up`. Private
+        /// (only through `magicpipes up`) at a private --hostname.
         #[arg(long, conflicts_with_all = ["serve", "shell", "udp", "tcp", "ssh", "rdp", "unix", "public", "no_verify"])]
         vnc: bool,
         /// Publish a UDP port (udp://host:port); datagrams go to the local UDP port.
@@ -213,7 +216,8 @@ Run it again with other options to change a tunnel.")]
         command: Vec<String>,
         /// Only you, and people sharing a --tag with it, and only through `magicpipes up`: a
         /// website's address answers nobody else, signed in or not. A --tcp/--udp tunnel gets no
-        /// public port. (Before 15d, --private on a website meant what --protected means now.)
+        /// public port. --ssh, --rdp and --vnc take it only with a private --hostname. (Before 15d,
+        /// --private on a website meant what --protected means now.)
         #[arg(long, conflicts_with_all = ["public", "protected", "remote_port", "allow_cidr", "allow_any"])]
         private: bool,
         /// Only you, and people sharing a --tag with it, after signing in: a website, --serve,
@@ -546,6 +550,7 @@ fn add_args_problem(cmd: &Command) -> Option<(clap::error::ErrorKind, &'static s
         write,
         max_clients,
         command,
+        private,
         public,
         protected,
         hostname,
@@ -587,6 +592,15 @@ fn add_args_problem(cmd: &Command) -> Option<(clap::error::ErrorKind, &'static s
         return Some((
             ErrorKind::ArgumentConflict,
             "--protected means behind a sign-in, and a --tcp or --udp port can't show one: use --private, and people reach it with magicpipes up",
+        ));
+    }
+    // Under the server's own domain an SSH machine or a desktop is also reached through the SSH
+    // gateway, the browser terminal or the browser desktop, behind a sign-in: protected, never
+    // private. Only a private hostname makes one private.
+    if *private && hostname.is_none() && (*ssh || *rdp || *vnc) {
+        return Some((
+            ErrorKind::ArgumentConflict,
+            "--private means only through magicpipes up, and an --ssh, --rdp or --vnc tunnel under the server's own domain is also reached through the server's gateway or a browser: use --protected, or --hostname with a name under a private hostname",
         ));
     }
     // A port, SSH or desktop tunnel on a hostname is private: reached only with `magicpipes up`.
@@ -1641,6 +1655,28 @@ mod tests {
         }
         for bad in [&["5432", "--tcp", "--hostname", "db.home.example", "--public"][..], &["5432", "--tcp", "--hostname", "db.home.example", "--allow-any"], &["53", "--udp", "--hostname", "dns.home.example", "--allow-cidr", "10.0.0.0/8"], &["5432", "--tcp", "--hostname", "db.home.example", "--remote-port", "21000"]] {
             assert!(problem(bad).unwrap().is_some_and(|m| m.contains("--hostname")), "{bad:?}");
+        }
+    }
+
+    /// --private on an SSH or desktop tunnel: only at a private --hostname, since under the server's
+    /// own domain the gateway or the browser reaches it too. --protected, a --tag alone and nothing
+    /// are as before.
+    #[test]
+    fn ssh_and_desktops_are_private_only_at_a_private_name() {
+        let problem = |args: &[&str]| {
+            let cli = Cli::try_parse_from(["magicpipes", "add"].iter().chain(args).copied()).map_err(|e| e.to_string())?;
+            Ok::<_, String>(add_args_problem(cli.command.as_ref().unwrap()))
+        };
+        for (port, kind) in [("22", "--ssh"), ("3389", "--rdp"), ("5900", "--vnc")] {
+            let refused = problem(&[port, kind, "--private"]).unwrap();
+            assert!(
+                refused.is_some_and(|(k, m)| k == clap::error::ErrorKind::ArgumentConflict && m.contains("--protected") && m.contains("--hostname")),
+                "{kind} --private"
+            );
+            assert!(problem(&[port, kind, "--private", "--tag", "team:dev", "--name", "box"]).unwrap().is_some(), "{kind} --private --tag");
+            for ok in [&[port, kind, "--private", "--hostname", "box.home.example"][..], &[port, kind, "--protected"], &[port, kind, "--tag", "team:dev"], &[port, kind]] {
+                assert_eq!(problem(ok), Ok(None), "{ok:?}");
+            }
         }
     }
 

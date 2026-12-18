@@ -896,7 +896,10 @@ isn't public, still makes a website protected, as before. Tunnels that exist kee
 `--private` means what it meant, and `--protected` is refused with the reason (a raw port can't
 show a sign-in page). Lines of `MAGICPIPES_TUNNELS` and the Kubernetes annotation
 `magicpipes.io/visibility` are typed words too, so `--private` (or `private`) there makes a private
-website after the agent's upgrade, and the agent's log says which level each tunnel got.
+website after the agent's upgrade, and the agent's log says which level each tunnel got. An SSH or
+desktop tunnel under the server's own domain is protected, since the gateway and the browser reach
+it: `--ssh`, `--rdp` or `--vnc` with `--private` is refused unless a `--hostname` puts it at a
+[private name](#your-own-hostnames).
 `~/.magicpipes/tunnels.json` isn't typed words: what it holds keeps its meaning. A server too old
 for private websites answers `--private` on a website with `server_outdated` before anything is
 registered.
@@ -1319,7 +1322,9 @@ $ ssh -J mp.example.com:2222 doug@dev-box
   rsync, git and port forwarding all work, the server holds no credentials for your machines, and it
   sees only encrypted traffic. Your `ssh` checks the machine's host key as it would anywhere, so the
   first connection asks about it. The gateway's own key is on the Account page.
-* **It's always private.** `--public` is refused. For a port anyone can reach, use `--tcp`.
+* **It's protected,** never public: `--public` is refused, and so is `--private`, since the
+  gateway reaches it. For a port anyone can reach, use `--tcp`; for one only `magicpipes up`
+  reaches, `--hostname` with a [private name](#your-own-hostnames).
 * **The gateway does nothing else.** It runs no commands and forwards nothing back in. Plain
   `ssh -p 2222 mp.example.com` lists the machines you can reach, and
   `ssh -p 2222 mp.example.com config >> ~/.ssh/config` makes plain `ssh dev-box` work. A machine you
@@ -1405,7 +1410,9 @@ have buttons of their own, since the browser keeps them.
 * **The machine's certificate is kept** the first time a desktop opens, and a different one is
   refused, since that would mean something is in between. After reinstalling Windows or changing
   its certificate, the tunnel's owner forgets the old one on the tunnel's page.
-* **It's always private.** `--public` is refused. For a port anyone can reach, use `--tcp`.
+* **It's protected,** never public: `--public` is refused, and so is `--private`, since the
+  browser reaches it. For a port anyone can reach, use `--tcp`; for one only `magicpipes up`
+  reaches, `--hostname` with a [private name](#your-own-hostnames).
 * **Access follows your account:** losing the tag, being disabled or signing out everywhere closes
   the desktop. Each person may have 8 open.
 * **With a Remote Desktop client**, run `magicpipes up` and connect the client to
@@ -1436,8 +1443,9 @@ VNC viewers reach it at studio.t.example.com:5900 while magicpipes up runs on th
 * **No certificate is kept,** since VNC servers rarely have one. Classic VNC passwords are at most 8
   characters and weak against anyone who sees the exchange; a server with its own user accounts
   (VeNCrypt) is better.
-* **It's always private,** and access follows your account as for RDP. Desktops of both kinds count
-  toward the 8 each person may have open. Opened desktops appear in the audit log as `vnc.desktop`.
+* **It's protected,** as for RDP (`--public` and `--private` refused), and access follows your
+  account. Desktops of both kinds count toward the 8 each person may have open. Opened desktops
+  appear in the audit log as `vnc.desktop`.
 * **With a VNC viewer** (TigerVNC, RealVNC, macOS Screen Sharing), run `magicpipes up` and connect
   it to `studio.t.example.com`.
 
