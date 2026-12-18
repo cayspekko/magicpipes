@@ -961,6 +961,47 @@ async fn a_connection_ends_when_its_side_no_longer_reaches_the_website() {
     assert!(!admitted(false) && admitted(true), "reached only through up");
 }
 
+/// Review of step 15d-2: a website reached only through `magicpipes up` has nothing to check from
+/// outside. A probe's report for it is not kept and opens no alert (an older probe still sends one),
+/// a result kept from before it turned so is dropped, and the tunnel JSON says `"up_only": true`
+/// so a newer probe skips it. A protected website's report is still kept and alerts after two.
+#[tokio::test]
+async fn a_website_reached_only_through_up_is_not_checked_from_outside() {
+    use magicpipes_core::proto::Visibility;
+
+    use super::alerts::Rule;
+    use super::outside::ProbeResult;
+    let f = fixture();
+    let admin = Principal::AdminToken;
+    let a = f.agent("a");
+    let notes = f.cp.register(&a, None, &RegisterTunnel { visibility: Some(Visibility::Private), ..http("notes") }).unwrap();
+    let wiki = f.cp.register(&a, None, &RegisterTunnel { visibility: Some(Visibility::ClientOnly), ..http("wiki") }).unwrap();
+    let json = |id: &str| serde_json::to_value(f.cp.tunnel(&admin, id).unwrap()).unwrap();
+    assert_eq!((json(&wiki.id).get("up_only").cloned(), json(&notes.id).get("up_only")), (Some(serde_json::json!(true)), None), "only when true");
+    let failed = |id: &str| ProbeResult { tunnel: id.to_string(), ok: false, said: "no DNS".into() };
+    let outside_alerts = || f.cp.alerts(&admin).into_iter().filter(|a| a.rule == Rule::OutsideFailing).map(|a| a.subject).collect::<Vec<_>>();
+    for _ in 0..2 {
+        assert_eq!(f.cp.report_outside(&admin, vec![failed(&notes.id), failed(&wiki.id)]).unwrap(), 1, "the protected one only");
+    }
+    // An alert opens after `OPEN_AFTER` samples that find it, and closes after `CLOSE_AFTER` that don't.
+    let now = magicpipes_core::unix_now();
+    for i in 0..super::alerts::OPEN_AFTER {
+        f.cp.judge(now + i64::from(i));
+    }
+    assert!(f.cp.outside_result(&wiki.id).is_none());
+    assert_eq!(outside_alerts(), vec![format!("tunnel:{}", notes.id)]);
+
+    // Turned reached only through `up`: what was kept goes, and so does the alert.
+    let narrowed = RegisterTunnel { id: Some(notes.id.clone()), visibility: Some(Visibility::ClientOnly), ..http("notes") };
+    f.cp.register(&a, None, &narrowed).unwrap();
+    f.cp.judge(now + 10);
+    assert!(f.cp.outside_result(&notes.id).is_none(), "dropped at the next sample");
+    for i in 1..super::alerts::CLOSE_AFTER {
+        f.cp.judge(now + 10 + i64::from(i));
+    }
+    assert!(outside_alerts().is_empty());
+}
+
 /// A tunnel's name is one per server, and a private name's first label needn't be: `db.home.example`
 /// and `db.work.example` both exist, named as a website on a hostname is (`--name`, else the first
 /// label when free, else a made-up name). An SSH machine and a desktop on a private name are reached
