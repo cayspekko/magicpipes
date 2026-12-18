@@ -6,8 +6,9 @@
 //! An HTTP tunnel gets `GET <check path>` at its address, and any answer counts, as with the
 //! server's checks: a private tunnel's way to sign in is an answer. A TCP port counts once it
 //! connects. Other tunnels are reached through the management address or the SSH gateway, not an
-//! address of their own, and tunnels with checks off (`add --no-check`) are left alone. One pass a
-//! run: schedule it.
+//! address of their own, and tunnels with checks off (`add --no-check`) are left alone, as are those
+//! reached only through `magicpipes up` (`"up_only": true`), whose address answers nobody outside on
+//! purpose. One pass a run: schedule it.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -169,7 +170,7 @@ fn count(n: usize, one: &str, many: &str) -> String {
 
 /// How to check a tunnel from the API's list, if it has an address of its own and checks on.
 fn target(t: &Value) -> Option<Target> {
-    if t["checks"].as_bool() == Some(false) {
+    if t["checks"].as_bool() == Some(false) || t["up_only"].as_bool() == Some(true) {
         return None;
     }
     let id = t["id"].as_str()?.to_string();
@@ -258,6 +259,9 @@ mod tests {
             json!({ "id": "tn_6", "name": "dns", "kind": "udp", "public_url": "udp://example.com:65501", "public_port": 65501, "checks": true }),
             json!({ "id": "tn_7", "name": "box", "kind": "ssh", "public_url": "ssh -J example.com box", "checks": true }),
             json!({ "id": "tn_8", "name": "desk", "kind": "rdp", "public_url": "https://example.com:8443/desktop/desk", "checks": true }),
+            // Reached only through `magicpipes up`: a website on a private name, and a port on one.
+            json!({ "id": "tn_9", "name": "wiki", "kind": "http", "public_url": "https://wiki.home.example", "checks": true, "up_only": true }),
+            json!({ "id": "tn_10", "name": "pg", "kind": "tcp", "public_url": "pg.home.example:5432", "checks": true, "up_only": true }),
         ] {
             assert_eq!(target(&skipped), None, "{skipped}");
         }
