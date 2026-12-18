@@ -1932,8 +1932,9 @@ the server is, so they can't see a problem in DNS or a firewall in front of it.
 wherever it runs, the way a visitor reaches it: through DNS, firewalls, a proxy in front of the
 server, and the certificate visitors get. HTTP tunnels get `GET <--probe-path>` (any answer counts)
 and public TCP ports have to connect; other kinds go through the management address or the SSH
-gateway rather than an address of their own, and tunnels with `--no-check` are left alone. It
-reports to the server, and the tunnel's page shows the last result. Run it on another network, on a
+gateway rather than an address of their own, and tunnels with `--no-check` are left alone, as are
+those reached only through `magicpipes up` (`"up_only": true` in the tunnel list), whose address
+answers nobody outside on purpose; the server ignores results for them. It reports to the server, and the tunnel's page shows the last result. Run it on another network, on a
 schedule, with an API token:
 
 ```sh

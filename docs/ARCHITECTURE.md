@@ -477,8 +477,11 @@ wouldn't either, while a CLI with an API token runs on any network, needs no pro
 keeps the agent from growing. `magicpipes probe` lists the tunnels its token's user manages
 (`GET /api/v1/tunnels`), checks those with an address of their own (HTTP tunnels with
 `GET <check path>`, public TCP ports by connecting), 16 at once within 10 seconds each, and reports
-in batches (`POST /api/v1/probes`, at most 200 results). The server keeps a result only for a
-tunnel its sender may manage (`authorize`), cleans the sentence like a check's, and keeps the last
+in batches (`POST /api/v1/probes`, at most 200 results). It skips a tunnel reached only through
+`magicpipes up` (`"up_only": true` in the list, protocol 17's websites and 15d-1's private names;
+the latter's ports have no `public_port` anyway). The server keeps a result only for a tunnel its
+sender may manage (`authorize`) and that isn't reached only through `up` (so an older probe's results
+for one are ignored, and one kept from before it turned so is dropped at the next sample), cleans the sentence like a check's, and keeps the last
 per tunnel in memory, bounded by the tunnels there are. Two failed reports in a row make a finding
 on the next sample while the last report is under an hour old, so a probe that stops running
 closes its alert rather than holding it open.
