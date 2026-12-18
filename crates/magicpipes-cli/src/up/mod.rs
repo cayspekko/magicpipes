@@ -447,6 +447,8 @@ async fn go_up(o: &Options, request: &UpRequest, link: &Link) -> Result<(), Fail
     ipc::write_line(&mut w, &IpcRequest::Up(Box::new(request.clone()))).await.map_err(|e| Failed::Before(unavailable(e)))?;
     let mut reader = BufReader::new(r);
     let mut sudo = None;
+    // Watched from before "Press Ctrl+C" is printed, so a Ctrl+C right after it ends this cleanly.
+    let stop = platform::stop_signals();
     let result = async {
         let mut line = Vec::new();
         let data = loop {
@@ -480,7 +482,7 @@ async fn go_up(o: &Options, request: &UpRequest, link: &Link) -> Result<(), Fail
                 }
             }
         }
-        attached(o, link, reader, w).await.map_err(Failed::After)
+        attached(o, link, reader, w, stop).await.map_err(Failed::After)
     }
     .await;
     helper::wait_for(sudo.flatten()).await;
@@ -538,15 +540,15 @@ type SigningIn<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = Result<(
 /// Attached: prints what the agent says until stopped, or until the agent goes down. A new agent
 /// taking over is attached to again. When the sign-in ends, signs in again here, where there is a
 /// terminal and a browser, and tells the agent, which reads the new pass.
-async fn attached(o: &Options, link: &Link, mut reader: BufReader<IpcClientRead>, mut w: IpcClientWrite) -> Result<(), ErrorInfo> {
-    // Watched once for the whole run, so no signal falls between two turns of the loop.
-    let stop = async {
-        tokio::select! {
-            _ = platform::interrupt() => {}
-            _ = platform::terminate() => {}
-            _ = platform::hangup() => {}
-        }
-    };
+async fn attached(
+    o: &Options,
+    link: &Link,
+    mut reader: BufReader<IpcClientRead>,
+    mut w: IpcClientWrite,
+    stop: impl std::future::Future<Output = ()>,
+) -> Result<(), ErrorInfo> {
+    // Watched once for the whole run (from before the list was printed), so no signal falls
+    // between two turns of the loop.
     tokio::pin!(stop);
     let mut line = Vec::new();
     let mut signing: Option<SigningIn<'_>> = None;

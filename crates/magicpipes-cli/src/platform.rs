@@ -167,6 +167,40 @@ fn disinherit_std_handles() {
     }
 }
 
+/// Starts watching for Ctrl+C, SIGTERM and SIGHUP now, before the future is first polled, and
+/// resolves on the first of them: a command that says "Press Ctrl+C" calls this first, so a Ctrl+C
+/// right after the words ends it cleanly instead of by the signal's default action. A handler that
+/// can't be installed is left out (never resolving for it), as [`interrupt`] does.
+pub fn stop_signals() -> impl std::future::Future<Output = ()> + Send + 'static {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        // `signal` installs the handler when called, not when first awaited.
+        let mut watched: Vec<tokio::signal::unix::Signal> =
+            [SignalKind::interrupt(), SignalKind::terminate(), SignalKind::hangup()].into_iter().filter_map(|k| signal(k).ok()).collect();
+        async move {
+            if watched.is_empty() {
+                return std::future::pending().await;
+            }
+            let any = futures_util::future::select_all(watched.iter_mut().map(|s| Box::pin(s.recv())));
+            let _ = any.await;
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        // Installed when called, as on Unix.
+        let ctrl_c = tokio::signal::windows::ctrl_c().ok();
+        async move {
+            match ctrl_c {
+                Some(mut c) => {
+                    c.recv().await;
+                }
+                None => std::future::pending().await,
+            }
+        }
+    }
+}
+
 /// Resolves on Ctrl+C. If the handler cannot be installed (e.g. a detached process without a
 /// console), never resolves instead of reporting an interrupt that did not happen.
 pub async fn interrupt() {
@@ -181,22 +215,6 @@ pub async fn terminate() {
     #[cfg(unix)]
     {
         match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-            Ok(mut s) => {
-                s.recv().await;
-            }
-            Err(_) => std::future::pending().await,
-        }
-    }
-    #[cfg(not(unix))]
-    std::future::pending::<()>().await
-}
-
-/// Resolves when the terminal hangs up (SIGHUP on Unix). Never on Windows: closing the console ends
-/// the process, and the agent sees its connection close.
-pub async fn hangup() {
-    #[cfg(unix)]
-    {
-        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()) {
             Ok(mut s) => {
                 s.recv().await;
             }
@@ -958,6 +976,17 @@ mod tests {
     use std::os::fd::AsRawFd;
 
     use super::*;
+
+    /// `up` prints "Press Ctrl+C" after this is called and before it is first awaited: a signal in
+    /// between is caught, not left to its default action (which would end this test process). With
+    /// SIGHUP, so the test runner's own Ctrl+C is left alone.
+    #[tokio::test]
+    async fn stop_signals_are_watched_from_the_call_on() {
+        let stop = stop_signals();
+        // SAFETY: raises a signal at this process, whose handler `stop_signals` installed.
+        assert_eq!(unsafe { libc::raise(libc::SIGHUP) }, 0);
+        tokio::time::timeout(std::time::Duration::from_secs(30), stop).await.expect("the signal raised before the first poll is seen");
+    }
 
     #[tokio::test]
     async fn a_unix_socket_has_room_for_data_on_its_way() {
