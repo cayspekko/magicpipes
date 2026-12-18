@@ -5003,10 +5003,11 @@ async fn a_hostile_server_cannot_write_lines_into_the_agents_log() {
 }
 
 /// ISO-A6, S6. The agent withdraws a tunnel the server registered differently from what was asked,
-/// at `add` and when it registers its tunnels again after reconnecting: a private tunnel answered
-/// as public, a TCP tunnel answered as HTTP. Afterwards the server can't reach it (a stream for it
-/// answers `unknown_tunnel`), the agent asks the server to remove it, and `add` says
-/// `server_outdated`. The controls: the honest answers give a tunnel that serves.
+/// at `add` and when it registers its tunnels again after reconnecting: a protected tunnel answered
+/// as public, a TCP tunnel answered as HTTP, and a private website (reached only through `up`)
+/// answered as protected or public. Afterwards the server can't reach it (a stream for it answers
+/// `unknown_tunnel`), the agent asks the server to remove it, and `add` says `server_outdated`.
+/// The controls: the honest answers give a tunnel that serves.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_agent_withdraws_a_tunnel_the_server_registered_otherwise() {
     use magicpipes_core::proto::{Kind, Response as RpcResponse};
@@ -5015,9 +5016,11 @@ async fn the_agent_withdraws_a_tunnel_the_server_registered_otherwise() {
     let mut wrong = Vec::new();
     // At `add`.
     type Twist = fn(&mut magicpipes_core::proto::TunnelInfo);
-    let twists: [(&str, &[&str], Twist); 2] = [
-        ("private, answered public", &["--tcp", "--private"], |t| t.visibility = Some(Visibility::Public)),
+    let twists: [(&str, &[&str], Twist); 4] = [
+        ("protected, answered public", &["--tcp", "--private"], |t| t.visibility = Some(Visibility::Public)),
         ("TCP, answered HTTP", &["--tcp", "--allow-any"], |t| t.kind = Kind::Http),
+        ("a private website, answered protected", &["--private"], |t| t.visibility = Some(Visibility::Private)),
+        ("a private website, answered public", &["--private"], |t| t.visibility = Some(Visibility::Public)),
     ];
     for (i, (what, flags, twist)) in twists.into_iter().enumerate() {
         let name = format!("tw{i}");
@@ -5048,35 +5051,47 @@ async fn the_agent_withdraws_a_tunnel_the_server_registered_otherwise() {
             wrong.push(format!("{what}: a stream for it reached the target"));
         }
     }
-    // On reconnecting: a private tunnel that was fine comes back public.
+    // On reconnecting: a protected tunnel that was fine comes back public, and a private website
+    // comes back protected.
     s.answer_with(std::sync::Arc::new(|_, a| a));
-    let out = s.cli(&["add", &port, "--tcp", "--private", "--name", "keep", "--json"]).await;
-    assert!(out.status.success(), "the control: an honest answer: {}", String::from_utf8_lossy(&out.stdout));
-    let keep = s.id_of("keep").expect("kept");
-    assert_eq!(reach(s, &keep).await, Some(0), "the control: the server reaches it");
+    let mut kept = Vec::new();
+    for (name, flags) in [("keep", &["--tcp", "--private"][..]), ("keepweb", &["--private"][..])] {
+        let mut args = vec!["add", port.as_str()];
+        args.extend_from_slice(flags);
+        args.extend_from_slice(&["--name", name, "--json"]);
+        let out = s.cli(&args).await;
+        assert!(out.status.success(), "the control: an honest answer for {name}: {}", String::from_utf8_lossy(&out.stdout));
+        let id = s.id_of(name).expect("kept");
+        assert_eq!(reach(s, &id).await, Some(0), "the control: the server reaches {name}");
+        kept.push((name, id));
+    }
+    assert_eq!(s.local_tunnels().as_array().and_then(|a| a.iter().find(|t| t["name"] == "keepweb")).map(|t| t["up_only"].clone()), Some(json!(true)), "the control: kept as reached only through up");
     s.answer_with(std::sync::Arc::new(|req, honest| match (req, honest) {
+        // (Registering again names no level: the server is to keep its own.)
         (Rpc::Register(_), RpcResponse::Tunnel(mut t)) => {
-            t.visibility = Some(Visibility::Public);
+            t.visibility = Some(if t.kind == Kind::Http { Visibility::Private } else { Visibility::Public });
             RpcResponse::Tunnel(t)
         }
         (_, a) => a,
     }));
     let old = s.session().await;
     old.close();
-    let mut withdrawn = false;
-    for _ in 0..200 {
-        let restored = s.rpcs.lock().unwrap().iter().any(|r| r["op"] == "unregister" && r["id"] == json!(keep));
-        if restored && !old.is_closed() {
-            break;
+    for (name, id) in &kept {
+        let mut withdrawn = false;
+        for _ in 0..200 {
+            let restored = s.rpcs.lock().unwrap().iter().any(|r| r["op"] == "unregister" && r["id"] == json!(id));
+            if restored && !old.is_closed() {
+                break;
+            }
+            if restored {
+                withdrawn = reach(s, id).await == Some(2);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        if restored {
-            withdrawn = reach(s, &keep).await == Some(2);
-            break;
+        if !withdrawn {
+            wrong.push(format!("on reconnecting, {name} answered more widely was still served, or the agent didn't ask for it to be removed"));
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    if !withdrawn {
-        wrong.push("on reconnecting, a private tunnel answered as public was still served, or the agent didn't ask for it to be removed".into());
     }
     assert!(wrong.is_empty(), "{}\nagent log:\n{}", wrong.join("\n"), s.agent_log());
 }
@@ -5518,6 +5533,86 @@ async fn up_doesnt_follow_a_list_that_turns_bad() {
     let _ = s.cli(&["down"]).await;
     let _ = s.cli(&["agent", "stop"]).await;
     let _ = std::fs::remove_dir_all(&dir);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// 15d-3 review. Ctrl+C or SIGTERM while `up` is still starting (here: the agent waiting for the
+/// server's list, which the server holds back) ends the command at once, as a stop does once it's
+/// up: it says so and exits 0, and its connection to the agent closes. The agent, finding nobody to
+/// tell when the list comes, leaves nothing up, attached or `--detach`. The control: the same `up`
+/// not stopped goes up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn up_stopped_while_starting_ends_at_once_and_leaves_nothing_up() {
+    let (dir, s, ca, server) = up_server("upstop").await;
+    let echo = common::tcp_echo_app().await;
+    s.http(200, &up_answer("mpp_one", "t.test", json!([up_app("db", echo.port)])));
+    let base = ["up", "--no-admin", "--server", server.as_str(), "--ca-cert", ca.to_str().unwrap(), "--api-token", "mpt_tok", "--json"];
+    let said_down = |s: &hostile::HostileServer| s.agent_log().matches("stopped reaching apps").count();
+    let mut wrong = Vec::new();
+    for (n, (what, signal, detach)) in [("Ctrl+C", libc::SIGINT, false), ("SIGTERM", libc::SIGTERM, false), ("Ctrl+C with --detach", libc::SIGINT, true)].into_iter().enumerate() {
+        // From here, `up`'s requests: the command's trade of its token and its list, then the
+        // agent's, which waits.
+        let (before, downs) = (s.requests.lock().unwrap().len(), said_down(&s));
+        s.hold_after(Some(before + 2));
+        let (out, err) = (dir.join(format!("out{n}")), dir.join(format!("err{n}")));
+        let mut args = base.to_vec();
+        if detach {
+            args.push("--detach");
+        }
+        let mut child = tokio::process::Command::new(common::bin("magicpipes"))
+            .args(&args)
+            .envs(s.vars())
+            .env_remove("MAGICPIPES_TOKEN")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::fs::File::create(&out).unwrap())
+            .stderr(std::fs::File::create(&err).unwrap())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut held = false;
+        for _ in 0..300 {
+            if s.requests.lock().unwrap().len() > before + 2 {
+                held = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        if !held {
+            wrong.push(format!("{what}: the agent never asked for the list: {:?}", s.requests.lock().unwrap()));
+        }
+        // SAFETY: a signal to the command this test started, still running (`kill_on_drop`).
+        unsafe { libc::kill(child.id().unwrap() as i32, signal) };
+        let status = tokio::time::timeout(Duration::from_secs(10), child.wait()).await;
+        let text = std::fs::read_to_string(&err).unwrap_or_default();
+        match status {
+            Ok(Ok(st)) if st.success() && text.contains("Stopped before the apps were up") => {}
+            other => wrong.push(format!("{what}: didn't end at once, as stopped: {other:?} {text}")),
+        }
+        // The list comes now: the agent, nobody listening, goes down again.
+        s.hold_after(None);
+        let mut down = false;
+        for _ in 0..300 {
+            if said_down(&s) > downs {
+                down = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let list: Value = serde_json::from_slice(&s.cli(&["list", "--json"]).await.stdout).unwrap_or(Value::Null);
+        if !down || !list["up"].is_null() {
+            wrong.push(format!("{what}: the agent kept it up: {}\n{}", list["up"], s.agent_log()));
+        }
+        let _ = s.cli(&["down"]).await;
+    }
+    // The control.
+    let mut args = base.to_vec();
+    args.push("--detach");
+    let out = s.cli(&args).await;
+    let up = out.status.success().then(|| up_at(&out, "db"));
+    let _ = s.cli(&["down"]).await;
+    let _ = s.cli(&["agent", "stop"]).await;
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(up.is_some(), "the control: up not stopped goes up: {out:?}");
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
