@@ -168,11 +168,15 @@ async fn take_over(status: &Value, json: bool) -> Result<Value, ErrorInfo> {
             Ok(json!({ "from": before, "pid": pid, "text": text }))
         }
         Err(e) if e.is(ErrorCode::AgentOutdated) || e.is(ErrorCode::Unsupported) => {
-            let text = if status["agent"]["detached"].as_bool() == Some(false) {
-                "The new binary is in place. The agent runs in the foreground (a service or a container): restart it to use the new one."
+            let mut text = if status["agent"]["detached"].as_bool() == Some(false) {
+                "The new binary is in place. The agent runs in the foreground (a service or a container): restart it to use the new one.".to_string()
             } else {
-                "The new binary is in place. The running agent can't hand over without a gap: run `magicpipes agent stop`, then `magicpipes agent start`."
+                "The new binary is in place. The running agent can't hand over without a gap: run `magicpipes agent stop`, then `magicpipes agent start`.".to_string()
             };
+            // Nothing carries it to the new agent (Windows has no take-over).
+            if !status["up"].is_null() {
+                text.push_str(" That disconnects magicpipes up: run it again afterwards.");
+            }
             Ok(json!({ "from": before, "restarted": false, "text": text }))
         }
         Err(e) => Err(e),

@@ -830,7 +830,10 @@ outstanding**, and what the audit proposed.
 - Windows (Medium): a served file swapped for a link (SEC-050), and the agent's pipe answered by
   another local user (SEC-051). Nothing on Windows was tested in the audit. The README says to
   run the agent on Windows only where every local user is trusted. To fix and test on a Windows
-  machine.
+  machine. Since phase 15c the pipe carries a secret for the first time: an API token given to
+  `magicpipes up` goes to whatever answers as the agent (finding 20 in
+  [PRIVATE-CLIENT.md](PRIVATE-CLIENT.md); the README says so). The exception for SEC-051
+  (EXC-11) was accepted on 2026-12-07, before that; whether it covers this is the owner's to say.
 - Cookies between tunnels under one base domain (SEC-014, SEC-084; accepted as EXC-13). What
   ends it: the base domain on the Public Suffix List, or the management host on a domain of its
   own.
@@ -953,3 +956,13 @@ Each phase ships on its own with end-to-end tests and a case in the cross-platfo
 | 14b | Security, outstanding from the audit ([list](#outstanding)): two decisions and the follow-up work's choices for the owner; the review's R-1 to R-6; the Windows findings; the open Low findings; measurements on Linux; what the README doesn't yet say | yes | outstanding |
 | 14c | Security, proposed by the audit ([list](#proposed-features)): a required second factor; API tokens that can't create lasting access; a signed identity for applications; an audit log export; an IP allow-list for HTTP tunnels; Public Suffix List guidance | yes | planned, in that order |
 | 14d | The release pipeline: actions and base images pinned, no restored cache in release builds; then an SBOM, provenance and signed images | none | pinned, not yet proven by a run; the rest planned |
+| 15-0 | The private client, trial: the helper through sudo, a low port handed over, loopback addresses, the hosts block, nothing left after a crash ([plan](PRIVATE-CLIENT.md)) | none | done (thrown away; results in the plan) |
+| 15a | The private client: `magicpipes up <names…>` and `down` on macOS and Linux against today's servers; one listener loop shared with `connect`; the address book, the hosts block and the helper; the redirect table on Linux | none | done |
+| 15b | One process: reaching apps is a role of the agent (IPC `up` and `down`, and their part of `list` and `status`); the command signs in, starts the helper and hands it over; the agent starts on a computer never enrolled; a take-over carries it on; `up --detach` without administrator rights | none | done |
+| 15c | One list, one wording: the Apps list answers a pass, with each app's port and how it's reached; `up` with no names; SSH tunnels through `connect`; the pages and messages name `up`; `magicpipes connect` retired; `up --no-admin` on Windows | yes, small | built; checked on macOS and Linux; the Windows part passes the lint and the smoke test on a Windows runner (2026-12-17): the next row has what is left |
+| 15c, Windows | The Windows part of 15c, run on Windows: the smoke test with `up --no-admin`, attached and detached, and `down` on a Windows runner (**passed 2026-12-17** in the release workflow's dry run, which publishes nothing), then by hand on a Windows machine (not done). No release before this: 0.3.0 reaches private apps from Windows with `connect`, which 15c retires. With it, for the owner: whether an API token may go to the agent's pipe as it is ([findings still open](#outstanding)) | none | outstanding |
+| 15d | Three levels of access: a website reached only through the client, the words public, protected and private everywhere, and private names: a registered hostname or domain, marked private and unknown to public DNS, for any private app | yes | designed 2026-12-17 in [PRIVATE-CLIENT.md](PRIVATE-CLIENT.md). Step 15d-1, private names for ports, SSH and desktops, built and checked 2026-12-17 and pushed as the branch `private-names` ("Phase 15d-1: built and checked" there); step 15d-2, private websites on the server, built and checked 2026-12-18 and pushed to the same branch ("Phase 15d-2: built and checked"); step 15d-3, private websites in `magicpipes up` and the words public, protected and private (`add --protected`; `--private` on a website now means only through `up`), built and checked 2026-12-18 on local commits, not pushed ("Phase 15d-3: built and checked"). Left: HTTP/2 inside the connection (a browser takes five to seven of a person's 64 places for a page), `up` with a password on macOS, and anything on Windows. `--private` on an SSH machine or a desktop without a private hostname is refused (decision 15, 2026-12-18) |
+| 15e | The helper as an installed service: no password each time, and `--detach` with names | none | planned |
+| 15f | Names and usual ports on Windows | none | planned |
+| 15g | A resolver with per-name rules, where the hosts file isn't enough | none | planned |
+| 15h | Measure a connection each against one session for the client | maybe | planned |

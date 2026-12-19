@@ -3,6 +3,7 @@
 //! * [`cidr`] — client network allow-lists for port tunnels.
 //! * [`error`] — the error codes shared by the API, RPCs, the CLI and server-generated pages.
 //! * [`fds`] — handing sockets and files to a new process (Unix), for upgrades without downtime.
+//! * [`level`] — the words people are told a tunnel's level in: public, protected, private.
 //! * [`proto`] — the agent <-> server wire protocol (RPC frames and data-stream headers).
 //! * [`release`] — release manifests, their signatures, and versions.
 //! * [`mux`] — a small driver that runs a yamux session on a Tokio task.
@@ -17,6 +18,7 @@ pub mod cidr;
 pub mod error;
 #[cfg(unix)]
 pub mod fds;
+pub mod level;
 pub mod mux;
 pub mod names;
 pub mod proto;

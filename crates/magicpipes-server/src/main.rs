@@ -449,6 +449,15 @@ async fn serve(cfg: Config, config_path: PathBuf, joining: &mut Option<handover:
         // Requests to tunnels may last as long as their apps take (downloads, long polls).
         busy_gives_way_after: None,
     };
+    // Websites reached only through `magicpipes up` are served on connections to the management
+    // host, with the public listener's certificates, timeouts and shutdown.
+    data.set_website_site(data::connect::WebsiteSite {
+        tls: certs::server_config(Arc::new(certs::ThroughUp(certs.resolver()))),
+        header_timeout: public_opts.header_read_timeout,
+        idle_timeout: public_opts.idle_timeout,
+        stop: stop.clone(),
+        tracker: tracker.clone(),
+    });
     match mgmt {
         Some(mgmt) => {
             tasks.spawn(data::ingress::serve_https(public_https, public_acceptor, data.clone(), public_opts, stop.clone(), tracker.clone()));

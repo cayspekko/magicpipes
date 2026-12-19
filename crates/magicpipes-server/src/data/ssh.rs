@@ -70,7 +70,7 @@ pub enum Report {
     HostKey { tunnel_id: String, fingerprint: String },
     /// A browser terminal or desktop refused a machine's key for not being the one kept.
     KeyRefused { tunnel_id: String },
-    /// Someone reached a private TCP or UDP tunnel with `magicpipes connect`.
+    /// Someone reached a tunnel with a connect pass (`magicpipes up`, or a release's `connect`).
     Connect { user_id: String, tunnel_id: String, client: std::net::IpAddr },
     /// Someone opened a remote desktop in the browser: `rdp.desktop` or `vnc.desktop`.
     Desktop { user_id: String, tunnel_id: String, client: std::net::IpAddr, kind: magicpipes_core::proto::Kind },

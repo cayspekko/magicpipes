@@ -178,7 +178,7 @@ pub const ROUTES: &[Row] = &[
     r("GET", "/api/v1/status", "/api/v1/status", Api, "-", ADMIN_API, ""),
     r("GET", "/api/v1/tunnels", "/api/v1/tunnels", Api, "-", API, ""),
     r("GET", "/api/v1/shared", "/api/v1/shared", Api, "-", API, ""),
-    r("GET", "/api/v1/apps", "/api/v1/apps", Api, "-", API, ""),
+    n(r("GET", "/api/v1/apps", "/api/v1/apps", Api, "-", API, ""), "a connect pass counts here too, as its person; trust.rs checks Alice's"),
     r("GET", "/api/v1/tunnels/{id}", "/api/v1/tunnels/{tunnel}", Api, "alice", [401, 200, 404, 200], ""),
     n(r("PATCH", "/api/v1/tunnels/{id}", "/api/v1/tunnels/{tunnel}", Api, "alice", [401, 200, 404, 200], "{}"), "an empty change: the title and description stay as they are"),
     r("DELETE", "/api/v1/tunnels/{id}", "/api/v1/tunnels/{nobody}", Api, "nobody", [401, 404, 404, 404], ""),

@@ -1,6 +1,6 @@
 //! `magicpipes login` without a token: the CLI asks for a login code, the user approves it in the
 //! browser while signed in, and the CLI receives a personal enrollment token for that user
-//! (OAuth's device authorization flow, minus OAuth). `magicpipes connect` signs in the same way,
+//! (OAuth's device authorization flow, minus OAuth). `magicpipes up` signs in the same way,
 //! and receives a connect pass instead: the browser can be on another device, which is how a
 //! machine without one signs in.
 //!
@@ -46,7 +46,7 @@ pub const API_PASS_SECS: i64 = 8 * 3600;
 pub enum Purpose {
     /// `magicpipes login`: the machine becomes the person's.
     Enroll,
-    /// `magicpipes connect`: a connect pass for the person.
+    /// `magicpipes up` (and a release's `connect`): a connect pass for the person.
     Connect,
 }
 

@@ -56,8 +56,9 @@ fn wait_after(failed: u32) -> std::time::Duration {
 
 /// Takes the server's requests to upgrade, one at a time.
 pub fn listen(agent: &Arc<Agent>) {
+    let Ok(session) = agent.session() else { return };
     let (tx, mut rx) = mpsc::channel::<()>(1);
-    agent.session.take_upgrade_requests(tx);
+    session.take_upgrade_requests(tx);
     let agent = agent.clone();
     tokio::spawn(async move {
         let mut last: Option<tokio::time::Instant> = None;

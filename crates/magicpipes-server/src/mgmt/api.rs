@@ -6,7 +6,7 @@ use axum::response::{IntoResponse, Response};
 use http::StatusCode;
 use http::request::Parts;
 use magicpipes_core::error::ErrorCode;
-use magicpipes_core::proto::{CONNECT_PROTOCOL, EnrollRequest, ErrorBody};
+use magicpipes_core::proto::{self, CONNECT_PROTOCOL, EnrollRequest, ErrorBody, PROTOCOL_HEADER, PROTOCOL_VERSION};
 use serde::Deserialize;
 use serde_json::json;
 
@@ -156,9 +156,37 @@ pub async fn change_tunnel(Caller(who): Caller, State(app): State<AppState>, Pat
     }
 }
 
-/// Everything the caller may open, as Apps shows it.
-pub async fn list_apps(Caller(who): Caller, State(app): State<AppState>) -> impl IntoResponse {
-    Json(json!({ "apps": app.control.apps(&who) }))
+/// Everything the caller may open, as Apps shows it, and the domain their names are under. Takes
+/// an admin token, an API token, or a connect pass checked as a connection's is (`magicpipes up`
+/// lists what it reaches with it). Every answer, refusals too, says the server's protocol version
+/// ([`PROTOCOL_HEADER`]), so a client holding only a pass can tell a server that lists apps for
+/// one (protocol 15) from an older one, which answers without it. What it says of each app depends
+/// on the protocol the client says ([`crate::control::apps::for_protocol`]).
+pub async fn list_apps(State(app): State<AppState>, parts: Parts) -> Response {
+    let token = bearer_token(&parts.headers);
+    let who = token.and_then(|t| app.control.bearer(t).or_else(|| app.control.pass_principal(t))).ok_or(());
+    let mut resp = match app.check_credential(who, parts.extensions.get::<ClientIp>().map(|c| c.0)) {
+        Ok(who) => {
+            let base_domain = &app.control.config().base_domain;
+            let mut apps = app.control.apps(&who);
+            let protocol = proto::peer_protocol(parts.headers.get(PROTOCOL_HEADER).and_then(|v| v.to_str().ok()));
+            crate::control::apps::for_protocol(&mut apps, protocol, base_domain);
+            let mut v = json!({ "domain": base_domain, "apps": apps });
+            // Whom the list is for (15c, `up`'s status), from the published table; none for the admin token.
+            if let Principal::User { id, .. } = &who
+                && let Some(email) = app.control.data_plane().email_of(id)
+            {
+                v["as"] = json!(email);
+            }
+            Json(v).into_response()
+        }
+        Err(Rejected::RateLimited) => rate_limited().into_response(),
+        Err(Rejected::Invalid(())) => {
+            api_err(ErrorCode::Unauthorized, "a valid bearer token (admin token, API token or connect pass) is required").into_response()
+        }
+    };
+    resp.headers_mut().insert(PROTOCOL_HEADER, http::HeaderValue::from(PROTOCOL_VERSION));
+    resp
 }
 
 /// Idempotent: deleting a missing tunnel returns 404 but changes nothing.
@@ -478,10 +506,13 @@ pub struct NewHostname {
     /// Exactly one: the user whose machines may serve it, or a service agent.
     owner_user_id: Option<String>,
     agent_id: Option<String>,
+    /// Reached only through `magicpipes up`; set now or never.
+    #[serde(default)]
+    private: bool,
 }
 
 pub async fn create_hostname(Caller(who): Caller, State(app): State<AppState>, Json(req): Json<NewHostname>) -> Result<impl IntoResponse, ApiError> {
-    let h = app.control.create_hostname(&who, &req.hostname, req.owner_user_id.as_deref(), req.agent_id.as_deref()).map_err(ApiError)?;
+    let h = app.control.create_hostname(&who, &req.hostname, req.owner_user_id.as_deref(), req.agent_id.as_deref(), req.private).map_err(ApiError)?;
     Ok((StatusCode::CREATED, Json(h)))
 }
 
@@ -702,7 +733,7 @@ pub async fn connect(State(app): State<AppState>, Path(name): Path<String>, mut 
         Ok(p) => p,
         Err(Rejected::RateLimited) => return rate_limited().into_response(),
         Err(Rejected::Invalid(())) => {
-            let message = "your connect pass is missing, has expired or no longer counts; run `magicpipes connect` again to sign in";
+            let message = "your connect pass is missing, has expired or no longer counts; sign in again (`magicpipes up`)";
             return api_err(ErrorCode::Unauthenticated, message).into_response();
         }
     };
@@ -718,11 +749,25 @@ pub async fn connect(State(app): State<AppState>, Path(name): Path<String>, mut 
         return (StatusCode::BAD_REQUEST, "connection is not upgradable\n").into_response();
     };
     let name = found.name.clone();
+    // A website reached only through `up`: the server serves it on this connection itself, as the
+    // public listener would, and opens no agent stream until its requests do.
+    if found.is_website() {
+        let website = match dp.connect_website(person, found, ip) {
+            Ok(w) => w,
+            Err(Refused::Busy) => {
+                let message = format!("you have {MAX_PER_PERSON} connections open to private apps, or the server is at its limit");
+                return ApiError(ErrorBody::new(ErrorCode::Busy, message)).into_response();
+            }
+            Err(_) => return ApiError(ErrorBody::new(ErrorCode::AgentUnavailable, format!("{name} can't be served right now"))).into_response(),
+        };
+        dp.serve_website_after(async move { on_upgrade.await.ok().map(hyper_util::rt::TokioIo::new) }, website);
+        return switching_protocols();
+    }
     let opened = match dp.connect_open(person, found, ip).await {
         Ok(o) => o,
         Err(why) => {
             let (code, message) = match why {
-                Refused::Busy => (ErrorCode::Busy, format!("you have {MAX_PER_PERSON} connections open with magicpipes connect, or the server is at its limit")),
+                Refused::Busy => (ErrorCode::Busy, format!("you have {MAX_PER_PERSON} connections open to private apps, or the server is at its limit")),
                 Refused::Offline => (ErrorCode::AgentOffline, format!("the machine serving {name} is offline")),
                 Refused::LocalUnreachable => (ErrorCode::LocalUnreachable, format!("the machine serving {name} couldn't reach the service behind it")),
             };
@@ -736,6 +781,11 @@ pub async fn connect(State(app): State<AppState>, Path(name): Path<String>, mut 
             dp.connect_run(hyper_util::rt::TokioIo::new(upgraded), opened).await;
         })
     });
+    switching_protocols()
+}
+
+/// `101`, to [`CONNECT_PROTOCOL`].
+fn switching_protocols() -> Response {
     let mut resp = Response::new(axum::body::Body::empty());
     *resp.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
     let h = resp.headers_mut();

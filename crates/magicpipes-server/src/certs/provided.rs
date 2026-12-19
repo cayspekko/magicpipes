@@ -95,6 +95,16 @@ impl NameMap {
         self.wildcard.get(host.split_once('.')?.1).cloned()
     }
 
+    /// The certificate brought for exactly `host` (lowercase), if any.
+    pub(super) fn exact(&self, host: &str) -> Option<Arc<CertifiedKey>> {
+        self.exact.get(host).cloned()
+    }
+
+    /// The certificate brought for the wildcard one label above `host` (lowercase), if any.
+    pub(super) fn under_wildcard(&self, host: &str) -> Option<Arc<CertifiedKey>> {
+        self.wildcard.get(host.split_once('.')?.1).cloned()
+    }
+
     /// Later entries win, as in [`serving`].
     fn of(entries: &[Entry]) -> Self {
         let mut map = Self::default();

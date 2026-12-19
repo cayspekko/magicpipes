@@ -437,6 +437,13 @@ impl ControlPlane {
         self.audit(who, "session.logout", who.actor(), "");
     }
 
+    /// Who a connect pass stands for, checked as a connection's is (`DataPlane::connect_person`:
+    /// its signature and host, its end, signing out everywhere since, the person still active).
+    pub fn pass_principal(&self, pass: &str) -> Option<Principal> {
+        let person = self.data_plane().connect_person(pass)?;
+        self.user_principal(&person.user_id).map(|(who, _)| who)
+    }
+
     /// Who a bearer token stands for: an admin token or a user's API token.
     pub fn bearer(&self, token: &str) -> Option<Principal> {
         if self.verify_admin(token) {

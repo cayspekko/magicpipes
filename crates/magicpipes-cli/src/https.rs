@@ -140,9 +140,29 @@ pub async fn call_reading(
     body: Option<&serde_json::Value>,
     limit: usize,
 ) -> anyhow::Result<(http::StatusCode, serde_json::Value)> {
+    exchange(server, method, path, tls, bearer, body, limit).await.map(|(status, _, v)| (status, v))
+}
+
+/// As [`call_reading`], with the protocol version the server's answer says it speaks
+/// ([`proto::PROTOCOL_HEADER`](magicpipes_core::proto::PROTOCOL_HEADER)), if it says one. The
+/// request says this version's, which the Apps list depends on (protocol 16: each app's `host`).
+pub async fn exchange(
+    server: &str,
+    method: http::Method,
+    path: &str,
+    tls: &Arc<ClientConfig>,
+    bearer: Option<&str>,
+    body: Option<&serde_json::Value>,
+    limit: usize,
+) -> anyhow::Result<(http::StatusCode, Option<u32>, serde_json::Value)> {
     let (host, port) = parse_server(server)?;
     let stream = connect(&host, port, tls, None).await?;
-    let mut req = Request::builder().method(method).uri(path).header(http::header::HOST, host_header(&host, port)).header(http::header::USER_AGENT, USER_AGENT);
+    let mut req = Request::builder()
+        .method(method)
+        .uri(path)
+        .header(http::header::HOST, host_header(&host, port))
+        .header(http::header::USER_AGENT, USER_AGENT)
+        .header(magicpipes_core::proto::PROTOCOL_HEADER, magicpipes_core::proto::PROTOCOL_VERSION);
     if let Some(token) = bearer {
         req = req.header(http::header::AUTHORIZATION, format!("Bearer {token}"));
     }
@@ -153,10 +173,27 @@ pub async fn call_reading(
     let exchange = async {
         let resp = send(stream, req).await?;
         let status = resp.status();
-        anyhow::Ok((status, read_json_at_most(resp, limit).await?))
+        let protocol = resp.headers().get(magicpipes_core::proto::PROTOCOL_HEADER).and_then(|v| v.to_str().ok()).and_then(|v| v.trim().parse().ok());
+        let body = http_body_util::Limited::new(resp.into_body(), limit).collect().await.map_err(|e| match e.downcast::<http_body_util::LengthLimitError>() {
+            Ok(_) => anyhow::Error::new(TooLarge(limit)),
+            Err(e) => anyhow!("reading the server's answer: {e}"),
+        })?;
+        anyhow::Ok((status, protocol, serde_json::from_slice(&body.to_bytes()).unwrap_or(serde_json::Value::Null)))
     };
     tokio::time::timeout(Duration::from_secs(30), exchange).await.map_err(|_| anyhow!("request timed out"))?
 }
+
+/// An answer longer than the limit [`exchange`] was given: the server's doing, not the network's.
+#[derive(Debug)]
+pub struct TooLarge(pub usize);
+
+impl std::fmt::Display for TooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the server's answer is longer than {} KiB", self.0 / 1024)
+    }
+}
+
+impl std::error::Error for TooLarge {}
 
 /// A response's JSON body, at most 64 KiB; `null` if it isn't JSON.
 pub async fn read_json(resp: Response<Incoming>) -> anyhow::Result<serde_json::Value> {

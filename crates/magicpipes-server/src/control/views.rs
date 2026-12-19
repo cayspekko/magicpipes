@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 
+use magicpipes_core::level::Level;
 use magicpipes_core::proto::{Kind, Visibility};
 use magicpipes_core::rfc3339;
 use serde::Serialize;
@@ -23,6 +24,11 @@ pub struct TunnelView {
     pub description: Option<String>,
     pub hostname: String,
     pub public_url: String,
+    /// Reached only through `magicpipes up` (a private name's, or a website's at that level): no
+    /// browser terminal or desktop, and nothing to check from outside. In the JSON only when true,
+    /// as `add --json` says it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub up_only: bool,
     pub kind: Kind,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub public_port: Option<u16>,
@@ -31,7 +37,12 @@ pub struct TunnelView {
     pub allow: Vec<String>,
     pub target: String,
     pub agent_id: String,
+    /// As stored: `private` covers protected and private ([`Self::level`]).
+    #[serde(skip)]
     pub visibility: Visibility,
+    /// Public, protected or private (decision 11, [`Level::of`]), as `"visibility"` in the JSON.
+    #[serde(rename = "visibility")]
+    pub level: &'static str,
     /// Its tags, the owner's personal tag included.
     pub tags: Vec<String>,
     /// Private tunnels: the tags that let people in (those that grant access); empty = nobody.
@@ -127,8 +138,13 @@ pub struct AgentView {
 pub struct SharedTunnelView {
     pub name: String,
     pub public_url: String,
+    /// As [`TunnelView::up_only`].
+    #[serde(skip)]
+    pub up_only: bool,
     pub kind: Kind,
-    pub visibility: Visibility,
+    /// As [`TunnelView::level`].
+    #[serde(rename = "visibility")]
+    pub level: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub owner_email: Option<String>,
 }
@@ -178,13 +194,15 @@ impl ControlPlane {
             title: t.row.title.clone(),
             description: t.row.description.clone(),
             hostname: t.row.hostname.clone(),
-            public_url: self.public_url(&t.row),
+            public_url: self.public_url(&t.row, st.up_only(&self.cfg.base_domain, &t.row)),
+            up_only: st.up_only(&self.cfg.base_domain, &t.row),
             kind: t.row.kind,
             public_port: t.row.public_port,
             allow: t.row.allow.clone(),
             target: t.row.target.clone(),
             agent_id: t.row.agent_id.clone(),
             visibility: t.row.visibility,
+            level: Level::of(t.row.kind, t.row.visibility, st.up_only(&self.cfg.base_domain, &t.row)).as_str(),
             tags: t.row.tags.clone(),
             access: if t.row.visibility == Visibility::Private { st.tunnel_authz(t).access } else { Vec::new() },
             status,
@@ -224,9 +242,10 @@ impl ControlPlane {
             .filter(|t| st.dir.agent_active(&t.row.agent_id) && !st.may(who, Action::Manage, t) && st.may(who, Action::Discover, t))
             .map(|t| SharedTunnelView {
                 name: t.row.name.clone(),
-                public_url: self.public_url(&t.row),
+                public_url: self.public_url(&t.row, st.up_only(&self.cfg.base_domain, &t.row)),
+                up_only: st.up_only(&self.cfg.base_domain, &t.row),
                 kind: t.row.kind,
-                visibility: t.row.visibility,
+                level: Level::of(t.row.kind, t.row.visibility, st.up_only(&self.cfg.base_domain, &t.row)).as_str(),
                 owner_email: st.dir.owner(&t.row.agent_id).and_then(|o| st.dir.email(o)).map(str::to_string),
             })
             .collect();

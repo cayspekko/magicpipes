@@ -2,8 +2,9 @@
 # End-to-end smoke test of built release binaries on the current OS (macOS, Linux, or Windows
 # via Git Bash): starts magicpipesd with a development CA, enrolls, creates a tunnel to a local
 # HTTP server, fetches it through the public HTTPS listener, serves a directory, types into a web
-# terminal, echoes through TCP and UDP port tunnels, public and (with `magicpipes connect`)
-# private, registers an SSH tunnel and remote desktops (RDP and VNC), reaches an app that only
+# terminal, echoes through TCP and UDP port tunnels, public and (with `magicpipes up`)
+# private, opens a private website through `magicpipes up` and checks the words public, protected
+# and private, registers an SSH tunnel and remote desktops (RDP and VNC), reaches an app that only
 # speaks HTTPS and an application on a Unix socket (or, on Windows, is told that isn't
 # supported), checks for an upgrade and has a new agent take over (where it can), and stops the
 # agent.
@@ -92,7 +93,7 @@ export MAGICPIPES_HOME
 MAGICPIPES_HOME=$(native "$WORK/home")
 export MAGICPIPES_PROBE_ADDR=127.0.0.1
 
-SRV="" APPPID="" ECHOPID="" SOCKPID="" CONNTCP="" CONNUDP="" CONNRDP="" CONNVNC="" HTTPSAPP="" PODPID=""
+SRV="" APPPID="" ECHOPID="" SOCKPID="" HTTPSAPP="" PODPID="" UPPID=""
 cleanup() {
   status=$?
   trap - EXIT
@@ -101,12 +102,9 @@ cleanup() {
   stop_pid "$APPPID"
   stop_pid "$ECHOPID"
   stop_pid "$SOCKPID"
-  stop_pid "$CONNTCP"
-  stop_pid "$CONNUDP"
-  stop_pid "$CONNRDP"
-  stop_pid "$CONNVNC"
   stop_pid "$HTTPSAPP"
   stop_pid "$PODPID"
+  stop_pid "$UPPID"
   if [[ $status -ne 0 ]]; then
     echo "smoke test FAILED during step: $STEP (exit $status)"
     echo "---- server.log"; cat server.log 2>/dev/null || true
@@ -287,10 +285,13 @@ def serve(tcp, udp):
         data, addr = u.recvfrom(65536)
         u.sendto(b"echo:" + data, addr)
 
-def check(kind, port, msg):
+def check(kind, at, msg):
+    # A port on 127.0.0.1, or address:port.
+    host, _, port = at.rpartition(":")
+    host, port = host or "127.0.0.1", int(port)
     msg = msg.encode()
     if kind == "tcp":
-        with socket.create_connection(("127.0.0.1", port), timeout=10) as s:
+        with socket.create_connection((host, port), timeout=10) as s:
             s.sendall(msg)
             got = b""
             while len(got) < len(msg) and (chunk := s.recv(65536)):
@@ -301,7 +302,7 @@ def check(kind, port, msg):
         s.settimeout(2)
         got, want = b"", b"echo:" + msg
         for _ in range(5):
-            s.sendto(msg, ("127.0.0.1", port))
+            s.sendto(msg, (host, port))
             try:
                 got = s.recvfrom(65536)[0]
                 break
@@ -313,7 +314,7 @@ def check(kind, port, msg):
 if sys.argv[1] == "serve":
     serve(int(sys.argv[2]), int(sys.argv[3]))
 else:
-    check(sys.argv[1], int(sys.argv[2]), sys.argv[3])
+    check(sys.argv[1], sys.argv[2], sys.argv[3])
 PYEOF
 "$PY" ports.py serve "$ECHO_TCP" "$ECHO_UDP" > echo.log 2>&1 < /dev/null &
 ECHOPID=$!
@@ -336,9 +337,9 @@ unset MAGICPIPES_API_TOKEN
 grep -q '"ok": true' cmd.out
 grep -q '"reported": true' cmd.out
 
-step "private tcp and udp through magicpipes connect"
+step "private tcp and udp tunnels, one at a private name"
 # A person holding a tag that the machine's private tunnels carry reaches them with `magicpipes
-# connect`, here with an API token; signing in in a browser is in the end-to-end tests.
+# up` (next step), here with an API token; signing in in a browser is in the end-to-end tests.
 ADMIN=$(tr -d '\r\n' < server/admin-token)
 api() { "${CURL[@]}" --cacert server/dev-ca/ca.crt -H "authorization: Bearer $ADMIN" -H "content-type: application/json" "$@"; }
 MGMT_URL="https://localhost:$MGMT"
@@ -350,9 +351,19 @@ run "$MP" status --json
 AGENT_ID=$(sed -n 's/.*"agent_id": *"\([^"]*\)".*/\1/p' cmd.out | head -n 1)
 run api -X PATCH -d '{"tags":["smoke"]}' "$MGMT_URL/api/v1/agents/$AGENT_ID"
 run "$MP" add "$ECHO_TCP" --tcp --tag smoke --name pdb --json --timeout 60
-grep -q '"public_url": "magicpipes connect pdb"' cmd.out
+# Its address is where `magicpipes up` puts it: its name, at the port of the app it leads to.
+grep -q "\"public_url\": \"pdb.t.test:$ECHO_TCP\"" cmd.out
 run "$MP" add "$ECHO_UDP" --udp --tag smoke --name pdns --json --timeout 60
 grep -q '"visibility": "private"' cmd.out
+# A private name: registered for this machine, reached only through `magicpipes up`, at that name.
+run api -X POST -d "{\"hostname\":\"*.home.example\",\"agent_id\":\"$AGENT_ID\",\"private\":true}" "$MGMT_URL/api/v1/hostnames"
+grep -q '"private":true' cmd.out
+run "$MP" add "$ECHO_TCP" --tcp --tag smoke --hostname pg.home.example --json --timeout 60
+grep -q "\"public_url\": \"pg.home.example:$ECHO_TCP\"" cmd.out
+# An SSH machine there too (the echo service stands in for its sshd): at its name and port 22, no
+# `ssh -J`, and reached only through `up`.
+run "$MP" add "$ECHO_TCP" --ssh --tag smoke --hostname box.home.example --name pbox --json --timeout 60
+grep -q '"public_url": "box.home.example:22"' cmd.out
 # The person's API token, from their account page, after the password change a new account asks for.
 cat > account.py <<'PYEOF'
 import http.client, re, ssl, sys, urllib.parse
@@ -383,33 +394,93 @@ html = request("POST", "/account/tokens", {"csrf": csrf(request("GET", "/account
 print(re.search(r'<pre class="term">([^<]+)</pre>', html).group(1))
 PYEOF
 SMOKE_TOKEN=$("$PY" account.py localhost "$MGMT" "$CA" smoke@example.com "correct horse battery staple" "another horse battery staple" | tr -d '\r')
-export MAGICPIPES_API_TOKEN=$SMOKE_TOKEN
-"$MP" connect pdb --local 39521 --json > connect-tcp.out 2>&1 < /dev/null &
-CONNTCP=$!
-"$MP" connect pdns --local 39522 --json > connect-udp.out 2>&1 < /dev/null &
-CONNUDP=$!
-unset MAGICPIPES_API_TOKEN
-for _ in $(seq 1 100); do
-  grep -q '"local"' connect-tcp.out && grep -q '"local"' connect-udp.out && break
-  sleep 0.2
-done
-cat connect-tcp.out connect-udp.out | tee -a transcript.log
-run "$PY" ports.py tcp 39521 "smoke over connect"
-run "$PY" ports.py udp 39522 "smoke over connect"
-stop_pid "$CONNTCP"
-stop_pid "$CONNUDP"
-CONNTCP="" CONNUDP=""
+# `magicpipes connect`, retired, says what reaches an app now.
+rc=0
+run "$MP" connect pdb --json || rc=$?
+[[ $rc -eq 6 ]] || { echo "expected exit code 6, got $rc"; exit 1; }
+grep -q 'magicpipes up pdb' cmd.out
+
+step "private tcp and udp at once through magicpipes up"
+if [[ -n "$WINDOWS" ]]; then
+  # Names and usual ports aren't on Windows yet: it says so, naming --no-admin, rather than going
+  # without them.
+  rc=0
+  MAGICPIPES_API_TOKEN=$SMOKE_TOKEN run "$MP" up pdb --json || rc=$?
+  [[ $rc -eq 6 ]] || { echo "expected exit code 6, got $rc"; exit 1; }
+  grep -q '"unsupported"' cmd.out
+  grep -q -e '--no-admin' cmd.out
+fi
+# With nothing typed, every app the person may open: both, through the agent, without
+# administrator rights, each at the address and port its line says. Names and usual ports, which
+# need sudo, are in an ignored end-to-end test.
+MAGICPIPES_API_TOKEN=$SMOKE_TOKEN "$MP" up --no-admin --json > up.out 2> up.err < /dev/null &
+UPPID=$!
+for _ in $(seq 1 100); do grep -q '"apps"' up.out && break; sleep 0.2; done
+cat up.out up.err | tee -a transcript.log
+at() { "$PY" -c 'import json, sys; v = json.loads(open(sys.argv[2]).readline()); a = [a for a in v["apps"] if a["name"] == sys.argv[1]][0]; print("%s:%s" % (a["address"], a["port"]))' "$1" "${2:-up.out}"; }
+run "$PY" ports.py tcp "$(at pdb)" "smoke over up"
+run "$PY" ports.py udp "$(at pdns)" "smoke over up"
+run "$PY" ports.py tcp "$(at pg)" "smoke over up at a private name"
+run "$PY" ports.py tcp "$(at pbox)" "smoke over up to ssh at a private name"
+grep -q '"host":"box.home.example"' up.out
+grep -q '"host":"pg.home.example"' up.out
+# The agent reaches them, and says so.
+run "$MP" status --json
+grep -q '"attached": true' cmd.out
+run "$MP" list --json
+grep -q '"up": {' cmd.out
+grep -q '"signed_in": true' cmd.out
+run "$MP" down --json
+grep -q '"stopped":true' cmd.out
+# `down` answers once the agent has gone down; the command then ends cleanly.
+wait "$UPPID"
+UPPID=""
+# Detached: it returns, and the agent stays up until `down`.
+MAGICPIPES_API_TOKEN=$SMOKE_TOKEN run "$MP" up pdb --no-admin --detach --json
+cp cmd.out up-detached.out
+run "$PY" ports.py tcp "$(at pdb up-detached.out)" "smoke over up --detach"
+run "$MP" down --json
+grep -q '"stopped":true' cmd.out
 run "$MP" remove pdb
 run "$MP" remove pdns
+run "$MP" remove pg
+run "$MP" remove pbox
 
 step "private tunnel that takes changes from other sites"
 # The edge rule refuses a sibling's or another site's POST and WebSocket to a private tunnel (in a
 # browser: the end-to-end and trust tests); `--allow-cross-site` turns that off, and the API says so.
 run "$MP" add "$APP" --tag smoke --name smoke-wiki --allow-cross-site --json --timeout 60
-grep -q '"visibility": "private"' cmd.out
+grep -q '"visibility": "protected"' cmd.out
 run api "$MGMT_URL/api/v1/tunnels"
 grep -q '"cross_site":true' cmd.out
 run "$MP" remove smoke-wiki
+
+step "a private website through magicpipes up, and the words"
+# `--protected` is behind a sign-in; `--private` on a website is reached only through `magicpipes
+# up`, which without administrator rights puts it at an address and port that a program told the
+# name opens (a browser needs the name: in an ignored end-to-end test). A port can't be protected.
+run "$MP" add "$APP" --protected --name smoke-prot --json --timeout 60
+grep -q '"visibility": "protected"' cmd.out
+rc=0
+run "$MP" add "$ECHO_TCP" --tcp --protected --name smoke-nope --json || rc=$?
+[[ $rc -ne 0 ]] || { echo "--protected on a port was accepted"; exit 1; }
+grep -q -e 'use --private' cmd.out
+run "$MP" add "$APP" --private --tag smoke --name smoke-site --json --timeout 60
+grep -q '"visibility": "private"' cmd.out
+grep -q '"up_only": true' cmd.out
+grep -q '"public_url": "https://smoke-site.t.test"' cmd.out
+rc=0
+run "$MP" add "$APP" --protected --name smoke-site --json || rc=$?
+[[ $rc -ne 0 ]] || { echo "--protected opened a private website"; exit 1; }
+grep -q 'remove it first' cmd.out
+MAGICPIPES_API_TOKEN=$SMOKE_TOKEN run "$MP" up smoke-site --no-admin --detach --json
+cp cmd.out up-smoke-site.out
+grep -q '"needs_name":true' up-smoke-site.out
+run "${CURL[@]}" --cacert server/dev-ca/ca.crt --connect-to "smoke-site.t.test:443:$(at smoke-site up-smoke-site.out)" https://smoke-site.t.test/
+grep -q 'hello from smoke test' cmd.out
+run "$MP" down --json
+run "$MP" remove smoke-site --json
+run "$MP" remove smoke-prot --json
 
 step "ssh tunnel"
 # Registered and checked through the agent, with the echo service standing in for sshd: logging in
@@ -422,11 +493,11 @@ run "$MP" remove smoke-box --json
 
 step "remote desktop"
 # Registered and checked through the agent, with the echo service standing in for Windows, and
-# reached with `magicpipes connect` as a Remote Desktop client would. The page in a browser is in
+# reached through `magicpipes up` as a Remote Desktop client would. The page in a browser is in
 # the end-to-end tests; this checks the release binary carries its client.
 run "$MP" add "$ECHO_TCP" --rdp --tag smoke --name smoke-pc --json --timeout 60
 grep -q '"kind": "rdp"' cmd.out
-grep -q '"visibility": "private"' cmd.out
+grep -q '"visibility": "protected"' cmd.out
 grep -q "\"public_url\": \"$MGMT_URL/desktop/smoke-pc\"" cmd.out
 cat > desktop.py <<'PYEOF'
 import http.client, re, ssl, sys, urllib.parse
@@ -453,29 +524,23 @@ assert status == 200 and len(client) > least, (status, len(client))
 print(f"the desktop page's client: {len(client)} bytes of {file} from {at}")
 PYEOF
 run "$PY" desktop.py localhost "$MGMT" "$CA" smoke@example.com "another horse battery staple" smoke-pc iron-remote-desktop-rdp.js 1000000
-MAGICPIPES_API_TOKEN=$SMOKE_TOKEN "$MP" connect smoke-pc --local 39523 --json > connect-rdp.out 2>&1 < /dev/null &
-CONNRDP=$!
-for _ in $(seq 1 100); do grep -q '"local"' connect-rdp.out && break; sleep 0.2; done
-cat connect-rdp.out | tee -a transcript.log
-run "$PY" ports.py tcp 39523 "smoke over a desktop"
-stop_pid "$CONNRDP"
-CONNRDP=""
+MAGICPIPES_API_TOKEN=$SMOKE_TOKEN run "$MP" up smoke-pc --no-admin --detach --json
+cp cmd.out up-smoke-pc.out
+run "$PY" ports.py tcp "$(at smoke-pc up-smoke-pc.out)" "smoke over a desktop"
+run "$MP" down --json
 run "$MP" remove smoke-pc --json
 
 step "vnc desktop"
 # The same for VNC, which the server only relays: the echo service stands in for a VNC server.
 run "$MP" add "$ECHO_TCP" --vnc --tag smoke --name smoke-vnc --json --timeout 60
 grep -q '"kind": "vnc"' cmd.out
-grep -q '"visibility": "private"' cmd.out
+grep -q '"visibility": "protected"' cmd.out
 grep -q "\"public_url\": \"$MGMT_URL/desktop/smoke-vnc\"" cmd.out
 run "$PY" desktop.py localhost "$MGMT" "$CA" smoke@example.com "another horse battery staple" smoke-vnc novnc/core/rfb.js 50000
-MAGICPIPES_API_TOKEN=$SMOKE_TOKEN "$MP" connect smoke-vnc --local 39524 --json > connect-vnc.out 2>&1 < /dev/null &
-CONNVNC=$!
-for _ in $(seq 1 100); do grep -q '"local"' connect-vnc.out && break; sleep 0.2; done
-cat connect-vnc.out | tee -a transcript.log
-run "$PY" ports.py tcp 39524 "smoke over vnc"
-stop_pid "$CONNVNC"
-CONNVNC=""
+MAGICPIPES_API_TOKEN=$SMOKE_TOKEN run "$MP" up smoke-vnc --no-admin --detach --json
+cp cmd.out up-smoke-vnc.out
+run "$PY" ports.py tcp "$(at smoke-vnc up-smoke-vnc.out)" "smoke over vnc"
+run "$MP" down --json
 run "$MP" remove smoke-vnc --json
 
 step "an app that only speaks HTTPS"

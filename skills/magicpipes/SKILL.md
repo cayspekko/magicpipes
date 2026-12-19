@@ -26,25 +26,44 @@ open.
    {"id":"tn_…","name":"bright-otter","public_url":"https://bright-otter.t.example.com","target":"http://127.0.0.1:5173","status":"ready","background":true,"created":true}
    ```
 
-4. Give the user `public_url`. If `visibility` is `"private"`, tell them they (and people with
-   the tunnel's other `tags`; `user:…` tags are personal) must sign in to open it; otherwise,
-   that anyone with the link can reach it.
+4. Give the user `public_url`. `visibility` is one of three words: `"public"`, anyone with the
+   link can reach it; `"protected"`, they (and people with the tunnel's other `tags`; `user:…`
+   tags are personal) must sign in to open it; `"private"`, only they and those people, and only
+   through `magicpipes up` on their computer.
 
-Add `--private` to keep it to the user, `--tag dev` to share it with people holding `dev` too
-(only tags the user holds), `--tag user:…` to share it with one person (their personal tag, as
-the user gives it to you), or `--public` for a link anyone can open; without either, the server
-applies the machine's default. With `--json`, a private tunnel's `access` lists the tags that
-let people in and `owner_tag` is the user's own.
+**`--private` on a website changed its meaning** (step 15d, after 0.3.0): it used to mean behind a
+sign-in and now means only through `magicpipes up`. For what it used to do, use `--protected`. So:
+add `--protected` to keep it to the user behind a sign-in, `--tag dev` to share it with people
+holding `dev` too (only tags the user holds; still behind a sign-in), `--tag user:…` to share it
+with one person (their personal tag, as the user gives it to you), `--private` for only through
+`magicpipes up`, or `--public` for a link anyone can open; without any, the server applies the
+machine's default. On `--tcp`/`--udp`, `--private` is as before (no public port) and `--protected`
+is refused. A website made private can't be made protected or public by another `add`: remove it
+first. With `--json`, a protected or private tunnel's `access` lists the tags that let people in
+and `owner_tag` is the user's own.
 
 Use `--name <label>` for a stable, readable hostname (`https://<label>.<base domain>`), or
-`--hostname shop.example.com` for a hostname an administrator assigned to the user or this
-machine (`not_found` means it isn't assigned). An assigned wildcard such as `*.exhub.internal`
-allows any name one label under it (`--hostname wiki.exhub.internal`). When the JSON has
-`"authority": "exhub.internal"`, the certificate is from the server's own CA for that domain:
-browsers warn until that CA is installed, which the human output says where to download. `--no-verify` registers without the certificate
-wait and public check (the JSON then has `"verified": false`); use it only when the user says
-DNS doesn't point at the server yet. Running
+`--hostname shop.example.com` for a hostname an administrator assigned to the user or this machine
+(`not_found` means it isn't assigned). An assigned wildcard such as `*.exhub.internal` allows any
+name one label under it (`--hostname wiki.exhub.internal`). When the JSON has `"authority":
+"exhub.internal"`, the certificate is from the server's own CA for that domain: browsers warn until
+that CA is installed, which the human output says where to download. `--no-verify` registers without
+the certificate wait and public check (the JSON then has `"verified": false`); use it only when the
+user says DNS doesn't point at the server yet (a private website has no DNS to wait for). Running
 the same `add` again is safe: it returns the existing tunnel (`"created": false`).
+
+A private website (`--private`, or any website on a private name an administrator registered,
+`--hostname wiki.home.example` under a private `*.home.example`) is reached only through
+`magicpipes up`: the JSON has `"visibility": "private"` and `"up_only": true`, and `public_url` is
+where it opens (`https://wiki.home.example`). Tell the user it opens at that address in a browser
+while `magicpipes up` runs on the computer, for them and people with its tags, with no sign-in;
+from anywhere else it doesn't exist. `--public` and `--protected` are refused on a private name
+(`invalid_request`), and `unsupported` means the server has no certificate for that name that
+needs no public check (an administrator's to set up). `server_outdated` for `--private` on a
+website means the server is too old for it: offer `--protected`. In `up --json`, such a website
+without its name (`--no-admin`, Windows) has `"needs_name": true`: a browser can't open it at the
+address and port given, only a program told the name; `"authority"` there names the server
+authority whose certificate the computer must trust.
 
 The server then checks the app once a minute through this machine (`GET` on `--probe-path` for
 HTTP, any answer counting). If the app shouldn't get those requests, add `--no-check`; running the
@@ -70,7 +89,8 @@ present a URL. Act on the code:
 | 5 | `server_unreachable`, `agent_start_failed` | Check `magicpipes status`; see `magicpipes agent logs`. |
 | 5 | `agent_outdated` | The background agent is older than the CLI: run `magicpipes agent stop`, then the command again (the agent restarts). If the message says to upgrade magicpipes, the machine's install is too old for its server. |
 | 6 | `name_conflict`, `name_taken`, `invalid_name` | Choose another `--name`, or `magicpipes remove <name>` first. `name_taken` is also the answer for a name someone else's tunnel had until it was removed in the last 30 days: choose another name. |
-| 6 | `server_outdated`, `unsupported` | The server is too old for this request (for a private `--tcp`/`--udp` tunnel, or `connect`). Tell the user it needs a newer `magicpipesd`. With `--unix`, `unsupported` means this machine is on Windows: use a port. |
+| 6 | `server_outdated`, `unsupported` | The server is too old for this request (for a private `--tcp`/`--udp` tunnel, or `up`). Tell the user it needs a newer `magicpipesd`. With `--unix`, `unsupported` means this machine is on Windows: use a port; from `up` without `--no-admin` too: run it with `--no-admin`. From `connect`, which is retired: use `up` as its message says. |
+| 3 | `domain_not_approved` | From `up`: the server's apps' names are under a domain the user hasn't approved on this computer. Show the user the domain in the message and ask; only if they agree, run the same `up` with `--domain <that domain>` (repeat it for several). Or use `--no-admin` or `--no-names`, which make no names. When only some apps are under an unapproved domain, `up` goes up without them and says so on stderr, with the command: ask the user the same way. |
 | 6 | `public_not_allowed` | This machine may only publish private tunnels, or the tunnel exists already as a private one, which an `add` never makes public, or its name was a private tunnel's until lately. Retry without `--public`, or use another `--name`. Removing the tunnel and adding it again with `--public` does not work: the name stays private for 30 days unless an administrator releases it, so tell the user that. |
 | 6 | `tag_unknown` | The tag doesn't exist. Ask the user which tag to use. |
 | 3 | `forbidden` | The user doesn't hold that tag (or it is someone's personal tag). Retry without `--tag`, or ask the user. |
@@ -95,54 +115,92 @@ prefer `--private`. `invalid_socket` means the path isn't a socket, or is one th
 machine or the user's keys (Docker's, an SSH agent's). Only pass `--allow-sensitive-socket` if the
 user asked for that exact socket after being told what it gives away.
 
-To reach this machine's sshd through the server, use `magicpipes add 22 --ssh --json`. It is always
-private, and `public_url` is the `ssh -J` command to give people. They also need a public key on their
+To reach this machine's sshd through the server, use `magicpipes add 22 --ssh --json`. It is
+protected (`--private` is refused without a private `--hostname`; `--public` always), and
+`public_url` is the `ssh -J` command to give people. They also need a public key on their
 account, and the machine's own `authorized_keys` still applies. `ssh_disabled` means the server has no
 gateway: tell the user, and don't fall back to `--tcp --allow-any` unless they ask.
 
 To open a Windows machine's Remote Desktop in the browser, use `magicpipes add 3389 --rdp --json`
 (with `--host <address>` for another machine on this network, and `--tag` for who may open it). It
-is always private, and `public_url` is the page that opens the desktop: people sign in there, then
-to Windows with its own account. Native Remote Desktop clients reach it through
-`magicpipes connect <name>`. Windows must have Remote Desktop turned on, or the `add` fails with
+is protected, as for SSH, and `public_url` is the page that opens the desktop: people sign in there, then
+to Windows with its own account. Native Remote Desktop clients reach it at `<name>.<domain>:3389`
+while `magicpipes up` runs on their computer (see below). Windows must have Remote Desktop turned on, or the `add` fails with
 `local_unreachable`. `server_outdated` means the server doesn't know RDP tunnels yet.
 
 For a VNC server (Linux desktops, Macs with Screen Sharing on, Raspberry Pis), use
-`magicpipes add 5900 --vnc --json` the same way: always private, `public_url` is the page that
-opens it, the VNC server's own password (if any) is typed there, and viewers reach it through
-`magicpipes connect <name>`.
+`magicpipes add 5900 --vnc --json` the same way: protected, `public_url` is the page that
+opens it, the VNC server's own password (if any) is typed there, and viewers reach it at
+`<name>.<domain>:5900` while `magicpipes up` runs on their computer.
 
 ## Databases and other non-HTTP services
 
 `magicpipes add 5432 --tcp --json` (or `--udp`) publishes a raw port. With `--private` or `--tag`, and
-by default on a machine whose tunnels are private, it gets no public port: `public_url` is then
-`magicpipes connect <name>`, the command people run on their own computer to reach it. A public port
+by default on a machine whose tunnels are private, it gets no public port: `public_url` is then its
+address, `<name>.<domain>:<port>` (the app's own port), where people reach it while `magicpipes up`
+runs on their own computer. (Before 15c it was the command `magicpipes connect <name>`.) With
+`--hostname db.home.example` (also for `--ssh`, `--rdp`, `--vnc`), it is at a private name an
+administrator registered for the user or this machine: always private, reached only through
+`magicpipes up` (no SSH gateway, browser terminal or browser desktop), and `--public`,
+`--remote-port`, `--allow-cidr` and `--allow-any` are refused. It is named by `--name`, else the
+hostname's first label if free, else a made-up name: read `name` from the JSON. `public_url` is the
+hostname at the port `up` gives it: `db.home.example:5432`, or `:22`, `:3389`, `:5900` for SSH, RDP
+and VNC. `server_outdated` means the server is too old for that. A public port
 needs `--allow-cidr <network>` or `--allow-any`; only use `--allow-any` if the user asked for the
 whole internet. A port that has a list is never widened in place (`invalid_request`, "remove it
 first"): a re-add's `--allow-cidr` may only narrow it, and `--allow-any` or a wider network takes
 `magicpipes remove` and a new `add` (with `--remote-port` to keep the port, if it's still free). `invalid_request` without either means this machine's default is public: ask the
 user which they want.
 
-To reach a private TCP or UDP tunnel from this computer:
+To reach private apps from this computer (macOS, Linux and Windows), use `up` without administrator rights,
+which needs no password and writes nothing outside `~/.magicpipes`. With nothing typed it reaches
+every app the server says the user may open (TCP, UDP, SSH, RDP and VNC tunnels; web apps open in a
+browser instead); names narrow that. With `--detach` it returns once the apps are up and the agent
+keeps reaching them until `magicpipes down`:
 
 ```bash
-magicpipes connect db --local 5432 --json &
+magicpipes up db dns --no-admin --detach --json
 ```
 
-It keeps running until stopped, so start it in the background. The first line on stdout is
-`{"tunnel","kind","local","server","online"}`; connect clients to `local` (here `127.0.0.1:5432`).
+It prints `{"server","domain","domains","signed_in","as","apps":[{"name","kind","address","port","host","online","title"}]}`
+(`title` only when the tunnel has one; `as` is the account it reaches them as; `host` is the app's
+hostname as the server gives it, such as `db.t.example.com` or a private `db.home.example`, whose
+first label needn't be `name`; `up` takes either a name or a full hostname): connect each client to its app's `address` and `port` (each
+app keeps them between runs). Without `--detach` it prints the same line first and stays attached
+(run it in the background); stopping it, however, takes the apps away. Stopped (Ctrl+C, SIGTERM,
+SIGHUP) before it printed the list, it exits 130, 143 or 129 with nothing on stdout: nothing is up
+(with `--detach`, check `list --json`). A name with a port
+(`db:5432`) is `invalid_name`: ports are the server's to say. `not_found` means no app by that name
+is shared with the user.
+
 The first time, it prints an approval address and code on stderr and waits up to 10 minutes: give the
 user both, and they approve it in a browser on any device. With `MAGICPIPES_API_TOKEN` set (an API
-token from the user's account page), it needs no approval, but each connection ends after 5 to 15
-minutes, with the short pass it was opened with (after an approval: when the sign-in expires);
-reconnect when one closes. `not_found` means there's no such tunnel the user can reach;
-`unauthenticated` means the sign-in expired or was ended: run it again. Without `magicpipes login`
-on this machine, add `--server <management URL>`. Stop it when done (`kill %1`).
+token from the user's account page), it needs no approval. It needs no `magicpipes login` (give
+`--server <management URL>` then). While it runs, apps shared with the user later appear and those
+taken away close, each with a line on stderr, and the others carry on. When the sign-in ends,
+connections are refused and `signed_in` turns `false` in `list --json` and `status --json`; an
+attached `up` prints a new approval address: give it to the user.
+
+`magicpipes list --json` and `status --json` show it under `up` (`null` when nothing is up); when
+nothing is up, `list --json` shows under `apps` what `up` would reach (`null` if it couldn't ask),
+and while it's up, `status --json` has `up.signed_in_until` (RFC 3339, when the pass in use ends;
+`null` when signed out) and `up.as`. A refused API token is never presented again: connections are
+refused and `signed_in` is `false` until you run `up` again with a valid one. Stop it with
+`magicpipes down --json` (`{"stopped","pid","cleared"}`), which also works when nothing runs. Only one
+`up` runs per user: `busy` means one is running already; run `magicpipes down` first if it's yours.
+`agent_outdated` means the running agent is older: run `magicpipes --upgrade --restart`, then try
+again. On Windows (and with an agent run in the foreground) a restart or upgrade stops the agent,
+which takes the apps away: an attached `up` ends with `agent_unavailable` (exit 5), a `--detach`
+one is gone; run `up` again afterwards. `magicpipes agent stop --json` says `"up_stopped": true`
+when it ended an `up` this way; `agent start` doesn't bring it back. Don't run `up` without `--no-admin` for the user: it asks for their password through `sudo`
+to give apps names and usual ports, and the first time asks them to approve each domain those
+names are under, which they should do themselves in a terminal. `admin_unavailable` means those rights were refused:
+suggest `--no-admin`. `magicpipes connect` is retired: it only says to use `up`.
 
 ## Other commands
 
 ```bash
-magicpipes list --json        # {"tunnels":[{"name","public_url","target","status"}...]}
+magicpipes list --json        # {"tunnels":[{"name","public_url","target","status"}...],"up":null,"apps":...}
 magicpipes remove <name|port|socket path> # stop publishing
 magicpipes status --json      # login/agent/connection state
 ```

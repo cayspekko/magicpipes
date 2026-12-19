@@ -226,7 +226,7 @@ impl Drop for ClientSlot {
     }
 }
 
-const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// What hyper may buffer for one connection: a request's head must fit, and an answer waits here,
 /// copied, for a client that reads slowly. hyper's default (about 400 KiB) for every visitor who
@@ -458,8 +458,19 @@ pub struct Stop {
 /// keeps a clone (a proxied WebSocket); an agent's session doesn't, so an authenticated session
 /// gives its place back once it has upgraded.
 pub struct ConnLimits {
-    _permit: OwnedSemaphorePermit,
+    _permit: Option<OwnedSemaphorePermit>,
     _slot: Option<ClientSlot>,
+    /// What a connection that takes no listener's place holds instead ([`ConnLimits::holding`]).
+    _held: Option<Box<dyn Send + Sync>>,
+}
+
+impl ConnLimits {
+    /// For a connection that takes no place among a listener's: a website's through
+    /// `magicpipes up` (step 15d-2), which holds `held` (its person's place among their 64 and the
+    /// shared `[ports] max_connections`) instead, until it and anything upgraded from it end.
+    pub fn holding(held: impl Send + Sync + 'static) -> Self {
+        Self { _permit: None, _slot: None, _held: Some(Box::new(held)) }
+    }
 }
 
 impl std::fmt::Debug for ConnLimits {
@@ -475,6 +486,9 @@ pub struct ConnInfo {
     /// TLS SNI (lowercase), if the connection is TLS and the client sent one.
     pub sni: Option<String>,
     pub limits: Arc<ConnLimits>,
+    /// A connection to a website through `magicpipes up` (step 15d-2): who opened it, for which
+    /// tunnel, from where. `None` on every listener.
+    pub through: Option<Arc<crate::data::connect::Through>>,
 }
 
 pub async fn serve<F, S, B>(
@@ -507,10 +521,10 @@ pub async fn serve<F, S, B>(
                 Some(acceptor) => {
                     let Some(stream) = gave_way_or(&ticket, handshake(&acceptor, Patient::new(tcp), peer)).await else { return };
                     let sni = stream.get_ref().1.server_name().map(str::to_ascii_lowercase);
-                    let svc = make_service(ConnInfo { peer, sni, limits: limits.clone() });
+                    let svc = make_service(ConnInfo { peer, sni, limits: limits.clone(), through: None });
                     serve_conn(stream, svc, header_timeout, idle_timeout, stop, ticket).await
                 }
-                None => serve_conn(Patient::new(tcp), make_service(ConnInfo { peer, sni: None, limits: limits.clone() }), header_timeout, idle_timeout, stop, ticket).await,
+                None => serve_conn(Patient::new(tcp), make_service(ConnInfo { peer, sni: None, limits: limits.clone(), through: None }), header_timeout, idle_timeout, stop, ticket).await,
             }
         });
     }
@@ -591,7 +605,7 @@ pub async fn serve_with_site<F, S, B, G, T, C>(
             let (side_opts, counts) = if to_site { (&site.opts, &site_counts) } else { (&opts, &tunnels) };
             let Some((limits, ticket)) = place(peer, side_opts, counts).await else { return };
             drop(pending);
-            let info = ConnInfo { peer, sni, limits: limits.clone() };
+            let info = ConnInfo { peer, sni, limits: limits.clone(), through: None };
             if to_site {
                 serve_conn(stream, (site.make_service)(info), site.opts.header_read_timeout, site.opts.idle_timeout, stop, ticket).await
             } else {
@@ -619,7 +633,7 @@ async fn place(peer: SocketAddr, opts: &ListenOpts, counts: &Counts) -> Option<(
             return None;
         }
     };
-    Some((Arc::new(ConnLimits { _permit: permit, _slot: slot }), counts.waiting.enter()))
+    Some((Arc::new(ConnLimits { _permit: Some(permit), _slot: slot, _held: None }), counts.waiting.enter()))
 }
 
 /// A listener's (or a site's) open connections, in all and per client.
@@ -694,7 +708,7 @@ async fn admit(mut tcp: TcpStream, mut peer: SocketAddr, permit: OwnedSemaphoreP
         }
     }
     let slot = client_slot(peer, opts, counts)?;
-    Some((tcp, peer, Arc::new(ConnLimits { _permit: permit, _slot: slot })))
+    Some((tcp, peer, Arc::new(ConnLimits { _permit: Some(permit), _slot: slot, _held: None })))
 }
 
 /// The client's place among its connections: `Some(None)` for a trusted proxy, which carries many
@@ -724,6 +738,24 @@ async fn handshake(acceptor: &TlsAcceptor, tcp: Patient<TcpStream>, peer: Socket
             None
         }
     }
+}
+
+/// Serves HTTP on a connection that came through `magicpipes up` to a website (step 15d-2), as a
+/// listener serves one of its own: the same HTTP/1.1, header and idle timeouts, and [`Stop`]. It
+/// takes no place among a listener's (its limits are its person's, [`ConnLimits::holding`]), so it
+/// never gives way to a listener's newcomers, nor makes theirs give way.
+pub async fn serve_through<I, S, B>(io: I, svc: S, header_timeout: Duration, idle_timeout: Option<Duration>, stop: Stop)
+where
+    I: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+    S: Service<Request<Incoming>, Response = Response<B>, Error = Infallible> + Send + 'static,
+    S::Future: Send + 'static,
+    B: Body + Send + Unpin + 'static,
+    B::Data: Send,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    // A list of its own, which nobody asks to make room.
+    let ticket = Arc::new(Waiting::new(None)).enter();
+    serve_conn(io, svc, header_timeout, idle_timeout, stop, ticket).await
 }
 
 /// Serves HTTP on `io`. While no request is under way, `waiting` may ask it to give way: it then

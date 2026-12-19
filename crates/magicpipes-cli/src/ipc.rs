@@ -3,11 +3,18 @@
 //! One request per connection: the CLI writes a single JSON line ([`IpcRequest`]); the agent
 //! answers with zero or more [`IpcEvent::Step`] lines followed by exactly one terminal
 //! [`IpcEvent::Ok`] or [`IpcEvent::Error`] line, then closes the connection.
+//!
+//! `Up` is the one request that lasts (`crate::up`): the agent may ask for the helper's socket
+//! ([`IpcEvent::Helper`], answered with one byte carrying the descriptor, `SCM_RIGHTS`), says
+//! where the apps are ([`IpcEvent::Up`]), then sends [`IpcEvent::Notice`] lines while the
+//! command stays attached, and the terminal event once it has gone down; or [`IpcEvent::Moved`]
+//! when a new agent took over, which the command then rejoins. The command closing its side of
+//! the connection asks the agent to go down.
 
 use magicpipes_core::error::ErrorCode;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 
 pub const MAX_LINE: usize = 64 * 1024;
 
@@ -24,8 +31,19 @@ pub const MAX_ANSWER: usize = 4 << 20;
 /// 9: the kind `rdp`. 10: the kind `vnc`. 11: `local_https`, which an older agent would ignore and
 /// send plain HTTP to an app that only speaks HTTPS. 12: `hand_over`, a new agent taking over
 /// without a gap; an older agent answers `bad_request`. 13: `allow_cross_site`, which an older agent
-/// would ignore and leave the server refusing what the tunnel's owner allowed.
-pub const IPC_VERSION: u32 = 13;
+/// would ignore and leave the server refusing what the tunnel's owner allowed. 14: `up` and
+/// `down`, and the `up` part of `list` and `status`; an older agent answers `bad_request`. 15: `up`
+/// reaches the server's list (names only narrow it, and `domain` is the one the person approved),
+/// keeps it current, and stays up when the sign-in ends (`Notice::sign_in`). 16: private names:
+/// `up` takes several approved domains (`domains`), and gives each app the hostname the server
+/// says; an older agent would read only `domain`, and leave out every app under another. 17: the
+/// words public, protected and private (step 15d-3): `visibility` `client_only` for a website
+/// `--private` asks for, and `protected`, which an older agent would ignore and let a private name
+/// make a website private that was asked to be protected.
+pub const IPC_VERSION: u32 = 17;
+
+/// The first [`IPC_VERSION`] whose agent reaches apps as this command asks (`Up`, `Down`).
+pub const UP_VERSION: u32 = 16;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -34,10 +52,77 @@ pub enum IpcRequest {
     Remove { selector: String, force: bool },
     List,
     Status,
-    /// Stop the agent. With `if_idle`, only if it serves no tunnels and runs no operations.
+    /// Stop the agent. With `if_idle`, only if it serves no tunnels, runs no operations and isn't up.
     Shutdown { if_idle: bool },
     /// Hand over to the binary at the agent's path: a new agent takes over without a gap.
     HandOver,
+    /// Reach apps (`magicpipes up`). Lasts while the command is attached, or until `Down` with
+    /// `detach`. An attached command asks the agent to go down by closing its side, after a line
+    /// `down`, since a Windows pipe can't close one side alone; any other line is `refresh`.
+    Up(Box<UpRequest>),
+    /// Stop reaching them (`magicpipes down`). With `hold`, no `Up` is taken after the answer
+    /// until this connection closes, so the command can clear what a killed helper left.
+    Down {
+        #[serde(default)]
+        hold: bool,
+    },
+}
+
+/// What `magicpipes up` asks of the agent. The command has signed in already: the agent never
+/// prompts, and reads the pass from `connect.json` (or trades `api_token` for one).
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct UpRequest {
+    /// The apps as typed, which narrow the server's list: `db` or `db.t.example.com`. None: every
+    /// app the person may reach.
+    #[serde(default)]
+    pub names: Vec<String>,
+    /// The server's management URL; else the one this machine is enrolled with.
+    #[serde(default)]
+    pub server: Option<String>,
+    /// An extra CA certificate to trust (PEM), read by the command.
+    #[serde(default)]
+    pub ca_pem: Option<String>,
+    /// An API token to trade for passes, instead of the pass in `connect.json`.
+    #[serde(default)]
+    pub api_token: Option<String>,
+    /// The first of `domains`, which is all an agent of IPC 15 reads.
+    #[serde(default)]
+    pub domain: Option<String>,
+    /// The domains names are made under, as the person approved them for the server (at most
+    /// 16); given to the helper. An app under any other is
+    /// left out, now and at every refresh. Empty from a command of IPC 15: `domain` alone.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub domains: Vec<String>,
+    /// A helper's socket comes with this request, when the agent asks for it.
+    #[serde(default)]
+    pub helper: bool,
+    /// Addresses and usual ports, but no names.
+    #[serde(default)]
+    pub no_names: bool,
+    /// Stay up after this connection closes, until `Down`.
+    #[serde(default)]
+    pub detach: bool,
+    /// Attach to the `up` a new agent took over, after [`IpcEvent::Moved`]: nothing else is read.
+    #[serde(default)]
+    pub rejoin: bool,
+}
+
+// By hand, so the API token never reaches a log.
+impl std::fmt::Debug for UpRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UpRequest")
+            .field("names", &self.names)
+            .field("server", &self.server)
+            .field("ca_pem", &self.ca_pem.as_ref().map(|_| "…"))
+            .field("api_token", &self.api_token.as_ref().map(|_| "…"))
+            .field("domain", &self.domain)
+            .field("domains", &self.domains)
+            .field("helper", &self.helper)
+            .field("no_names", &self.no_names)
+            .field("detach", &self.detach)
+            .field("rejoin", &self.rejoin)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -101,6 +186,11 @@ pub struct AddRequest {
     /// `None`: the server's default for this machine (or no change for an existing tunnel).
     #[serde(default)]
     pub visibility: Option<magicpipes_core::proto::Visibility>,
+    /// `--protected` was typed: behind a sign-in, so a website the server keeps reached only
+    /// through `magicpipes up` (on a private name) is refused, not made private. `visibility` is
+    /// then `private`, as the wire says it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub protected: bool,
     #[serde(default)]
     pub tags: Vec<String>,
     /// A custom hostname an administrator assigned to this machine.
@@ -129,6 +219,7 @@ impl AddRequest {
             || self.remote_port.is_some()
             || !self.allow.is_empty()
             || self.visibility.is_some()
+            || self.protected
             || !self.tags.is_empty()
             || self.hostname.is_some()
             || self.no_verify
@@ -181,6 +272,29 @@ pub enum IpcEvent {
     Step { step: Step, state: StepState },
     Ok { data: Value },
     Error(ErrorInfo),
+    /// `Up`: start the helper, allowed to write names under `domains` (from IPC 16; else under
+    /// `domain`, which is also the first of them for a command of IPC 15), and send its socket now,
+    /// as one byte with the descriptor. Asked once the server has said what each app is, so a name
+    /// it refuses costs no password.
+    Helper {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        domain: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        domains: Vec<String>,
+    },
+    /// `Up`: up, and where the apps are (what `up --json` prints).
+    Up { data: Value },
+    /// `Up`: a line for the person, such as an app closing. Text from the server is in it, so a
+    /// terminal shows it through `shown`. With `sign_in` (IPC 15), the sign-in ended: an attached
+    /// command signs in again and then sends a line (`refresh`), which has the agent read the new
+    /// pass. An older command ignores the field and only shows the line.
+    Notice {
+        text: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        sign_in: bool,
+    },
+    /// `Up`: a new agent took over and serves the apps now; rejoin it (`UpRequest::rejoin`).
+    Moved,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -247,9 +361,25 @@ pub async fn call(
             Ok(IpcEvent::Step { step, state }) => on_step(step, state),
             Ok(IpcEvent::Ok { data }) => return Ok(data),
             Ok(IpcEvent::Error(e)) => return Err(e),
+            Ok(IpcEvent::Notice { .. } | IpcEvent::Up { .. }) => {}
+            Ok(IpcEvent::Helper { .. } | IpcEvent::Moved) => return Err(ErrorInfo::new(ErrorCode::AgentProtocol, "an answer only `magicpipes up` expects")),
             Err(e) => return Err(ErrorInfo::new(ErrorCode::AgentProtocol, format!("invalid agent response: {e}"))),
         }
     }
+}
+
+/// Reads one event line from the agent, at most [`MAX_ANSWER`] bytes; `None` at end of file.
+pub async fn read_event(reader: &mut (impl AsyncBufRead + Unpin), line: &mut Vec<u8>) -> Result<Option<IpcEvent>, ErrorInfo> {
+    line.clear();
+    match (&mut *reader).take(MAX_ANSWER as u64 + 1).read_until(b'\n', line).await {
+        Ok(0) => return Ok(None),
+        Ok(_) if line.len() > MAX_ANSWER => {
+            return Err(ErrorInfo::new(ErrorCode::AgentProtocol, format!("the agent's answer is longer than {} MiB", MAX_ANSWER >> 20)));
+        }
+        Ok(_) => {}
+        Err(e) => return Err(ErrorInfo::new(ErrorCode::AgentUnavailable, format!("reading from agent: {e}"))),
+    }
+    serde_json::from_slice::<IpcEvent>(line).map(Some).map_err(|e| ErrorInfo::new(ErrorCode::AgentProtocol, format!("invalid agent response: {e}")))
 }
 
 #[cfg(test)]
@@ -279,5 +409,62 @@ mod tests {
         ] {
             assert!(req(extra.clone()).needs_current_agent(), "{extra}");
         }
+    }
+
+    /// The requests and answers of `magicpipes up` and `down`, as each side writes them, and what
+    /// each version reads of the other's: older requests and answers still parse, a request with
+    /// fields a later version adds still parses, and an `up` an older agent can't read is a
+    /// `bad_request` there, which the command reports as `agent_outdated`.
+    #[test]
+    fn old_peers_still_parse_up_and_down() {
+        // What this version sends.
+        let up = IpcRequest::Up(Box::new(UpRequest { names: vec!["db".into()], api_token: Some("tok_secret".into()), helper: true, ..UpRequest::default() }));
+        let text = serde_json::to_string(&up).unwrap();
+        assert!(text.starts_with(r#"{"op":"up","names":["db"]"#), "{text}");
+        assert!(!format!("{up:?}").contains("tok_secret"), "the token never reaches a log");
+        assert_eq!(serde_json::to_string(&IpcRequest::Down { hold: false }).unwrap(), r#"{"op":"down","hold":false}"#);
+        // What it reads: the fewest fields, and fields from a later version.
+        match serde_json::from_str::<IpcRequest>(r#"{"op":"up"}"#).unwrap() {
+            IpcRequest::Up(u) => assert!(u.names.is_empty() && !u.helper && !u.detach && !u.rejoin && u.api_token.is_none()),
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(serde_json::from_str::<IpcRequest>(r#"{"op":"up","names":["db"],"later":1}"#).unwrap(), IpcRequest::Up(_)));
+        assert!(matches!(serde_json::from_str::<IpcRequest>(r#"{"op":"down"}"#).unwrap(), IpcRequest::Down { hold: false }));
+        // Every request of an older command still parses.
+        for old in [r#"{"op":"list"}"#, r#"{"op":"status"}"#, r#"{"op":"shutdown","if_idle":true}"#, r#"{"op":"hand_over"}"#, r#"{"op":"remove","selector":"db","force":false}"#] {
+            serde_json::from_str::<IpcRequest>(old).unwrap_or_else(|e| panic!("{old}: {e}"));
+        }
+        // An agent before 14 knows no `up`: its request enum, as it was, refuses the line.
+        #[derive(Debug, Deserialize)]
+        #[serde(tag = "op", rename_all = "snake_case")]
+        #[allow(dead_code)]
+        enum Before14 {
+            List,
+            Status,
+            Shutdown { if_idle: bool },
+            HandOver,
+        }
+        assert!(serde_json::from_str::<Before14>(&text).is_err() && serde_json::from_str::<Before14>(r#"{"op":"down"}"#).is_err());
+        // The events, both ways.
+        for (event, line) in [
+            (IpcEvent::Helper { domain: None, domains: vec![] }, r#"{"event":"helper"}"#),
+            (IpcEvent::Helper { domain: Some("t.example.com".into()), domains: vec![] }, r#"{"event":"helper","domain":"t.example.com"}"#),
+            (
+                IpcEvent::Helper { domain: Some("t.example.com".into()), domains: vec!["t.example.com".into(), "home.example".into()] },
+                r#"{"event":"helper","domain":"t.example.com","domains":["t.example.com","home.example"]}"#,
+            ),
+            (IpcEvent::Moved, r#"{"event":"moved"}"#),
+            (IpcEvent::Notice { text: "db: closed".into(), sign_in: false }, r#"{"event":"notice","text":"db: closed"}"#),
+            (IpcEvent::Notice { text: "signed out".into(), sign_in: true }, r#"{"event":"notice","text":"signed out","sign_in":true}"#),
+            (IpcEvent::Up { data: serde_json::json!({ "apps": [] }) }, r#"{"event":"up","data":{"apps":[]}}"#),
+        ] {
+            assert_eq!(serde_json::to_string(&event).unwrap(), line);
+            serde_json::from_str::<IpcEvent>(line).unwrap();
+        }
+        // An agent at 14 sends notices without `sign_in`, and a command at 14 reads one with it as
+        // a notice (unknown fields are ignored).
+        assert!(matches!(serde_json::from_str::<IpcEvent>(r#"{"event":"notice","text":"x"}"#).unwrap(), IpcEvent::Notice { sign_in: false, .. }));
+        // An older agent's answers still parse.
+        assert!(matches!(serde_json::from_str::<IpcEvent>(r#"{"event":"ok","data":{"agent_running":true,"tunnels":[]}}"#).unwrap(), IpcEvent::Ok { .. }));
     }
 }

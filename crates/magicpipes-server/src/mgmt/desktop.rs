@@ -70,9 +70,10 @@ pub async fn page(user: UiUser, State(app): State<AppState>, Path(name): Path<St
     let Some((t, kind)) = app.control.desktop(&user.who, &name) else {
         return not_there(&user, "/", "Apps", "There's no remote desktop by that name that you can reach.");
     };
+    let host = app.control.config().hostname_for(&t.name);
     let (html, csp) = match kind {
-        Kind::Vnc => (vnc_page(&t.name), VNC_CSP),
-        _ => (rdp_page(&t.name), RDP_CSP),
+        Kind::Vnc => (vnc_page(&t.name, &format!("{host}:5900")), VNC_CSP),
+        _ => (rdp_page(&t.name, &format!("{host}:3389")), RDP_CSP),
     };
     let mut resp = Response::new(Body::from(html));
     let h = resp.headers_mut();
@@ -81,8 +82,9 @@ pub async fn page(user: UiUser, State(app): State<AppState>, Path(name): Path<St
     resp
 }
 
-/// The page around a desktop: its header, the toolbar (`cmd`), and the screen (`screen`).
-fn desktop_page(name: &str, badge: &str, cmd: &str, screen: &str, script: &str) -> String {
+/// The page around a desktop: its header, the toolbar (`cmd`), and the screen (`screen`). Without
+/// scripts it says where `magicpipes up` puts the desktop (`address`) for a native client.
+fn desktop_page(name: &str, address: &str, badge: &str, cmd: &str, screen: &str, script: &str) -> String {
     format!(
         r##"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="color-scheme" content="light dark"><meta name="referrer" content="no-referrer"><title>{name} · MagicPipes</title>
@@ -93,34 +95,35 @@ fn desktop_page(name: &str, badge: &str, cmd: &str, screen: &str, script: &str) 
 <main class="tm">
 <div class="cmd">{cmd}</div>
 <div class="screen desk" id="screen">{screen}<div class="notice" id="nt" hidden><span id="nt-text"></span></div></div>
-<noscript><p class="note">The remote desktop needs JavaScript. Without it, use <code>magicpipes connect {name}</code> with a {badge} client.</p></noscript>
+<noscript><p class="note">The remote desktop needs JavaScript. Without it, point a {badge} client at <code>{address}</code> while <code>magicpipes up</code> runs on your computer.</p></noscript>
 </main>
 <script type="module" src="{script}"></script>
 </body></html>"##,
         name = esc(name),
+        address = esc(address),
         term_style = terminal::style(super::terminal::ASSETS),
     )
 }
 
-fn rdp_page(name: &str) -> String {
+fn rdp_page(name: &str, address: &str) -> String {
     let cmd = r#"<form class="login" id="login"><span class="field"><label for="du">User</label><input id="du" type="text" name="user" autocomplete="username" autocapitalize="none" spellcheck="false" maxlength="256" required></span>
 <span class="field"><label for="dd">Domain</label><input id="dd" type="text" name="domain" autocapitalize="none" spellcheck="false" maxlength="256" placeholder="optional"></span>
 <span class="field"><label for="dp">Password</label><input id="dp" class="pw" type="password" name="password" autocomplete="current-password" maxlength="512" required></span><button class="btn primary">Connect</button></form>
 <div class="keys" id="keys" hidden><button class="btn" id="cad" type="button">Ctrl+Alt+Del</button><button class="btn" id="win" type="button">Windows key</button><button class="btn" id="bye" type="button">Disconnect</button></div>
 <span class="hint">Windows checks the password; MagicPipes doesn't keep it</span>"#;
     let screen = r#"<iron-remote-desktop id="rd" scale="fit" flexcenter="true"></iron-remote-desktop>"#;
-    desktop_page(name, "RDP", cmd, screen, &format!("/assets/desktop/{}/page.mjs", *RDP_VERSION))
+    desktop_page(name, address, "RDP", cmd, screen, &format!("/assets/desktop/{}/page.mjs", *RDP_VERSION))
 }
 
 /// The VNC server may ask for nothing, a password, or a user name and password: the form shows
 /// what it asks for, once it does.
-fn vnc_page(name: &str) -> String {
+fn vnc_page(name: &str, address: &str) -> String {
     let cmd = r#"<form class="login" id="go"><button class="btn primary">Connect</button></form>
 <form class="login" id="login" hidden><span class="field" id="f-user" hidden><label for="vu">User</label><input id="vu" type="text" name="user" autocomplete="username" autocapitalize="none" spellcheck="false" maxlength="256"></span>
 <span class="field"><label for="vp">Password</label><input id="vp" class="pw" type="password" name="password" autocomplete="current-password" maxlength="512" required></span><button class="btn primary">Sign in</button></form>
 <div class="keys" id="keys" hidden><button class="btn" id="cad" type="button">Ctrl+Alt+Del</button><button class="btn" id="bye" type="button">Disconnect</button></div>
 <span class="hint">The VNC server checks its own password; MagicPipes doesn't keep it</span>"#;
-    desktop_page(name, "VNC", cmd, r#"<div class="vnc" id="vnc"></div>"#, &format!("/assets/vnc/{}/page.mjs", *VNC_VERSION))
+    desktop_page(name, address, "VNC", cmd, r#"<div class="vnc" id="vnc"></div>"#, &format!("/assets/vnc/{}/page.mjs", *VNC_VERSION))
 }
 
 /// The RDP page's script and IronRDP's web client. They're public: anyone can get them from npm.
