@@ -144,7 +144,8 @@ pub async fn call_reading(
 }
 
 /// As [`call_reading`], with the protocol version the server's answer says it speaks
-/// ([`proto::PROTOCOL_HEADER`](magicpipes_core::proto::PROTOCOL_HEADER)), if it says one.
+/// ([`proto::PROTOCOL_HEADER`](magicpipes_core::proto::PROTOCOL_HEADER)), if it says one. The
+/// request says this version's, which the Apps list depends on (protocol 16: each app's `host`).
 pub async fn exchange(
     server: &str,
     method: http::Method,
@@ -156,7 +157,12 @@ pub async fn exchange(
 ) -> anyhow::Result<(http::StatusCode, Option<u32>, serde_json::Value)> {
     let (host, port) = parse_server(server)?;
     let stream = connect(&host, port, tls, None).await?;
-    let mut req = Request::builder().method(method).uri(path).header(http::header::HOST, host_header(&host, port)).header(http::header::USER_AGENT, USER_AGENT);
+    let mut req = Request::builder()
+        .method(method)
+        .uri(path)
+        .header(http::header::HOST, host_header(&host, port))
+        .header(http::header::USER_AGENT, USER_AGENT)
+        .header(magicpipes_core::proto::PROTOCOL_HEADER, magicpipes_core::proto::PROTOCOL_VERSION);
     if let Some(token) = bearer {
         req = req.header(http::header::AUTHORIZATION, format!("Bearer {token}"));
     }

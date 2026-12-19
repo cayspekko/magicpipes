@@ -548,9 +548,19 @@ impl Session {
                 // Never serve something other than what was added: a private tunnel the server made
                 // public (after a server downgrade), or a raw port it made an HTTPS hostname. The
                 // agent stops serving it even if removing it on the server fails.
-                Ok(RpcResponse::Tunnel(info)) if t.visibility == Some(Visibility::Private) && info.visibility != Some(Visibility::Private) => {
+                // A more closed level (a website only through `up`) is kept: it is still private.
+                Ok(RpcResponse::Tunnel(info)) if t.visibility == Some(Visibility::Private) && !info.visibility.is_some_and(Visibility::is_private) => {
                     tracing::error!(tunnel = %t.name, "the server did not keep the tunnel private; no longer serving it");
                     self.tunnels.withdraw(&t.id, "the server no longer supports private tunnels".into());
+                    if let Err(e) = self.rpc(&Rpc::Unregister { id: info.id }, Duration::from_secs(10)).await {
+                        tracing::warn!(tunnel = %t.name, error = %e, "could not remove the tunnel on the server");
+                    }
+                }
+                // Nor a website kept reached only through `up` come back open to sign-ins from
+                // anywhere: nothing here asks to change its level, so the server changed it.
+                Ok(RpcResponse::Tunnel(info)) if t.up_only && info.visibility != Some(Visibility::ClientOnly) => {
+                    tracing::error!(tunnel = %t.name, "the server did not keep the website reached only through magicpipes up; no longer serving it");
+                    self.tunnels.withdraw(&t.id, "the server no longer keeps it reached only through magicpipes up".into());
                     if let Err(e) = self.rpc(&Rpc::Unregister { id: info.id }, Duration::from_secs(10)).await {
                         tracing::warn!(tunnel = %t.name, error = %e, "could not remove the tunnel on the server");
                     }
@@ -576,11 +586,13 @@ impl Session {
                         hostname: info.hostname,
                         name: info.name,
                         public_port: info.public_port.or(t.public_port),
-                        visibility: info.visibility,
+                        visibility: info.visibility.map(Visibility::kept),
                         tags: info.tags,
                         access: info.access,
                         owner_tag: info.owner_tag,
                         replicas: info.replicas,
+                        // As the server keeps it: one kept so before can't be otherwise here (above).
+                        up_only: info.kind.is_http() && info.visibility == Some(Visibility::ClientOnly),
                         ..t
                     };
                     self.tunnels.upsert(updated, Registration::Registered);

@@ -78,6 +78,12 @@ pub struct Route {
     /// Private tunnels: pages of other origins may send unsafe requests and WebSocket handshakes
     /// as the visitor (`add --allow-cross-site`); off, [`gate::from_another_origin`] refuses them.
     pub cross_site: bool,
+    /// Reached only through `magicpipes up` (`data/connect.rs`): a tunnel on a private name, or a
+    /// website at the `client_only` level. Set by `ControlPlane::publish` from one function
+    /// (`State::up_only`); browser desktops refuse it, such an SSH tunnel isn't in
+    /// [`RouteTable::by_ssh`] at all, and the public listener answers for such a website as for a
+    /// name nobody has, unless the connection came through `up` ([`connect::Through`]).
+    pub up_only: bool,
 }
 
 /// Who may use a route: the client's network first, then [`authz::authorize`]. The one check
@@ -196,10 +202,12 @@ pub struct RouteTable {
     pub by_host: HashMap<String, Arc<Route>>,
     /// Port tunnels, by protocol and public port.
     pub by_port: HashMap<(Kind, u16), Arc<Route>>,
-    /// SSH tunnels, by name, which the gateway, browser terminals and `magicpipes up` reach.
+    /// SSH tunnels, by name, which the gateway, browser terminals and `magicpipes up` reach. Not
+    /// one on a private name ([`Route::up_only`]): that one is in `by_connect`.
     pub by_ssh: HashMap<String, Arc<Route>>,
     /// Private TCP and UDP tunnels, which `magicpipes up` reaches, and desktops, which it and
-    /// browser desktops do, by name.
+    /// browser desktops do, by name; and SSH tunnels on a private name and websites reached only
+    /// through `up` (the same route as in `by_host`), which only `up` reaches.
     pub by_connect: HashMap<String, (Kind, Arc<Route>)>,
     /// Active users, by id, for private tunnels: who a tunnel cookie stands for now.
     pub users: HashMap<String, TunnelUser>,
@@ -329,6 +337,8 @@ pub struct DataPlane {
     desktops: terminal::Limits,
     /// Connections with a connect pass (`magicpipes up`) per person.
     connections: connect::Limits,
+    /// What websites through `up` take from the public HTTPS listener, once it runs.
+    websites: std::sync::OnceLock<connect::WebsiteSite>,
     /// Just after taking over from an older version: the machines connected to it, which are on
     /// their way here, and until when a request for one of their tunnels waits for it.
     hold: Mutex<Option<Hold>>,
@@ -370,6 +380,7 @@ impl DataPlane {
             terminals: terminal::Limits::default(),
             desktops: terminal::Limits::default(),
             connections: connect::Limits::default(),
+            websites: std::sync::OnceLock::new(),
             hold: Mutex::new(None),
             holding: Arc::new(Semaphore::new(MAX_HELD)),
         });
@@ -436,7 +447,31 @@ impl DataPlane {
         f()
     }
 
-    fn table(&self) -> Arc<RouteTable> {
+    /// For the control plane's tests: whether a long-lived connection to the tunnel at `host`, opened
+    /// by `user` (signed in at `issued_at`) or by nobody in particular, on a public listener or
+    /// `through` `magicpipes up`, would go on in the published table ([`gate::still_admitted`]).
+    #[cfg(test)]
+    pub(crate) fn still_admitted(&self, host: &str, user: Option<(&str, i64)>, client: std::net::IpAddr, through: bool) -> bool {
+        let table = self.table();
+        let Some(tunnel) = table.by_host.get(host).map(|r| r.tunnel_id.clone()) else { return false };
+        let who = match user {
+            None => None,
+            Some((id, issued_at)) => match table.users.get(id) {
+                Some(u) => Some(gate::Admitted { user: u.clone(), user_id: id.to_string(), issued_at, expires_at: i64::MAX }),
+                None => return false,
+            },
+        };
+        gate::still_admitted(&table, host, &tunnel, who.as_ref(), client, through)
+    }
+
+    /// Lets websites reached only through `up` be served, with what they take from the public HTTPS
+    /// listener (at startup, as it starts).
+    pub fn set_website_site(&self, site: connect::WebsiteSite) {
+        let _ = self.websites.set(site);
+    }
+
+    /// The published table. Crate-wide so the control plane's tests can see what was published.
+    pub(crate) fn table(&self) -> Arc<RouteTable> {
         self.routes.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 

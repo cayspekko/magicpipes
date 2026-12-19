@@ -271,10 +271,12 @@ rule is one tunnel, since a tunnel sends a whole hostname to one backend:
   or name. The agent reaches it at its cluster IP, or a headless one at `<service>.<namespace>.svc`,
   and checks the Service again every minute. An `ExternalName` Service is refused, since its name
   is an alias for any host its author chose.
-* **Annotations:** `magicpipes.io/visibility` (`public` or `private`; without it, the machine's
-  default), `magicpipes.io/tags` (a comma-separated list, which makes it private),
+* **Annotations:** `magicpipes.io/visibility` (`public`, `protected` for behind a sign-in, or
+  `private` for only through `magicpipes up`, as `add` takes them; without it, the machine's
+  default. Before 15d `private` meant what `protected` means now), `magicpipes.io/tags` (a
+  comma-separated list, which makes it protected without another word),
   `magicpipes.io/check-path`, `magicpipes.io/checks: off`, and `magicpipes.io/cross-site: allow`
-  (a private tunnel takes unsafe requests and WebSockets from pages of other origins, which it
+  (a protected tunnel takes unsafe requests and WebSockets from pages of other origins, which it
   otherwise refuses; README "Changes from other sites are refused").
 * **What can't be served** is logged, once each time the Ingress changes: several paths for one host,
   wildcard hosts, a host with more than one label before the base domain, a missing Service or port,

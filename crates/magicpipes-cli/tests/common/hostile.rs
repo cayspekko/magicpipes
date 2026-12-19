@@ -523,6 +523,12 @@ pub struct HostileServer {
     http_paths: Arc<Mutex<Vec<(String, u16, String)>>>,
     /// Each other request's path and `Authorization` header, as it came.
     pub requests: Arc<Mutex<Vec<(String, String)>>>,
+    /// Other requests past this many (counting from the first) wait for their answer until it is
+    /// lifted ([`HostileServer::hold_after`]).
+    hold: tokio::sync::watch::Sender<Option<usize>>,
+    /// Every agent seen running for [`HostileServer::home`] after a command, by process id: stopped
+    /// when this is dropped, even if a test removed the directory (and `agent.pid`) first.
+    agents: Mutex<Vec<i32>>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -532,9 +538,10 @@ impl Drop for HostileServer {
         for h in self.sessions.lock().unwrap().iter() {
             h.close();
         }
-        let pid = std::fs::read_to_string(self.home.join("agent.pid")).ok().and_then(|p| p.trim().parse::<i32>().ok());
-        if let Some(pid) = pid {
-            unsafe { libc::kill(pid, libc::SIGTERM) };
+        self.note_agent();
+        for pid in self.agents.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+            // SAFETY: a signal to a process this test's commands started.
+            unsafe { libc::kill(*pid, libc::SIGTERM) };
         }
     }
 }
@@ -583,21 +590,33 @@ impl HostileServer {
             http_protocol: Arc::default(),
             http_paths: Arc::default(),
             requests: Arc::default(),
+            hold: tokio::sync::watch::Sender::new(None),
+            agents: Mutex::default(),
             task: tokio::spawn(async {}),
         };
         let (sessions, rpcs, hellos, other, answer, http) = (s.sessions.clone(), s.rpcs.clone(), s.hellos.clone(), s.other.clone(), s.answer.clone(), (s.http.clone(), s.http_protocol.clone(), s.http_paths.clone(), s.requests.clone()));
+        let hold = s.hold.clone();
         let task = tokio::spawn(async move {
             loop {
                 let Ok((tcp, _)) = listener.accept().await else { return };
                 let Ok(tls) = acceptor.accept(tcp).await else { continue };
-                let (sessions, rpcs, hellos, other, answer, http) = (sessions.clone(), rpcs.clone(), hellos.clone(), other.clone(), answer.clone(), http.clone());
+                let (sessions, rpcs, hellos, other, answer, http, hold) = (sessions.clone(), rpcs.clone(), hellos.clone(), other.clone(), answer.clone(), http.clone(), hold.clone());
                 let svc = hyper::service::service_fn(move |mut req: Request<hyper::body::Incoming>| {
-                    let (sessions, rpcs, hellos, other, answer, http) = (sessions.clone(), rpcs.clone(), hellos.clone(), other.clone(), answer.clone(), http.clone());
+                    let (sessions, rpcs, hellos, other, answer, http, mut held) = (sessions.clone(), rpcs.clone(), hellos.clone(), other.clone(), answer.clone(), http.clone(), hold.subscribe());
                     async move {
                         if req.uri().path() != AGENT_CONNECT_PATH {
                             other.lock().unwrap().push(req.uri().path().to_string());
                             let auth = req.headers().get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
-                            http.3.lock().unwrap().push((req.uri().path().to_string(), auth));
+                            let count = {
+                                let mut requests = http.3.lock().unwrap();
+                                requests.push((req.uri().path().to_string(), auth));
+                                requests.len()
+                            };
+                            while held.borrow_and_update().is_some_and(|n| count > n) {
+                                if held.changed().await.is_err() {
+                                    break;
+                                }
+                            }
                             let path = req.uri().path().to_string();
                             let special = http.2.lock().unwrap().iter().find(|(p, ..)| path.starts_with(p.as_str())).map(|(_, s, b)| (*s, b.clone()));
                             let (status, body) = special.unwrap_or_else(|| http.0.lock().unwrap().clone());
@@ -654,6 +673,11 @@ impl HostileServer {
         paths.push((prefix.to_string(), status, body.to_string()));
     }
 
+    /// From now on, other requests past the first `n` wait for their answer, until `None` lifts it.
+    pub fn hold_after(&self, n: Option<usize>) {
+        self.hold.send_replace(n);
+    }
+
     /// How many requests so far carried `credential` as their bearer token.
     pub fn requests_with(&self, credential: &str) -> usize {
         let want = format!("Bearer {credential}");
@@ -684,9 +708,22 @@ impl HostileServer {
     pub async fn cli_with(&self, exe: &std::path::Path, vars: &[(&str, &str)], args: &[&str]) -> std::process::Output {
         let mut cmd = tokio::process::Command::new(exe);
         cmd.args(args).envs(self.vars()).envs(vars.iter().copied()).env_remove("MAGICPIPES_TOKEN").stdin(std::process::Stdio::null()).kill_on_drop(true);
-        match tokio::time::timeout(super::STEP_TIMEOUT, super::finished(&mut cmd)).await {
+        let out = match tokio::time::timeout(super::STEP_TIMEOUT, super::finished(&mut cmd)).await {
             Ok(out) => out.unwrap(),
             Err(_) => panic!("magicpipes {args:?} didn't finish\nagent log:\n{}", self.agent_log()),
+        };
+        self.note_agent();
+        out
+    }
+
+    /// Remembers the agent running for this server's home now, if any, to stop it when dropped.
+    fn note_agent(&self) {
+        let pid = std::fs::read_to_string(self.home.join("agent.pid")).ok().and_then(|p| p.trim().parse::<i32>().ok()).filter(|p| *p > 1);
+        if let Some(pid) = pid {
+            let mut agents = self.agents.lock().unwrap_or_else(|e| e.into_inner());
+            if !agents.contains(&pid) {
+                agents.push(pid);
+            }
         }
     }
 

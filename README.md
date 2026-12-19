@@ -864,24 +864,50 @@ is closed and its tunnels are deleted. Enroll it again with a new token to bring
 
 ## 3. Use tunnels
 
-### Public and private
+### Public, protected and private
 
-A **public** tunnel is reachable by anyone who has its address. A **private** one asks people to
-sign in to the management UI first, then lets in anyone who shares a tag with it that grants
-access: its owner through their personal tag, and others through the tags it was given.
-Machines enrolled before the server had user accounts make public tunnels; machines enrolled
-since make private ones unless asked otherwise.
+A tunnel is at one of three levels, and `add`, `list`, the pages and `"visibility"` in the JSON say
+which, in these words:
+
+| Level | Who opens it | Kinds |
+|---|---|---|
+| **public** | anyone who has its address | websites, folders, terminals; ports with an allow-list |
+| **protected** | people it's shared with, after signing in to the management UI | websites, folders, terminals, SSH (the gateway), desktops (in the browser) |
+| **private** | people it's shared with, only through [`magicpipes up`](#private-ones-with-magicpipes-up) on their computer | websites, ports, and anything on a [private name](#your-own-hostnames) |
+
+People it's shared with are those who share a tag with it that grants access: its owner through
+their personal tag, and others through the tags it was given. Machines enrolled before the server
+had user accounts make public tunnels; machines enrolled since make protected ones (a port:
+private) unless asked otherwise.
 
 ```bash
-magicpipes add 3000 --private                 # only you (your personal tag)
-magicpipes add 3000 --tag dev                 # you, and everyone with dev (you must hold it)
+magicpipes add 3000 --protected               # only you (your personal tag), after signing in
+magicpipes add 3000 --tag dev                 # you, and everyone with dev (you must hold it), after signing in
 magicpipes add 3000 --tag user:k8p4x2m9qa     # you, and that one person (their personal tag)
+magicpipes add 3000 --private --tag dev       # the same people, only through magicpipes up
 magicpipes add 3000 --public                  # anyone; refused if the enrollment doesn't allow it
 ```
 
-`--private` or `--tag` over a public tunnel makes it private at once. The other way round is
-refused (`public_not_allowed`): an `add` never opens a private tunnel to anyone, so that a copy of
-the machine's token can't either. Removing it and adding it again with `--public` is refused too
+**`--private` on a website changed its meaning after 0.3.0** (step 15d): it used to mean behind a
+sign-in, which is `--protected` now, and it now means only through `magicpipes up`. Scripts that
+want the old behavior say `--protected`; a `--tag` alone, or nothing where the machine's default
+isn't public, still makes a website protected, as before. Tunnels that exist keep their level, and
+`"visibility"` for a website behind a sign-in reads `"protected"` (it read `"private"`). On a port,
+`--private` means what it meant, and `--protected` is refused with the reason (a raw port can't
+show a sign-in page). Lines of `MAGICPIPES_TUNNELS` and the Kubernetes annotation
+`magicpipes.io/visibility` are typed words too, so `--private` (or `private`) there makes a private
+website after the agent's upgrade, and the agent's log says which level each tunnel got. An SSH or
+desktop tunnel under the server's own domain is protected, since the gateway and the browser reach
+it: `--ssh`, `--rdp` or `--vnc` with `--private` is refused unless a `--hostname` puts it at a
+[private name](#your-own-hostnames).
+`~/.magicpipes/tunnels.json` isn't typed words: what it holds keeps its meaning. A server too old
+for private websites answers `--private` on a website with `server_outdated` before anything is
+registered.
+
+`--protected`, `--private` or `--tag` over a public tunnel closes it at once, and `--private` over
+a protected website narrows it to `up`. The other way round is refused (`public_not_allowed`, or
+for a private website `invalid_request`, "remove it first"): an `add` never opens a tunnel wider, so
+that a copy of the machine's token can't either. Removing it and adding it again with `--public` is refused too
 while its name is kept (below): publish the application under another name, or remove the tunnel
 and ask an administrator to release the name first.
 
@@ -954,6 +980,62 @@ magicpipes add 3000 --hostname wiki.exhub.internal          # under *.exhub.inte
 still points at the old server, switch it, then run the same command without `--no-verify` to
 check the public address. Removing a registration deletes the tunnels it allowed: the one on an
 exact name, or those under a wildcard that have no registration of their own.
+
+**Private names.** A registration marked **Private** when it is made (`"private": true` with the
+API; it can't be changed afterwards) is reached only through [`magicpipes up`](#private-ones-with-magicpipes-up):
+it needs no public DNS and orders no certificate, and nothing on the server's public listeners
+answers for it (a request for one of its names gets what an unknown name gets). Under it, a
+machine it is assigned to serves TCP, UDP, SSH, RDP and VNC tunnels, always private, and reached
+only through `up`: not through the SSH gateway, a browser terminal or a browser desktop.
+`--public`, `--remote-port`, `--allow-cidr` and `--allow-any` are refused. The tunnel is named as
+a website on a hostname is: `--name` if given, else the hostname's first label when no other tunnel
+has it, else a made-up name; so `db.home.example` and `db.lab.example` can both exist. The Hostnames
+page and `GET /api/v1/hostnames` mark it (`"private": true`, with `"tls": "none"`).
+
+**Private websites.** A website on a private name (`magicpipes add 8080 --hostname wiki.home.example`)
+is reached only through `magicpipes up` too: from anywhere else its address answers exactly as an
+address with no tunnel, its sign-in included. Through `up`, the server ends the browser's TLS itself,
+for that hostname only, and serves the site as any website, knowing the person from their connect
+pass: there is no sign-in page, and the app gets `X-MagicPipes-User` and `X-MagicPipes-User-Id` as
+usual. `--public` and `--protected` are refused there, with the reason; asking nothing or
+`--private` gives this level, which `add`, `list` and `--json` show as `private` (with
+`"up_only": true` in `add --json`): "wiki is private: open https://wiki.home.example while
+magicpipes up is running." The same level under the base domain is `add 8080 --private`
+(`https://<name>.<base domain>`, through `up` only). Its certificate must come from
+somewhere that needs no public check, since nothing reaches the server under that name from
+outside: a `[tls.dns01]` wildcard, a `[[tls.authorities]]` domain or a certificate an administrator
+brought (otherwise `unsupported`, with the reason; the development CA vouches only for the server's
+own names). Its name is never sent to a public CA: if that certificate is removed later, the site's
+certificate shows as failed, with the reason, until there is another. Such a site accepts from other sites a link someone follows and nothing else (no
+frames, images, scripts or requests in the background), unless it was added with
+`--allow-cross-site`. A connection to it counts among the person's 64 through `up` and ends with
+their access: the pass expiring, signing out everywhere, a tag taken away.
+
+`magicpipes up` opens it: the website gets an address of its own in `127.77.0.0/16` and a listener,
+and each connection the browser makes is carried, still encrypted, to the server inside a
+connection made with the person's pass, as for a private port; the agent ends no TLS and holds no
+certificate. With administrator rights it gets its name, `https://wiki.home.example`, at port 443,
+and port 80 of that address answers on the computer itself with a redirect to the same path at
+`https://` (it never goes to the server, and the redirect names the website's hostname from the
+server's list, never the `Host` the request sent). Without names (`up --no-admin`, and on
+Windows), it still gets its address and a port of its own, but a browser can't open it there: it
+needs its name for TLS and its cookies, so `up` and `list` say "needs its name: run up without
+--no-admin, or tell your program the name", and `--json` has `"needs_name": true`; a program told
+the name (`curl --connect-to wiki.home.example:443:127.77.0.5:49152 https://wiki.home.example/`)
+works. If its certificate is from a `[[tls.authorities]]` domain, `up` says so once per authority,
+with the address of its certificate (`<server>/ca/<domain>.crt`), which the computer must trust for
+a browser to open the site without a warning; nothing is installed for you.
+
+```bash
+magicpipes add 5432 --tcp --hostname db.home.example       # under a private *.home.example assigned to you
+magicpipes add 3389 --rdp --hostname office.home.example --tag team:it
+```
+
+Its address is that hostname at the port `up` gives it, the app's own for TCP and UDP
+(`db.home.example:5432`), 22 for SSH, 3389 for RDP and 5900 for VNC (`office.home.example:3389`), in
+`add`, `list`, `status`, the tunnel's page and the Apps page, with nothing to open in a browser and
+no `ssh -J` line. An agent asks a server too old for this before sending it
+(`server_outdated`).
 
 * Opening a private tunnel in a browser without being signed in shows the sign-in page, then
   comes back to the same address. Signed in without a shared tag: an "access denied" page. API
@@ -1240,7 +1322,9 @@ $ ssh -J mp.example.com:2222 doug@dev-box
   rsync, git and port forwarding all work, the server holds no credentials for your machines, and it
   sees only encrypted traffic. Your `ssh` checks the machine's host key as it would anywhere, so the
   first connection asks about it. The gateway's own key is on the Account page.
-* **It's always private.** `--public` is refused. For a port anyone can reach, use `--tcp`.
+* **It's protected,** never public: `--public` is refused, and so is `--private`, since the
+  gateway reaches it. For a port anyone can reach, use `--tcp`; for one only `magicpipes up`
+  reaches, `--hostname` with a [private name](#your-own-hostnames).
 * **The gateway does nothing else.** It runs no commands and forwards nothing back in. Plain
   `ssh -p 2222 mp.example.com` lists the machines you can reach, and
   `ssh -p 2222 mp.example.com config >> ~/.ssh/config` makes plain `ssh dev-box` work. A machine you
@@ -1326,7 +1410,9 @@ have buttons of their own, since the browser keeps them.
 * **The machine's certificate is kept** the first time a desktop opens, and a different one is
   refused, since that would mean something is in between. After reinstalling Windows or changing
   its certificate, the tunnel's owner forgets the old one on the tunnel's page.
-* **It's always private.** `--public` is refused. For a port anyone can reach, use `--tcp`.
+* **It's protected,** never public: `--public` is refused, and so is `--private`, since the
+  browser reaches it. For a port anyone can reach, use `--tcp`; for one only `magicpipes up`
+  reaches, `--hostname` with a [private name](#your-own-hostnames).
 * **Access follows your account:** losing the tag, being disabled or signing out everywhere closes
   the desktop. Each person may have 8 open.
 * **With a Remote Desktop client**, run `magicpipes up` and connect the client to
@@ -1357,8 +1443,9 @@ VNC viewers reach it at studio.t.example.com:5900 while magicpipes up runs on th
 * **No certificate is kept,** since VNC servers rarely have one. Classic VNC passwords are at most 8
   characters and weak against anyone who sees the exchange; a server with its own user accounts
   (VeNCrypt) is better.
-* **It's always private,** and access follows your account as for RDP. Desktops of both kinds count
-  toward the 8 each person may have open. Opened desktops appear in the audit log as `vnc.desktop`.
+* **It's protected,** as for RDP (`--public` and `--private` refused), and access follows your
+  account. Desktops of both kinds count toward the 8 each person may have open. Opened desktops
+  appear in the audit log as `vnc.desktop`.
 * **With a VNC viewer** (TigerVNC, RealVNC, macOS Screen Sharing), run `magicpipes up` and connect
   it to `studio.t.example.com`.
 
@@ -1432,11 +1519,12 @@ Tunnel active in background. Private: only you, people with dev can reach it, at
 
 `magicpipes up` reaches every app you may open from your computer, each at an address of its own
 and, with administrator rights, at its usual port and under its name (macOS and Linux; on Windows,
-only `--no-admin` for now): the private TCP and UDP tunnels, SSH machines and remote desktops shared with you,
-whoever published them. The server says which those are, their ports, and the domain their names
-are under, which is the list the Apps page shows. The agent does the reaching, beside publishing
-your tunnels; `up` starts it if it isn't running (on a computer that was never enrolled too) and
-stays attached to it:
+only `--no-admin` for now): the private TCP and UDP tunnels, private websites, SSH machines and
+remote desktops shared with you, whoever published them. The server says which those are, their
+ports, and the name of each: under the server's domain, or under a [private
+name](#your-own-hostnames) such as `db.home.example`. That is the list the Apps page shows. The
+agent does the reaching, beside publishing your tunnels; `up` starts it if it isn't running (on a
+computer that was never enrolled too) and stays attached to it:
 
 ```console
 $ magicpipes up
@@ -1457,15 +1545,20 @@ psql -h db.t.example.com -U me mydb     # in another terminal: no port to rememb
 ssh nas.t.example.com                   # an SSH machine, with your key on your account
 ```
 
-* **Names only narrow the list**: `magicpipes up db office-pc` reaches just those (a name, or the
-  name under the domain). A name you can't reach stops `up` before anything is set up
+* **Names only narrow the list**: `magicpipes up db office-pc` reaches just those (a tunnel's
+  name, or an app's hostname in full, such as `db.home.example`). A name you can't reach stops `up` before anything is set up
   (`not_found`), and so does one with a port (`invalid_name`): ports are the server's to say. Web
   apps open in a browser instead, from the Apps page. At most 256 apps at once.
-* **The domain is approved once.** The first `up` that makes names shows the domain the server
-  says its names are under and asks; the answer is kept for that server (`--domain` gives it
-  without asking, for scripts). If the server later names another domain, `up` refuses
-  (`domain_not_approved`) until you approve that one. Names are only ever made under the approved
-  domain, and every name is one label under it.
+* **Each domain is approved once.** The first `up` that makes names under a domain (the server's,
+  or a private name's such as `home.example`) shows it and asks; the answer is kept for that
+  server, up to 16 domains (`--domain`, which may be repeated, gives them without asking, for
+  scripts). Apps under a domain you didn't approve are left out, with a line giving the command
+  that approves it; with none approved at all, `up` stops (`domain_not_approved`). One run asks
+  about at most 16 domains, however many the server lists. While `up` runs, a new domain is never
+  approved: its apps are left out, saying so once, until the next `up`. An approved domain stays
+  approved until it is taken out of `~/.magicpipes/addresses.json` by hand: there's no command that
+  forgets one.
+  Names are only ever made under approved domains, and every name is one label under one of them.
 * **The list is kept current.** While `up` runs, the agent reads it again every 30 seconds, and at
   once (at most every 10 seconds) when a connection is refused: an app shared with you appears,
   with its address, name and listener, and one taken away closes, each with a line saying so, while
@@ -1488,9 +1581,11 @@ ssh nas.t.example.com                   # an SSH machine, with your key on your 
   rather than going without them. An API token given to `up` there is exposed to other local
   users (see the Windows warning under "Get the binaries"); signing in through the browser isn't.
 * **`--json`** prints one line, then keeps running:
-  `{"server", "domain", "signed_in", "as", "apps": [{"name", "kind", "address", "port",
-  "hostname", "online", "title"}]}`. `domain` is `null` and `hostname` is left out when there are
-  no names; `title` is there when the tunnel has one; `as` is the account's email (left out when
+  `{"server", "domain", "domains", "signed_in", "as", "apps": [{"name", "kind", "address", "port",
+  "hostname", "host", "online", "title"}]}`. `domains` are the approved domains names are made
+  under, and `domain` the first of them; `host` is the app's name as the server gives it, and
+  `hostname` that name when it was written on this computer. `domain` is `null`, `domains` empty and
+  `hostname` left out when there are no names; `title` is there when the tunnel has one; `as` is the account's email (left out when
   signed in with the admin token). Without names, every line of the text output starts with the
   app's name.
 * **Signing in.** The first time, `up` shows an address and a code, and opens the address in a
@@ -1610,6 +1705,13 @@ them).
 A tunnel whose certificate comes from one of the server's own certificate authorities also has
 `"authority": "exhub.internal"`, that CA's domain.
 
+`"visibility"` (in `add --json`, `list --json` and the API's tunnel and Apps JSON) is `"public"`,
+`"protected"` or `"private"`, as [Public, protected and private](#public-protected-and-private)
+says; before step 15d a protected tunnel read `"private"`. A website reached only through `up` also
+has `"up_only": true`. In `up --json` and under `up` in `list --json`, a website that has no name
+there (`--no-admin`, Windows) has `"needs_name": true` beside its `address` and `port`, and one
+whose certificate is from a server authority has `"authority"`, that authority's domain.
+
 On failure:
 
 ```json
@@ -1628,6 +1730,7 @@ On failure:
 | 7 | `tls_failed`, `tls_timeout` | Certificate not ready |
 | 8 | `probe_failed` | Public URL did not reach the application |
 | 9 | `release_unreachable`, `release_invalid`, `upgrade_not_possible`, `upgrade_failed` | `--upgrade`: no release to be read, one whose signature or checksum doesn't match (nothing installed), an install that can't replace itself (a package manager or a container owns it, its directory isn't writable, or the build trusts no release key), or a new version that didn't take over (the old one carries on, its binary back) |
+| 129, 130, 143 | | `magicpipes up` stopped by SIGHUP, Ctrl+C or SIGTERM before the apps were up (128 and the signal's number, as a shell reports it); stopped once they are up, `up` exits 0 |
 
 `name_conflict`: one of your own tunnels already uses the name for another target. `name_taken`:
 another machine's agent owns it, or it is kept for whoever had it until lately. `busy`: the local agent is in the middle of a conflicting operation.
@@ -1785,7 +1888,7 @@ answer `403 forbidden` to members.
 | POST | `/api/v1/enroll` | Exchange an enrollment token for agent credentials (used by `login`) |
 | GET | `/api/v1/me` | `{"kind": "admin_token"}` or `{"kind": "user", "user": {...}}` |
 | GET | `/api/v1/shared` | Tunnels you can reach but don't manage (`name`, `public_url`, `kind`, `visibility`, `owner_email`) |
-| GET | `/api/v1/apps` | `{"domain", "as", "apps": [...]}`: everything you may open, as Apps shows it: `name`, `title`, `description`, `kind`, `category` (`web`, `files`, `terminal`, `desktop`, `port`), `url` (what opens it in a browser) or `command` (what to copy: for a private TCP or UDP tunnel, its address), `needs_link`, `status` (`ok`, `offline`, `app_unreachable`, `port_closed`), `mine`, `visibility`, `owner_email`, `reach` (whether `magicpipes up` reaches it) and `port` (where it does, when the app has one). `domain` is the base domain the names are under; `as` is whom the list is for (the account's email; left out for the admin token). Takes an API token or a connect pass (used by `up`), and answers with `X-MagicPipes-Protocol` |
+| GET | `/api/v1/apps` | `{"domain", "as", "apps": [...]}`: everything you may open, as Apps shows it: `name`, `title`, `description`, `kind`, `category` (`web`, `files`, `terminal`, `desktop`, `port`), `url` (what opens it in a browser) or `command` (what to copy: for a private TCP or UDP tunnel, or anything on a private name, its address; such an app has no `url`), `needs_link`, `status` (`ok`, `offline`, `app_unreachable`, `port_closed`), `mine`, `visibility`, `owner_email`, `reach` (whether `magicpipes up` reaches it), `port` (where it does, when the app has one) and `host` (its hostname: `<name>.<domain>`, or a [private name](#your-own-hostnames), whose first label needn't be the name; only for a client that sends `X-MagicPipes-Protocol: 16` or more, and for one that sends less or nothing, `reach` is `false` for an app on a private name; a [private website](#your-own-hostnames) has `reach: true` and `port` 443 for a client that sends 17 or more, and `reach: false` for one that sends less). `domain` is the base domain; `as` is whom the list is for (the account's email; left out for the admin token). Takes an API token or a connect pass (used by `up`), and answers with `X-MagicPipes-Protocol` |
 | PATCH | `/api/v1/agents/{id}` | `{"tags"?, "replicas"?}`; a service agent's tags (administrators); `replicas`: several runs of the machine may serve at once, each the tunnels it registered (whoever manages it). Turning it off keeps the newest run |
 | GET | `/api/v1/tags` | `{"tags": [{"name", "description", "access", "created_at"}]}` (administrators; personal tags not listed) |
 | POST | `/api/v1/tags` | 201; body `{"name", "description"?, "access"?}` (`access` defaults to true; `user:` names are reserved) |
@@ -1795,8 +1898,8 @@ answer `403 forbidden` to members.
 | DELETE | `/api/v1/tag-rules/{id}` | 204; whoever held its tag only through it loses it |
 | DELETE | `/api/v1/tag-rules/{id}/binding` | 204; a GitHub rule holds to no ids again, and whoever held its tag only through it loses it; the next matching sign-in binds it |
 | DELETE | `/api/v1/tags/{name}` | 204; removes it from every user, agent and tunnel |
-| GET | `/api/v1/hostnames` | `{"hostnames": [{"hostname", "owner_user_id"?, "owner_email"?, "agent_id"?, "agent_name"?, "tunnel"?, "tunnels"?, "tls", "authority"?, "created_at"}]}` (administrators: all; others: those assigned to them). A wildcard (`*.example.com`) lists the tunnels under it in `tunnels`, and `tls` is the worst of theirs; `authority` is the `[[tls.authorities]]` domain whose CA issues its certificates |
-| POST | `/api/v1/hostnames` | 201; body `{"hostname", "owner_user_id"? \| "agent_id"?}` (exactly one; administrators). `hostname` is an exact name or a wildcard `*.domain` |
+| GET | `/api/v1/hostnames` | `{"hostnames": [{"hostname", "owner_user_id"?, "owner_email"?, "agent_id"?, "agent_name"?, "tunnel"?, "tunnels"?, "tls", "authority"?, "created_at"}]}` (administrators: all; others: those assigned to them), and `"private": true` for a [private](#your-own-hostnames) one, whose `tls` is `none`. A wildcard (`*.example.com`) lists the tunnels under it in `tunnels`, and `tls` is the worst of theirs; `authority` is the `[[tls.authorities]]` domain whose CA issues its certificates |
+| POST | `/api/v1/hostnames` | 201; body `{"hostname", "owner_user_id"? \| "agent_id"?, "private"?}` (exactly one of the first two; administrators). `hostname` is an exact name or a wildcard `*.domain`; `private` (default `false`, set now or never) makes it reached only through `magicpipes up` |
 | DELETE | `/api/v1/hostnames/{hostname}` | 204; deletes the tunnels it allowed |
 | GET | `/api/v1/held-names` | `{"held_names": [{"name", "hostname", "holder_user_id"? \| "holder_agent_id"?, "holder_email"?, "holder_agent_name"?, "was_private", "released_at", "held_until"}], "total"}`: names of removed tunnels kept for whoever had them, the 500 removed latest (administrators) |
 | DELETE | `/api/v1/held-names/{name}` | 204; releases a kept name, so anyone may take it and it may be public (administrators) |
@@ -1806,7 +1909,7 @@ answer `403 forbidden` to members.
 | POST | `/api/v1/passes` | 201 `{"pass", "expires_at"}`: a connect pass for 8 hours, or until your API token expires if that is sooner, for the token's user (used by `up`) |
 | POST | `/api/v1/passes/device` | Starts a browser-approved sign-in for `magicpipes up`; body `{"machine"}` |
 | POST | `/api/v1/probes` | `{"kept": n}`; body `{"results": [{"tunnel", "ok", "said"?}]}`, at most 200: what `magicpipes probe` found from outside. Results for tunnels you don't manage are left out |
-| GET | `/api/v1/connect/{name}` | With a connect pass: `{"name", "kind", "online"}` for a private TCP or UDP tunnel, an SSH machine or a remote desktop you can reach, else 404; with `Upgrade: magicpipes-connect/1`, a connection to it (used by `up`) |
+| GET | `/api/v1/connect/{name}` | With a connect pass: `{"name", "kind", "online"}` for a private TCP or UDP tunnel, an SSH machine, a remote desktop or a [private website](#your-own-hostnames) you can reach, else 404; with `Upgrade: magicpipes-connect/1`, a connection to it (used by `up`): for a website, TLS to its hostname inside, then HTTP/1.1 |
 | GET | `/api/v1/users` | `{"users": [...]}`: every account for administrators, your own for members |
 | POST | `/api/v1/users` | 201 `{"user", "password"?}`; body `{"email", "display_name"?, "role"?, "password"?, "sign_in"?}`. Without `password` one is generated and returned once. `"sign_in": "sso"` makes an account with no password, which the first single sign-on through a provider with `link_by_email` (or the proxy) opens; `400 invalid_request` with a `password`, or where no provider would open it. `409 email_taken` if the email has an account |
 | GET | `/api/v1/users/{id}` | One user |
@@ -1884,9 +1987,11 @@ the server is, so they can't see a problem in DNS or a firewall in front of it.
 wherever it runs, the way a visitor reaches it: through DNS, firewalls, a proxy in front of the
 server, and the certificate visitors get. HTTP tunnels get `GET <--probe-path>` (any answer counts)
 and public TCP ports have to connect; other kinds go through the management address or the SSH
-gateway rather than an address of their own, and tunnels with `--no-check` are left alone. It
-reports to the server, and the tunnel's page shows the last result. Run it on another network, on a
-schedule, with an API token:
+gateway rather than an address of their own, and tunnels with `--no-check` are left alone, as are
+those reached only through `magicpipes up` (`"up_only": true` in the tunnel list), whose address
+answers nobody outside on purpose; the server ignores results for them. It reports to the server,
+and the tunnel's page shows the last result. Run it on another network, on a schedule, with an API
+token:
 
 ```sh
 # crontab on a machine outside the server's network

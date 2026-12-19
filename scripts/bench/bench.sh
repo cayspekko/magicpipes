@@ -598,6 +598,29 @@ suite_up() {
     reach_mb 10s_after_down
   fi
 
+  # A private website (15d-3), through up: each connection is the browser's TLS inside a connect
+  # upgrade, which the server ends. Beside it, the same application as a public website on the
+  # public listener (R's web2) and as a private port (db, above). Builds without it skip these.
+  if "$BIN/magicpipes" add --help 2>/dev/null | grep -q -e '--protected'; then
+    add "$APP" --private --name site
+    grep -q '"up_only": true' add.out || fail "the website isn't private" add.out
+    start_up site
+    read -r host port < <(up_at site)
+    local through=(--port "$port" --host "$host" --sni site.t.test --ca "$CA")
+    for t in "small_c16 rps --conc 16" "new_connections_c16 rps --conc 16 --close" "download_1 mb_s --conc 1 --path /big/2048" \
+      "download_4 mb_s --conc 4 --path /big/2048"; do
+      read -r name key args <<< "$t"
+      # shellcheck disable=SC2086
+      printf 'test=site_up_%s key=%s ' "$name" "$key"
+      # shellcheck disable=SC2086
+      "$LOAD" "${through[@]}" --secs "$SECS" $args
+      sleep 1
+      # shellcheck disable=SC2086
+      measure "site_public_$name" "$key" web2.t.test $args
+    done
+    stop_up
+  fi
+
   # Many apps: the same application, behind as many private tunnels.
   local names=(db) i
   for i in $(seq 1 $((most - 1))); do

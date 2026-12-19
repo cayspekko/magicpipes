@@ -4,8 +4,9 @@
 //! For each server, by tunnel name: the app's address in `127.77.0.0/16` and a port above 1024 of
 //! its own (where the client listens itself: without administrator rights, on Linux behind the
 //! redirect table, and for a TCP or UDP app whose usual port nobody gave). Addresses are unique
-//! across servers, since they share one hosts file and one range. Also, per server, the domain the
-//! person approved for names; and whether a redirect table may be left, which only root can see.
+//! across servers, since they share one hosts file and one range. Also, per server, the domains the
+//! person approved for names (up to [`MAX_DOMAINS`]: its base domain, and those of private names);
+//! and whether a redirect table may be left, which only root can see.
 //!
 //! The file is only ever a convenience: missing or unreadable, it starts again empty; entries that
 //! don't make sense are dropped; fields it doesn't know are ignored.
@@ -15,7 +16,7 @@ use std::net::Ipv4Addr;
 
 use serde::{Deserialize, Serialize};
 
-use super::rules::{self, FIRST_APP, MAX_APPS, MIN_OWN_PORT};
+use super::rules::{self, FIRST_APP, MAX_APPS, MAX_DOMAINS, MIN_OWN_PORT};
 
 /// Where the client picks an app's own port: above the privileged ports and below the ephemeral
 /// ranges (Linux's starts at 32768, macOS's at 49152), so an outgoing connection never holds it.
@@ -37,9 +38,13 @@ pub struct Spot {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Server {
-    /// The domain names are made under, as the person typed it.
+    /// The first of `domains`: all a version before private names reads (and writes), so it keeps
+    /// finding the domain it approved, and this version finds it in a file that one wrote.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub domain: Option<String>,
+    /// The domains names are made under, as the person approved them, in the order they were.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub domains: Vec<String>,
     #[serde(default)]
     pub apps: BTreeMap<String, Spot>,
 }
@@ -67,7 +72,14 @@ impl Book {
         let (mut addresses, mut ports) = (HashSet::new(), HashSet::new());
         let mut count = 0;
         for server in book.servers.values_mut() {
-            server.domain = server.domain.take().filter(|d| rules::valid_domain(d));
+            let mut approved: Vec<String> = Vec::new();
+            for d in server.domain.take().into_iter().chain(std::mem::take(&mut server.domains)) {
+                if approved.len() < MAX_DOMAINS && rules::valid_domain(&d) && !approved.contains(&d) {
+                    approved.push(d);
+                }
+            }
+            server.domain = approved.first().cloned();
+            server.domains = approved;
             server.apps.retain(|name, spot| {
                 let keep = count < MAX_APPS
                     && magicpipes_core::names::validate(name).is_ok_and(|n| &n == name)
@@ -80,7 +92,7 @@ impl Book {
                 keep
             });
         }
-        book.servers.retain(|_, s| s.domain.is_some() || !s.apps.is_empty());
+        book.servers.retain(|_, s| !s.domains.is_empty() || !s.apps.is_empty());
         book
     }
 
@@ -90,27 +102,31 @@ impl Book {
         Ok(())
     }
 
-    /// The domain approved for `server`'s names, if any.
+    /// The domains approved for `server`'s names, in the order they were.
     #[cfg(test)]
-    pub fn domain(&self, server: &str) -> Option<&str> {
-        self.servers.get(server).and_then(|s| s.domain.as_deref())
+    pub fn domains(&self, server: &str) -> &[String] {
+        self.servers.get(server).map_or(&[], |s| s.domains.as_slice())
     }
 
-    /// The domain this run makes names under: the one typed, which is also its approval, or the one
-    /// approved before. A domain other than the approved one needs `--domain` (`explicit`), so a
-    /// name typed in full by mistake can't move every name.
-    pub fn pin_domain(&mut self, server: &str, typed: Option<&str>, explicit: bool) -> Result<Option<String>, String> {
+    /// Keeps `approved` for `server`'s names, beside those approved before. Refused, keeping
+    /// nothing new, past [`MAX_DOMAINS`] for the server, or for a domain names can't be made under.
+    pub fn approve(&mut self, server: &str, approved: &[String]) -> Result<(), String> {
         let entry = self.servers.entry(server.to_string()).or_default();
-        match (typed, entry.domain.as_deref()) {
-            (None, kept) => Ok(kept.map(str::to_string)),
-            (Some(new), Some(kept)) if new != kept && !explicit => Err(format!(
-                "names for {server} end in {kept}; to make them under {new} from now on, say so with --domain {new}"
-            )),
-            (Some(new), _) => {
-                entry.domain = Some(new.to_string());
-                Ok(Some(new.to_string()))
+        let mut domains = entry.domains.clone();
+        for d in approved {
+            if !rules::valid_domain(d) {
+                return Err(format!("{d:?} isn't a domain names can be made under"));
+            }
+            if !domains.contains(d) {
+                domains.push(d.clone());
             }
         }
+        if domains.len() > MAX_DOMAINS {
+            return Err(format!("at most {MAX_DOMAINS} domains are kept for {server}'s names"));
+        }
+        entry.domain = domains.first().cloned();
+        entry.domains = domains;
+        Ok(())
     }
 
     /// `name`'s place, from `server`, given one if it has none yet. `free` says whether a port is
@@ -221,7 +237,7 @@ mod tests {
         }, "version": 9}"#;
         let book = Book::parse(Some(text));
         assert_eq!(book.servers.len(), 1, "a server with nothing usable left is dropped");
-        assert_eq!(book.domain("https://a"), Some("t.example.com"));
+        assert_eq!(book.domains("https://a"), ["t.example.com"]);
         assert_eq!(book.servers["https://a"].apps.keys().collect::<Vec<_>>(), ["db"]);
     }
 
@@ -250,17 +266,37 @@ mod tests {
         assert_eq!(parsed.servers[S].apps.len(), MAX_APPS);
     }
 
+    /// Several domains per server, in the order approved; a file of the version before (one
+    /// `domain`) reads as its one domain, and a file this version writes still says the first as
+    /// `domain`, for that version.
     #[test]
-    fn the_domain_is_pinned_per_server() {
+    fn domains_are_kept_per_server() {
         let mut book = Book::parse(None);
-        assert_eq!(book.pin_domain(S, None, false), Ok(None));
-        assert_eq!(book.pin_domain(S, Some("t.example.com"), false), Ok(Some("t.example.com".into())), "typed: approved");
-        assert_eq!(book.pin_domain(S, None, false), Ok(Some("t.example.com".into())), "remembered");
-        assert_eq!(book.pin_domain(S, Some("t.example.com"), false), Ok(Some("t.example.com".into())));
-        let e = book.pin_domain(S, Some("evil.example.org"), false).unwrap_err();
-        assert!(e.contains("--domain evil.example.org") && e.contains("t.example.com"), "{e}");
-        assert_eq!(book.domain(S), Some("t.example.com"), "unchanged by a refusal");
-        assert_eq!(book.pin_domain(S, Some("u.example.com"), true), Ok(Some("u.example.com".into())), "with --domain");
-        assert_eq!(book.pin_domain("https://other", None, false), Ok(None), "per server");
+        assert!(book.domains(S).is_empty());
+        let d = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        book.approve(S, &d(&["t.example.com"])).unwrap();
+        book.approve(S, &d(&["home.example", "t.example.com"])).unwrap();
+        assert_eq!(book.domains(S), d(&["t.example.com", "home.example"]), "in the order approved, none twice");
+        assert!(book.domains("https://other").is_empty(), "per server");
+        let text = serde_json::to_string(&book).unwrap();
+        let written: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(written["servers"][S]["domain"], "t.example.com", "what the version before reads");
+        assert_eq!(Book::parse(Some(&text)).domains(S), d(&["t.example.com", "home.example"]));
+        // What the version before wrote.
+        let old = r#"{"servers":{"https://mp.example.com":{"domain":"t.example.com","apps":{}}}}"#;
+        assert_eq!(Book::parse(Some(old)).domains(S), d(&["t.example.com"]));
+        // At most 16, each one names can be made under: past that, nothing new is kept.
+        let many: Vec<String> = (0..MAX_DOMAINS - 2).map(|i| format!("d{i}.example")).collect();
+        book.approve(S, &many).unwrap();
+        assert_eq!(book.domains(S).len(), MAX_DOMAINS);
+        assert!(book.approve(S, &d(&["one-more.example"])).unwrap_err().contains("at most 16"));
+        assert!(book.approve(S, &d(&["com"])).is_err() && book.domains(S).len() == MAX_DOMAINS);
+        assert!(book.approve(S, &d(&["home.example"])).is_ok(), "approved before: nothing new");
+        // A file with more, or odd ones, keeps the first 16 that make sense.
+        let odd: Vec<String> = ["1.2.3.4", "t.example.com", "t.example.com"].iter().map(|s| s.to_string()).chain((0..20).map(|i| format!("e{i}.example"))).collect();
+        let text = serde_json::json!({ "servers": { S: { "domain": "Bad Domain", "domains": odd, "apps": {} } } }).to_string();
+        let parsed = Book::parse(Some(&text));
+        assert_eq!((parsed.domains(S).len(), parsed.domains(S)[0].as_str()), (MAX_DOMAINS, "t.example.com"));
+        assert_eq!(parsed.servers[S].domain.as_deref(), Some("t.example.com"));
     }
 }

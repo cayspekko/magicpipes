@@ -5,7 +5,7 @@
 //! close; open ones show on the Health page, in the navigation's count and on the pages they
 //! concern, to whoever may manage what they're about (`authorize`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use magicpipes_core::proto::PROTOCOL_VERSION;
 use magicpipes_core::{rfc3339, secret};
@@ -436,7 +436,7 @@ pub fn judge(f: &Facts) -> Vec<Finding> {
 impl ControlPlane {
     /// Judges this sample ([`judge`]), and keeps what changed.
     pub(super) fn judge(&self, now: i64) {
-        let (mut machines, mut tunnels, ports) = {
+        let (mut machines, mut tunnels, ports, up_only) = {
             let mut st = self.state.lock().unwrap();
             let orders: HashMap<String, usize> = st
                 .cert_orders
@@ -480,7 +480,9 @@ impl ControlPlane {
                 })
                 .collect();
             let used = st.tunnels.values().filter(|t| t.row.public_port.is_some()).count();
-            (machines, tunnels, self.cfg.port_range().map(|r| (used, r.len())))
+            // Reached only through `up`: nothing from outside counts for them.
+            let up_only: HashSet<String> = st.tunnels.values().filter(|t| st.up_only(&self.cfg.base_domain, &t.row)).map(|t| t.row.id.clone()).collect();
+            (machines, tunnels, self.cfg.port_range().map(|r| (used, r.len())), up_only)
         };
         let started = {
             let history = self.history.lock().unwrap();
@@ -500,7 +502,7 @@ impl ControlPlane {
         }
         {
             let mut outside = self.outside.lock().unwrap();
-            outside.keep(|id| tunnels.iter().any(|t| t.id == id));
+            outside.keep(|id| !up_only.contains(id) && tunnels.iter().any(|t| t.id == id));
             for t in &mut tunnels {
                 t.outside = outside.failing(&t.id, now);
             }

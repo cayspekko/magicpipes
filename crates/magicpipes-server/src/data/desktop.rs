@@ -62,13 +62,14 @@ enum Refusal {
     Offline = 503,
 }
 
-/// The tunnel's route, if the person may still use it as a desktop of this kind.
+/// The tunnel's route, if the person may still use it as a desktop of this kind. Never one reached
+/// only through `magicpipes up` (a private name's).
 fn admitted<'t>(table: &'t RouteTable, o: &Opening, kind: Kind) -> Option<&'t Arc<Route>> {
     let user = table.users.get(&o.user_id).filter(|u| crate::tunnel_auth::outlives(o.signed_in_at, u.valid_after))?;
     table
         .by_connect
         .get(&o.name)
-        .filter(|(k, r)| *k == kind && r.tunnel_id == o.tunnel_id && r.access.admits(&user.principal, o.client))
+        .filter(|(k, r)| *k == kind && !r.up_only && r.tunnel_id == o.tunnel_id && r.access.admits(&user.principal, o.client))
         .map(|(_, r)| r)
 }
 

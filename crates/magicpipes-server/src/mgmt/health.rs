@@ -297,7 +297,8 @@ pub(super) fn check_field(t: &crate::control::TunnelView, check: Option<&CheckRe
 /// What a tunnel's page says about `magicpipes probe`'s checks of its public address: `None` for
 /// a tunnel the probe doesn't check (one without an address of its own, or with checks off).
 pub(super) fn outside_field(t: &crate::control::TunnelView, last: Option<&OutsideResult>, now: i64) -> Option<String> {
-    if !t.checks || !(t.kind.is_http() || (t.kind.has_port() && t.kind != magicpipes_core::proto::Kind::Udp && t.public_port.is_some())) {
+    // Reached only through `up`, its address answers nobody outside, on purpose.
+    if !t.checks || t.up_only || !(t.kind.is_http() || (t.kind.has_port() && t.kind != magicpipes_core::proto::Kind::Udp && t.public_port.is_some())) {
         return None;
     }
     Some(match last {
@@ -594,6 +595,35 @@ pub(super) fn ago(secs: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A website reached only through `magicpipes up` has no "From outside" row: nobody outside
+    /// reaches it, on purpose. A protected one has it, checked or not.
+    #[tokio::test]
+    async fn only_what_is_reached_from_outside_is_checked_from_outside() {
+        use magicpipes_core::proto::{RegisterTunnel, Visibility};
+        let f = crate::control::tests::fixture();
+        let a = f.agent("a");
+        let site = |name: &str, visibility| RegisterTunnel {
+            id: None,
+            name: Some(name.into()),
+            target: "http://127.0.0.1:3000".into(),
+            kind: Default::default(),
+            remote_port: None,
+            allow: vec![],
+            visibility: Some(visibility),
+            tags: vec![],
+            hostname: None,
+            checks: None,
+            check_path: None,
+            cross_site: None,
+        };
+        let view = |name: &str, visibility| {
+            let id = f.cp.register(&a, None, &site(name, visibility)).unwrap().id;
+            f.cp.tunnel(&crate::authz::Principal::AdminToken, &id).unwrap()
+        };
+        assert!(outside_field(&view("notes", Visibility::Private), None, 0).is_some_and(|f| f.contains("magicpipes probe")));
+        assert_eq!(outside_field(&view("wiki", Visibility::ClientOnly), None, 0), None);
+    }
 
     #[test]
     fn numbers_read_well() {

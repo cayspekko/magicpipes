@@ -865,7 +865,8 @@ impl Drop for App {
 /// HTTP app: `GET /` -> "hello from app", `POST /echo` streams the body back,
 /// `GET /stream` sends "first" then waits for `release` before "second",
 /// `GET /status/401` -> 401, `GET /conn` -> the number of the TCP connection it came on,
-/// `GET /headers` -> the names of the request's headers, anything else -> 404.
+/// `GET /headers` -> the names of the request's headers, `GET /forwarded` -> its X-Forwarded-For,
+/// anything else -> 404.
 pub async fn http_app(release: Arc<tokio::sync::Notify>) -> App {
     http_app_on(tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap(), release)
 }
@@ -907,6 +908,10 @@ fn http_app_on(listener: tokio::net::TcpListener, release: Arc<tokio::sync::Noti
                                 let h = |n: &str| req.headers().get(n).map(|v| v.to_str().unwrap().to_string()).unwrap_or_default();
                                 let body = format!("user={} id={} cookie={}", h("x-magicpipes-user"), h("x-magicpipes-user-id"), h("cookie"));
                                 Response::new(Full::new(Bytes::from(body)).map_err(|never| match never {}).boxed())
+                            }
+                            ("GET", "/forwarded") => {
+                                let xff = req.headers().get_all("x-forwarded-for").iter().map(|v| v.to_str().unwrap_or("?").to_string()).collect::<Vec<_>>().join(" | ");
+                                Response::new(Full::new(Bytes::from(xff)).map_err(|never| match never {}).boxed())
                             }
                             ("GET", "/headers") => {
                                 let names: Vec<&str> = req.headers().keys().map(|k| k.as_str()).collect();

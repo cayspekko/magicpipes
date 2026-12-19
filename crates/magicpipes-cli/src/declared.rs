@@ -212,5 +212,27 @@ mod tests {
         assert_eq!(err("8080 --name a --allow-any"), "tunnels.txt, line 1: --remote-port, --allow-cidr and --allow-any can only be used with --tcp or --udp");
         assert!(err("8080 --name 'a").contains("isn't closed"));
         assert!(err("--serve /no/such/dir --name a").starts_with("tunnels.txt, line 1: cannot serve /no/such/dir"));
+        // A port at a private name (15d), and nothing public with it.
+        let got = parse("5432 --tcp --hostname db.home.example
+", "tunnels.txt").unwrap();
+        assert_eq!((got[0].label.as_str(), got[0].req.kind, got[0].req.hostname.as_deref()), ("db.home.example", Kind::Tcp, Some("db.home.example")));
+        assert!(err("5432 --tcp --hostname db.home.example --allow-any").contains("is private, reached with magicpipes up"));
+        // The words (15d-3): a line is typed words, so `--private` on a website is only through
+        // `magicpipes up` now, `--protected` is behind a sign-in, and a `--tag` alone keeps the level.
+        let got = parse("8081 --name admin --private
+8082 --name wiki --protected
+8083 --name docs --tag team:a
+5432 --tcp --name db --private
+", "t").unwrap();
+        let asked: Vec<(Option<Visibility>, bool)> = got.iter().map(|d| (d.req.visibility, d.req.protected)).collect();
+        let private = Some(Visibility::Private);
+        assert_eq!(asked, [(Some(Visibility::ClientOnly), false), (private, true), (private, false), (private, false)]);
+        assert!(err("5432 --tcp --name db --protected").contains("a --tcp or --udp port can't show one: use --private"));
+        assert!(err("22 --ssh --hostname box.home.example --protected").contains("leave out --public, --protected"));
+        // An SSH machine or a desktop is private only at a private name: the gateway and the
+        // browser reach it otherwise.
+        assert!(err("22 --ssh --name box --private").contains("use --protected, or --hostname"));
+        let got = parse("22 --ssh --name box --protected\n3389 --rdp --name pc --tag team:a\n5900 --vnc --hostname pi.home.example --private\n", "t").unwrap();
+        assert_eq!(got.len(), 3);
     }
 }

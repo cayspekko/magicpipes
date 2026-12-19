@@ -1339,6 +1339,356 @@ async fn up_reaches_what_the_apps_list_gives_a_pass() {
     env.cli_ok(&["agent", "stop"]).await;
 }
 
+/// Private names (phase 15d): an administrator registers two private wildcards for Ann, and her
+/// machine serves a TCP app under one and a UDP app with the same first label under the other, an
+/// SSH machine and a VNC desktop. `up` reaches each at its own name; `list` and `status` say so; a
+/// client older than protocol 16 isn't offered them; nothing else answers for them: not the public
+/// listeners, the SSH gateway, a browser terminal or a browser desktop.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn private_names_lead_to_apps_only_through_up() {
+    let gateway = common::free_port();
+    let (env, token, echo, dns) = two_private_apps_with(&format!("[ssh]\nlisten = \"127.0.0.1:{gateway}\"\n")).await;
+    let admin = env.admin_token();
+    let (_, users) = env.api("GET", "/api/v1/users", Some(&admin)).await;
+    let ann_id = users["users"].as_array().unwrap().iter().find(|u| u["email"] == "ann@example.com").unwrap()["id"].as_str().unwrap().to_string();
+    for wildcard in ["*.home.example", "*.lab.example"] {
+        let body = serde_json::json!({ "hostname": wildcard, "owner_user_id": ann_id, "private": true });
+        let (s, v) = env.api_json("POST", "/api/v1/hostnames", Some(&admin), body).await;
+        assert_eq!((s, v["private"].as_bool(), v["tls"].as_str()), (StatusCode::CREATED, Some(true), Some("none")), "{v}");
+    }
+    // A port on a private name is private and nothing else; a name not registered isn't there.
+    let out = env.cli(&["add", &echo.port.to_string(), "--tcp", "--hostname", "pg.home.example", "--public", "--json"]).await;
+    assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("magicpipes up"), "{out:?}");
+    let out = env.cli(&["add", &echo.port.to_string(), "--tcp", "--hostname", "pg.elsewhere.example", "--json"]).await;
+    assert_eq!(last_json(&out)["error"]["code"].as_str(), Some("not_found"), "{out:?}");
+    // A website there may not be public, and needs a certificate that takes no public check, which
+    // the development CA can't give (15d-2; `a_private_website_answers_only_through_up` has the rest).
+    let out = env.cli(&["add", &echo.port.to_string(), "--hostname", "www.home.example", "--public", "--no-verify", "--json"]).await;
+    assert_eq!(last_json(&out)["error"]["code"].as_str(), Some("invalid_request"), "{out:?}");
+    let out = env.cli(&["add", &echo.port.to_string(), "--hostname", "www.home.example", "--no-verify", "--json"]).await;
+    assert_eq!(last_json(&out)["error"]["code"].as_str(), Some("unsupported"), "{out:?}");
+
+    let pg = add_json(&env, &[&echo.port.to_string(), "--tcp", "--hostname", "pg.home.example"]).await;
+    assert_eq!((pg["name"].as_str(), pg["visibility"].as_str()), (Some("pg"), Some("private")), "{pg}");
+    assert_eq!(pg["public_url"].as_str(), Some(format!("pg.home.example:{}", echo.port).as_str()), "{pg}");
+    // The same first label under the other domain: a name of its own, since `pg` is taken.
+    let lab = add_json(&env, &[&dns.port.to_string(), "--udp", "--hostname", "pg.lab.example"]).await;
+    let lab_name = lab["name"].as_str().unwrap().to_string();
+    assert!(lab_name != "pg" && lab["public_url"].as_str() == Some(format!("pg.lab.example:{}", dns.port).as_str()), "{lab}");
+    // A label no tunnel may be named is a hostname like any other under a private domain: `www`
+    // gets a made-up name and `up` gives it its hostname.
+    let www = add_json(&env, &[&echo.port.to_string(), "--tcp", "--hostname", "www.home.example"]).await;
+    let www_name = www["name"].as_str().unwrap().to_string();
+    assert!(www_name != "www" && www["public_url"].as_str() == Some(format!("www.home.example:{}", echo.port).as_str()), "{www}");
+    // An SSH machine, named as asked, and a VNC desktop: at their names and usual ports, nothing to
+    // open in a browser and no `ssh -J`.
+    let (ssh_port, _ssh) = vnc_stand_in(Arc::new(std::sync::atomic::AtomicBool::new(false))).await;
+    let (vnc_port, _vnc) = vnc_stand_in(Arc::new(std::sync::atomic::AtomicBool::new(true))).await;
+    let shell = add_json(&env, &[&ssh_port.to_string(), "--ssh", "--hostname", "box.home.example", "--name", "shell"]).await;
+    assert_eq!((shell["name"].as_str(), shell["public_url"].as_str()), (Some("shell"), Some("box.home.example:22")), "{shell}");
+    let studio = add_json(&env, &[&vnc_port.to_string(), "--vnc", "--hostname", "studio.lab.example"]).await;
+    assert_eq!((studio["name"].as_str(), studio["public_url"].as_str()), (Some("studio"), Some("studio.lab.example:5900")), "{studio}");
+    // Kept in tunnels.json, so the next agent asks for the same names.
+    let tunnels = std::fs::read_to_string(env.home().join("tunnels.json")).unwrap();
+    assert!(tunnels.contains("pg.home.example") && tunnels.contains("pg.lab.example"), "{tunnels}");
+
+    // A client that says protocol 16 or more gets each app's hostname; one that says less, or
+    // nothing, isn't offered apps at names it couldn't give them. Nothing on a private name has a
+    // `url`: there's nothing to open in a browser.
+    let older = env.api("GET", "/api/v1/apps", Some(&token)).await.1;
+    let reach = |list: &Value, name: &str| list["apps"].as_array().unwrap().iter().find(|a| a["name"] == name).map(|a| (a["reach"].clone(), a.get("host").cloned()));
+    assert_eq!(reach(&older, "db"), Some((Value::Bool(true), None)), "{older}");
+    for name in ["pg", lab_name.as_str(), www_name.as_str(), "shell", "studio"] {
+        assert_eq!(reach(&older, name), Some((Value::Bool(false), None)), "{older}");
+    }
+    let listed = |name: &str| older["apps"].as_array().unwrap().iter().find(|a| a["name"] == name).cloned().unwrap();
+    assert_eq!((listed("shell").get("url"), listed("shell")["command"].as_str()), (None, Some("box.home.example:22")), "{older}");
+    assert_eq!((listed("studio").get("url"), listed("studio")["command"].as_str()), (None, Some("studio.lab.example:5900")), "{older}");
+    assert_eq!(older["domain"].as_str(), Some(BASE), "{older}");
+
+    // `up` reaches all seven, each at its own hostname, and the five on private names work.
+    let mut up = env.cli_spawn(&["up", "--no-admin", "--api-token", &token, "--json"]);
+    let line = up_line(&mut up).await;
+    let host = |v: &Value, name: &str| v["apps"].as_array().unwrap().iter().find(|a| a["name"] == name).and_then(|a| a["host"].as_str().map(str::to_string));
+    assert_eq!(host(&line, "pg").as_deref(), Some("pg.home.example"), "{line}");
+    assert_eq!(host(&line, &lab_name).as_deref(), Some("pg.lab.example"), "{line}");
+    assert_eq!(host(&line, "shell").as_deref(), Some("box.home.example"), "{line}");
+    assert_eq!(host(&line, &www_name).as_deref(), Some("www.home.example"), "{line}");
+    assert_eq!(tcp_roundtrip_at(app_at(&line, &www_name), b"at www").await, b"at www");
+    assert!(!line.to_string().contains("whole domain"), "{line}");
+    assert_eq!(host(&line, "db"), Some(format!("db.{BASE}")), "{line}");
+    assert_eq!(tcp_roundtrip_at(app_at(&line, "pg"), b"private name").await, b"private name");
+    assert_eq!(udp_roundtrip_at(app_at(&line, &lab_name), b"lab").await, b"echo:lab");
+    let greeting = |at: std::net::SocketAddr| async move {
+        use tokio::io::AsyncReadExt;
+        let mut c = tokio::net::TcpStream::connect(at).await.unwrap();
+        let mut got = [0u8; 12];
+        tokio::time::timeout(Duration::from_secs(20), c.read_exact(&mut got)).await.unwrap().unwrap();
+        got
+    };
+    assert_eq!(&greeting(app_at(&line, "shell")).await, b"SSH-2.0-Open");
+    assert_eq!(&greeting(app_at(&line, "studio")).await, b"RFB 003.008\n");
+    let list = env.cli_json(&["list", "--json"]).await;
+    assert_eq!(host(&list["up"], "pg").as_deref(), Some("pg.home.example"), "{list}");
+    let tunnel = |name: &str| list["tunnels"].as_array().unwrap().iter().find(|t| t["name"] == name).cloned().unwrap();
+    assert_eq!(tunnel(&lab_name)["public_url"].as_str(), Some(format!("pg.lab.example:{}", dns.port).as_str()), "{list}");
+    assert_eq!(tunnel("shell")["public_url"].as_str(), Some("box.home.example:22"), "{list}");
+    let text = String::from_utf8_lossy(&env.cli_ok(&["list"]).await.stdout).into_owned();
+    assert!(text.contains("pg.home.example") && text.contains("pg.lab.example") && text.contains("box.home.example") && !text.contains("ssh -J"), "{text}");
+    let status = env.cli_json(&["status", "--json"]).await;
+    assert_eq!(status["up"]["apps"].as_u64(), Some(7), "{status}");
+    env.cli_ok(&["down"]).await;
+    tokio::time::timeout(Duration::from_secs(20), up.wait()).await.unwrap().unwrap();
+
+    // In a browser, the SSH machine and the desktop are as a name nobody has: no terminal, no
+    // desktop, pages and sockets alike, and the Apps page links neither.
+    // (`two_private_apps` signed her in once, changing the password as a new account must.)
+    let ann = sign_in(&env, "ann@example.com", "correct horse battery again").await;
+    for (path, nobody) in [("/terminal/shell", "/terminal/ghost"), ("/desktop/studio", "/desktop/ghost")] {
+        let (page, none) = (env.ui(path, Some(&ann), None).await, env.ui(nobody, Some(&ann), None).await);
+        let said = |html: &str| html.split("<p class=\"lede\">").nth(1).and_then(|r| r.split("</p>").next()).map(str::to_string);
+        assert_eq!((page.status, said(&page.html)), (none.status, said(&none.html)), "{path}: {}", page.html);
+        assert_eq!(page.status, StatusCode::NOT_FOUND);
+    }
+    assert_eq!(open_terminal(&env, &ann, "shell", None).await.err(), open_terminal(&env, &ann, "ghost", None).await.err());
+    assert_eq!(open_desktop(&env, &ann, "studio", None).await.err(), open_desktop(&env, &ann, "ghost", None).await.err());
+    assert!(open_desktop(&env, &ann, "studio", None).await.is_err());
+    let apps = env.ui("/", Some(&ann), None).await.html;
+    assert!(!apps.contains("/terminal/shell") && !apps.contains("/desktop/studio") && apps.contains("box.home.example:22"), "{apps}");
+    let tunnels_page = env.ui("/tunnels", Some(&ann), None).await.html;
+    assert!(!tunnels_page.contains("/desktop/studio") && !tunnels_page.contains("/terminal/shell"), "{tunnels_page}");
+    // Through the SSH gateway, as a name nobody has: not reached, not listed.
+    if let Some(sshd) = common::Sshd::start(&env.root, "").await {
+        let person = sshd.person("ann", gateway, true).await;
+        assert_eq!(add_ssh_key(&env, &ann, "laptop", &person.public).await.status, StatusCode::SEE_OTHER);
+        let (_, shell_err, ok) = person.ssh(&["shell", "true"]).await;
+        let (_, ghost_err, _) = person.ssh(&["ghost", "true"]).await;
+        assert!(!ok && shell_err.contains("no such machine") && ghost_err.contains("no such machine"), "{shell_err} {ghost_err}");
+        assert!(!person.ssh(&["box.home.example", "true"]).await.2);
+        let (out, err, ok) = person.ssh(&["gw"]).await;
+        assert!(ok && !out.contains("shell") && out.contains("No machines are shared with you"), "{out} {err}");
+    } else {
+        assert!(std::env::var_os("CI").is_none(), "CI needs OpenSSH's server and client for this test");
+        eprintln!("no OpenSSH here: the gateway part is skipped");
+    }
+
+    // Nothing public answers for a private name: no certificate, and plain HTTP gets what a name
+    // nobody registered gets.
+    assert!(env.try_connect("pg.home.example", env.https_port).await.is_err());
+    assert_eq!(plain_answer(&env, "pg.home.example").await, plain_answer(&env, "nobody.elsewhere.example").await);
+    let (_, v) = env.api("GET", "/api/v1/hostnames", Some(&admin)).await;
+    assert!(v["hostnames"].as_array().unwrap().iter().all(|h| h["private"] == true && h["tls"] == "none"), "{v}");
+    // The Hostnames page marks them, and registers one; a public one gets no word.
+    let body = serde_json::json!({ "email": "ad@example.com", "password": "correct horse battery", "role": "admin" });
+    env.api_json("POST", "/api/v1/users", Some(&admin), body).await;
+    let cookie = sign_in(&env, "ad@example.com", "correct horse battery").await;
+    let page = env.ui("/hostnames", Some(&cookie), None).await;
+    assert_eq!(page.html.matches("private: through magicpipes up").count(), 2, "{}", page.html);
+    assert!(page.html.contains(r#"name="private" value="on""#) && page.html.contains("none needed"), "{}", page.html);
+    let assign = format!("user:{ann_id}");
+    let form = [("csrf", page.csrf()), ("hostname", "*.office.example".to_string()), ("assign", assign.clone()), ("private", "on".to_string())];
+    let form: Vec<(&str, &str)> = form.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let made = env.ui("/hostnames", Some(&cookie), Some(&form)).await;
+    assert_eq!(made.location.as_deref(), Some("/hostnames?done=private-hostname-registered"), "{}", made.html);
+    let (_, v) = env.api("GET", "/api/v1/hostnames", Some(&admin)).await;
+    assert!(v["hostnames"].as_array().unwrap().iter().any(|h| h["hostname"] == "*.office.example" && h["private"] == true), "{v}");
+
+    // Removing a registration removes what was under it, of any kind.
+    let (s, _) = env.api("DELETE", "/api/v1/hostnames/*.lab.example", Some(&admin)).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let (_, v) = env.api("GET", "/api/v1/tunnels", Some(&admin)).await;
+    assert!(!v.to_string().contains("pg.lab.example") && !v.to_string().contains("studio.lab.example") && v.to_string().contains("pg.home.example"), "{v}");
+    env.cli_ok(&["agent", "stop"]).await;
+}
+
+/// A GET for `path` on `host` at `at`, over TLS naming `host` and trusting only `ca`, as a program
+/// told the name opens a website through `up --no-admin` (`curl --connect-to`): the whole answer,
+/// or why there was none.
+async fn https_get_at(at: std::net::SocketAddr, host: &str, ca: &str, path: &str) -> Result<String, String> {
+    use rustls_pki_types::pem::PemObject;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut roots = rustls::RootCertStore::empty();
+    for c in rustls_pki_types::CertificateDer::pem_slice_iter(ca.as_bytes()) {
+        roots.add(c.unwrap()).unwrap();
+    }
+    let tls = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let exchange = async {
+        let tcp = tokio::net::TcpStream::connect(at).await.map_err(|e| format!("connect: {e}"))?;
+        let name = rustls_pki_types::ServerName::try_from(host.to_string()).unwrap();
+        let mut s = tokio_rustls::TlsConnector::from(Arc::new(tls)).connect(name, tcp).await.map_err(|e| format!("handshake: {e}"))?;
+        s.write_all(format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n").as_bytes()).await.map_err(|e| format!("write: {e}"))?;
+        let mut got = Vec::new();
+        let _ = s.read_to_end(&mut got).await;
+        if got.is_empty() {
+            return Err("no answer".to_string());
+        }
+        Ok(String::from_utf8_lossy(&got).into_owned())
+    };
+    tokio::time::timeout(Duration::from_secs(20), exchange).await.unwrap_or_else(|_| Err("timed out".into()))
+}
+
+/// Step 15d-3. Ann's website on a private name, shared with `team:dev`, opens through Bob's
+/// `magicpipes up --no-admin`: the list gives its address and port, says it needs its name, and
+/// names the authority its certificate is from; an HTTPS client told the name gets the application,
+/// which is told it is Bob, with no sign-in. Its machine keeps the level in `tunnels.json`. Carol,
+/// without the tag, isn't offered it; once the tag is taken from Bob, his next request fails.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_private_website_opens_through_up() {
+    let env = Env::with_config(Tls::DevCa, "[[tls.authorities]]\ndomain = \"home.example\"\n").await;
+    let admin = env.admin_token();
+    env.api_json("POST", "/api/v1/tags", Some(&admin), serde_json::json!({ "name": "team:dev" })).await;
+    let mut ids = std::collections::HashMap::new();
+    for (email, tags) in [("ann@example.com", vec!["team:dev"]), ("bob@example.com", vec!["team:dev"]), ("carol@example.com", vec![])] {
+        let (_, v) = env.api_json("POST", "/api/v1/users", Some(&admin), serde_json::json!({ "email": email, "password": "correct horse battery" })).await;
+        let id = v["user"]["id"].as_str().unwrap().to_string();
+        env.api_json("PATCH", &format!("/api/v1/users/{id}"), Some(&admin), serde_json::json!({ "tags": tags })).await;
+        ids.insert(email, id);
+    }
+    let body = serde_json::json!({ "owner_user_id": ids["ann@example.com"], "allow_public": false });
+    let (_, v) = env.api_json("POST", "/api/v1/enrollments", Some(&admin), body).await;
+    let (url, ca) = (env.server_url(), env.ca_path.to_string_lossy().to_string());
+    env.cli_ok(&["login", "--server", &url, "--token", v["enrollment_token"].as_str().unwrap(), "--ca-cert", &ca, "--name", "anns-laptop"]).await;
+    let body = serde_json::json!({ "hostname": "*.home.example", "owner_user_id": ids["ann@example.com"], "private": true });
+    assert_eq!(env.api_json("POST", "/api/v1/hostnames", Some(&admin), body).await.0, StatusCode::CREATED);
+    let app = common::http_app(Arc::new(tokio::sync::Notify::new())).await;
+    let wiki = add_json(&env, &[&app.port.to_string(), "--hostname", "wiki.home.example", "--tag", "team:dev"]).await;
+    assert_eq!((wiki["up_only"].as_bool(), wiki["public_url"].as_str()), (Some(true), Some("https://wiki.home.example")), "{wiki}");
+    // Kept as private, which every release reads, and as reached only through `up`.
+    let kept: Value = serde_json::from_str(&std::fs::read_to_string(env.home().join("tunnels.json")).unwrap()).unwrap();
+    let kept = kept.as_array().unwrap().iter().find(|t| t["name"] == "wiki").cloned().unwrap();
+    assert_eq!((kept["visibility"].as_str(), kept["up_only"].as_bool()), (Some("private"), Some(true)), "{kept}");
+    // Behind a sign-in is refused on a private name, with the reason, and leaves nothing behind.
+    let out = env.cli(&["add", &app.port.to_string(), "--hostname", "docs.home.example", "--protected", "--json"]).await;
+    assert!(!out.status.success() && last_json(&out)["error"]["message"].as_str().unwrap_or_default().contains("private hostname"), "{out:?}");
+    let (_, v) = env.api("GET", "/api/v1/tunnels", Some(&admin)).await;
+    assert!(!v.to_string().contains("docs.home.example"), "{v}");
+    let (_, v) = env.api("GET", "/api/v1/authorities", Some(&admin)).await;
+    let home_ca = v["authorities"][0]["pem"].as_str().expect("the authority for home.example").to_string();
+    let (bob, carol) = (sign_in(&env, "bob@example.com", "correct horse battery").await, sign_in(&env, "carol@example.com", "correct horse battery").await);
+    let (bob_token, carol_token) = (api_token(&env, &bob).await, api_token(&env, &carol).await);
+
+    // Bob, through `up` without administrator rights: at an address and port, which a browser can't
+    // open without the name; a program told the name gets the application, as Bob.
+    let mut up = env.cli_spawn(&["up", "--no-admin", "--api-token", &bob_token, "--json"]);
+    let line = up_line(&mut up).await;
+    let site = line["apps"].as_array().unwrap().iter().find(|a| a["name"] == "wiki").cloned().unwrap_or_else(|| panic!("{line}"));
+    assert_eq!((site["kind"].as_str(), site["host"].as_str(), site["needs_name"].as_bool()), (Some("http"), Some("wiki.home.example"), Some(true)), "{site}");
+    assert_eq!((site["authority"].as_str(), site.get("hostname")), (Some("home.example"), None), "{site}");
+    let at = app_at(&line, "wiki");
+    let whoami = https_get_at(at, "wiki.home.example", &home_ca, "/whoami").await.unwrap();
+    assert!(whoami.starts_with("HTTP/1.1 200") && whoami.contains(&format!("user=bob@example.com id={} cookie=", ids["bob@example.com"])), "{whoami}");
+    // Another name in the handshake gets nothing; nor does a client that doesn't trust the authority.
+    assert!(https_get_at(at, "nobody.home.example", &home_ca, "/").await.is_err());
+    assert!(https_get_at(at, "wiki.home.example", &std::fs::read_to_string(&env.ca_path).unwrap(), "/").await.is_err());
+    // `list` says what a browser needs, and the authority to trust, with its address.
+    let text = String::from_utf8_lossy(&env.cli_ok(&["list"]).await.stdout).into_owned();
+    assert!(text.contains("needs its name: run up without --no-admin, or tell your program the name"), "{text}");
+    assert!(text.contains(&format!("Websites under home.example have certificates from this server's own authority: a browser warns until this computer trusts it ({url}/ca/home.example.crt).")), "{text}");
+    // Without the tag, his next request fails, and the website leaves his list.
+    let bob_id = ids["bob@example.com"].clone();
+    env.api_json("PATCH", &format!("/api/v1/users/{bob_id}"), Some(&admin), serde_json::json!({ "tags": [] })).await;
+    let refused = https_get_at(at, "wiki.home.example", &home_ca, "/whoami").await;
+    assert!(refused.as_ref().is_err_and(|e| e.starts_with("handshake")), "{refused:?}");
+    env.cli_ok(&["down"]).await;
+    let out = tokio::time::timeout(Duration::from_secs(20), up.wait_with_output()).await.unwrap().unwrap();
+    assert!(out.status.success(), "{out:?}");
+
+    // Carol has no tag that lets her in: it isn't in her list at all.
+    let mut up = env.cli_spawn(&["up", "--no-admin", "--api-token", &carol_token, "--json"]);
+    let line = up_line(&mut up).await;
+    assert!(!line.to_string().contains("wiki"), "{line}");
+    env.cli_ok(&["down"]).await;
+    let _ = tokio::time::timeout(Duration::from_secs(20), up.wait()).await;
+    env.cli_ok(&["agent", "stop"]).await;
+}
+
+/// Step 15d-3, the words public, protected and private (decision 11). `add --private` under the base
+/// domain makes a website reached only through `up`, and the tunnel's page, the API and `list` call
+/// it private; a `--tag` alone over it keeps it so; `--protected` and `--public` over it are refused
+/// with the reason. `--protected` makes a website behind a sign-in, which `--private` narrows;
+/// `--protected` on a port is refused before anything is asked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_words_are_public_protected_and_private() {
+    let env = Env::new(Tls::DevCa).await;
+    env.login().await;
+    let admin = env.admin_token();
+    // A service agent's tunnels carry its own tags.
+    env.api_json("POST", "/api/v1/tags", Some(&admin), serde_json::json!({ "name": "team:dev" })).await;
+    let (_, agents) = env.api("GET", "/api/v1/agents", Some(&admin)).await;
+    let agent = agents["agents"][0]["id"].as_str().unwrap().to_string();
+    assert_eq!(env.api_json("PATCH", &format!("/api/v1/agents/{agent}"), Some(&admin), serde_json::json!({ "tags": ["team:dev"] })).await.0, StatusCode::OK);
+    let app = common::http_app(Arc::new(tokio::sync::Notify::new())).await;
+    let port = app.port.to_string();
+    let wiki = add_json(&env, &[&port, "--name", "wiki", "--private"]).await;
+    assert_eq!((wiki["visibility"].as_str(), wiki["up_only"].as_bool()), (Some("private"), Some(true)), "{wiki}");
+    assert_eq!(wiki["public_url"].as_str(), Some(format!("https://wiki.{BASE}").as_str()), "at 443 on the computer running up: {wiki}");
+    let text = String::from_utf8_lossy(&env.cli_ok(&["add", &port, "--name", "wiki", "--private"]).await.stdout).into_owned();
+    assert!(text.contains(&format!("wiki is private: open https://wiki.{BASE} while magicpipes up is running.")), "{text}");
+    // Nothing outside answers for it: as a name nobody has.
+    assert_eq!(plain_answer(&env, &format!("wiki.{BASE}")).await, plain_answer(&env, &format!("nobody.{BASE}")).await);
+    // A `--tag` alone says nothing of the level: still private.
+    let tagged = add_json(&env, &[&port, "--name", "wiki", "--tag", "team:dev"]).await;
+    assert_eq!(tagged["visibility"].as_str(), Some("private"), "{tagged}");
+    // Never opened wider in place, with the reason.
+    for wider in ["--protected", "--public"] {
+        let out = env.cli(&["add", &port, "--name", "wiki", wider, "--json"]).await;
+        let e = last_json(&out)["error"].clone();
+        assert!(!out.status.success() && e["message"].as_str().unwrap_or_default().contains("remove it first"), "{wider}: {out:?}");
+    }
+    let (_, v) = env.api("GET", "/api/v1/tunnels", Some(&admin)).await;
+    let listed = |v: &Value, name: &str| v["tunnels"].as_array().unwrap().iter().find(|t| t["name"] == name).cloned().unwrap();
+    assert_eq!((listed(&v, "wiki")["visibility"].as_str(), listed(&v, "wiki")["up_only"].as_bool()), (Some("private"), Some(true)), "{v}");
+
+    // Behind a sign-in: protected, in the API, `list` and the tunnel's page; `--private` narrows it.
+    let docs = add_json(&env, &[&port, "--name", "docs", "--protected"]).await;
+    assert_eq!((docs["visibility"].as_str(), docs.get("up_only")), (Some("protected"), None), "{docs}");
+    let list = env.cli_json(&["list", "--json"]).await;
+    assert_eq!(listed(&list, "docs")["visibility"].as_str(), Some("protected"), "{list}");
+    let text = String::from_utf8_lossy(&env.cli_ok(&["list"]).await.stdout).into_owned();
+    assert!(text.lines().any(|l| l.starts_with("docs") && l.contains("protected")) && text.lines().any(|l| l.starts_with("wiki") && l.contains("private")), "{text}");
+    let (_, v) = env.api("GET", "/api/v1/tunnels", Some(&admin)).await;
+    assert_eq!(listed(&v, "docs")["visibility"].as_str(), Some("protected"), "{v}");
+    let narrowed = add_json(&env, &[&port, "--name", "docs", "--private"]).await;
+    assert_eq!((narrowed["visibility"].as_str(), narrowed["up_only"].as_bool()), (Some("private"), Some(true)), "{narrowed}");
+
+    // A port can't show a sign-in page: refused before anything is asked, with what to use.
+    let echo = common::tcp_echo_app().await;
+    let out = env.cli(&["add", &echo.port.to_string(), "--tcp", "--protected", "--json"]).await;
+    let said = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(!out.status.success() && said.contains("use --private"), "{out:?}");
+    let db = add_json(&env, &[&echo.port.to_string(), "--tcp", "--name", "db", "--private"]).await;
+    assert_eq!(db["visibility"].as_str(), Some("private"), "{db}");
+    // Nor can an SSH machine or a desktop under the server's own domain be private, since the
+    // gateway or the browser reaches it: refused as a usage error (exit 2, nothing on stdout) before
+    // anything is registered, naming both ways out.
+    for kind in ["--ssh", "--rdp", "--vnc"] {
+        let out = env.cli(&["add", &echo.port.to_string(), kind, "--private", "--name", "box", "--json"]).await;
+        let said = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(out.status.code() == Some(2) && out.stdout.is_empty() && said.contains("use --protected, or --hostname"), "{kind}: {out:?}");
+    }
+    let list: Value = serde_json::from_slice(&env.cli_ok(&["list", "--json"]).await.stdout).unwrap();
+    assert!(list["tunnels"].as_array().unwrap().iter().all(|t| t["name"] != "box"), "nothing registered: {list}");
+    env.cli_ok(&["agent", "stop"]).await;
+}
+
+/// The status line and MagicPipes' error code of a plain HTTP request for `host`.
+async fn plain_answer(env: &Env, host: &str) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut s = tokio::net::TcpStream::connect(("127.0.0.1", env.http_port)).await.unwrap();
+    s.write_all(format!("GET / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+    let mut got = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(5), s.read_to_end(&mut got)).await;
+    let text = String::from_utf8_lossy(&got).into_owned();
+    let first = text.lines().next().unwrap_or_default().to_string();
+    let code = text.lines().find(|l| l.to_ascii_lowercase().starts_with("x-magicpipes-error")).unwrap_or_default().to_string();
+    let location = text.lines().find(|l| l.to_ascii_lowercase().starts_with("location")).map(|l| l.replace(host, "HOST")).unwrap_or_default();
+    format!("{first} {code} {location}")
+}
+
 /// Waits for `magicpipes up --json` to say where its apps are, and returns that line.
 async fn up_line(child: &mut tokio::process::Child) -> Value {
     use tokio::io::AsyncBufReadExt;
@@ -1803,7 +2153,8 @@ async fn up_asks_an_older_agent_nothing() {
 /// the command starts the helper and hands it to the agent. Each app gets a name in the hosts file,
 /// at the port the server says: a TCP and a UDP app at their own apps' ports, and an SSH tunnel at
 /// 22, below 1024, which bytes reach by name even where sshd listens on every address (the redirect
-/// wins). Each name resolves through the system's resolver and is connected to at the port its
+/// wins), and a private website at 443, whose port 80 this computer answers with a redirect to
+/// https://. Each name resolves through the system's resolver and is connected to at the port its
 /// line gives. Another program's port on an app's address, and port 22 of an address no app has,
 /// are refused. Nothing is left after `down`, after the command is killed, or after the agent is
 /// killed (then the helper undoes when its socket closes, and `down` clears the redirect table only
@@ -1854,10 +2205,27 @@ async fn up_gives_apps_names_and_usual_ports_with_administrator_rights() {
     // A server with an SSH gateway, for an SSH tunnel in this test only: a stand-in that greets as
     // SSH servers do, then echoes.
     let gateway = common::free_port();
-    let (env, token, _echo, _dns) = two_private_apps_with(&format!("[ssh]\nlisten = \"127.0.0.1:{gateway}\"\n")).await;
+    let config = format!("[ssh]\nlisten = \"127.0.0.1:{gateway}\"\n\n[[tls.authorities]]\ndomain = \"home.example\"\n");
+    let (env, token, _echo, _dns) = two_private_apps_with(&config).await;
     let (ssh_port, _ssh) = vnc_stand_in(Arc::new(std::sync::atomic::AtomicBool::new(false))).await;
     let t = add_json(&env, &[&ssh_port.to_string(), "--ssh", "--name", "shell"]).await;
     assert_eq!((t["status"].as_str(), t["kind"].as_str()), (Some("ready"), Some("ssh")), "{t}");
+    // And a TCP app at a private name (15d), under a domain other than the server's.
+    let admin = env.admin_token();
+    let (_, users) = env.api("GET", "/api/v1/users", Some(&admin)).await;
+    let ann_id = users["users"].as_array().unwrap().iter().find(|u| u["email"] == "ann@example.com").unwrap()["id"].as_str().unwrap().to_string();
+    let body = serde_json::json!({ "hostname": "*.home.example", "owner_user_id": ann_id, "private": true });
+    assert_eq!(env.api_json("POST", "/api/v1/hostnames", Some(&admin), body).await.0, StatusCode::CREATED);
+    add_json(&env, &[&_echo.port.to_string(), "--tcp", "--hostname", "pg.home.example"]).await;
+    // An SSH machine at a private name too, named otherwise: reached through `up` alone, at port 22.
+    let t = add_json(&env, &[&ssh_port.to_string(), "--ssh", "--hostname", "box.home.example", "--name", "pbox"]).await;
+    assert_eq!(t["public_url"].as_str(), Some("box.home.example:22"), "{t}");
+    // And a private website (15d-3): at https://wiki.home.example on 443, and port 80 sends there.
+    let site = common::http_app(Arc::new(tokio::sync::Notify::new())).await;
+    let t = add_json(&env, &[&site.port.to_string(), "--hostname", "wiki.home.example"]).await;
+    assert_eq!(t["up_only"].as_bool(), Some(true), "{t}");
+    let (_, v) = env.api("GET", "/api/v1/authorities", Some(&admin)).await;
+    let home_ca = v["authorities"][0]["pem"].as_str().expect("the authority for home.example").to_string();
     // Bytes through `at`: the stand-in's greeting first (sshd's own would name its version), then
     // the echo.
     let through_ssh = |at: std::net::SocketAddr| async move {
@@ -1872,11 +2240,11 @@ async fn up_gives_apps_names_and_usual_ports_with_administrator_rights() {
             _ => Vec::new(),
         }
     };
-    let names = ["up", "--domain", BASE, "--api-token", &token, "--json"];
+    let names = ["up", "--domain", BASE, "--domain", "home.example", "--api-token", &token, "--json"];
     for ending in ["down", "kill -9", "kill -9 the agent"] {
         let mut up = env.cli_spawn(&names);
         let line = up_line(&mut up).await;
-        assert_eq!(line["domain"].as_str(), Some(BASE), "{line}");
+        assert_eq!((line["domain"].as_str(), &line["domains"]), (Some(BASE), &serde_json::json!([BASE, "home.example"])), "{line}");
         let (db, dns) = (app_at(&line, "db"), app_at(&line, "dns"));
         // At the ports the server says: those of the apps the tunnels lead to.
         assert_eq!((db.port(), dns.port()), (_echo.port, _dns.port), "{line}");
@@ -1899,6 +2267,34 @@ async fn up_gives_apps_names_and_usual_ports_with_administrator_rights() {
         let resolved = resolve("shell", 22);
         assert!(resolved.contains(&shell), "{resolved:?}");
         assert_eq!(through_ssh(shell).await, b"SSH-2.0-OpenSSH\r\nby name", "bytes go through at shell:22, to the tunnel");
+        // The private name, through the resolver too.
+        let pg = app_at(&line, "pg");
+        assert_eq!(hostname("pg").as_deref(), Some("pg.home.example"), "{line}");
+        let resolved: Vec<std::net::SocketAddr> = ("pg.home.example", pg.port()).to_socket_addrs().unwrap().collect();
+        assert!(resolved.contains(&pg), "{resolved:?}");
+        assert_eq!(tcp_roundtrip_at(pg, b"private").await, b"private");
+        let pbox = app_at(&line, "pbox");
+        assert_eq!((hostname("pbox").as_deref(), pbox.port()), (Some("box.home.example"), 22), "{line}");
+        let resolved: Vec<std::net::SocketAddr> = ("box.home.example", 22).to_socket_addrs().unwrap().collect();
+        assert!(resolved.contains(&pbox), "{resolved:?}");
+        assert_eq!(through_ssh(pbox).await, b"SSH-2.0-OpenSSH\r\nby name", "an SSH machine at a private name, by name");
+        // The private website at its name and 443, through the resolver, as a browser opens it.
+        let wiki = app_at(&line, "wiki");
+        assert_eq!((hostname("wiki").as_deref(), wiki.port()), (Some("wiki.home.example"), 443), "{line}");
+        let resolved: Vec<std::net::SocketAddr> = ("wiki.home.example", 443).to_socket_addrs().unwrap().collect();
+        assert!(resolved.contains(&wiki), "{resolved:?}");
+        let got = https_get_at(resolved[0], "wiki.home.example", &home_ca, "/whoami").await.unwrap();
+        assert!(got.starts_with("HTTP/1.1 200") && got.contains("user=ann@example.com"), "{got}");
+        // Port 80 of its name answers on this computer: to the same path at https://, never further.
+        let plain = {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut s = tokio::net::TcpStream::connect((wiki.ip(), 80)).await.expect("port 80 of the website's name");
+            s.write_all(b"GET /x?y HTTP/1.1\r\nHost: elsewhere.example\r\n\r\n").await.unwrap();
+            let mut got = Vec::new();
+            let _ = tokio::time::timeout(Duration::from_secs(10), s.read_to_end(&mut got)).await;
+            String::from_utf8_lossy(&got).into_owned()
+        };
+        assert!(plain.starts_with("HTTP/1.1 308") && plain.contains("\r\nLocation: https://wiki.home.example/x?y\r\n"), "{plain}");
         // The hosts file was replaced, keeping its mode and owner.
         let (_, mode, uid, gid) = hosts();
         assert_eq!((mode, uid, gid), (hosts_before.1, hosts_before.2, hosts_before.3));
@@ -2068,7 +2464,7 @@ async fn rdp_desktops() {
     let key = rcgen::KeyPair::generate().unwrap();
     let (port, cert, machine) = rdp_stand_in(&key, 0).await;
     let t = add_json(&env, &[&port.to_string(), "--rdp", "--name", "pc", "--tag", "team:dev"]).await;
-    assert_eq!((t["status"].as_str(), t["kind"].as_str(), t["visibility"].as_str()), (Some("ready"), Some("rdp"), Some("private")), "{t}");
+    assert_eq!((t["status"].as_str(), t["kind"].as_str(), t["visibility"].as_str()), (Some("ready"), Some("rdp"), Some("protected")), "{t}");
     assert_eq!(t["public_url"], format!("{url}/desktop/pc"));
     let id = t["id"].as_str().unwrap().to_string();
 
@@ -2207,7 +2603,7 @@ async fn vnc_desktops() {
     let as_vnc = Arc::new(AtomicBool::new(true));
     let (port, _machine) = vnc_stand_in(as_vnc.clone()).await;
     let t = add_json(&env, &[&port.to_string(), "--vnc", "--name", "pi", "--tag", "team:dev"]).await;
-    assert_eq!((t["status"].as_str(), t["kind"].as_str(), t["visibility"].as_str()), (Some("ready"), Some("vnc"), Some("private")), "{t}");
+    assert_eq!((t["status"].as_str(), t["kind"].as_str(), t["visibility"].as_str()), (Some("ready"), Some("vnc"), Some("protected")), "{t}");
     assert_eq!(t["public_url"], format!("{url}/desktop/pi"));
 
     // The page, with noVNC under a version that changes with it; Bob can't reach it.
@@ -3093,7 +3489,7 @@ async fn a_private_tunnel_takes_changes_from_other_origins_only_when_added_with_
     let (port, ws_port) = (app.port.to_string(), ws.port.to_string());
     let wiki = add_json(&env, &[&port, "--name", "wiki"]).await;
     let live = add_json(&env, &[&ws_port, "--name", "live"]).await;
-    assert_eq!((wiki["visibility"].as_str(), live["visibility"].as_str()), (Some("private"), Some("private")));
+    assert_eq!((wiki["visibility"].as_str(), live["visibility"].as_str()), (Some("protected"), Some("protected")));
     let (wiki_host, live_host) = (hostname(wiki["public_url"].as_str().unwrap()), hostname(live["public_url"].as_str().unwrap()));
     let wiki_cookie = open_private(&env, &wiki_host, "/", &ann).await.unwrap();
     let live_cookie = open_private(&env, &live_host, "/", &ann).await.unwrap();
@@ -3189,7 +3585,7 @@ async fn management_shares_the_tunnels_port() {
 
     // A private tunnel sends the browser to sign in on the management host, at the same port.
     let wiki = add_json(&env, &[&port, "--name", "wiki"]).await;
-    assert_eq!((wiki["status"].as_str(), wiki["visibility"].as_str()), (Some("ready"), Some("private")), "{wiki}");
+    assert_eq!((wiki["status"].as_str(), wiki["visibility"].as_str()), (Some("ready"), Some("protected")), "{wiki}");
     let wiki_host = hostname(wiki["public_url"].as_str().unwrap());
     let cookie = open_private(&env, &wiki_host, "/whoami", &ann).await.unwrap();
     let r = env.tunnel_get(&wiki_host, "/whoami", &cookie, false).await;
@@ -3248,10 +3644,10 @@ async fn private_tunnels() {
         async move { env.api("GET", &format!("/api/v1/users/{id}"), Some(&admin)).await.1["personal_tag"].as_str().unwrap().to_string() }
     };
     let (ann_tag, bob_tag) = (personal("ann@example.com").await, personal("bob@example.com").await);
-    assert_eq!((t["visibility"].as_str(), t["tags"].clone(), t["owner_tag"].as_str()), (Some("private"), serde_json::json!(["team:dev", ann_tag]), Some(ann_tag.as_str())), "{t}");
+    assert_eq!((t["visibility"].as_str(), t["tags"].clone(), t["owner_tag"].as_str()), (Some("protected"), serde_json::json!(["team:dev", ann_tag]), Some(ann_tag.as_str())), "{t}");
     let host = hostname(t["public_url"].as_str().unwrap());
     let list = env.cli_json(&["list", "--json"]).await;
-    assert_eq!(list["tunnels"][0]["visibility"], "private", "{list}");
+    assert_eq!(list["tunnels"][0]["visibility"], "protected", "{list}");
 
     // Not signed in: browsers are sent to sign in; everything else gets a 401.
     let api = env.tunnel_get(&host, "/whoami", "", false).await;
@@ -3299,7 +3695,7 @@ async fn private_tunnels() {
     assert!(index.html.contains(&format!(r#"<code class="tag" title="{ann_tag}">you</code>"#)), "{}", index.html);
     // Icons go with the words, which are still there for anyone who can't see them.
     assert!(index.html.contains(r#"<span class="kind" title="Web app"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true">"#), "{}", index.html);
-    assert!(index.html.contains(r#"<span class="status ok iconic"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true">"#) && index.html.contains("</svg>private</span>"), "{}", index.html);
+    assert!(index.html.contains(r#"<span class="status ok iconic"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true">"#) && index.html.contains("</svg>protected</span>"), "{}", index.html);
     assert!(index.html.contains(r#"aria-label="More actions for"#) || !index.html.contains("details class=\"menu\""), "{}", index.html);
     let (_, v) = env.api("GET", "/api/v1/shared", Some(&admin)).await;
     assert!(v["tunnels"].as_array().unwrap().is_empty(), "administrators don't discover private tunnels through their role");
@@ -3358,7 +3754,7 @@ async fn sign_in_paths_belong_to_magicpipes_on_every_tunnel_host() {
     let app = common::http_app(Arc::new(tokio::sync::Notify::new())).await;
     let port = app.port.to_string();
     let site = hostname(add_json(&env, &[&port, "--name", "site", "--public"]).await["public_url"].as_str().unwrap());
-    let wiki = hostname(add_json(&env, &[&port, "--name", "wiki", "--private"]).await["public_url"].as_str().unwrap());
+    let wiki = hostname(add_json(&env, &[&port, "--name", "wiki", "--protected"]).await["public_url"].as_str().unwrap());
     let send = |host: String, path: &'static str, headers: &'static [(&'static str, &'static str)]| {
         let env = &env;
         async move {
@@ -3621,8 +4017,8 @@ async fn browser_sign_in(with_code: bool, one_port: bool) {
     let (url, ca) = (env.server_url(), env.ca_path.to_string_lossy().to_string());
     env.cli_ok(&["login", "--server", &url, "--token", v["enrollment_token"].as_str().unwrap(), "--ca-cert", &ca, "--name", "laptop"]).await;
     let app = common::http_app(Arc::new(tokio::sync::Notify::new())).await;
-    let first = add_json(&env, &[&app.port.to_string(), "--private", "--name", "one"]).await;
-    let second = add_json(&env, &[&app.port.to_string(), "--private", "--name", "two"]).await;
+    let first = add_json(&env, &[&app.port.to_string(), "--protected", "--name", "one"]).await;
+    let second = add_json(&env, &[&app.port.to_string(), "--protected", "--name", "two"]).await;
 
     let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/browser-sign-in.mjs");
     // One profile per test: Chrome won't start a second time on one that's in use.
@@ -3650,6 +4046,172 @@ async fn browser_sign_in(with_code: bool, one_port: bool) {
     assert_eq!(result["second"]["text"], "hello from app", "{result}");
     assert!(result["errors"].as_array().unwrap().is_empty(), "the browser reported errors: {result}");
     env.cli_ok(&["agent", "stop"]).await;
+}
+
+/// A website for the browser test of private websites: `/` a page, `/whoami` who is asking (as
+/// `user=<email>`), `/ws` a WebSocket that echoes, anything else 404. Its port, and the task serving it.
+async fn website_with_a_socket() -> (u16, tokio::task::JoinHandle<()>) {
+    use http_body_util::combinators::BoxBody;
+    use hyper::service::service_fn;
+    use tokio_tungstenite::tungstenite::{Message, handshake::derive_accept_key, protocol::Role};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let task = tokio::spawn(async move {
+        loop {
+            let Ok((tcp, _)) = listener.accept().await else { return };
+            tokio::spawn(async move {
+                let svc = service_fn(|mut req: Request<hyper::body::Incoming>| async move {
+                    let full = |s: String| Full::new(Bytes::from(s)).map_err(|never| match never {}).boxed();
+                    let resp: hyper::Response<BoxBody<Bytes, hyper::Error>> = match req.uri().path() {
+                        "/ws" => {
+                            let key = req.headers().get("sec-websocket-key").map(|k| derive_accept_key(k.as_bytes())).unwrap_or_default();
+                            let upgrade = hyper::upgrade::on(&mut req);
+                            tokio::spawn(async move {
+                                let Ok(io) = upgrade.await else { return };
+                                let mut ws = tokio_tungstenite::WebSocketStream::from_raw_socket(hyper_util::rt::TokioIo::new(io), Role::Server, None).await;
+                                while let Some(Ok(msg)) = ws.next().await {
+                                    if matches!(msg, Message::Text(_)) && ws.send(msg).await.is_err() {
+                                        return;
+                                    }
+                                }
+                            });
+                            hyper::Response::builder()
+                                .status(101)
+                                .header("upgrade", "websocket")
+                                .header("connection", "upgrade")
+                                .header("sec-websocket-accept", key)
+                                .body(full(String::new()))
+                                .unwrap()
+                        }
+                        "/whoami" => {
+                            let user = req.headers().get("x-magicpipes-user").and_then(|v| v.to_str().ok()).unwrap_or_default();
+                            hyper::Response::new(full(format!("user={user}")))
+                        }
+                        "/" => hyper::Response::builder()
+                            .header("content-type", "text/html")
+                            .body(full("<!doctype html><title>wiki</title><p>hello from the private website</p>".into()))
+                            .unwrap(),
+                        _ => hyper::Response::builder().status(404).body(full("app 404".into())).unwrap(),
+                    };
+                    Ok::<_, std::convert::Infallible>(resp)
+                });
+                let _ = hyper::server::conn::http1::Builder::new().serve_connection(hyper_util::rt::TokioIo::new(tcp), svc).with_upgrades().await;
+            });
+        }
+    });
+    (port, task)
+}
+
+/// A plain HTTP server that answers every request with `html`. Its port, and the task serving it.
+async fn page_server(html: String) -> (u16, tokio::task::JoinHandle<()>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let html = Arc::new(html);
+    let task = tokio::spawn(async move {
+        loop {
+            let Ok((mut tcp, _)) = listener.accept().await else { return };
+            let html = html.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let _ = tokio::time::timeout(Duration::from_secs(5), tcp.read(&mut buf)).await;
+                let answer = format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}", html.len());
+                let _ = tcp.write_all(answer.as_bytes()).await;
+            });
+        }
+    });
+    (port, task)
+}
+
+/// A forwarder from a port of its own on 127.0.0.1 to `to`, counting the connections it took.
+async fn counting_forwarder(to: std::net::SocketAddr) -> (u16, Arc<std::sync::atomic::AtomicUsize>, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = count.clone();
+    let task = tokio::spawn(async move {
+        loop {
+            let Ok((mut tcp, _)) = listener.accept().await else { return };
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            tokio::spawn(async move {
+                if let Ok(mut out) = tokio::net::TcpStream::connect(to).await {
+                    let _ = tokio::io::copy_bidirectional(&mut tcp, &mut out).await;
+                }
+            });
+        }
+    });
+    (port, count, task)
+}
+
+/// Step 15d-3. A private website in a real browser (headless Chrome via
+/// `scripts/browser-private-website.mjs`), through `magicpipes up --no-admin`, Chrome told where its
+/// name is: the page loads with no sign-in, its own fetch knows the person and its own WebSocket
+/// echoes; a page of another origin can link to it, and its image and background fetch get nothing.
+/// Prints how many connections Chrome opened to the website's address.
+///
+/// ```text
+/// cargo test -p magicpipes-cli --test e2e browser_opens_a_private_website_through_up -- --ignored --nocapture
+/// ```
+///
+/// `MAGICPIPES_CHROME` overrides the Chrome binary.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs Chrome and Node"]
+async fn browser_opens_a_private_website_through_up() {
+    let chrome = std::env::var("MAGICPIPES_CHROME").unwrap_or_else(|_| {
+        if cfg!(target_os = "macos") { "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome".into() } else { "google-chrome".into() }
+    });
+    let env = Env::with_config(Tls::DevCa, "[[tls.authorities]]\ndomain = \"home.example\"\n").await;
+    let admin = env.admin_token();
+    let (_, v) = env.api_json("POST", "/api/v1/users", Some(&admin), serde_json::json!({ "email": "ann@example.com", "password": "correct horse battery" })).await;
+    let ann_id = v["user"]["id"].as_str().unwrap().to_string();
+    let ann = sign_in(&env, "ann@example.com", "correct horse battery").await;
+    let (_, v) = env.api_json("POST", "/api/v1/enrollments", Some(&admin), serde_json::json!({ "owner_user_id": ann_id, "allow_public": false })).await;
+    let (url, ca) = (env.server_url(), env.ca_path.to_string_lossy().to_string());
+    env.cli_ok(&["login", "--server", &url, "--token", v["enrollment_token"].as_str().unwrap(), "--ca-cert", &ca, "--name", "anns-laptop"]).await;
+    let body = serde_json::json!({ "hostname": "*.home.example", "owner_user_id": ann_id, "private": true });
+    assert_eq!(env.api_json("POST", "/api/v1/hostnames", Some(&admin), body).await.0, StatusCode::CREATED);
+    let (app_port, _app) = website_with_a_socket().await;
+    let wiki = add_json(&env, &[&app_port.to_string(), "--hostname", "wiki.home.example"]).await;
+    assert_eq!(wiki["up_only"].as_bool(), Some(true), "{wiki}");
+    let token = api_token(&env, &ann).await;
+    let mut up = env.cli_spawn(&["up", "--no-admin", "--api-token", &token, "--json"]);
+    let line = up_line(&mut up).await;
+    let (forwarder, opened, _forwarding) = counting_forwarder(app_at(&line, "wiki")).await;
+    let site = "https://wiki.home.example";
+    let (other_port, _other) = page_server(format!(
+        r#"<!doctype html><title>other</title><a id="link" href="{site}/">wiki</a><img src="{site}/whoami?as=image"><script>fetch("{site}/whoami?as=fetch", {{ mode: "no-cors", credentials: "include" }}).catch(() => {{}});</script>"#
+    ))
+    .await;
+
+    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/browser-private-website.mjs");
+    let profile = std::env::temp_dir().join(format!("mp-chrome-{}-private-website", std::process::id()));
+    let opts = serde_json::json!({
+        "chrome": chrome,
+        "site": format!("{site}/"),
+        "other": format!("http://127.0.0.1:{other_port}/"),
+        "resolve": format!("MAP wiki.home.example:443 127.0.0.1:{forwarder}"),
+        "profile": profile,
+    });
+    let out = common::finished(tokio::process::Command::new("node").arg(&script).arg(opts.to_string())).await.expect("run node");
+    std::fs::remove_dir_all(&profile).ok();
+    let result: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&out.stderr)));
+    let connections = opened.load(std::sync::atomic::Ordering::SeqCst);
+    println!("15d-3 browser: {result}\nChrome opened {connections} connections to the website's address");
+    env.cli_ok(&["down"]).await;
+    let _ = tokio::time::timeout(Duration::from_secs(20), up.wait()).await;
+    env.cli_ok(&["agent", "stop"]).await;
+
+    // The page, at its own name, with no sign-in on the way.
+    assert_eq!((result["first"]["url"].as_str(), result["first"]["text"].as_str()), (Some("https://wiki.home.example/"), Some("hello from the private website")), "{result}");
+    assert_eq!(result["whoami"].as_str(), Some("user=ann@example.com"), "{result}");
+    assert_eq!(result["ws"].as_str(), Some("ping over up"), "{result}");
+    // Another origin: a link it may follow, and nothing in the background.
+    assert_eq!((result["linked"]["url"].as_str(), result["linked"]["text"].as_str()), (Some("https://wiki.home.example/"), Some("hello from the private website")), "{result}");
+    let background = result["background"].as_array().cloned().unwrap_or_default();
+    assert!(background.iter().any(|a| a["url"].as_str().is_some_and(|u| u.contains("as=image"))), "the control: the image was asked for: {result}");
+    assert!(background.iter().all(|a| a["status"].as_u64().is_none_or(|s| s == 403)), "another origin got something: {result}");
+    assert!(result["errors"].as_array().unwrap().is_empty(), "the browser reported errors: {result}");
+    assert!(connections >= 1, "the control: Chrome went through the forwarder");
 }
 
 /// A browser going to the fake provider and back: the sign-in link, the provider, the callback.
@@ -4430,7 +4992,7 @@ async fn public_websockets_close_when_access_changes() {
 
     // Going private: the anonymous connection ends, though nothing changed at the agent.
     let mut sock = connect().await;
-    env.cli_ok(&["add", &port, "--name", "open", "--private", "--no-verify"]).await;
+    env.cli_ok(&["add", &port, "--name", "open", "--protected", "--no-verify"]).await;
     assert!(closes_soon(&mut sock).await, "the WebSocket stayed open after the tunnel went private");
 
     // An add never opens a private tunnel to anyone (SEC-003): back to public takes a remove,
@@ -4439,7 +5001,7 @@ async fn public_websockets_close_when_access_changes() {
     assert_eq!(out.status.code(), Some(6), "{}", String::from_utf8_lossy(&out.stdout));
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(v["error"]["code"], "public_not_allowed", "{v}");
-    assert_eq!(env.cli_json(&["list", "--json"]).await["tunnels"][0]["visibility"], "private");
+    assert_eq!(env.cli_json(&["list", "--json"]).await["tunnels"][0]["visibility"], "protected");
     env.cli_ok(&["remove", "open"]).await;
     let out = env.cli(&["add", &port, "--name", "open", "--public", "--json", "--probe-path", "/"]).await;
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
@@ -4584,7 +5146,7 @@ async fn tag_rules_give_tags_from_what_a_sign_in_says() {
     let (s, v) = env.api_json("PATCH", &format!("/api/v1/agents/{agent}"), Some(&admin), serde_json::json!({ "tags": ["team:eng"] })).await;
     assert_eq!(s, StatusCode::OK, "{v}");
     let app = common::http_app(Arc::new(tokio::sync::Notify::new())).await;
-    add_json(&env, &[&app.port.to_string(), "--private", "--tag", "team:eng", "--name", "eng-app"]).await;
+    add_json(&env, &[&app.port.to_string(), "--protected", "--tag", "team:eng", "--name", "eng-app"]).await;
 
     // Signing in with the group gives the tag, and the tunnel.
     let mut dev = common::OidcPerson::new("dev-1", "dev@team.example.com");
@@ -5169,7 +5731,7 @@ async fn a_change_needs_its_token_a_whole_form_and_the_right_person() {
     let (url, ca) = (env.server_url(), env.ca_path.to_string_lossy().to_string());
     env.cli_ok(&["login", "--server", &url, "--token", v["enrollment_token"].as_str().unwrap(), "--ca-cert", &ca, "--name", "laptop"]).await;
     let app = common::http_app(Arc::new(tokio::sync::Notify::new())).await;
-    add_json(&env, &[&app.port.to_string(), "--private", "--name", "one"]).await;
+    add_json(&env, &[&app.port.to_string(), "--protected", "--name", "one"]).await;
     let host = format!("one.{BASE}");
     let sent = env.tunnel_get(&host, "/report", "", true).await.location.unwrap();
     let at = sent.strip_prefix(&format!("https://localhost:{}", env.mgmt_port)).unwrap();
@@ -5545,8 +6107,8 @@ async fn browser_signs_in_with_oidc() {
     let (url, ca) = (env.server_url(), env.ca_path.to_string_lossy().to_string());
     env.cli_ok(&["login", "--server", &url, "--token", v["enrollment_token"].as_str().unwrap(), "--ca-cert", &ca, "--name", "laptop"]).await;
     let app = common::http_app(Arc::new(tokio::sync::Notify::new())).await;
-    let first = add_json(&env, &[&app.port.to_string(), "--private", "--name", "one"]).await;
-    let second = add_json(&env, &[&app.port.to_string(), "--private", "--name", "two"]).await;
+    let first = add_json(&env, &[&app.port.to_string(), "--protected", "--name", "one"]).await;
+    let second = add_json(&env, &[&app.port.to_string(), "--protected", "--name", "two"]).await;
 
     // A fresh browser, not signed in to anything.
     let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/browser-sign-in.mjs");
@@ -6863,11 +7425,11 @@ async fn unix_socket_tunnels() {
     assert_eq!(get(&hostname(t["public_url"].as_str().unwrap())).await.2, "hello over a relative path", "{t}");
 
     // Private works the same way: no public probe, and a sign-in in front of it.
-    let t = add_json(&env, &["--unix", other.to_str().unwrap(), "--name", "secret", "--private"]).await;
-    assert_eq!((t["visibility"].as_str(), t["status"].as_str()), (Some("private"), Some("ready")), "{t}");
+    let t = add_json(&env, &["--unix", other.to_str().unwrap(), "--name", "secret", "--protected"]).await;
+    assert_eq!((t["visibility"].as_str(), t["status"].as_str()), (Some("protected"), Some("ready")), "{t}");
     let anonymous = env.tunnel_get(&hostname(t["public_url"].as_str().unwrap()), "/", "", true).await;
     assert_eq!(anonymous.status, StatusCode::SEE_OTHER, "{}", anonymous.body);
-    let out = env.cli_ok(&["add", "--unix", other.to_str().unwrap(), "--name", "secret", "--private"]).await;
+    let out = env.cli_ok(&["add", "--unix", other.to_str().unwrap(), "--name", "secret", "--protected"]).await;
     assert!(!String::from_utf8_lossy(&out.stderr).contains("Connections reach this socket as you"), "signing in is what it would suggest");
     drop(other_app);
 
@@ -6898,7 +7460,7 @@ async fn unix_socket_tunnels() {
     let hidden = env.root.join("harmless.sock");
     std::os::unix::fs::symlink(&docker, &hidden).unwrap();
     assert_eq!(add_fails(&env, &["--unix", hidden.to_str().unwrap()]).await.1, "invalid_socket");
-    let t = add_json(&env, &["--unix", d, "--name", "docker", "--allow-sensitive-socket", "--private"]).await;
+    let t = add_json(&env, &["--unix", d, "--name", "docker", "--allow-sensitive-socket", "--protected"]).await;
     assert_eq!(t["status"], "ready", "{t}");
 
     // Removed by name, or by the path it was added with.
@@ -6971,11 +7533,11 @@ async fn ssh_gateway() {
         assert_eq!(env.cli(&args).await.status.code(), Some(2), "{args:?}");
     }
     let t = add_json(&env, &[&port, "--ssh", "--name", "dev-box", "--tag", "team:dev"]).await;
-    assert_eq!((t["status"].as_str(), t["kind"].as_str(), t["visibility"].as_str()), (Some("ready"), Some("ssh"), Some("private")), "{t}");
+    assert_eq!((t["status"].as_str(), t["kind"].as_str(), t["visibility"].as_str()), (Some("ready"), Some("ssh"), Some("protected")), "{t}");
     assert_eq!(t["public_url"], format!("ssh -J localhost:{gateway} dev-box"), "{t}");
     assert_eq!(env.cli_json(&["list", "--json"]).await["tunnels"][0]["kind"], "ssh");
     let solo = add_json(&env, &[&port, "--ssh", "--name", "anns-only"]).await;
-    assert_eq!(solo["visibility"], "private", "with no options, still private: {solo}");
+    assert_eq!(solo["visibility"], "protected", "with no options, still protected: {solo}");
 
     // The owner, and someone sharing the tag, log in to the real sshd. The bare name and the full
     // hostname both work.

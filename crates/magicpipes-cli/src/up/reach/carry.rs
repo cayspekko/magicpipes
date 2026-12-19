@@ -22,10 +22,12 @@ use crate::up::{App, Listener, list};
 const REJOIN_WITHIN: Duration = Duration::from_secs(10);
 /// The most a carried state may be, on the take-over channel.
 pub const MAX_CARRIED: usize = 1 << 20;
-/// How the listeners (`up-0`, `up-1`…) and the helper's socket (`up-helper`) are named when
-/// handed to a new agent.
+/// How the listeners (`up-0`, `up-1`…, and a private website's port 80 as `up-0-80`) and the
+/// helper's socket (`up-helper`) are named when handed to a new agent.
 pub const FD_PREFIX: &str = "up-";
 const FD_HELPER: &str = "helper";
+/// After an app's number, its port-80 listener's.
+const FD_PLAIN: &str = "-80";
 
 /// Another descriptor for a listener, kept while it's open to hand to a new agent taking over.
 pub type Handed = OwnedFd;
@@ -67,6 +69,7 @@ impl Reach {
         let mut handed: std::collections::HashMap<String, OwnedFd> = handed.into_iter().collect();
         let c: Carried = serde_json::from_slice(carried).map_err(|e| ErrorInfo::new(ErrorCode::AgentProtocol, format!("what the agent before carried: {e}")))?;
         let fds: Vec<Option<OwnedFd>> = (0..c.apps.len()).map(|i| handed.remove(&i.to_string())).collect();
+        let plain_fds: Vec<Option<OwnedFd>> = (0..c.apps.len()).map(|i| handed.remove(&format!("{i}{FD_PLAIN}"))).collect();
         let helper_fd = handed.remove(FD_HELPER);
         drop(handed);
         let link = link_for(Some(c.server.clone()), c.ca_pem.clone(), c.api_token.clone()).await?;
@@ -78,7 +81,7 @@ impl Reach {
         };
         let mut entries = Vec::with_capacity(c.apps.len());
         let mut listeners = Vec::with_capacity(c.apps.len());
-        for (app, fd) in c.apps.into_iter().zip(fds).take(crate::up::rules::MAX_APPS) {
+        for ((mut app, fd), plain_fd) in c.apps.into_iter().zip(fds).zip(plain_fds).take(crate::up::rules::MAX_APPS) {
             let listener = fd.ok_or_else(|| ErrorInfo::new(ErrorCode::AgentProtocol, "a listener wasn't handed over")).and_then(|fd| {
                 Listener::from_fd(fd, app.protocol).map_err(|e| ErrorInfo::new(ErrorCode::AgentProtocol, e.to_string()))
             });
@@ -91,13 +94,28 @@ impl Reach {
                     return Err(e);
                 }
             };
-            entries.push(Entry { handed: listener.handed(), app, stop: CancellationToken::new() });
-            listeners.push(listener);
+            // A website's port 80, if it was handed too; without it, it opens at https:// only.
+            let plain = plain_fd.and_then(|fd| Listener::from_fd(fd, Protocol::Tcp).ok()).filter(|_| app.plain.is_some());
+            if plain.is_none() {
+                app.plain = None;
+            }
+            let plain_handed = plain.as_ref().and_then(Listener::handed);
+            entries.push(Entry { handed: listener.handed(), plain_handed, app, stop: CancellationToken::new() });
+            listeners.push((listener, plain));
         }
         crate::platform::raise_open_files(OPEN_FILES);
+        // From an agent before private names, its one domain. A helper it started was given only
+        // that one, so names under any other would be refused anyway.
+        let domains: Vec<String> = if c.domains.is_empty() { c.domain.into_iter().collect() } else { c.domains };
+        if !crate::up::rules::valid_domains(&domains) {
+            if let Some(h) = &helper {
+                let_go(h).await;
+            }
+            return Err(ErrorInfo::new(ErrorCode::AgentProtocol, "the agent before carried domains names can't be made under"));
+        }
         let start = Start {
             server: c.server,
-            domain: c.domain,
+            domains,
             names: c.names,
             since: c.since,
             detach: c.detach,
@@ -142,6 +160,9 @@ impl Reach {
         for e in running.apps.lock().unwrap_or_else(|e| e.into_inner()).iter() {
             let Some(fd) = &e.handed else { continue };
             fds.push((format!("{FD_PREFIX}{}", apps.len()), fd.try_clone().map_err(failed)?));
+            if let Some(fd) = &e.plain_handed {
+                fds.push((format!("{FD_PREFIX}{}{FD_PLAIN}", apps.len()), fd.try_clone().map_err(failed)?));
+            }
             apps.push(e.app.clone());
         }
         if let Some(h) = &running.helper {
@@ -153,7 +174,8 @@ impl Reach {
             server: running.server.clone(),
             ca_pem: ca_pem.map(str::to_string),
             api_token: api_token.map(str::to_string),
-            domain: running.domain.clone(),
+            domain: running.domains.first().cloned(),
+            domains: running.domains.clone(),
             since: running.since,
             admin: running.helper.is_some(),
             detach: running.detach,
@@ -194,8 +216,12 @@ struct Carried {
     ca_pem: Option<String>,
     #[serde(default)]
     api_token: Option<String>,
+    /// The first of `domains`, all an agent before private names reads.
     #[serde(default)]
     domain: Option<String>,
+    /// The domains approved for names (IPC 16); an agent before them carries only `domain`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    domains: Vec<String>,
     since: i64,
     #[serde(default)]
     admin: bool,
@@ -239,6 +265,7 @@ mod tests {
         let spot = Spot { address: Ipv4Addr::new(127, 77, 0, 10), port: 20000, used: 1 };
         let app = App {
             label: "db".into(),
+            host: Some("db.t.example.com".into()),
             title: Some("Postgres".into()),
             usual: Some(5432),
             kind: Kind::Tcp,
@@ -251,12 +278,15 @@ mod tests {
             redirect: Some(Redirect { address: spot.address, protocol: Protocol::Tcp, port: 5432, to: 20000 }),
             added: false,
             nameable: true,
+            authority: None,
+            plain: None,
         };
         let c = Carried {
             server: "https://mp.example.com".into(),
             ca_pem: None,
             api_token: Some("tok_x".into()),
             domain: Some("t.example.com".into()),
+            domains: vec!["t.example.com".into(), "home.example".into()],
             since: 5,
             admin: true,
             detach: false,
@@ -280,7 +310,14 @@ mod tests {
         // An app as an agent at IPC 14 carried it, without a title or the server's port.
         let old = r#"{"label":"db","kind":"tcp","online":true,"protocol":"tcp","spot":{"address":"127.77.0.10","port":20000},"address":"127.77.0.10","port":20000,"hostname":null,"redirect":null,"added":false,"nameable":false}"#;
         let app: App = serde_json::from_str(old).unwrap();
-        assert_eq!((app.title, app.usual), (None, None));
+        assert_eq!((app.title, app.usual, app.host), (None, None, None));
+        // Private names (IPC 16): the domains, and each app's hostname, which an agent before them
+        // ignores; one carried by it has its one domain.
+        assert_eq!(back.domains, ["t.example.com", "home.example"]);
+        let written = serde_json::to_value(&c).unwrap();
+        assert_eq!((written["domain"].as_str(), written["apps"][0]["host"].as_str()), (Some("t.example.com"), Some("db.t.example.com")));
+        let before: Carried = serde_json::from_str(r#"{"server":"https://mp.example.com","since":1,"domain":"t.example.com","apps":[]}"#).unwrap();
+        assert_eq!((before.domain.as_deref(), before.domains.len()), (Some("t.example.com"), 0));
     }
 
     /// An agent that isn't reaching apps carries nothing to a new agent, and isn't kept from

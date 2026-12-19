@@ -18,7 +18,8 @@ use std::time::{Duration, Instant};
 
 use magicpipes_core::cidr;
 use magicpipes_core::error::ErrorCode;
-use magicpipes_core::proto::{CertState, Kind, RegisterTunnel, Request as Rpc, Response as RpcResponse, TunnelInfo, Visibility};
+use magicpipes_core::level::Level;
+use magicpipes_core::proto::{self, CertState, Kind, RegisterTunnel, Request as Rpc, Response as RpcResponse, TunnelInfo, Visibility};
 use rustls::ClientConfig;
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
@@ -141,7 +142,7 @@ impl Agent {
 
         // 3. Registration (find-or-create, serialized).
         ev.step(Step::Register, StepState::Running).await;
-        let (tunnel, created, authority) = match self.register(&req, target).await {
+        let (tunnel, created, authority, up_only) = match self.register(&req, target).await {
             Ok(v) => v,
             Err(e) => {
                 ev.step(Step::Register, StepState::Failed).await;
@@ -182,14 +183,19 @@ impl Agent {
             "status": "ready",
             "background": true,
             "created": created,
-            // Absent when the server predates private tunnels (then it is public).
-            "visibility": tunnel.visibility,
+            // Public, protected or private (decision 11); absent when the server predates private
+            // tunnels (then it is public).
+            "visibility": tunnel.level().map(Level::as_str),
         });
         if let Target::Port { https: Some(pin), .. } = &tunnel.target {
             out["local_certificate"] = json!(pin);
             if let Some(old) = kept.filter(|old| old != pin) {
                 out["replaced_certificate"] = json!(old);
             }
+        }
+        // A website only through `magicpipes up` (step 15d-2): private, and opened at its address there.
+        if up_only {
+            out["up_only"] = json!(true);
         }
         if tunnel.visibility == Some(Visibility::Private) {
             out["tags"] = json!(tunnel.tags);
@@ -224,8 +230,8 @@ impl Agent {
     }
 
     /// Also returns the domain and certificate of the server's CA that issues its certificate,
-    /// if one does.
-    async fn register(&self, req: &AddRequest, mut target: Target) -> Result<(LocalTunnel, bool, Option<(String, String)>), ErrorInfo> {
+    /// if one does, and whether it is a website reached only through `magicpipes up`.
+    async fn register(&self, req: &AddRequest, mut target: Target) -> Result<(LocalTunnel, bool, Option<(String, String)>, bool), ErrorInfo> {
         // Serializes the find-or-register step so concurrent `add`s of one port don't duplicate,
         // and keeps it apart from restoring tunnels after a reconnect.
         let _lock = self.session()?.register_lock.lock().await;
@@ -258,6 +264,14 @@ impl Agent {
         // An older server would ignore the hostname and serve it at <name>.<base domain>.
         if hostname.is_some() && self.session()?.server_protocol().is_some_and(|v| v < 4) {
             return Err(ErrorInfo::new(ErrorCode::ServerOutdated, "the server does not support custom hostnames; it needs a newer magicpipesd"));
+        }
+        // An older server refuses a hostname for anything but a website, or, before protocol 4,
+        // ignores it.
+        if hostname.is_some() && !req.kind.is_http() && self.session()?.server_protocol().is_some_and(|v| v < proto::PRIVATE_NAMES_PROTOCOL) {
+            return Err(ErrorInfo::new(
+                ErrorCode::ServerOutdated,
+                format!("the server does not support hostnames for {} tunnels; it needs a newer magicpipesd", req.kind),
+            ));
         }
         // An older server can't read this kind of tunnel at all.
         if req.kind == Kind::Ssh && self.session()?.server_protocol().is_some_and(|v| v < 5) {
@@ -348,10 +362,35 @@ impl Agent {
         // copy may name tags deleted since); a new one gets the machine's default from the server.
         // If the server lost the tunnel, it is registered again with our copy, less the personal
         // tag, which the server adds itself.
+        // A website kept reached only through `up` is asked for at that level again, never protected.
         let kept = |t: &LocalTunnel| -> (Option<Visibility>, Vec<String>) {
-            (t.visibility, t.tags.iter().filter(|tag| Some(*tag) != t.owner_tag.as_ref()).cloned().collect())
+            let visibility = if t.up_only { Some(Visibility::ClientOnly) } else { t.visibility };
+            (visibility, t.tags.iter().filter(|tag| Some(*tag) != t.owner_tag.as_ref()).cloned().collect())
         };
-        let (visibility, tags) = match req.visibility {
+        // `--protected` over a website reached only through `up` would open it to sign-ins from
+        // anywhere: never in place (the server refuses it too).
+        if let Some(t) = existing.as_ref().filter(|t| req.protected && t.up_only) {
+            return Err(ErrorInfo::new(
+                ErrorCode::InvalidRequest,
+                format!(
+                    "tunnel '{}' is private, reached only through magicpipes up; to let people sign in to it from anywhere, remove it first (`magicpipes remove {}`) and add it again with --protected",
+                    t.name, t.name
+                ),
+            ));
+        }
+        // A `--tag` alone says nothing of the level, so a website kept reached only through `up`
+        // stays so; only `--protected` (refused above) would ask otherwise.
+        let asked = match (req.visibility, &existing) {
+            (Some(Visibility::Private), Some(t)) if t.up_only && !req.protected => Some(Visibility::ClientOnly),
+            (v, _) => v,
+        };
+        if asked == Some(Visibility::ClientOnly) && self.session()?.server_protocol().is_some_and(|v| v < proto::PRIVATE_WEBSITES_PROTOCOL) {
+            return Err(ErrorInfo::new(
+                ErrorCode::ServerOutdated,
+                "the server does not support websites reached only through magicpipes up (--private); it needs a newer magicpipesd, or use --protected",
+            ));
+        }
+        let (visibility, tags) = match asked {
             Some(v) => (Some(v), req.tags.clone()),
             // An allow-list is for a public port. Saying so tells a newer server `--allow-any` (an
             // empty list) from no list at all, which makes a new tunnel private where this machine's
@@ -360,8 +399,14 @@ impl Agent {
             None => (None, Vec::new()),
         };
         let expect_private = match (req.visibility, &existing) {
-            (Some(v), _) => v == Visibility::Private,
+            (Some(v), _) => v.is_private(),
             (None, Some(t)) => t.visibility == Some(Visibility::Private),
+            (None, None) => false,
+        };
+        // Reached only through `up`: asked for, or an existing website kept so and asked nothing.
+        let expect_up_only = match (asked, &existing) {
+            (Some(v), _) => v == Visibility::ClientOnly,
+            (None, Some(t)) => t.up_only,
             (None, None) => false,
         };
         // An older server makes every tunnel public, so `--public` gets what it asks for there.
@@ -410,9 +455,12 @@ impl Agent {
             Some(format!("the server does not support {} tunnels; it needs a newer magicpipesd", req.kind))
         } else if hostname.as_ref().is_some_and(|h| *h != info.hostname) {
             Some("the server did not serve the tunnel at the hostname asked for; it needs a newer magicpipesd".to_string())
-        } else if (expect_private || rpc_req.visibility == Some(Visibility::Private)) && info.visibility != Some(Visibility::Private) {
+        } else if (expect_private || rpc_req.visibility.is_some_and(Visibility::is_private)) && !info.visibility.is_some_and(Visibility::is_private) {
             // It predates private tunnels, so this one came out public: never leave that.
             Some("the server does not support private tunnels; it needs a newer magicpipesd".to_string())
+        } else if (expect_up_only || rpc_req.visibility == Some(Visibility::ClientOnly)) && info.visibility != Some(Visibility::ClientOnly) {
+            // Nor a website meant only for `up` left open to sign-ins from anywhere.
+            Some("the server did not keep the website reached only through magicpipes up; it needs a newer magicpipesd".to_string())
         } else {
             None
         };
@@ -420,13 +468,28 @@ impl Agent {
         // never an address (SEC-049): only the tunnel's own hostname will do.
         let kept_hostname = existing.as_ref().filter(|t| t.custom_hostname).map(|t| t.hostname.as_str());
         let (custom, base_domain) = (hostname.as_deref().or(kept_hostname), &self.session()?.config().base_domain);
-        let public_port = self.session()?.public_port();
+        // A website only through `up` is opened at 443 on the computer reaching it, whatever port the
+        // server's own listener uses.
+        let up_only = info.kind.is_http() && info.visibility == Some(Visibility::ClientOnly);
+        let public_port = self.session()?.public_port().filter(|_| !up_only);
         let foreign = req.kind.is_http().then(|| foreign_address(&info, custom, base_domain, public_port)).flatten();
-        if let Some(message) = differs.as_ref().or(foreign.as_ref()) {
+        // `--protected` on a private name: the server keeps every website there reached only
+        // through `up`, whatever was asked, so it is refused here, with the reason.
+        let narrowed = (req.protected && up_only).then(|| {
+            format!(
+                "{} is on a private hostname, so it is private: people reach it only with magicpipes up. Leave out --protected, or use a hostname that isn't private",
+                info.hostname
+            )
+        });
+        if let Some(message) = differs.as_ref().or(foreign.as_ref()).or(narrowed.as_ref()) {
             if info.created {
                 let _ = self.session()?.rpc(&Rpc::Unregister { id: info.id.clone() }, Duration::from_secs(10)).await;
             }
-            let code = if differs.is_some() { ErrorCode::ServerOutdated } else { ErrorCode::Protocol };
+            let code = match () {
+                _ if differs.is_some() => ErrorCode::ServerOutdated,
+                _ if foreign.is_some() => ErrorCode::Protocol,
+                _ => ErrorCode::InvalidRequest,
+            };
             return Err(ErrorInfo::new(code, message.clone()));
         }
         let authority = info.authority.clone().zip(info.authority_ca.clone());
@@ -440,15 +503,16 @@ impl Agent {
             kind: info.kind,
             public_port: info.public_port,
             allow,
-            visibility: info.visibility,
+            visibility: info.visibility.map(Visibility::kept),
             tags: info.tags,
             access: info.access,
             custom_hostname: hostname.is_some() || existing.as_ref().is_some_and(|t| t.custom_hostname),
             owner_tag: info.owner_tag,
             replicas: info.replicas,
+            up_only,
         };
         self.tunnels.upsert(tunnel.clone(), Registration::Registered);
-        Ok((tunnel, info.created, authority))
+        Ok((tunnel, info.created, authority, up_only))
     }
 
     /// `authority`: the server's CA that issues its certificate, which the probe trusts instead.
@@ -690,8 +754,8 @@ impl Agent {
                     "status": status,
                     "error": s.last_error,
                     "created_at": magicpipes_core::rfc3339(s.tunnel.created_at),
-                    // Absent when the server predates private tunnels (then it is public).
-                    "visibility": s.tunnel.visibility,
+                    // As in `add`: public, protected or private.
+                    "visibility": s.tunnel.level().map(Level::as_str),
                     "tags": s.tunnel.tags,
                 })
             })
