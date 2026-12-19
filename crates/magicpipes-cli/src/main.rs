@@ -216,8 +216,8 @@ Run it again with other options to change a tunnel.")]
         command: Vec<String>,
         /// Only you, and people sharing a --tag with it, and only through `magicpipes up`: a
         /// website's address answers nobody else, signed in or not. A --tcp/--udp tunnel gets no
-        /// public port. --ssh, --rdp and --vnc take it only with a private --hostname. (Before 15d,
-        /// --private on a website meant what --protected means now.)
+        /// public port. --ssh, --rdp and --vnc take it only with a private --hostname. (In 0.3.0 and
+        /// earlier, --private on a website meant what --protected means now.)
         #[arg(long, conflicts_with_all = ["public", "protected", "remote_port", "allow_cidr", "allow_any"])]
         private: bool,
         /// Only you, and people sharing a --tag with it, after signing in: a website, --serve,
@@ -872,7 +872,7 @@ async fn dispatch(cmd: Command) -> ExitCode {
     }
 }
 
-/// `magicpipes connect`, retired with 15c: one line saying what does it now, in a form that works
+/// `magicpipes connect`, retired in 0.4.0: one line saying what does it now, in a form that works
 /// here (`up` makes names only where it can have administrator rights).
 fn connect_is_gone(tunnel: &str, local: bool) -> ErrorInfo {
     let name = shown(tunnel);

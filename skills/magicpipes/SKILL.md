@@ -31,7 +31,7 @@ open.
    tags are personal) must sign in to open it; `"private"`, only they and those people, and only
    through `magicpipes up` on their computer.
 
-**`--private` on a website changed its meaning** (step 15d, after 0.3.0): it used to mean behind a
+**`--private` on a website changed its meaning** in 0.4.0: in 0.3.0 and earlier it meant behind a
 sign-in and now means only through `magicpipes up`. For what it used to do, use `--protected`. So:
 add `--protected` to keep it to the user behind a sign-in, `--tag dev` to share it with people
 holding `dev` too (only tags the user holds; still behind a sign-in), `--tag user:…` to share it
@@ -138,7 +138,7 @@ opens it, the VNC server's own password (if any) is typed there, and viewers rea
 `magicpipes add 5432 --tcp --json` (or `--udp`) publishes a raw port. With `--private` or `--tag`, and
 by default on a machine whose tunnels are private, it gets no public port: `public_url` is then its
 address, `<name>.<domain>:<port>` (the app's own port), where people reach it while `magicpipes up`
-runs on their own computer. (Before 15c it was the command `magicpipes connect <name>`.) With
+runs on their own computer. (In 0.3.0 and earlier it was the command `magicpipes connect <name>`.) With
 `--hostname db.home.example` (also for `--ssh`, `--rdp`, `--vnc`), it is at a private name an
 administrator registered for the user or this machine: always private, reached only through
 `magicpipes up` (no SSH gateway, browser terminal or browser desktop), and `--public`,
@@ -229,7 +229,8 @@ whether a newer release is available (`newer`, `latest`, `can_upgrade`, `why_not
 `magicpipes --upgrade --json` installs it (the release's signature is checked first) and has a new
 agent take over without dropping a connection (`upgraded`, `from`, `to`, `pid`). Don't run
 `--allow-remote`, which lets the server ask this machine to upgrade itself, unless the user asks
-for exactly that.
+for exactly that. From 0.3.0 to 0.4.0, the README's "From 0.3.0 to 0.4.0" says what changes (the
+server goes first; `--private` and `"visibility"` changed): tell the user before upgrading.
 
 ## Notes
 

@@ -888,7 +888,7 @@ magicpipes add 3000 --private --tag dev       # the same people, only through ma
 magicpipes add 3000 --public                  # anyone; refused if the enrollment doesn't allow it
 ```
 
-**`--private` on a website changed its meaning after 0.3.0** (step 15d): it used to mean behind a
+**`--private` on a website changed its meaning in 0.4.0:** in 0.3.0 and earlier it meant behind a
 sign-in, which is `--protected` now, and it now means only through `magicpipes up`. Scripts that
 want the old behavior say `--protected`; a `--tag` alone, or nothing where the machine's default
 isn't public, still makes a website protected, as before. Tunnels that exist keep their level, and
@@ -1707,7 +1707,7 @@ A tunnel whose certificate comes from one of the server's own certificate author
 
 `"visibility"` (in `add --json`, `list --json` and the API's tunnel and Apps JSON) is `"public"`,
 `"protected"` or `"private"`, as [Public, protected and private](#public-protected-and-private)
-says; before step 15d a protected tunnel read `"private"`. A website reached only through `up` also
+says; in 0.3.0 and earlier a protected tunnel read `"private"`. A website reached only through `up` also
 has `"up_only": true`. In `up --json` and under `up` in `list --json`, a website that has no name
 there (`--no-admin`, Windows) has `"needs_name": true` beside its `address` and `port`, and one
 whose certificate is from a server authority has `"authority"`, that authority's domain.
@@ -1824,6 +1824,35 @@ signature itself, and installs nothing else, so the server can only ask. It take
 at most; after an upgrade that fails and is rolled back, the next ask waits 10 minutes, then twice as
 long after each further failure (up to a day), until the agent restarts or upgrades. Off unless you
 turn it on; `--deny-remote` turns it off again.
+
+#### From 0.3.0 to 0.4.0
+
+* **The server first, then the machines.** A 0.3.0 agent keeps working with a 0.4.0 server. A
+  0.4.0 `magicpipes` refuses with `server_outdated`, before anything is registered, to ask a 0.3.0
+  server for a private website, and `magicpipes up` needs a 0.4.0 server.
+* **The database moves on** at the server's first start (migrations 22 and 23: private names and
+  private websites). `magicpipesd --upgrade` backs it up into `<data_dir>/backups` first; otherwise
+  back up the data directory yourself. 0.3.0 can't open the migrated database, so
+  `--upgrade --rollback` to it stops before handing over; going back means 0.3.0 with that backup,
+  and losing what changed since.
+* **`add --private` on a website now means only through `magicpipes up`**, and behind a sign-in is
+  `--protected`, which 0.3.0 doesn't know. A `--tag` alone, or nothing where the machine's default
+  isn't public, means protected in both. Tunnels that exist keep their level. [Public, protected and
+  private](#public-protected-and-private) has the details.
+* **`add --ssh`, `--rdp` or `--vnc` with `--private`** is refused unless `--hostname` puts it at a
+  private name: under the server's own domain these are protected.
+* **`"visibility"` reads `"protected"`** where it read `"private"` (a website, SSH or a desktop
+  behind a sign-in), in `add --json` and `list --json` and in the API. Scripts that compare the word
+  need changing.
+* **Declared tunnels, before upgrading their agent** (`MAGICPIPES_TUNNELS`, the Ingress annotation
+  `magicpipes.io/visibility`): `--private` (or `private`) on a website makes it reached only
+  through `up` after the upgrade, and a `MAGICPIPES_TUNNELS` line with `--ssh`, `--rdp` or `--vnc`
+  and `--private` is refused, which stops the agent from starting, so its other tunnels are down
+  too. What works in both versions: drop `--private` (keep or add a `--tag`), and say `--protected`
+  once the agent is on 0.4.0.
+* **`magicpipes connect` is retired:** it says to use [`magicpipes up`](#private-ones-with-magicpipes-up).
+* **Rolling an agent back to 0.3.0** while `magicpipes up` runs on it is refused (0.3.0 has no
+  `up`): run `magicpipes down` first.
 
 ### Connections to the server
 

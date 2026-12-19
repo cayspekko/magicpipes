@@ -919,7 +919,7 @@ a certificate or an HTTP route.
 * **Private port tunnels** get no port: a raw port can't ask anyone to sign in. They are in the
   table by name (`by_connect`), and people reach them with `magicpipes up` (below). Their
   `public_url` is that address, `<hostname>:<the app's port>` (just the hostname for a Unix socket),
-  where `up` puts them; before 15c it was the command `magicpipes connect <name>`. A port
+  where `up` puts them; in 0.3.0 and earlier it was the command `magicpipes connect <name>`. A port
   tunnel follows the machine's default visibility like any other, except that an allow-list means a
   public port. `--allow-any` is an empty list on the wire, the same as none, so a current agent says
   `public` with it; the server takes a missing visibility with no list from a current agent to mean
