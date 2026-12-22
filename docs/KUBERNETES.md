@@ -157,7 +157,7 @@ spec:
         seccompProfile: {type: RuntimeDefault}
       containers:
         - name: agent
-          image: registry.example.com/magicpipes-agent:0.3.0
+          image: registry.example.com/magicpipes-agent:0.4.0
           env:
             - {name: MAGICPIPES_CONFIG, value: /etc/magicpipes/identity/config.json}
             - {name: MAGICPIPES_TUNNELS_FILE, value: /etc/magicpipes/tunnels/tunnels}
@@ -231,7 +231,7 @@ The same container, next to the app, with the app at `127.0.0.1`:
           image: registry.example.com/shop:1.4
           ports: [{containerPort: 8080}]
         - name: magicpipes
-          image: registry.example.com/magicpipes-agent:0.3.0
+          image: registry.example.com/magicpipes-agent:0.4.0
           env:
             - {name: MAGICPIPES_CONFIG, value: /etc/magicpipes/identity/config.json}
             - {name: MAGICPIPES_TUNNELS, value: "8080 --name shop --public"}
@@ -273,7 +273,7 @@ rule is one tunnel, since a tunnel sends a whole hostname to one backend:
   is an alias for any host its author chose.
 * **Annotations:** `magicpipes.io/visibility` (`public`, `protected` for behind a sign-in, or
   `private` for only through `magicpipes up`, as `add` takes them; without it, the machine's
-  default. Before 15d `private` meant what `protected` means now), `magicpipes.io/tags` (a
+  default. In 0.3.0 and earlier `private` meant what `protected` means now), `magicpipes.io/tags` (a
   comma-separated list, which makes it protected without another word),
   `magicpipes.io/check-path`, `magicpipes.io/checks: off`, and `magicpipes.io/cross-site: allow`
   (a protected tunnel takes unsafe requests and WebSockets from pages of other origins, which it
