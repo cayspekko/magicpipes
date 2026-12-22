@@ -8502,7 +8502,18 @@ async fn answer_of(sender: &mut Sender, method: &str, host: &str, path: &str, he
     }
     let body = if method == "POST" { "code=whatever" } else { "" };
     let req = b.body(http_body_util::Full::new(bytes::Bytes::from(body))).unwrap();
-    match tokio::time::timeout(Duration::from_secs(20), sender.send_request(req)).await {
+    // Each request waits until the connection may take the next: hyper's client refuses one sent
+    // before it has finished with the last answer ("operation was canceled"), although the
+    // connection is open. A connection the server closed fails here, saying why.
+    let sent = async {
+        sender.ready().await?;
+        sender.send_request(req).await
+    };
+    let with_cause = |e: hyper::Error| match std::error::Error::source(&e) {
+        Some(cause) => format!("error: {e}: {cause}"),
+        None => format!("error: {e}"),
+    };
+    match tokio::time::timeout(Duration::from_secs(20), sent).await {
         Ok(Ok(resp)) => {
             let status = resp.status();
             let mut seen: Vec<String> =
@@ -8511,7 +8522,7 @@ async fn answer_of(sender: &mut Sender, method: &str, host: &str, path: &str, he
             let body = common::body(resp, path).await;
             format!("{status}\n{}\n\n{}", seen.join("\n"), String::from_utf8_lossy(&body))
         }
-        Ok(Err(e)) => format!("error: {e}"),
+        Ok(Err(e)) => with_cause(e),
         Err(_) => "no answer".into(),
     }
 }
@@ -8575,21 +8586,29 @@ async fn a_private_website_answers_only_through_up() {
 
     // Carol, through `up`: the application, told who she is.
     let carol = entry::pass(&env, &cast.carol.api).await.expect("a pass");
+    // What the server said about connections and publishes, for a failure to show.
+    let said = || {
+        let log = env.server_log();
+        let keep = ["connect:", "connection", "stalled", "visitor", "publish", "tunnel", "error", "WARN"];
+        log.lines().filter(|l| keep.iter().any(|k| l.contains(k))).collect::<Vec<_>>().join("\n")
+    };
     let mut s = http_over(through_up(&env, &carol, "wiki", "wiki.home.example", &[&home_ca]).await.expect("the control: Carol reaches wiki")).await;
     let whoami = answer_of(&mut s, "GET", "wiki.home.example", "/whoami", &[]).await;
-    assert!(whoami.starts_with("200") && whoami.ends_with(&format!("user={} id={} cookie=", cast.carol.email, cast.carol.id)), "{whoami}");
+    assert!(whoami.starts_with("200") && whoami.ends_with(&format!("user={} id={} cookie=", cast.carol.email, cast.carol.id)), "{whoami}\n{}", said());
     // The address `connect` found, whatever is written inside (127.0.0.1 is a trusted proxy here).
     let forwarded = answer_of(&mut s, "GET", "wiki.home.example", "/forwarded", &[("x-forwarded-for", "203.0.113.9")]).await;
-    assert!(forwarded.ends_with("\n\n198.51.100.7"), "a forged X-Forwarded-For was believed: {forwarded}");
+    assert!(forwarded.ends_with("\n\n198.51.100.7"), "a forged X-Forwarded-For was believed: {forwarded}\n{}", said());
     // Another site may link to it, and load nothing of it.
     let image = [("sec-fetch-site", "cross-site"), ("sec-fetch-mode", "no-cors"), ("sec-fetch-dest", "image")];
     let link = [("sec-fetch-site", "cross-site"), ("sec-fetch-mode", "navigate"), ("sec-fetch-dest", "document")];
-    assert!(answer_of(&mut s, "GET", "wiki.home.example", "/", &image).await.starts_with("403"), "a cross-site image");
-    assert!(answer_of(&mut s, "GET", "wiki.home.example", "/", &link).await.starts_with("200"), "a cross-site link");
+    let got = answer_of(&mut s, "GET", "wiki.home.example", "/", &image).await;
+    assert!(got.starts_with("403"), "a cross-site image: {got}\n{}", said());
+    let got = answer_of(&mut s, "GET", "wiki.home.example", "/", &link).await;
+    assert!(got.starts_with("200"), "a cross-site link: {got}\n{}", said());
     // Its own paths are nobody's on this connection: a plain not-found, never the application's.
     for path in ["/.magicpipes/callback", "/.magicpipes/logout"] {
         let got = answer_of(&mut s, "GET", "wiki.home.example", path, &[]).await;
-        assert!(got.starts_with("404") && got.contains("x-magicpipes-error: not_found"), "{path}: {got}");
+        assert!(got.starts_with("404") && got.contains("x-magicpipes-error: not_found"), "{path}: {got}\n{}", said());
     }
     // Never another host on it, public or not: as a name nobody has.
     let nobody = answer_of(&mut s, "GET", "nobody.home.example", "/", &[]).await;
@@ -8599,7 +8618,8 @@ async fn a_private_website_answers_only_through_up() {
             wrong.push(format!("{host} on wiki's connection: {got}\nnobody: {nobody}"));
         }
     }
-    assert!(answer_of(&mut s, "GET", "wiki.home.example", "/", &[]).await.starts_with("200"), "the control: still wiki");
+    let got = answer_of(&mut s, "GET", "wiki.home.example", "/", &[]).await;
+    assert!(got.starts_with("200"), "the control: still wiki: {got}\n{}", said());
     drop(s);
     // Inside, TLS only to its own hostname: any other name's handshake is a name nobody has.
     let refused = |r: Result<_, String>| r.err().unwrap_or_else(|| "opened".into());
