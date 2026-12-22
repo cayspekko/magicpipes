@@ -2541,8 +2541,27 @@ thirteen declared lines are "not ready" because nothing answers at their apps' p
 those weren't registered before the upgrade either, and whether the other four answered before
 was not seen (the old container's log went with it).
 
-**Not done:** the second server. `up` with a password on macOS for a private website, and
-anything by hand on Windows.
+**The owner's second server and its two agents run 0.4.0** since 2026-12-22, 23:43 UTC, at the
+owner's word ("Upgrade it"). It runs in Docker with certificates from files, and its images are
+built on the machine itself:
+
+- A look first, changing nothing: server and both agents on 0.3.0, and each agent's one declared
+  line says `--public`.
+- Both 0.4.0 images built in 612 seconds, the running programs untouched.
+- A rehearsal: 0.4.0 with no network on a copy of the data folder with the real configuration
+  migrated 21 to 23 and stayed up, every table with its rows (history trimmed, as above).
+- The switch: the server stopped, its data folder copied beside it (`data.bak-0.3.0-…`), the
+  new image started. Measured on the machine, the management host and both sites were down 16 to
+  17 seconds, most of it the old server's stop; on 2026-12-11 it was 8 to 11. Both agents were
+  back with their four connections.
+- The agents, each after a dry run that named only its own container: recreated one at a time,
+  each site answering 502 for about half a second. Both say 0.4.0, protocol 17; the server
+  closed its two "outdated agent" alerts and logged no error; the three tunnels in the database
+  are the rows of the copy from before.
+- Going back needs the 0.3.0 images, which are kept, and that copy of the data folder.
+
+**Not done:** `up` with a password on macOS for a private website, and anything by hand on
+Windows.
 
 ## Not yet proven
 
