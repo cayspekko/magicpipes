@@ -1,15 +1,13 @@
 # The private client: reaching private apps by name
 
-**Status, 2026-12-18: phases 15a, 15b and 15c are built and on the branch `private-client`, not on
-`main`; each has its record below ("Phase 15a: built and checked" and the two after it). The
-Windows part of 15c passes the smoke test on a Windows runner and has not been run by hand on a
-Windows machine. Phase 15d is designed ("Phase 15d: the design"); its first step, 15d-1 (private
-names), is built and checked, and pushed as the branch `private-names` with a draft pull request of its own
-("Phase 15d-1: built and checked"); its second, 15d-2 (private websites on the server), is built,
-checked and pushed to the same branch ("Phase 15d-2: built and checked"); its third, 15d-3
-(private websites in the client, and the words public, protected and private), is built and
-checked on local commits, not pushed ("Phase 15d-3: built and checked"), so a private website now
-opens through `magicpipes up`. All fifteen decisions are made.** Written 2026-12-14 from the owner's architecture
+**Status, 2026-12-18: phases 15a to 15d are built, checked and on `main` since 2026-12-18 (pull
+requests 2 and 1, merged in that order at the owner's word; `main` is `e216aa3`, the same files as
+`bf40c0e`, and CI passed on both). Each step has its record below, from "Phase 15a: built and
+checked" to "Phase 15d-3: built and checked"; a record's "not pushed" is what was true the day it
+was written. A private website opens through `magicpipes up`. They are in no release yet: 0.4.0
+is prepared on local commits ("Merged, and 0.4.0 prepared"). Not run by anyone: `up` with a password on macOS for a private website, and
+anything by hand on a Windows machine (the Windows part of 15c passes the smoke test on a Windows
+runner). All fifteen decisions are made.** Written 2026-12-14 from the owner's architecture
 conversation of 2026-12-12 and a reading of the code at `cc0a390`. "The trial (15-0)" has what was
 tried and what it changed; "Not yet proven" lists what is still an assumption.
 
@@ -402,7 +400,7 @@ working:
 |---|---|---|---|
 | 15d-1 | **Built 2026-12-17; pushed as the branch `private-names`.** **Private names** for what `up` reaches today: the mark on a registration, `--hostname` for ports, SSH and desktops under one, hostnames in the Apps list, several approved domains in `up`, nothing on a private registration answered publicly (a website there is refused until 15d-2); the Hostnames page | yes: wire, a migration, pages | unit for the registration; e2e: `up` with names under two private domains, a public request for such a name; the page looked at |
 | 15d-2 | **Built 2026-12-18; pushed to the branch `private-names`.** **Private websites on the server:** the level, the column, the route, "not found" on the public listener, serving through `connect`, the rule for other sites, the Apps list by protocol | yes: wire, a migration, the data path | unit and e2e; the browser sign-in test still passes; `scripts/bench` on both systems |
-| 15d-3 | **Built 2026-12-18, not pushed.** **Private websites in the client, and the words:** `up` on 443 and 80, `add --private` and `--protected`, the pages, `--json`, README, ARCHITECTURE.md, the skill | pages | e2e with a real browser through `up` (a new ignored test beside the sign-in one); the pages looked at; smoke test |
+| 15d-3 | **Built 2026-12-18; on `main` since the same day.** **Private websites in the client, and the words:** `up` on 443 and 80, `add --private` and `--protected`, the pages, `--json`, README, ARCHITECTURE.md, the skill | pages | e2e with a real browser through `up` (a new ignored test beside the sign-in one); the pages looked at; smoke test |
 
 ### Not in this phase
 
@@ -901,7 +899,7 @@ fixer and are reviewed, as during the audit.
 | 15a | **`magicpipes up <names…>` and `down`** on macOS and Linux, against today's servers. `connect.rs` split so one listener loop serves both commands; the `access` module (address book, hosts block, helper protocol); OS calls in `platform.rs` only. From the trial: redirect rules on Linux, with the rule that refuses an app address's other ports; the client raises its open-file limit; addresses added as apps appear. Foreground only. | none | unit: address book, hosts block (other content untouched, markers, sizes), every helper request's validation. e2e with `--no-admin`: two apps at once, TCP and UDP, one taken away while the other carries on. An ignored e2e test with sudo, run in the VM (CI doesn't run it yet): names resolve, a low port works, everything is gone after `down` and after a kill. Smoke test: `up --no-admin`. **Done 2026-12-14**, not pushed ("Phase 15a: built and checked") |
 | 15b | **One process.** Reaching apps becomes a role of the agent: IPC `Up` and `Down`, and the part of `List` and `Status`; the command signs in, starts the helper and hands it over; `up.lock` and stopping by pid go; the agent starts on a computer that was never enrolled and leaves when it has nothing to do; a take-over carries the listeners and the helper to the new agent; `--detach` with `--no-admin`. Names are still typed, so this phase is not released on its own. A short trial first, as 15-0 was: the helper's socket handed from a command to another process, and what happens to it when the terminal closes. | none | e2e: `up` and `down` through the agent; the command killed, and the agent goes down; `agent stop` while up leaves nothing; a computer never enrolled; an agent older than the command answers `agent_outdated`. Without a clock: a connection through `up` outlasts a take-over; reaching apps failing leaves a published tunnel serving. The ignored test with sudo, in the VM, again. Measured: "Performance". **Done 2026-12-16**, not pushed ("Phase 15b: built and checked") |
 | 15c | **One list, one wording.** Server: the Apps list answers a pass, with `port`, `reach` and `domain`; SSH tunnels through `connect`; the pages and messages in "What changes on the server". Client: `up` with nothing typed, the list kept current while up, both halves in `list`, the domain approval; `up --no-admin` on Windows; `:PORT` and `--domain` as a source removed; `connect` retired ("Commands"). | yes, small | e2e: what a pass reads is exactly what a connection is given (yours, shared by tag; another's absent; a web app listed with `reach: false`); an app shared while up appears and one taken away goes; an SSH tunnel is reached with `ssh` through its name; an older server gives `server_outdated`. trust: a server naming another domain, a name outside it, a bad port, an oversized list and terminal controls in a title are all refused. The pages at 1180, 1024 and 320 px, light and dark; the browser sign-in test. **Built 2026-12-16 ("Phase 15c: built and checked"): checked on macOS and Linux; the Windows part is written and has not been compiled or run on Windows.** |
-| 15d | **Level 3 for websites** ("Three levels of access"): the third value of `Visibility`, a website reached only through the client, and the words public, protected and private everywhere (decision 11): options, pages, `--json`, the README. With it, private names: a registered hostname or domain marked private, for any private app (decision 12). Designed 2026-12-17 in "Phase 15d: the design", in three steps (15d-1 to 15d-3); **15d-1, private names, built and checked 2026-12-17 and pushed as the branch `private-names`; 15d-2, private websites on the server, built and checked 2026-12-18 and pushed to the same branch; 15d-3, private websites in the client and the words, built and checked 2026-12-18 on local commits, not pushed.** | yes: wire, a migration, the data path | with the design; `scripts/bench` on macOS and static Linux |
+| 15d | **Level 3 for websites** ("Three levels of access"): the third value of `Visibility`, a website reached only through the client, and the words public, protected and private everywhere (decision 11): options, pages, `--json`, the README. With it, private names: a registered hostname or domain marked private, for any private app (decision 12). Designed 2026-12-17 in "Phase 15d: the design", in three steps (15d-1 to 15d-3); **15d-1, private names, built and checked 2026-12-17 and pushed as the branch `private-names`; 15d-2, private websites on the server, and 15d-3, private websites in the client and the words, built and checked 2026-12-18. All three on `main` since 2026-12-18.** | yes: wire, a migration, the data path | with the design; `scripts/bench` on macOS and static Linux |
 | 15e | **The helper as an installed service**, so no password each time, and `--detach` with names. | none | e2e for detach, down and status; the service by hand per system, then in CI where the runner allows |
 | 15f | **Names and usual ports on Windows.** | none | on the owner's Windows machine; smoke test |
 | 15g | **A resolver** with per-name rules, where the hosts file isn't enough; the phones need it. | none | unit for the wire format; per system by hand |
@@ -1898,6 +1896,9 @@ session changed.
   it may try to order an exact name's certificate (which fails and backs off), and its SSH
   gateway and browser pages would answer for an SSH machine or a desktop on a private name, to
   the people it is shared with. No roll-back is designed (decision 13).
+  *Corrected 2026-12-18: an older server refuses to open a migrated database at all, so this
+  can only happen in the moment of an upgrade without downtime while the old process still runs
+  ("Merged, and 0.4.0 prepared").*
 - **A private name registered as a whole domain** (`example.com`) is left out by `up`, and said,
   as designed.
 - **Nothing checks public DNS.** A private name that someone also publishes in public DNS
@@ -2132,6 +2133,8 @@ website itself, as said above.
   anywhere, to the people it is shared with; and on a server that orders certificates it would
   ask the public CA for the name. Read in 15d-1's code, not tried. No roll-back is designed
   (decision 13); going back means removing private websites first.
+  *Corrected 2026-12-18: an older server refuses to open a migrated database at all; going back
+  means the older release with the backup from before ("Merged, and 0.4.0 prepared").*
 - **Browsers without Fetch Metadata** (old ones) get only the rule every tunnel has for requests
   from other sites, not the stricter one.
 - **A `connect` upgrade for a website that never starts its handshake** holds one of the
@@ -2383,9 +2386,10 @@ typed is not the level made; (b) *refuse it, with the two things that work:* `--
   which means the same to both. For an upgrade note.
 - **Upgrading an agent changes what its typed `--private` lines make.** A line of
   `MAGICPIPES_TUNNELS` or an Ingress annotation that says private for a website makes it private
-  after the upgrade: no browser opens it without `up`. Where the server has no certificate for
-  the name that needs no public check (per-name certificates from a public CA), the registration
-  is refused instead and the website is down until the line changes. `--protected` is unknown to
+  after the upgrade: no browser opens it without `up`. *(Corrected 2026-12-18: this record said
+  here that a server with only per-name certificates from a public CA refuses such a
+  registration. It refuses that only on a private name, which no setup from before has. Under the
+  server's own domain the website is made, and its certificate ordered as for any tunnel.)* `--protected` is unknown to
   an agent from before, so no line says "protected" to both; a `--tag`, or nothing where the
   machine's default isn't public, means protected to both. The README says the first part; an
   upgrade note should say all of it before a release.
@@ -2409,10 +2413,61 @@ typed is not the level made; (b) *refuse it, with the two things that work:* `--
 - **Words left as they were:** a private port's closing line says "only you can reach it … while
   magicpipes up runs on their computer"; the README names "step 15d" where a release number will
   belong.
-- From 15d-2 and still so: an older release on the migrated database serves a private website as
-  a protected one; browsers without Fetch Metadata get only the rule every tunnel has; no command
-  forgets an approved domain.
+- From 15d-2 and still so: browsers without Fetch Metadata get only the rule every tunnel has; no
+  command forgets an approved domain. (What 15d-2's record says of an older release on the
+  migrated database is corrected there.)
 - Not run by anyone: `up` with a password on macOS; anything on Windows.
+
+## Merged, and 0.4.0 prepared
+
+**Merged 2026-12-18.** The owner said "Push 15d-3" (the twenty commits of 15d-3 went to the branch
+`private-names`; CI passed on `bf40c0e`, all nine jobs, the Windows lint among them, its first
+compile of 15d-3's Windows code), then "Merge both": pull request 2 into `private-client`
+(`5d728a0`), then pull request 1 into `main` (`e216aa3`), with merge commits, so every commit a
+record names is on `main`. `main` has the same files as `bf40c0e`; CI passed on `main` too.
+
+**0.4.0 prepared 2026-12-18**, at the owner's word "Prepare 0.4.0". A fixer wrote it; the auditor
+read it and checked its corrections against the code. Local commits on `e216aa3`, not pushed:
+
+- `c52d4b7`, the number: `Cargo.toml`, the four workspace packages in `Cargo.lock` and nothing
+  else there, and the two image tags in KUBERNETES.md.
+- `08b072d`, the words: the README, the skill, KUBERNETES.md, ARCHITECTURE.md and `--help` named
+  phases ("step 15d", "before 15c"); they name releases now. And a new part of the README, "From
+  0.3.0 to 0.4.0": the server first; the database and going back; `--private` and `--protected`;
+  `"visibility"`; declared tunnels before their agent's upgrade; `connect` retired; rolling an
+  agent back while `up` runs.
+
+**What writing the note corrected in these records.** The auditor's brief repeated three things
+from the records above, and the fixer found two of them wrong in the code:
+
+- *An older release on the migrated database.* 0.3.0 (and any build with fewer migrations)
+  refuses to open a database with a higher schema number: `migrate` in `store/mod.rs`, as
+  released in `v0.3.0`. So it never serves a private website wider than asked on a migrated
+  database, and going back is the older release with the backup from before the upgrade, losing
+  what changed since. `magicpipesd --upgrade` makes that backup itself. The one moment an older
+  process runs on the migrated database is the hand-over of an upgrade without downtime, which is
+  what the migrations' own comments are about.
+- *A private website where the server orders a certificate per name.* The refusal ("no
+  certificate that needs no public check") is for a website on a private name only. Under the
+  server's own domain a private website is made, and its certificate ordered from the public CA
+  like any tunnel's, so its name is in the public certificate logs: the README's "Names in public
+  logs" says that of every tunnel, private ones too. The description of pull request 2 says the
+  wrong thing as well; it is merged and was not changed.
+- *One refused line stops the agent* is true of `MAGICPIPES_TUNNELS` only. Ingresses are taken
+  one at a time, and only make websites.
+
+**Checked** at `08b072d`, on this Mac: the lint and dependency checks pass, the release smoke
+test passes, the Windows shape of `up` lints clean, and both programs say 0.4.0. The suite: core
+56, server 370, CLI 125, end to end 102, flood 1, bench 1 and 2 pass; the trust suite failed one
+test of 133 in the first run (`a_request_reaches_only_the_tunnel_its_tls_name_and_host_agree_on`:
+its test server didn't answer within 15 seconds; the Mac's load was 17 to 24 after the full
+rebuild a new version number causes, most of it the system's own indexing) and passed 133 of 133
+when run again, and that test alone in 3 seconds. The same kind of failure as in 15d-2's record.
+Not run again: Linux, the browser tests, the measurements; nothing they exercise changed.
+
+**Not done:** the release workflow's dry run on this commit (the four platforms, and the first
+Windows smoke test of 15d); pushing; the release itself and its tag, which are the owner's;
+either server.
 
 ## Not yet proven
 
