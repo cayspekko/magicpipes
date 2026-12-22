@@ -2465,9 +2465,35 @@ rebuild a new version number causes, most of it the system's own indexing) and p
 when run again, and that test alone in 3 seconds. The same kind of failure as in 15d-2's record.
 Not run again: Linux, the browser tests, the measurements; nothing they exercise changed.
 
-**Not done:** the release workflow's dry run on this commit (the four platforms, and the first
-Windows smoke test of 15d); pushing; the release itself and its tag, which are the owner's;
-either server.
+**Pushed 2026-12-21** at the owner's word, as the branch `release-0.4.0` with a draft pull request
+into `main` (number 3, Auto-fix on at the owner's word). CI passed on `78cfe89`, all nine jobs.
+
+**A test that failed once in CI, found 2026-12-21.** When pull request 2 was merged into
+`private-client`, CI ran on that branch once more (`5d728a0`, the same files as `bf40c0e`), and
+its Linux trust job failed: `a_private_website_answers_only_through_up`, "the control: still
+wiki". The auditor had merged pull request 1 while that run was pending, because the files were
+those of a commit CI had passed; the failure was seen three days later. The same files passed CI
+on `bf40c0e`, on `main` and on `78cfe89`.
+
+- *The cause is the test's own HTTP client.* The test sends several requests on one kept-open
+  connection and never waited for the client to be ready for the next; hyper's client then
+  refuses the request itself ("operation was canceled"; `client/conn/http1.rs` in hyper 1.12.0,
+  "connection was not ready"). The server keeps such a connection open after every answer the
+  test asks for (421, 404, 403: no `Connection: close`, keep-alive on). Read in both sources by
+  the auditor. A browser waits before it reuses a connection and would have seen nothing.
+- *Reproduced* by the fixer on this Mac: 2 failures in 424 runs of the one test before the fix,
+  one of them on a request after which the same connection answered 200; 0 in 400 after it.
+- *Fixed* in `73c3945`, local, tests only: each request waits until its connection may take it,
+  an error says its cause, and every assertion of that block prints what it got with the
+  server's log. The property is unchanged: no other host is served on a private website's
+  connection, and the control is still on the same connection.
+- *Checked by the auditor:* the lint passes and the test passed five times of five. The whole
+  suite was not run again here: the Mac's load was 50 to 130 from the system's own software. The
+  fixer's report has the trust suite at 133 of 133 and the Windows shape linted.
+
+**Not done:** pushing `73c3945`; the release workflow's dry run (the four platforms, and the first
+Windows smoke test of 15d); the release itself and its tag, which are the owner's; either
+server.
 
 ## Not yet proven
 
