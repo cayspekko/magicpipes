@@ -4,8 +4,8 @@
 requests 2 and 1, merged in that order at the owner's word; `main` is `e216aa3`, the same files as
 `bf40c0e`, and CI passed on both). Each step has its record below, from "Phase 15a: built and
 checked" to "Phase 15d-3: built and checked"; a record's "not pushed" is what was true the day it
-was written. A private website opens through `magicpipes up`. They are in no release yet: 0.4.0
-is prepared on local commits ("Merged, and 0.4.0 prepared"). Not run by anyone: `up` with a password on macOS for a private website, and
+was written. A private website opens through `magicpipes up`. They are in release 0.4.0, published
+2026-12-21 ("Merged, and 0.4.0 prepared"). Not run by anyone: `up` with a password on macOS for a private website, and
 anything by hand on a Windows machine (the Windows part of 15c passes the smoke test on a Windows
 runner). All fifteen decisions are made.** Written 2026-12-14 from the owner's architecture
 conversation of 2026-12-12 and a reading of the code at `cc0a390`. "The trial (15-0)" has what was
@@ -2491,9 +2491,58 @@ on `bf40c0e`, on `main` and on `78cfe89`.
   suite was not run again here: the Mac's load was 50 to 130 from the system's own software. The
   fixer's report has the trust suite at 133 of 133 and the Windows shape linted.
 
-**Not done:** pushing `73c3945`; the release workflow's dry run (the four platforms, and the first
-Windows smoke test of 15d); the release itself and its tag, which are the owner's; either
-server.
+**Released 2026-12-21.** Each step at the owner's word:
+
+- "Push the fix": `73c3945` and this record's note went to `release-0.4.0`; CI passed on
+  `3e02d32`, all nine jobs, the Linux trust job among them.
+- "Start the dry run": the release workflow's dry run on `3e02d32` passed: the tests on Linux
+  and macOS, the four builds each with its smoke test (on Windows the first of 15d), and both
+  images. It publishes nothing.
+- "go": pull request 3 marked ready and merged; `main` is `5d5339a`, version 0.4.0, the same
+  files as `3e02d32`. CI passed on `main`.
+- "Publish v0.4.0": the tag `v0.4.0` on `5d5339a` and the release with its notes (new, changed,
+  fixed, upgrading; no `[security]` mark, since nothing after 0.3.0 is a security fix), made by
+  the auditor with `gh`. The release workflow's first attempt failed without testing anything
+  on macOS: GitHub supplied no macOS machine for 15 minutes ("The job was not acquired by Runner
+  of type hosted even after multiple attempts"), the job was cancelled and the builds skipped.
+  The auditor ran the cancelled job and those waiting on it again; the second attempt passed
+  every job, and the release has its 15 files, the signed `release.json` among them.
+
+**The owner's home server runs 0.4.0** since 2026-12-22, 06:02 UTC, at the owner's word ("Upgrade
+the server", once the release workflow had passed). The way 0.3.0 went there:
+
+- A look first, changing nothing: every program there on 0.3.0, and no declared tunnel line that
+  changes meaning or stops an agent (none says `--private`, `--ssh`, `--rdp` or `--vnc`).
+- The running image kept as `magicpipes:pre-0.4.0`; the checkout brought to `main` (`5d5339a`);
+  the new image built in 156 seconds under a watchdog (lowest memory and swap left: 2.2 GB).
+- The database backed up (`magicpipes-20261222-060140.db`, schema 21, integrity ok), with the
+  row count of each table.
+- A rehearsal: 0.4.0 started with no network on a copy of the data with the real configuration.
+  It migrated to 22 and 23 and stayed up; every table kept its rows but the two history tables,
+  which had 60 and 2 fewer: the server deletes history older than it keeps
+  (`store/history.rs`). `hostnames.private` and `tunnels.client_only` are there and set on no
+  row.
+- The switch: the management host was down 5.3 seconds and a site behind it 6.5, measured from
+  another computer. All four agents, still on 0.3.0 (protocol 14), were back with their four
+  connections within 3 seconds; five sites answered afterwards, a protected one sending a
+  browser to sign in. The log has the two migrations and no warning or error but the four
+  "outdated agent" alerts the server now opens for its agents. 39 MB a minute after the start.
+- Going back needs both the kept image and that backup: 0.3.0 can't open the migrated database.
+
+**Its four agents run 0.4.0** since 2026-12-22, 06:08 UTC, at the owner's word ("Upgrade the
+agents"). The three on the server were recreated one at a time on the image built there; the
+fourth, on another machine, got that image copied over, its own kept as `magicpipes:pre-0.4.0`.
+Measured from another computer, their sites were down 0.3, 0.3 and 0.6 seconds; the fourth's
+two probed sites never failed a request. Each agent says 0.4.0 and holds four connections at
+protocol 17; the server closed its four "outdated agent" alerts and logged no error. The
+tunnels in the database are the same 14 as in the backup from before, agent by agent. The
+fourth agent's list now says "protected" for the eight tunnels it called private. Eight of its
+thirteen declared lines are "not ready" because nothing answers at their apps' ports; four of
+those weren't registered before the upgrade either, and whether the other four answered before
+was not seen (the old container's log went with it).
+
+**Not done:** the second server. `up` with a password on macOS for a private website, and
+anything by hand on Windows.
 
 ## Not yet proven
 
