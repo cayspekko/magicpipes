@@ -93,10 +93,11 @@ export MAGICPIPES_HOME
 MAGICPIPES_HOME=$(native "$WORK/home")
 export MAGICPIPES_PROBE_ADDR=127.0.0.1
 
-SRV="" APPPID="" ECHOPID="" SOCKPID="" HTTPSAPP="" PODPID="" UPPID=""
+SRV="" APPPID="" ECHOPID="" SOCKPID="" HTTPSAPP="" PODPID="" UPPID="" AT_SIGN_IN=""
 cleanup() {
   status=$?
   trap - EXIT
+  [[ -z "$AT_SIGN_IN" ]] || "$MP" agent uninstall > /dev/null 2>&1 < /dev/null || true
   "$MP" agent stop > /dev/null 2>&1 < /dev/null || true
   stop_pid "$SRV"
   stop_pid "$APPPID"
@@ -661,5 +662,32 @@ fi
 cat piped.out
 grep -q "Agent started" piped.out
 run "$MP" agent stop
+
+step "the agent at every sign-in"
+if [[ -n "$WINDOWS" ]]; then
+  # A task of the system's scheduler, which needs no administrator rights. The agent is stopped, as
+  # after a restart, so installing starts it through the task, as signing in does.
+  run "$MP" agent install --dry-run --json
+  grep -q '"changed": true' cmd.out
+  AT_SIGN_IN=1
+  run "$MP" agent install --json
+  grep -q '"changed": true' cmd.out
+  grep -q '"started": true' cmd.out
+  run "$MP" status --json
+  grep -q '"pid"' cmd.out
+  run "$MP" agent install --json
+  grep -q '"changed": false' cmd.out
+  grep -q '"started": false' cmd.out
+  run "$MP" agent uninstall --json
+  grep -q '"removed": true' cmd.out
+  AT_SIGN_IN=""
+  run "$MP" agent stop
+else
+  # Not built there yet: it says so, and makes nothing.
+  rc=0
+  run "$MP" agent install --json || rc=$?
+  [[ $rc -eq 6 ]] || { echo "expected exit code 6, got $rc"; exit 1; }
+  grep -q '"unsupported"' cmd.out
+fi
 
 echo "smoke test passed"

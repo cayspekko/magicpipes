@@ -183,6 +183,9 @@ pub struct Env {
     /// Windows: `magicpipes up` writes names to the system's hosts file, through the system's
     /// prompt, and not to [`Env::up_hosts`]. Only for a test run as administrator.
     pub real_hosts: std::sync::atomic::AtomicBool,
+    /// Commands get no `MAGICPIPES_SOCKET`, so the home alone says which agent they mean: as for
+    /// an agent started at sign-in, which has no environment of the test's.
+    pub home_names_the_agent: std::sync::atomic::AtomicBool,
 }
 
 impl Env {
@@ -313,6 +316,7 @@ udp_idle_timeout_secs = 5
             server_env: Vec::new(),
             mgmt_host: mgmt_host.to_string(),
             real_hosts: std::sync::atomic::AtomicBool::new(false),
+            home_names_the_agent: std::sync::atomic::AtomicBool::new(false),
         };
         env.start_server().await;
         env
@@ -450,6 +454,9 @@ udp_idle_timeout_secs = 5
             .env("MAGICPIPES_LOG", "info,magicpipes=debug")
             .env_remove("MAGICPIPES_TOKEN")
             .stdin(Stdio::null());
+        if self.home_names_the_agent.load(std::sync::atomic::Ordering::SeqCst) {
+            cmd.env_remove("MAGICPIPES_SOCKET");
+        }
         if let Some(path) = os::shell_path() {
             cmd.env("PATH", path);
         }

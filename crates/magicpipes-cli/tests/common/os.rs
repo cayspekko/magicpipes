@@ -16,6 +16,27 @@ pub fn hosts_file() -> PathBuf {
     }
 }
 
+/// Windows: one command of the system's task scheduler, as its own tool runs it: whether it
+/// succeeded, and what it wrote.
+#[cfg(windows)]
+pub fn scheduler(args: &[&str]) -> (bool, String) {
+    let tool = PathBuf::from(std::env::var_os("SystemRoot").expect("SystemRoot")).join(r"System32\schtasks.exe");
+    let out = std::process::Command::new(tool).args(args).stdin(std::process::Stdio::null()).output().expect("schtasks.exe runs");
+    (out.status.success(), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+}
+
+/// Windows: a task of the system's scheduler that a test made, removed when the test ends, however
+/// it ends.
+#[cfg(windows)]
+pub struct Task(pub String);
+
+#[cfg(windows)]
+impl Drop for Task {
+    fn drop(&mut self) {
+        scheduler(&["/delete", "/tn", &self.0, "/f"]);
+    }
+}
+
 /// Where the agent of a test answers (`MAGICPIPES_SOCKET`), for a socket file at `path`: that file,
 /// or on Windows a named pipe with a name made from it, since pipes aren't files in a folder.
 pub fn socket(path: &Path) -> PathBuf {

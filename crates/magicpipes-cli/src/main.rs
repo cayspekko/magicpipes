@@ -5,6 +5,7 @@ mod client;
 mod connect;
 mod declared;
 mod https;
+mod install;
 mod ipc;
 mod platform;
 mod probe;
@@ -438,6 +439,9 @@ enum AgentCommand {
     },
     /// Start the background agent if it is not running.
     Start {
+        /// The agent's home, where the environment can't say it: the task `agent install` makes.
+        #[arg(long, hide = true)]
+        home: Option<PathBuf>,
         #[command(flatten)]
         out: Output,
     },
@@ -459,6 +463,30 @@ enum AgentCommand {
         /// Keep printing new lines.
         #[arg(short, long)]
         follow: bool,
+    },
+    /// Start the agent each time you sign in, so its tunnels come back after a restart (Windows).
+    #[command(after_help = "It needs no administrator rights and no password: on Windows it is a task of the system's
+scheduler that runs `magicpipes agent start` as you, when you sign in. If this machine is enrolled
+and its agent isn't running, the agent is started now, through that task. Run again, it changes only
+what differs: after moving the program, say.
+
+Examples:
+  magicpipes agent install
+  magicpipes agent install --dry-run     # print the task and the command, change nothing")]
+    Install {
+        /// Print what would be made and the commands that make it, and change nothing.
+        #[arg(long)]
+        dry_run: bool,
+        #[command(flatten)]
+        out: Output,
+    },
+    /// No longer start the agent when you sign in. A running agent keeps running.
+    Uninstall {
+        /// Print the command that removes it, and change nothing.
+        #[arg(long)]
+        dry_run: bool,
+        #[command(flatten)]
+        out: Output,
     },
 }
 
@@ -508,6 +536,12 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     };
     check_add_args(&command);
+    // A task that starts the agent at sign-in (`agent install`) has no environment of its own to
+    // say which home its agent is for.
+    if let Command::Agent { command: AgentCommand::Start { home: Some(home), .. } } = &command {
+        // SAFETY: this process has one thread: no runtime is built yet.
+        unsafe { std::env::set_var("MAGICPIPES_HOME", home) };
+    }
     if let Command::Agent { command: AgentCommand::Run { detached } } = command {
         return run_agent(detached);
     }
@@ -848,7 +882,9 @@ async fn dispatch(cmd: Command) -> ExitCode {
         Command::Status { out } => (out, status(out).await),
         Command::Remove { tunnel, force, out } => (out, remove(tunnel, force, out).await),
         Command::Agent { command } => match command {
-            AgentCommand::Start { out } => (out, agent_start(out).await),
+            AgentCommand::Start { out, .. } => (out, agent_start(out).await),
+            AgentCommand::Install { dry_run, out } => (out, install::install(dry_run, out.json).await),
+            AgentCommand::Uninstall { dry_run, out } => (out, install::uninstall(dry_run, out.json).await),
             AgentCommand::Stop { out } => (out, agent_stop(out).await),
             AgentCommand::Status { out } => (out, status(out).await),
             AgentCommand::Logs { lines, follow } => {

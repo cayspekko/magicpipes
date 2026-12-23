@@ -1120,11 +1120,13 @@ pub mod access {
         fn GetExitCodeProcess(handle: Handle, code: *mut u32) -> i32;
         fn ReplaceFileW(replaced: *const u16, replacement: *const u16, backup: *const u16, flags: u32, exclude: *mut c_void, reserved: *mut c_void) -> i32;
         fn SetConsoleCtrlHandler(handler: Option<unsafe extern "system" fn(u32) -> i32>, add: i32) -> i32;
+        fn LocalFree(memory: *mut c_void) -> *mut c_void;
     }
     #[link(name = "advapi32")]
     unsafe extern "system" {
         fn OpenProcessToken(process: Handle, access: u32, token: *mut Handle) -> i32;
         fn GetTokenInformation(token: Handle, class: u32, information: *mut c_void, size: u32, needed: *mut u32) -> i32;
+        fn ConvertSidToStringSidW(sid: *mut c_void, text: *mut *mut u16) -> i32;
     }
     #[link(name = "shell32")]
     unsafe extern "system" {
@@ -1139,6 +1141,10 @@ pub mod access {
     const TOKEN_QUERY: u32 = 0x0008;
     /// `TokenElevation`, answered with one `DWORD`.
     const TOKEN_ELEVATION: u32 = 20;
+    /// `TokenUser`, answered with a pointer to the account's identifier, then the identifier.
+    const TOKEN_USER: u32 = 1;
+    /// The most a tool's output is read: each of its two outputs.
+    const TOOL_OUTPUT: u64 = 64 * 1024;
     const SEE_MASK_NOCLOSEPROCESS: u32 = 0x0000_0040;
     const SEE_MASK_NOASYNC: u32 = 0x0000_0100;
     const SEE_MASK_FLAG_NO_UI: u32 = 0x0000_0400;
@@ -1176,6 +1182,88 @@ pub mod access {
     /// The system's hosts file.
     pub fn hosts_path() -> io::Result<PathBuf> {
         Ok(system_directory()?.join(r"drivers\etc\hosts"))
+    }
+
+    /// A program of the system's own folder (`schtasks.exe`) by its whole path, so that nothing
+    /// earlier on `PATH` runs in its place; with no name, the folder.
+    pub fn system_program(name: &str) -> io::Result<PathBuf> {
+        Ok(system_directory()?.join(name))
+    }
+
+    /// This account's security identifier as text (`S-1-5-21-…`): what the task scheduler knows an
+    /// account by, whatever it is called (`agent install`).
+    pub fn user_sid() -> io::Result<String> {
+        let mut token: Handle = std::ptr::null_mut();
+        // Room for the pointer, its attributes and the longest identifier (68 bytes), aligned for
+        // the pointer it starts with.
+        let mut user = [0u64; 16];
+        let mut text: *mut u16 = std::ptr::null_mut();
+        // SAFETY: this process's own token, closed below; `user` is as large as said, and starts
+        // with the pointer read from it, into itself; `text` is the system's, NUL-terminated, read
+        // up to a bound and freed once.
+        unsafe {
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let mut needed = 0u32;
+            let ok = GetTokenInformation(token, TOKEN_USER, user.as_mut_ptr().cast(), std::mem::size_of_val(&user) as u32, &mut needed) != 0;
+            let error = io::Error::last_os_error();
+            CloseHandle(token);
+            if !ok {
+                return Err(error);
+            }
+            let sid = user.as_ptr().cast::<*mut c_void>().read();
+            if ConvertSidToStringSidW(sid, &mut text) == 0 || text.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            let mut len = 0;
+            while len < 256 && *text.add(len) != 0 {
+                len += 1;
+            }
+            let sid = String::from_utf16_lossy(std::slice::from_raw_parts(text, len));
+            LocalFree(text.cast());
+            Ok(sid)
+        }
+    }
+
+    /// Runs `exe` without a window and waits up to `within` for it to end: whether it succeeded, and
+    /// what it wrote, of which at most [`TOOL_OUTPUT`] bytes of each output are read (its output
+    /// closes there). One that takes longer is ended.
+    pub fn run_hidden(exe: &Path, args: &[&OsStr], within: std::time::Duration) -> io::Result<(bool, String)> {
+        use std::os::windows::process::CommandExt;
+        use std::process::Stdio;
+        fn drain(pipe: impl Read + Send + 'static) -> std::thread::JoinHandle<Vec<u8>> {
+            std::thread::spawn(move || {
+                let mut text = Vec::new();
+                let _ = pipe.take(TOOL_OUTPUT).read_to_end(&mut text);
+                text
+            })
+        }
+        let mut child = std::process::Command::new(exe).args(args).creation_flags(CREATE_NO_WINDOW).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+        let outputs = [child.stdout.take().map(drain), child.stderr.take().map(drain)];
+        let started = std::time::Instant::now();
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break Ok(status),
+                Ok(None) if started.elapsed() < within => std::thread::sleep(std::time::Duration::from_millis(10)),
+                Ok(None) => break Err(io::Error::new(io::ErrorKind::TimedOut, format!("{} didn't end within {}s", exe.display(), within.as_secs()))),
+                Err(e) => break Err(e),
+            }
+        };
+        let status = match status {
+            Ok(status) => status,
+            // Its outputs aren't waited for: something it started may hold them open.
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(e);
+            }
+        };
+        let mut text = Vec::new();
+        for output in outputs.into_iter().flatten() {
+            text.extend(output.join().unwrap_or_default());
+        }
+        Ok((status.success(), String::from_utf8_lossy(&text).trim().to_string()))
     }
 
     /// Whether this process has administrator rights (an elevated token).
@@ -1415,6 +1503,33 @@ pub mod access {
             assert!(hosts.is_absolute() && hosts.to_string_lossy().to_lowercase().ends_with(r"\system32\drivers\etc\hosts"), "{}", hosts.display());
             let may_write = std::fs::OpenOptions::new().append(true).open(&hosts).is_ok();
             assert_eq!(is_elevated(), may_write);
+        }
+
+        /// The account is named as the system's own tool names it.
+        #[test]
+        fn this_accounts_identifier_is_the_one_the_system_gives() {
+            let sid = user_sid().unwrap();
+            assert!(sid.starts_with("S-1-") && sid.len() > 8 && sid.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'), "{sid}");
+            let (ok, said) = run_hidden(&system_program("whoami.exe").unwrap(), &[OsStr::new("/user")], std::time::Duration::from_secs(30)).unwrap();
+            assert!(ok && said.split_whitespace().any(|word| word == sid), "{sid} isn't in: {said}");
+        }
+
+        /// A tool's result and both its outputs are read; one that takes too long is ended, and of
+        /// one that writes without end only so much is read.
+        #[test]
+        fn a_tool_is_run_hidden_within_bounds() {
+            let cmd = system_program("cmd.exe").unwrap();
+            let run = |line: &str, within: u64| run_hidden(&cmd, &[OsStr::new("/d"), OsStr::new("/c"), OsStr::new(line)], std::time::Duration::from_millis(within));
+            assert_eq!(run("echo out& echo err 1>&2", 30_000).unwrap(), (true, "out\r\nerr".to_string()));
+            assert_eq!(run("echo no& exit 3", 30_000).unwrap(), (false, "no".to_string()));
+            let started = std::time::Instant::now();
+            let slow = run("ping -n 8 127.0.0.1 > nul", 300).unwrap_err();
+            assert_eq!(slow.kind(), io::ErrorKind::TimedOut);
+            assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
+            let (_, much) = run("for /l %i in (1,1,100000) do @echo 0123456789012345678901234567890123456789", 30_000).unwrap();
+            // Its other output too, where it then complains that the first one closed.
+            assert!(much.len() > 1000 && much.len() as u64 <= 2 * TOOL_OUTPUT, "{}", much.len());
+            assert!(run_hidden(Path::new(r"C:\no such folder\tool.exe"), &[], std::time::Duration::from_secs(1)).is_err());
         }
     }
 }

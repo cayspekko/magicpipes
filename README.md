@@ -1116,6 +1116,8 @@ magicpipes agent stop               # tunnels stay registered and resume on next
 magicpipes agent start
 magicpipes agent run                # foreground (systemd, launchd, containers, debugging)
 magicpipes agent logs [-f]
+magicpipes agent install            # Windows: start the agent each time you sign in
+magicpipes agent uninstall
 ```
 
 Some names are reserved (`invalid_name`): the server's own (`admin`, `manage`, `www`, `api`, ...)
@@ -1731,7 +1733,7 @@ On failure:
 | Exit | Codes | Meaning |
 |---|---|---|
 | 0 | | Success (for `add`: verified ready) |
-| 1 | `internal`, `invalid_request`, `bad_request`, `protocol`, `busy`, `rate_limited`, `invalid_server`, ... | Unexpected error, or a request that can't be served as it is |
+| 1 | `internal`, `invalid_request`, `bad_request`, `protocol`, `busy`, `install_failed`, `rate_limited`, `invalid_server`, ... | Unexpected error, or a request that can't be served as it is |
 | 2 | | Invalid command-line usage |
 | 3 | `not_logged_in`, `unauthorized`, `invalid_enrollment_token`, `config_error`, `forbidden`, `unauthenticated`, `admin_unavailable`, `domain_not_approved` | Enrollment, credentials or local configuration; for `magicpipes up`, administrator rights refused or not set up, or the server's domain not approved on this computer |
 | 4 | `local_unreachable`, `invalid_port`, `invalid_host`, `invalid_directory`, `invalid_command`, `invalid_socket`, `spawn_failed` | Nothing listening locally, `--serve` directory missing, `--unix` path not a socket or refused, or `--shell` program not found |
@@ -1764,6 +1766,39 @@ header, so a script can tell them from the application's own answers:
 | 502 | `local_unreachable`, `upstream_error`, `bad_upstream` | The application couldn't be reached, broke off, or sent an invalid answer |
 | 503 | `agent_busy` | The agent's connections are all full (224 each), or this visitor has 64 open; try again shortly |
 | 504 | `upstream_timeout` | The application didn't answer in time |
+
+### Start the agent when you sign in
+
+The agent starts when a command first needs it, so after a restart a machine's tunnels stay down
+until someone runs one. On Windows, one command has it start each time you sign in:
+
+```sh
+magicpipes agent install             # no administrator rights, no password
+magicpipes agent install --dry-run   # print the task and the command that makes it; change nothing
+magicpipes agent uninstall           # a running agent keeps running
+```
+
+* It makes a task in the system's Task Scheduler, named `MagicPipes agent` and sixteen characters
+  that stand for your account and home. At your sign-in the task runs `magicpipes agent start` as
+  you, without elevation and without a window, on battery too. The agent it starts is the one any
+  command would start: the same home, log, `agent stop` and `--upgrade`, and it takes up the tunnels
+  it had.
+* If this machine is enrolled and no agent is running, `install` starts it at once, through the
+  task, so you see the task work. On a machine not enrolled yet it only makes the task.
+* Run again, it changes only what differs and says so (`"changed": false`): run it again after
+  moving the program, or to switch back on a task someone disabled.
+* `--json` prints `installed`, `changed`, `task`, `runs` (the task's command line), `enrolled` and
+  `started`; `uninstall` prints `removed` and `task`. With `--dry-run` both print `dry_run`,
+  `installed`, `task` and `commands`, and `install` also `changed`, `runs` and `files` (the task as
+  XML). If the scheduler refuses, the error is `install_failed` with what it said.
+* The task carries `MAGICPIPES_HOME` when the command has it, and nothing else of the environment:
+  where `MAGICPIPES_SOCKET` or `MAGICPIPES_CONFIG` is set, `install` refuses (`invalid_request`),
+  since the agent started at sign-in would be another one.
+* It starts when **you** sign in, not when the computer starts: for tunnels that must be up with
+  nobody signed in, that is the system agent, which isn't built yet
+  ([roadmap](docs/ROADMAP.md#system-install-an-agent-that-outlives-its-users)).
+
+On Linux and macOS the command isn't built yet and says so (`unsupported`): use a service manager.
 
 ### Run the agent under a service manager
 

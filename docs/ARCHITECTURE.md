@@ -1558,6 +1558,34 @@ a connection to the public port that must arrive back at the agent (a warning, n
   (see "`magicpipes up`"). An agent run in the foreground isn't taken over: its service manager or container
   owns its process.
 * Agent state (`tunnels.json`) is written atomically (temp file plus rename, mode 0600).
+* **At sign-in** (`magicpipes agent install`, `install.rs`; Windows so far): what the system starts
+  is `magicpipes agent start`, the command a person would type, so there is one kind of background
+  agent whoever started it: detached, logging to `agent.log`, stopped by `agent stop` and replaced by
+  `--upgrade` like any other. Nothing new runs with rights, and nothing supervises it: an agent
+  that ends is started again by the next command, as before.
+  * **Windows: a task of the Task Scheduler** (`install/task.rs`). An account may make a task that
+    runs as itself at its own sign-in without administrator rights; only the trigger for any
+    account needs them. So the task names the account, by its security identifier, both as who
+    signs in and as who it runs as, with `LeastPrivilege`. A registry `Run` key would do too, but
+    a task can be run on demand, which is how `install` shows it works and how the tests run it.
+  * **No window:** `magicpipes` is a console program, and a task that runs one opens a console
+    window at every sign-in. The task starts it through the system's console host
+    (`conhost.exe --headless`), which gives it a console nobody sees.
+  * **Through `schtasks.exe`**, from the system's folder by its whole path, with a time limit and
+    its output read up to a bound (`platform::access::run_hidden`). Only its exit status is read:
+    its messages are in the system's language. It can't say why it shows no task, so that is taken
+    as no task. The task is given as an XML file, written in the home for that moment.
+  * **One task per account and home**, named after a digest of both: every account's tasks share
+    one list, and two homes are two agents. A task has no environment, so it passes the home as
+    `agent start --home`, which sets `MAGICPIPES_HOME` before the process has a second thread;
+    `install` refuses where `MAGICPIPES_SOCKET` or `MAGICPIPES_CONFIG` chooses the agent, since the
+    task couldn't say so.
+  * **Run again, it changes only what differs:** the task's description carries a digest of the
+    whole task as this version writes it, so a moved program, a new version's settings or a task
+    switched off by hand are each put right, and anything else is left alone.
+  * Settings that matter: no stop or refusal on battery (the scheduler's defaults would leave a
+    laptop without its agent), one instance at a time, and a five-minute limit that only ever ends
+    a start that hangs; the agent isn't the task's process and outlives it.
 * **In a container** (`agent run` in the foreground; [KUBERNETES.md](KUBERNETES.md)): tunnels can be
   declared in `MAGICPIPES_TUNNELS` or `MAGICPIPES_TUNNELS_FILE`, one per line as `add` arguments,
   parsed by the same clap definition and checks as the command (`declared.rs`), so a declaration

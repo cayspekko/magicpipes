@@ -2200,6 +2200,109 @@ async fn up_gives_apps_names_and_usual_ports_with_administrator_rights() {
     names_and_usual_ports(true).await;
 }
 
+/// `agent install` on Windows, as an ordinary user: a real task of the system's scheduler, which is
+/// made, run and removed. The test can't sign in, so it has the scheduler run the task, which is
+/// what signing in does. The agent it starts has nothing of the test's environment but the home
+/// the task names.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn agent_install_starts_the_agent_through_a_task_at_sign_in() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let env = Env::new(Tls::DevCa).await;
+    env.home_names_the_agent.store(true, SeqCst);
+    let install = || async { env.cli_json(&["agent", "install", "--json"]).await };
+    let facts = |v: &Value| (v["installed"] == true, v["changed"] == true, v["enrolled"] == true, v["started"] == true);
+
+    // --- a dry run says what it would do, and does none of it -------------------------------------
+    let dry = env.cli_json(&["agent", "install", "--dry-run", "--json"]).await;
+    let name = dry["task"].as_str().unwrap().to_string();
+    let _removed_at_the_end = common::os::Task(name.clone());
+    let registered = || common::os::scheduler(&["/query", "/tn", &name, "/xml"]);
+    assert_eq!((&dry["dry_run"], &dry["installed"], &dry["changed"]), (&Value::Bool(true), &Value::Bool(false), &Value::Bool(true)), "{dry}");
+    assert!(name.starts_with("MagicPipes agent "), "{name}");
+    let home = env.home().to_string_lossy().into_owned();
+    let runs = dry["runs"].as_str().unwrap();
+    assert!(runs.contains("conhost.exe\" --headless \"") && runs.ends_with(&format!("magicpipes.exe\" agent start --home \"{home}\"")), "{runs}");
+    assert!(dry["commands"][0].as_str().unwrap().starts_with(&format!("schtasks.exe /create /tn \"{name}\" /xml ")), "{dry}");
+    let file = std::path::PathBuf::from(dry["files"][0]["path"].as_str().unwrap());
+    assert!(file.starts_with(env.home()) && dry["files"][0]["content"].as_str().unwrap().contains("<LogonTrigger>"), "{dry}");
+    assert!(!registered().0, "a dry run made the task");
+    let text = String::from_utf8_lossy(&env.cli_ok(&["agent", "install", "--dry-run"]).await.stdout).into_owned();
+    assert!(text.starts_with("Nothing was changed.") && text.contains("needs no administrator rights") && text.contains("<RunLevel>LeastPrivilege</RunLevel>"), "{text}");
+    assert!(!registered().0 && !file.exists());
+
+    // --- a machine not enrolled: the task is made, and there is no agent to start yet -----------
+    let made = install().await;
+    assert_eq!(facts(&made), (true, true, false, false), "{made}");
+    assert_eq!(made["task"], name.as_str());
+    let (there, xml) = registered();
+    // As this account, without elevation: the scheduler leaves out what is its default.
+    assert!(there && xml.contains("--headless") && xml.contains("agent start --home") && xml.contains("<LogonType>InteractiveToken</LogonType>") && !xml.contains("<RunLevel>"), "{xml}");
+    assert!(!file.exists(), "the file the scheduler read was left behind");
+    assert_eq!(env.agent_pid(), None);
+
+    // --- enrolled, with a tunnel, and no agent running: as after a restart ------------------------
+    env.login().await;
+    let app = common::http_app(Arc::new(tokio::sync::Notify::new())).await;
+    let host = hostname(add_json(&env, &[&app.port.to_string()]).await["public_url"].as_str().unwrap());
+    assert_eq!(env.get_public(&host, "/").await.0, 200);
+    env.cli_ok(&["agent", "stop"]).await;
+    assert_ne!(env.get_public(&host, "/").await.0, 200);
+    // Signing in: the scheduler runs the task.
+    let (ran, said) = common::os::scheduler(&["/run", "/tn", &name]);
+    assert!(ran, "{said}");
+    env.eventually("the task started the agent, and its tunnel is back", Duration::from_secs(30), || async { env.agent_pid().is_some() && env.get_public(&host, "/").await.0 == 200 }).await;
+    let first = env.agent_pid().unwrap();
+    assert_eq!(env.cli_json(&["status", "--json"]).await["agent"]["pid"], first);
+    // It is the agent any command starts: detached, with its log in the home.
+    assert!(env.agent_log().contains("agent started"), "{}", env.agent_log());
+
+    // --- run again: nothing differs, and nothing needs starting ----------------------------------
+    let again = install().await;
+    assert_eq!(facts(&again), (true, false, true, false), "{again}");
+    assert_eq!(env.agent_pid(), Some(first));
+    let text = String::from_utf8_lossy(&env.cli_ok(&["agent", "install", "--dry-run"]).await.stdout).into_owned();
+    assert!(text.starts_with("Nothing to change:"), "{text}");
+
+    // --- with the agent stopped, installing starts it, through the task ---------------------------
+    env.cli_ok(&["agent", "stop"]).await;
+    let out = env.cli_ok(&["agent", "install"]).await;
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.starts_with("Already installed:") && text.contains("Agent started, through that task.") && text.contains("magicpipes agent uninstall"), "{text}");
+    let second = env.agent_pid().expect("an agent runs once install returns");
+    assert_ne!(second, first);
+    env.eventually("the tunnel is back again", Duration::from_secs(30), || async { env.get_public(&host, "/").await.0 == 200 }).await;
+
+    // --- a task someone switched off is put back --------------------------------------------------
+    let (ok, said) = common::os::scheduler(&["/change", "/tn", &name, "/disable"]);
+    assert!(ok, "{said}");
+    assert!(registered().1.contains("<Enabled>false</Enabled>"));
+    assert_eq!(facts(&install().await), (true, true, true, false));
+    assert!(!registered().1.contains("<Enabled>false</Enabled>"));
+
+    // --- refused where something a task doesn't carry chooses the agent ---------------------------
+    let out = env.cli_with(&[("MAGICPIPES_SOCKET", r"\\.\pipe\mp-another")], &["agent", "install", "--json"]).await;
+    assert_eq!(out.status.code(), Some(1));
+    let refused = last_json(&out);
+    assert_eq!(refused["error"]["code"], "invalid_request", "{refused}");
+    assert!(refused["error"]["message"].as_str().unwrap().starts_with("MAGICPIPES_SOCKET is set here"), "{refused}");
+
+    // --- uninstall: the task goes, and the agent that runs stays ----------------------------------
+    let dry = env.cli_json(&["agent", "uninstall", "--dry-run", "--json"]).await;
+    assert_eq!((&dry["dry_run"], &dry["installed"]), (&Value::Bool(true), &Value::Bool(true)), "{dry}");
+    assert_eq!(dry["commands"][0], format!("schtasks.exe /delete /tn \"{name}\" /f"));
+    assert!(registered().0, "a dry run removed the task");
+    let gone = env.cli_json(&["agent", "uninstall", "--json"]).await;
+    assert_eq!((&gone["removed"], gone["task"].as_str()), (&Value::Bool(true), Some(name.as_str())), "{gone}");
+    assert!(!registered().0);
+    assert_eq!(env.agent_pid(), Some(second));
+    assert_eq!(env.get_public(&host, "/").await.0, 200);
+    let text = String::from_utf8_lossy(&env.cli_ok(&["agent", "uninstall"]).await.stdout).into_owned();
+    assert!(text.starts_with("Nothing to remove:"), "{text}");
+    assert_eq!(env.cli_json(&["agent", "uninstall", "--json"]).await["removed"], false);
+    env.cli_ok(&["agent", "stop"]).await;
+}
+
 /// The same on Windows as an ordinary user, with all but the system's prompt and the system's hosts
 /// file: the helper of a debug build is started as it is and writes the names to a file of the
 /// test's. Before it, `--no-names`: each address and usual port, with no helper at all.

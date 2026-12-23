@@ -220,6 +220,13 @@ agent serves the cluster's Ingress objects of that class instead of (or as well 
 one tunnel per host, one path `/`, options in `magicpipes.io/*` annotations. See
 `docs/KUBERNETES.md`.
 
+After a restart of the computer, tunnels come back only once the agent runs again: with the next
+command that needs it, or, on Windows, at sign-in once the user ran `magicpipes agent install`
+(no administrator rights; `--json` gives `installed`, `changed`, `task`, `enrolled`, `started`;
+`--dry-run` changes nothing; `magicpipes agent uninstall` takes it out). Run it only when the user
+asks for tunnels that survive a restart: it changes what their account starts at sign-in. On Linux
+and macOS it answers `unsupported` (exit 6).
+
 To check whether tunnels are reachable from the internet, not just from the server, run
 `magicpipes probe --json` with an API token in `MAGICPIPES_API_TOKEN` (add `--server <management
 URL>` off an enrolled machine). It checks HTTP tunnels and public TCP ports the token's user manages,
