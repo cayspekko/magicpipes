@@ -452,11 +452,47 @@ mod windows_ipc {
         format!(r"\\.\pipe\magicpipes-{}", &magicpipes_core::secret::sha256_hex(&home)[..16])
     }
 
+    /// Why the pipe found at the agent's name wasn't used, the last time one wasn't.
+    static REFUSED: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+    /// Why this process won't talk to what answers at the agent's pipe, if it found something
+    /// there that the agent didn't make.
+    pub fn ipc_refused() -> Option<String> {
+        REFUSED.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    const ADMINISTRATORS: &str = "S-1-5-32-544";
+    const LOCAL_SYSTEM: &str = "S-1-5-18";
+
+    /// Whether a pipe that `owner` made is the agent's, which `account` runs: the account itself,
+    /// or one that can do anything on this computer anyway (an agent started from a terminal run
+    /// as administrator is the administrators'). Any account can make a pipe with the agent's name
+    /// while no agent runs, so the name alone says nothing (SEC-051).
+    fn made_by_the_agent(owner: &str, account: &str) -> bool {
+        owner == account || owner == ADMINISTRATORS || owner == LOCAL_SYSTEM
+    }
+
+    /// The pipe, if the agent's account made it.
+    fn trusted(pipe: NamedPipeClient) -> Option<NamedPipeClient> {
+        use std::os::windows::io::AsRawHandle;
+        static MINE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+        let account = if state::system() { crate::install::system_account().ok() } else { MINE.get_or_init(|| super::access::user_sid().ok()).clone() };
+        let refused = match (super::access::owner_of(pipe.as_raw_handle()), account) {
+            (Ok(owner), Some(account)) if made_by_the_agent(&owner, &account) => None,
+            (Ok(owner), Some(account)) => Some(format!("something that isn't the agent answers at its pipe: account {owner} made it, and the agent runs as {account}. Nothing was sent to it")),
+            (Err(e), _) => Some(format!("can't tell who made the pipe that answers as the agent ({e}), so nothing was sent to it")),
+            (_, None) => Some("can't tell which account the agent runs as, so nothing was sent to the pipe that answers as it".to_string()),
+        };
+        let trusted = refused.is_none();
+        *REFUSED.lock().unwrap_or_else(|e| e.into_inner()) = refused;
+        trusted.then_some(pipe)
+    }
+
     pub async fn ipc_connect() -> Option<IpcClient> {
         let name = ipc_name();
         for _ in 0..20 {
             match ClientOptions::new().open(&name) {
-                Ok(c) => return Some(c),
+                Ok(c) => return trusted(c),
                 // All instances are momentarily in use: the agent creates a new one right away.
                 Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) => tokio::time::sleep(Duration::from_millis(50)).await,
                 Err(_) => return None,
@@ -1121,21 +1157,109 @@ pub mod access {
         fn ReplaceFileW(replaced: *const u16, replacement: *const u16, backup: *const u16, flags: u32, exclude: *mut c_void, reserved: *mut c_void) -> i32;
         fn SetConsoleCtrlHandler(handler: Option<unsafe extern "system" fn(u32) -> i32>, add: i32) -> i32;
         fn LocalFree(memory: *mut c_void) -> *mut c_void;
+        fn CreateDirectoryW(path: *const u16, attributes: *const SecurityAttributes) -> i32;
+        fn SetStdHandle(which: u32, handle: Handle) -> i32;
     }
     #[link(name = "advapi32")]
     unsafe extern "system" {
         fn OpenProcessToken(process: Handle, access: u32, token: *mut Handle) -> i32;
         fn GetTokenInformation(token: Handle, class: u32, information: *mut c_void, size: u32, needed: *mut u32) -> i32;
         fn ConvertSidToStringSidW(sid: *mut c_void, text: *mut *mut u16) -> i32;
+        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(text: *const u16, revision: u32, descriptor: *mut *mut c_void, size: *mut u32) -> i32;
+        fn ConvertSecurityDescriptorToStringSecurityDescriptorW(descriptor: *mut c_void, revision: u32, information: u32, text: *mut *mut u16, len: *mut u32) -> i32;
+        fn GetNamedSecurityInfoW(
+            name: *const u16,
+            kind: u32,
+            information: u32,
+            owner: *mut *mut c_void,
+            group: *mut *mut c_void,
+            dacl: *mut *mut c_void,
+            sacl: *mut *mut c_void,
+            descriptor: *mut *mut c_void,
+        ) -> u32;
+        fn SetNamedSecurityInfoW(name: *const u16, kind: u32, information: u32, owner: *mut c_void, group: *mut c_void, dacl: *mut c_void, sacl: *mut c_void) -> u32;
+        fn GetSecurityInfo(
+            handle: Handle,
+            kind: u32,
+            information: u32,
+            owner: *mut *mut c_void,
+            group: *mut *mut c_void,
+            dacl: *mut *mut c_void,
+            sacl: *mut *mut c_void,
+            descriptor: *mut *mut c_void,
+        ) -> u32;
+        fn GetSecurityDescriptorOwner(descriptor: *mut c_void, owner: *mut *mut c_void, defaulted: *mut i32) -> i32;
+        fn GetSecurityDescriptorDacl(descriptor: *mut c_void, present: *mut i32, dacl: *mut *mut c_void, defaulted: *mut i32) -> i32;
     }
     #[link(name = "shell32")]
     unsafe extern "system" {
         fn ShellExecuteExW(info: *mut ShellExecuteInfo) -> i32;
+        fn SHGetKnownFolderPath(folder: *const Guid, flags: u32, token: Handle, path: *mut *mut u16) -> i32;
     }
     #[link(name = "ole32")]
     unsafe extern "system" {
         fn CoInitializeEx(reserved: *mut c_void, model: u32) -> i32;
         fn CoUninitialize();
+        fn CoTaskMemFree(memory: *mut c_void);
+    }
+
+    /// `SECURITY_ATTRIBUTES`.
+    #[repr(C)]
+    struct SecurityAttributes {
+        size: u32,
+        descriptor: *mut c_void,
+        inherit: i32,
+    }
+
+    /// `GUID`.
+    #[repr(C)]
+    struct Guid(u32, u16, u16, [u8; 8]);
+
+    /// `FOLDERID_ProgramData`: where programs keep what belongs to no account.
+    const PROGRAM_DATA: Guid = Guid(0x62AB_5D82, 0xFDC1, 0x4DC3, [0xA9, 0xDD, 0x07, 0x0D, 0x1D, 0x49, 0x5D, 0x97]);
+    /// `FOLDERID_ProgramFiles`: where programs are, which only administrators may write.
+    const PROGRAM_FILES: Guid = Guid(0x905E_63B6, 0xC1BF, 0x494E, [0xB2, 0x9C, 0x65, 0xB7, 0x32, 0xD3, 0xD2, 0x1A]);
+    const SE_FILE_OBJECT: u32 = 1;
+    const SE_KERNEL_OBJECT: u32 = 6;
+    const OWNER_SECURITY_INFORMATION: u32 = 0x1;
+    const DACL_SECURITY_INFORMATION: u32 = 0x4;
+    /// The list is all of it: nothing is inherited from the folder above.
+    const PROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x8000_0000;
+    const SDDL_REVISION: u32 = 1;
+    const STD_ERROR_HANDLE: u32 = -12i32 as u32;
+    const ERROR_ALREADY_EXISTS: i32 = 183;
+    /// The longest text read from the system: a path, an identifier, a folder's permissions.
+    const MAX_TEXT: usize = 32 * 1024;
+
+    /// Memory the system allocated and `LocalFree` gives back.
+    struct Local(*mut c_void);
+
+    impl Drop for Local {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: allocated by the system for this caller, freed once.
+                unsafe { LocalFree(self.0) };
+            }
+        }
+    }
+
+    /// The system's NUL-terminated text at `text`, up to [`MAX_TEXT`] units.
+    ///
+    /// # Safety
+    /// `text` points to text the system ended with a NUL.
+    unsafe fn text_at(text: *const u16) -> String {
+        let mut len = 0;
+        // SAFETY: as the caller says; reading stops at the NUL or the bound.
+        unsafe {
+            while len < MAX_TEXT && *text.add(len) != 0 {
+                len += 1;
+            }
+            String::from_utf16_lossy(std::slice::from_raw_parts(text, len))
+        }
+    }
+
+    fn failed(code: u32) -> io::Error {
+        io::Error::from_raw_os_error(code as i32)
     }
 
     const TOKEN_QUERY: u32 = 0x0008;
@@ -1190,6 +1314,154 @@ pub mod access {
         Ok(system_directory()?.join(name))
     }
 
+    /// A folder of the system's, as the system says and not the environment, which an account
+    /// sets for itself.
+    fn known_folder(folder: &Guid) -> io::Result<PathBuf> {
+        let mut path: *mut u16 = std::ptr::null_mut();
+        // SAFETY: `path` is the system's text, read up to a bound and freed once, whatever the result.
+        unsafe {
+            let result = SHGetKnownFolderPath(folder, 0, std::ptr::null_mut(), &mut path);
+            let text = (result == 0 && !path.is_null()).then(|| text_at(path));
+            CoTaskMemFree(path.cast());
+            text.map(PathBuf::from).ok_or_else(|| io::Error::other(format!("the system didn't say where the folder is ({result:#x})")))
+        }
+    }
+
+    /// Where programs keep what belongs to no account (`C:\ProgramData`). Any account may make a
+    /// folder in it, so one found there isn't trusted for being there.
+    pub fn program_data() -> io::Result<PathBuf> {
+        known_folder(&PROGRAM_DATA)
+    }
+
+    /// Where programs are (`C:\Program Files`), which only administrators may write.
+    pub fn program_files() -> io::Result<PathBuf> {
+        known_folder(&PROGRAM_FILES)
+    }
+
+    /// `sddl`, an owner and a list of who may do what, as a descriptor of the system's.
+    fn descriptor(sddl: &str) -> io::Result<Local> {
+        let mut made: *mut c_void = std::ptr::null_mut();
+        // SAFETY: `sddl` is NUL-terminated; `made` is the system's, freed by `Local`.
+        if unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(wide(OsStr::new(sddl)).as_ptr(), SDDL_REVISION, &mut made, std::ptr::null_mut()) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Local(made))
+    }
+
+    /// A descriptor's owner and list, as text in the system's own spelling.
+    fn spelling(descriptor: &Local) -> io::Result<String> {
+        let mut text: *mut u16 = std::ptr::null_mut();
+        let what = OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
+        // SAFETY: a descriptor the system made; `text` is the system's, read up to a bound and freed once.
+        unsafe {
+            if ConvertSecurityDescriptorToStringSecurityDescriptorW(descriptor.0, SDDL_REVISION, what, &mut text, std::ptr::null_mut()) == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let text = Local(text.cast());
+            // Without the mark that says entries were once worked out from the folder above
+            // (`AI`): the system sets it when permissions are changed and not when a folder is
+            // made with them, and it changes nothing about who may do what.
+            let text = text_at(text.0.cast());
+            Ok(match text.split_once("D:") {
+                Some((owner, list)) => match list.split_once('(') {
+                    Some((flags, entries)) => format!("{owner}D:{}({entries}", flags.replace("AI", "")),
+                    None => text,
+                },
+                None => text,
+            })
+        }
+    }
+
+    /// `sddl` in the system's own spelling, to compare with [`permissions_of`].
+    pub fn spelled(sddl: &str) -> io::Result<String> {
+        spelling(&descriptor(sddl)?)
+    }
+
+    /// Who owns `path` and who may do what with it, in the system's own spelling.
+    pub fn permissions_of(path: &Path) -> io::Result<String> {
+        let mut found: *mut c_void = std::ptr::null_mut();
+        let what = OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
+        let null = std::ptr::null_mut;
+        // SAFETY: `path` is NUL-terminated; only the descriptor is asked for, freed by `Local`.
+        let result = unsafe { GetNamedSecurityInfoW(wide(path.as_os_str()).as_ptr(), SE_FILE_OBJECT, what, null(), null(), null(), null(), &mut found) };
+        if result != 0 {
+            return Err(failed(result));
+        }
+        spelling(&Local(found))
+    }
+
+    /// Makes the folder `path` with `sddl` as its owner and permissions from the start, so that
+    /// there is no moment at which it has others. Fails if anything is there already.
+    pub fn create_dir_with(path: &Path, sddl: &str) -> io::Result<()> {
+        let descriptor = descriptor(sddl)?;
+        let attributes = SecurityAttributes { size: std::mem::size_of::<SecurityAttributes>() as u32, descriptor: descriptor.0, inherit: 0 };
+        // SAFETY: `path` is NUL-terminated, and the attributes and their descriptor outlive the call.
+        if unsafe { CreateDirectoryW(wide(path.as_os_str()).as_ptr(), &attributes) } == 0 {
+            let error = io::Error::last_os_error();
+            return Err(if error.raw_os_error() == Some(ERROR_ALREADY_EXISTS) { io::Error::new(io::ErrorKind::AlreadyExists, error) } else { error });
+        }
+        Ok(())
+    }
+
+    /// Gives `path` the owner and permissions of `sddl`, and nothing from the folder above it.
+    pub fn set_permissions(path: &Path, sddl: &str) -> io::Result<()> {
+        let descriptor = descriptor(sddl)?;
+        let (mut owner, mut dacl): (*mut c_void, *mut c_void) = (std::ptr::null_mut(), std::ptr::null_mut());
+        let (mut present, mut defaulted) = (0i32, 0i32);
+        // SAFETY: the owner and the list point into `descriptor`, which outlives their use; `path`
+        // is NUL-terminated.
+        unsafe {
+            if GetSecurityDescriptorOwner(descriptor.0, &mut owner, &mut defaulted) == 0 || GetSecurityDescriptorDacl(descriptor.0, &mut present, &mut dacl, &mut defaulted) == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if owner.is_null() || present == 0 || dacl.is_null() {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "permissions without an owner or a list"));
+            }
+            let what = OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION;
+            match SetNamedSecurityInfoW(wide(path.as_os_str()).as_ptr(), SE_FILE_OBJECT, what, owner, std::ptr::null_mut(), dacl, std::ptr::null_mut()) {
+                0 => Ok(()),
+                code => Err(failed(code)),
+            }
+        }
+    }
+
+    /// Whether `path` is a link or a junction to somewhere else, which a folder of ours never is.
+    pub fn is_link(metadata: &std::fs::Metadata) -> bool {
+        metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+
+    /// The account that owns what `handle` is open on (a pipe), as text: whoever made it.
+    pub fn owner_of(handle: std::os::windows::io::RawHandle) -> io::Result<String> {
+        let (mut owner, mut found): (*mut c_void, *mut c_void) = (std::ptr::null_mut(), std::ptr::null_mut());
+        let mut text: *mut u16 = std::ptr::null_mut();
+        let null = std::ptr::null_mut;
+        // SAFETY: an open handle of the caller's; the owner points into the descriptor, which
+        // `Local` frees after it is read; `text` is the system's, freed once.
+        unsafe {
+            let result = GetSecurityInfo(handle.cast(), SE_KERNEL_OBJECT, OWNER_SECURITY_INFORMATION, &mut owner, null(), null(), null(), &mut found);
+            if result != 0 {
+                return Err(failed(result));
+            }
+            let _found = Local(found);
+            if owner.is_null() || ConvertSidToStringSidW(owner, &mut text) == 0 || text.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            let text = Local(text.cast());
+            Ok(text_at(text.0.cast()))
+        }
+    }
+
+    /// From now on what this process writes as errors goes to `file`: its log, where nothing reads
+    /// its output (a task of the scheduler).
+    pub fn errors_to(file: std::fs::File) -> io::Result<()> {
+        use std::os::windows::io::IntoRawHandle;
+        // SAFETY: the handle is this process's from here on, and stays open for its life.
+        if unsafe { SetStdHandle(STD_ERROR_HANDLE, file.into_raw_handle().cast()) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
     /// This account's security identifier as text (`S-1-5-21-…`): what the task scheduler knows an
     /// account by, whatever it is called (`agent install`).
     pub fn user_sid() -> io::Result<String> {
@@ -1216,13 +1488,8 @@ pub mod access {
             if ConvertSidToStringSidW(sid, &mut text) == 0 || text.is_null() {
                 return Err(io::Error::last_os_error());
             }
-            let mut len = 0;
-            while len < 256 && *text.add(len) != 0 {
-                len += 1;
-            }
-            let sid = String::from_utf16_lossy(std::slice::from_raw_parts(text, len));
-            LocalFree(text.cast());
-            Ok(sid)
+            let text = Local(text.cast());
+            Ok(text_at(text.0.cast()))
         }
     }
 
@@ -1512,6 +1779,51 @@ pub mod access {
             assert!(sid.starts_with("S-1-") && sid.len() > 8 && sid.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'), "{sid}");
             let (ok, said) = run_hidden(&system_program("whoami.exe").unwrap(), &[OsStr::new("/user")], std::time::Duration::from_secs(30)).unwrap();
             assert!(ok && said.split_whitespace().any(|word| word == sid), "{sid} isn't in: {said}");
+        }
+
+        /// A folder is made with its owner and permissions, which are read back as written; one
+        /// that is there already isn't taken over by making it, and is given them by setting them.
+        #[test]
+        fn a_folder_has_the_owner_and_permissions_it_is_given() {
+            let me = user_sid().unwrap();
+            let root = std::env::temp_dir().join(format!("mp-acl-{}", std::process::id()));
+            std::fs::create_dir_all(&root).unwrap();
+            let ours = format!("O:{me}D:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;0x1301bf;;;{me})");
+            assert_eq!(spelled(&ours).unwrap(), ours);
+            let made = root.join("made");
+            create_dir_with(&made, &ours).unwrap();
+            assert_eq!(permissions_of(&made).unwrap(), spelled(&ours).unwrap());
+            // Nothing of the folder above: none of its entries came along.
+            assert_ne!(permissions_of(&root).unwrap(), spelled(&ours).unwrap());
+            assert_eq!(create_dir_with(&made, &ours).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+            // What is put in it has them too, and this account may still write there.
+            std::fs::write(made.join("file"), b"x").unwrap();
+            assert!(permissions_of(&made.join("file")).unwrap().contains(&format!(";;;{me})")));
+            let plain = root.join("plain");
+            std::fs::create_dir(&plain).unwrap();
+            assert_ne!(permissions_of(&plain).unwrap(), spelled(&ours).unwrap());
+            set_permissions(&plain, &ours).unwrap();
+            assert_eq!(permissions_of(&plain).unwrap(), spelled(&ours).unwrap());
+            assert!(!is_link(&std::fs::symlink_metadata(&plain).unwrap()));
+            assert!(spelled("not permissions").is_err());
+            assert!(permissions_of(&root.join("missing")).is_err());
+            std::fs::remove_dir_all(&root).unwrap();
+        }
+
+        /// The system's folders are the system's, and a pipe's owner is whoever made it.
+        #[test]
+        fn the_systems_folders_and_a_pipes_owner_are_told() {
+            use std::os::windows::io::AsRawHandle;
+            let data = program_data().unwrap();
+            let programs = program_files().unwrap();
+            assert!(data.is_absolute() && data.is_dir() && programs.is_absolute() && programs.is_dir() && data != programs, "{} {}", data.display(), programs.display());
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            runtime.block_on(async {
+                let (name, server) = helper_pipe(r"\\.\pipe\magicpipes-test-owner-").unwrap();
+                let client = open_pipe(&name).unwrap();
+                assert_eq!(owner_of(client.as_raw_handle()).unwrap(), user_sid().unwrap());
+                drop(server);
+            });
         }
 
         /// A tool's result and both its outputs are read; one that takes too long is ended, and of

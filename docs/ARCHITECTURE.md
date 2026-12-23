@@ -1586,6 +1586,41 @@ a connection to the public port that must arrive back at the agent (a warning, n
   * Settings that matter: no stop or refusal on battery (the scheduler's defaults would leave a
     laptop without its agent), one instance at a time, and a five-minute limit that only ever ends
     a start that hangs; the agent isn't the task's process and outlives it.
+* **The system agent** (`--system`, `install/system.rs`; Windows so far; the plan is ROADMAP
+  "System install"). The same program as a second agent with another home, and no new mechanism:
+  `--system` sets `MAGICPIPES_HOME` to the system's folder before the process has a second thread,
+  and drops `MAGICPIPES_SOCKET` and `MAGICPIPES_CONFIG`, so nothing in an administrator's
+  environment redirects it.
+  * **What it runs as.** Local Service, by a task at startup that runs `magicpipes --system agent
+    run` in the foreground. Being a service and having rights are separate: it has none, and what
+    a bug in it costs is what that account can reach. An account of its own would need a password
+    stored for the task, so it shares Local Service with whatever else runs as it.
+  * **Who may command it** is decided by the system, not by the agent: its home's permissions and
+    its pipe's (the default: the account that made it, the system, administrators). The command's
+    own check for an elevated terminal only makes the refusal readable.
+  * **The home can't be planted.** Any account may make a folder in `C:\ProgramData`. So `install`
+    makes the home with its owner and permissions in the one call (`CreateDirectoryW` with a
+    security descriptor), takes an existing folder only if its owner and list are exactly the
+    home's or it is empty (then sets them and looks again), and refuses a link. Every `--system`
+    command checks the same before it reads or writes there.
+  * **The program can't be replaced by its users:** the task runs a copy under `Program Files`,
+    put there as an upgrade puts a binary (the one it replaces is kept beside it).
+  * **Started only as the system starts it.** A command that needs the agent runs its task
+    (`client::ensure_agent`) instead of starting a process, which would run as the administrator.
+    Not enrolled, the agent says so in its log and ends without an error.
+  * **Not restarted if it ends.** The scheduler's "restart on failure" tries again a task that
+    couldn't be started, not one whose program ended with an error (tried by hand: a task ending
+    with 1 ran once in two and a half minutes), so the task doesn't set it and nothing claims it.
+  * **Terminals** are off unless the task's command line says `--allow-shell`, where the agent's
+    account can't change it; checked when a terminal tunnel is added and again when one is opened.
+  * **Its log** is a file: the process points its error output at `agent.log` when it starts
+    (`SetStdHandle`), since nothing reads what a task writes.
+* **Who answers at the pipe** (Windows, SEC-051). While no agent runs, any account can make a pipe
+  with the agent's name. A command therefore asks who owns the pipe it opened (`GetSecurityInfo`)
+  and sends nothing unless that is the account the agent runs as (its own, or Local Service with
+  `--system`), the system, or administrators, whose pipe an agent started from an elevated
+  terminal has. Otherwise the command fails saying so, and doesn't start an agent. Tried with one
+  account only: the refusal itself has unit tests of the rule and none with a second account.
 * **In a container** (`agent run` in the foreground; [KUBERNETES.md](KUBERNETES.md)): tunnels can be
   declared in `MAGICPIPES_TUNNELS` or `MAGICPIPES_TUNNELS_FILE`, one per line as `add` arguments,
   parsed by the same clap definition and checks as the command (`declared.rs`), so a declaration
@@ -2071,9 +2106,9 @@ place of that minute, so a test can ask past it without waiting.
   users, and buffer more for them. Measured with 225 visitors who read nothing (SEC-082, macOS): the
   server grew by 136-155 MiB, from over 300 MiB with hyper's default buffers (about 400 KiB each way). UDP flow queues are bounded by datagram count (64 per flow), not
   bytes.
-* Windows IPC relies on `first_pipe_instance` and the default pipe ACL. Another local user who
-  creates the pipe name first could receive the CLI's requests; an explicit owner-only ACL and
-  a server-owner check are still to do. Since `magicpipes up`, a request can carry a secret: with
+* Windows IPC relies on `first_pipe_instance`, the default pipe ACL and, since 2026-12-23, the
+  command's check of who made the pipe ("Who answers at the pipe"), which nobody has tried with a
+  second account; an explicit owner-only ACL is still to do. Since `magicpipes up`, a request can carry a secret: with
   an API token (`--api-token`, `--api-token-file`, `MAGICPIPES_API_TOKEN`), `UpRequest.api_token`
   holds it, so that user would be handed it. A browser sign-in sends none: the command keeps the
   pass in `connect.json`, which the agent reads (SEC-051).

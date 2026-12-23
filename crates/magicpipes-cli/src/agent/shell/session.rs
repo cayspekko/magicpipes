@@ -278,6 +278,10 @@ struct Pty {
 
 impl Pty {
     fn spawn(term: &Terminal, size: PtySize) -> anyhow::Result<Self> {
+        // A terminal tunnel kept from before it was installed without them.
+        if !super::allowed() {
+            anyhow::bail!("terminals are off for the system agent");
+        }
         let pair = native_pty_system().openpty(size)?;
         let mut cmd = CommandBuilder::from_argv(term.command.iter().map(OsString::from).collect());
         cmd.cwd(&term.cwd);

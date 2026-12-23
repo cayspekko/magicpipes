@@ -2303,6 +2303,200 @@ async fn agent_install_starts_the_agent_through_a_task_at_sign_in() {
     env.cli_ok(&["agent", "stop"]).await;
 }
 
+/// Ends the agent of a home when a test ends, however it ends.
+#[cfg(windows)]
+struct AgentOf(std::path::PathBuf);
+
+#[cfg(windows)]
+impl AgentOf {
+    fn pid(&self) -> Option<i32> {
+        std::fs::read_to_string(self.0.join("agent.pid")).ok()?.trim().parse().ok()
+    }
+}
+
+#[cfg(windows)]
+impl Drop for AgentOf {
+    fn drop(&mut self) {
+        if let Some(pid) = self.pid() {
+            common::os::stop(pid);
+        }
+    }
+}
+
+/// The system agent on Windows, as an ordinary user: a debug build's stand-in (`--system-home`),
+/// which takes the same steps with a folder of the test's as its home, this account in place of
+/// Local Service and of administrators, and a task without a trigger. What it can't show is what
+/// needs administrator rights: the task at startup as Local Service, the system's folders, and
+/// an administrator talking to another account's pipe. The next test is for those.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_system_agent_is_installed_started_by_its_task_and_commanded_with_system() {
+    let env = Env::new(Tls::DevCa).await;
+    let home = env.root.join("system");
+    let at = home.to_string_lossy().into_owned();
+    fn system<'a>(at: &'a str, args: &[&'a str]) -> Vec<&'a str> {
+        [&["--system-home", at][..], args].concat()
+    }
+    let agent = AgentOf(home.clone());
+    let facts = |v: &Value| (v["installed"] == true, v["changed"] == true, v["enrolled"] == true, v["started"] == true);
+    let failed = |out: &std::process::Output| (out.status.code(), last_json(out)["error"]["code"].as_str().map(str::to_string));
+
+    // --- none installed: a command for it says so, and makes nothing -------------------------------
+    assert_eq!(failed(&env.cli(&system(&at, &["status", "--json"])).await), (Some(6), Some("not_found".into())));
+    assert_eq!(failed(&env.cli(&system(&at, &["add", "8080", "--json"])).await), (Some(6), Some("not_found".into())));
+    assert!(!home.exists());
+
+    // --- a dry run lists the steps and takes none --------------------------------------------------
+    let dry = env.cli_json(&system(&at, &["agent", "install", "--dry-run", "--json"])).await;
+    let name = dry["task"].as_str().unwrap().to_string();
+    let _removed_at_the_end = common::os::Task(name.clone());
+    let registered = || common::os::scheduler(&["/query", "/tn", &name, "/xml"]);
+    assert_eq!((&dry["dry_run"], &dry["system"], &dry["installed"], &dry["changed"]), (&Value::Bool(true), &Value::Bool(true), &Value::Bool(false), &Value::Bool(true)), "{dry}");
+    let steps: Vec<&str> = dry["steps"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert!(steps.len() == 2 && steps[0].starts_with("Make the folder ") && steps[1].starts_with("Make the task "), "{steps:?}");
+    assert!(!home.exists() && !registered().0, "a dry run did something");
+
+    // --- installed, with nobody enrolled: a home only its accounts open, a task, and no agent ------
+    let made = env.cli_json(&system(&at, &["agent", "install", "--json"])).await;
+    assert_eq!(facts(&made), (true, true, false, false), "{made}");
+    assert_eq!((&made["allow_shell"], made["home"].as_str()), (&Value::Bool(false), Some(at.as_str())), "{made}");
+    let (there, xml) = registered();
+    assert!(there && xml.contains("agent run") && xml.contains("--system-home") && !xml.contains("<LogonTrigger>") && !xml.contains("<BootTrigger>"), "{xml}");
+    assert!(home.is_dir() && !home.join("system-task.xml").exists());
+    // Started as at startup, it has nothing to do, says so in its log and ends without failing.
+    assert!(common::os::scheduler(&["/run", "/tn", &name]).0);
+    env.eventually("the agent says it isn't enrolled", Duration::from_secs(20), || async {
+        std::fs::read_to_string(home.join("agent.log")).is_ok_and(|log| log.contains("isn't enrolled yet"))
+    })
+    .await;
+    assert_eq!(agent.pid(), None);
+
+    // --- enrolled: `login` starts it, through the task, and it runs in the foreground --------------
+    // (What a test's agent needs of the test's environment, which a task doesn't have.)
+    std::fs::write(home.join("test-env"), "MAGICPIPES_PROBE_ADDR=127.0.0.1\nMAGICPIPES_LOG=info,magicpipes=debug\n").unwrap();
+    let (url, token, ca) = (env.server_url(), env.enrollment_token(), env.ca_path.to_string_lossy().into_owned());
+    env.cli_ok(&system(&at, &["login", "--server", &url, "--token", &token, "--ca-cert", &ca, "--name", "system-agent"])).await;
+    let first = agent.pid().expect("the system agent runs once login returns");
+    let status = env.cli_json(&system(&at, &["status", "--json"])).await;
+    assert_eq!((&status["agent"]["pid"], &status["agent"]["detached"], &status["logged_in"]), (&Value::from(first), &Value::Bool(false), &Value::Bool(true)), "{status}");
+    // The commands of the test's own account go to its own agent, which there is none of.
+    assert_eq!(env.agent_pid(), None);
+    assert_eq!(env.cli_json(&["status", "--json"]).await["logged_in"], false);
+
+    // --- the same commands, with --system ---------------------------------------------------------
+    let app = common::http_app(Arc::new(tokio::sync::Notify::new())).await;
+    let port = app.port.to_string();
+    let added = env.cli_json(&system(&at, &["add", &port, "--name", "shop", "--json"])).await;
+    let host = hostname(added["public_url"].as_str().unwrap());
+    assert_eq!(env.get_public(&host, "/").await.0, 200);
+    let listed = env.cli_json(&system(&at, &["list", "--json"])).await;
+    assert_eq!(listed["tunnels"][0]["name"], "shop", "{listed}");
+    assert!(std::fs::read_to_string(home.join("agent.log")).unwrap().contains("agent started"));
+    // No terminals, since it wasn't installed to run them; and `up` isn't for it.
+    assert_eq!(failed(&env.cli(&system(&at, &["add", "--shell", "--name", "term", "--json", "--", "cmd.exe"])).await), (Some(3), Some("forbidden".into())));
+    assert_eq!(failed(&env.cli(&system(&at, &["up", "--json"])).await), (Some(6), Some("unsupported".into())));
+    let out = env.cli(&system(&at, &["agent", "install", "--purge"])).await;
+    assert_eq!(out.status.code(), Some(2), "--purge isn't install's");
+
+    // --- stopped, it is started again as the system starts it, by any command that needs it --------
+    env.cli_ok(&system(&at, &["agent", "stop"])).await;
+    assert_eq!(agent.pid(), None);
+    assert_ne!(env.get_public(&host, "/").await.0, 200);
+    let out = env.cli_ok(&system(&at, &["agent", "start"])).await;
+    assert!(String::from_utf8_lossy(&out.stdout).contains("Agent started"), "{}", String::from_utf8_lossy(&out.stdout));
+    let second = agent.pid().unwrap();
+    assert_ne!(second, first);
+    assert_eq!(env.cli_json(&system(&at, &["status", "--json"])).await["agent"]["detached"], false, "it was started by its task, not by the command");
+    env.eventually("its tunnel is back", Duration::from_secs(30), || async { env.get_public(&host, "/").await.0 == 200 }).await;
+
+    // --- run again: nothing differs ---------------------------------------------------------------
+    let again = env.cli_json(&system(&at, &["agent", "install", "--json"])).await;
+    assert_eq!(facts(&again), (true, false, true, false), "{again}");
+    assert_eq!(agent.pid(), Some(second));
+
+    // --- with --allow-shell the task says so, and the agent starts again to run terminals ----------
+    let with = env.cli_json(&system(&at, &["agent", "install", "--allow-shell", "--json"])).await;
+    assert_eq!((facts(&with), &with["allow_shell"]), ((true, true, true, true), &Value::Bool(true)), "{with}");
+    assert!(registered().1.contains("agent run --allow-shell"));
+    let third = agent.pid().unwrap();
+    assert_ne!(third, second);
+    let term = env.cli_json(&system(&at, &["add", "--shell", "--name", "term", "--json", "--", "cmd.exe"])).await;
+    assert_eq!(term["status"], "ready", "{term}");
+    env.cli_ok(&system(&at, &["remove", "term"])).await;
+
+    // --- uninstall: the agent stops and the task goes; its state stays for the next install --------
+    let dry = env.cli_json(&system(&at, &["agent", "uninstall", "--purge", "--dry-run", "--json"])).await;
+    assert_eq!(dry["steps"].as_array().map(Vec::len), Some(2), "{dry}");
+    assert!(registered().0 && agent.pid() == Some(third));
+    let gone = env.cli_json(&system(&at, &["agent", "uninstall", "--json"])).await;
+    assert_eq!((&gone["removed"], &gone["purged"]), (&Value::Bool(true), &Value::Bool(false)), "{gone}");
+    assert!(!registered().0 && agent.pid().is_none() && home.join("config.json").exists());
+    let back = env.cli_json(&system(&at, &["agent", "install", "--json"])).await;
+    assert_eq!(facts(&back), (true, true, true, true), "{back}");
+    env.eventually("its tunnel is back after installing again", Duration::from_secs(30), || async { env.get_public(&host, "/").await.0 == 200 }).await;
+    let purged = env.cli_json(&system(&at, &["agent", "uninstall", "--purge", "--json"])).await;
+    assert_eq!((&purged["removed"], &purged["purged"]), (&Value::Bool(true), &Value::Bool(true)), "{purged}");
+    assert!(!registered().0 && !home.exists());
+    assert_eq!(env.cli_json(&system(&at, &["agent", "uninstall", "--json"])).await["removed"], false);
+}
+
+/// The system agent for real: `magicpipes agent install --system` from a terminal run as
+/// administrator. It makes `C:\ProgramData\MagicPipes`, copies the test's program to
+/// `C:\Program Files\MagicPipes` and makes the startup task, starts the agent as Local Service, and
+/// takes everything out again. It leaves alone a computer where either folder is there already.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a terminal run as administrator; installs and removes a system agent on this computer"]
+async fn the_system_agent_runs_as_local_service_with_administrator_rights() {
+    let folder = |var: &str| std::path::PathBuf::from(std::env::var_os(var).unwrap_or_else(|| panic!("{var} is set"))).join("MagicPipes");
+    let (home, programs) = (folder("ProgramData"), folder("ProgramFiles"));
+    if std::fs::OpenOptions::new().append(true).open(common::os::hosts_file()).is_err() {
+        eprintln!("skipped: this terminal isn't run as administrator");
+        return;
+    }
+    if home.exists() || programs.exists() {
+        eprintln!("skipped: {} or {} is there already, and this test would remove it", home.display(), programs.display());
+        return;
+    }
+    struct Removed(std::path::PathBuf, std::path::PathBuf);
+    impl Drop for Removed {
+        fn drop(&mut self) {
+            common::os::scheduler(&["/end", "/tn", "MagicPipes system agent"]);
+            common::os::scheduler(&["/delete", "/tn", "MagicPipes system agent", "/f"]);
+            let _ = std::fs::remove_dir_all(&self.0);
+            let _ = std::fs::remove_dir_all(&self.1);
+        }
+    }
+    let _removed_at_the_end = Removed(home.clone(), programs.clone());
+    let env = Env::new(Tls::DevCa).await;
+    let agent = AgentOf(home.clone());
+
+    let made = env.cli_json(&["agent", "install", "--system", "--json"]).await;
+    assert_eq!((&made["installed"], &made["changed"], &made["started"]), (&Value::Bool(true), &Value::Bool(true), &Value::Bool(false)), "{made}");
+    assert!(home.is_dir() && programs.join("magicpipes.exe").is_file());
+    let (there, xml) = common::os::scheduler(&["/query", "/tn", "MagicPipes system agent", "/xml"]);
+    assert!(there && xml.contains("<BootTrigger>") && xml.contains("S-1-5-19") && !xml.contains("HighestAvailable"), "{xml}");
+    // Only administrators, the system and Local Service open the home.
+    let acl = String::from_utf8_lossy(&std::process::Command::new("icacls.exe").arg(&home).output().unwrap().stdout).into_owned();
+    assert!(!acl.contains("Users") && !acl.contains("Everyone"), "{acl}");
+
+    let (url, token, ca) = (env.server_url(), env.enrollment_token(), env.ca_path.to_string_lossy().into_owned());
+    env.cli_ok(&["--system", "login", "--server", &url, "--token", &token, "--ca-cert", &ca, "--name", "system-agent"]).await;
+    let pid = agent.pid().expect("the system agent runs once login returns");
+    assert_eq!(common::os::account_of(pid), "S-1-5-19", "the agent runs as Local Service");
+    env.eventually("it is connected", Duration::from_secs(20), || async { env.cli_json(&["--system", "status", "--json"]).await["connection"] == "connected" }).await;
+    assert_eq!(env.cli_json(&["status", "--json"]).await["system_agent"], true);
+    env.cli_ok(&["--system", "agent", "stop"]).await;
+    env.cli_ok(&["--system", "agent", "start"]).await;
+    let again = agent.pid().unwrap();
+    assert_ne!(again, pid);
+    assert_eq!(common::os::account_of(again), "S-1-5-19");
+
+    let gone = env.cli_json(&["agent", "uninstall", "--system", "--purge", "--json"]).await;
+    assert_eq!((&gone["removed"], &gone["purged"]), (&Value::Bool(true), &Value::Bool(true)), "{gone}");
+    assert!(!home.exists() && !common::os::scheduler(&["/query", "/tn", "MagicPipes system agent"]).0);
+}
+
 /// The same on Windows as an ordinary user, with all but the system's prompt and the system's hosts
 /// file: the helper of a debug build is started as it is and writes the names to a file of the
 /// test's. Before it, `--no-names`: each address and usual port, with no helper at all.

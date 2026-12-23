@@ -43,17 +43,24 @@ const UNCARRIED: [&str; 2] = ["MAGICPIPES_SOCKET", "MAGICPIPES_CONFIG"];
 /// The file the task is read from by the scheduler's tool, in the home, for a moment.
 const TASK_FILE: &str = "agent-task.xml";
 
-/// The task as this version writes it for this account, program and home.
-struct Task {
-    name: String,
-    xml: String,
+/// A task as this version writes it.
+pub(super) struct Task {
+    pub(super) name: String,
+    pub(super) xml: String,
     /// In the description: this format's number and a digest of the rest of `xml`.
-    mark: String,
+    pub(super) mark: String,
     /// The command line it runs, for people.
-    runs: String,
+    pub(super) runs: String,
 }
 
 impl Task {
+    /// A task whose XML is `body` of its mark.
+    pub(super) fn made(name: String, runs: String, body: impl Fn(&str) -> String) -> Task {
+        let mark = format!("magicpipes-task:1:{}", &sha256_hex(&body(""))[..16]);
+        Task { name, xml: body(&mark), runs, mark }
+    }
+
+    /// For this account, program and home, at the account's sign-in.
     fn new(exe: &str, home: Option<&str>, sid: &str, system: &Path) -> Task {
         let mut arguments = format!("--headless {} agent start", quoted(exe));
         if let Some(home) = home {
@@ -61,13 +68,11 @@ impl Task {
             arguments.push_str(&quoted(home));
         }
         let command = system.join(CONSOLE_HOST).display().to_string();
-        let body = |mark: &str| xml(sid, &command, &arguments, mark);
-        let mark = format!("magicpipes-task:1:{}", &sha256_hex(&body(""))[..16]);
-        Task { name: name(sid, home), xml: body(&mark), runs: format!("{} {arguments}", quoted(&command)), mark }
+        Task::made(name(sid, home), format!("{} {arguments}", quoted(&command)), |mark| xml(sid, &command, &arguments, mark))
     }
 
     /// Whether `registered`, a task as the scheduler shows it, is this one and still switched on.
-    fn is(&self, registered: &str) -> bool {
+    pub(super) fn is(&self, registered: &str) -> bool {
         registered.contains(&self.mark) && !registered.contains("<Enabled>false</Enabled>")
     }
 }
@@ -80,7 +85,7 @@ fn name(sid: &str, home: Option<&str>) -> String {
 
 /// One argument as a Windows program reads its command line: in quotes, with the backslashes
 /// before a quote, or before the closing one, doubled.
-fn quoted(arg: &str) -> String {
+pub(super) fn quoted(arg: &str) -> String {
     let mut out = String::with_capacity(arg.len() + 2);
     out.push('"');
     let mut slashes = 0;
@@ -100,7 +105,7 @@ fn quoted(arg: &str) -> String {
     out
 }
 
-fn escaped(text: &str) -> String {
+pub(super) fn escaped(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
         match c {
@@ -176,7 +181,7 @@ fn chosen_home() -> Result<Option<String>, ErrorInfo> {
     writable("MAGICPIPES_HOME", home).map(Some)
 }
 
-fn failed(what: &str, e: impl std::fmt::Display) -> ErrorInfo {
+pub(super) fn failed(what: &str, e: impl std::fmt::Display) -> ErrorInfo {
     ErrorInfo::new(ErrorCode::InstallFailed, format!("{what}: {e}"))
 }
 
@@ -201,7 +206,7 @@ fn task_here() -> Result<Task, ErrorInfo> {
 }
 
 /// One command of the scheduler's tool: whether it succeeded, and what it wrote.
-async fn scheduler(args: Vec<OsString>) -> Result<(bool, String), ErrorInfo> {
+pub(super) async fn scheduler(args: Vec<OsString>) -> Result<(bool, String), ErrorInfo> {
     let ran = tokio::task::spawn_blocking(move || {
         let args: Vec<&std::ffi::OsStr> = args.iter().map(OsString::as_os_str).collect();
         access::run_hidden(&access::system_program(SCHEDULER)?, &args, TOOL_WITHIN)
@@ -214,12 +219,12 @@ async fn scheduler(args: Vec<OsString>) -> Result<(bool, String), ErrorInfo> {
     }
 }
 
-fn words<const N: usize>(args: [&str; N]) -> Vec<OsString> {
+pub(super) fn words<const N: usize>(args: [&str; N]) -> Vec<OsString> {
     args.into_iter().map(OsString::from).collect()
 }
 
 /// As a person would type it.
-fn typed(args: &[OsString]) -> String {
+pub(super) fn typed(args: &[OsString]) -> String {
     let mut line = quoted(SCHEDULER).trim_matches('"').to_string();
     for a in args {
         let a = a.to_string_lossy();
@@ -230,14 +235,14 @@ fn typed(args: &[OsString]) -> String {
 }
 
 /// The task as the scheduler has it, if it shows one. It doesn't say why it shows none.
-async fn registered(name: &str) -> Result<Option<String>, ErrorInfo> {
+pub(super) async fn registered(name: &str) -> Result<Option<String>, ErrorInfo> {
     let (ok, text) = scheduler(words(["/query", "/tn", name, "/xml"])).await?;
     Ok(ok.then_some(text))
 }
 
 /// UTF-16 with its byte order mark, which the scheduler's tool reads whatever the system's code
 /// page is.
-fn utf16(text: &str) -> Vec<u8> {
+pub(super) fn utf16(text: &str) -> Vec<u8> {
     std::iter::once(0xFEFF).chain(text.encode_utf16()).flat_map(u16::to_le_bytes).collect()
 }
 
@@ -277,7 +282,7 @@ pub async fn install(dry_run: bool, json: bool) -> Result<(), ErrorInfo> {
     let enrolled = matches!(AgentConfig::load(), Ok(Some(_)));
     let started = enrolled && client::connect().await.is_none();
     if started {
-        start_through(&task.name).await?;
+        start_through(&task.name, "`magicpipes agent start` starts it by hand").await?;
     }
     if json {
         crate::print_json(&json!({ "installed": true, "changed": changed, "task": task.name, "runs": task.runs, "enrolled": enrolled, "started": started }));
@@ -297,13 +302,10 @@ pub async fn install(dry_run: bool, json: bool) -> Result<(), ErrorInfo> {
     Ok(())
 }
 
-/// Runs the task now and waits for its agent to answer.
-async fn start_through(name: &str) -> Result<(), ErrorInfo> {
+/// Runs the task now and waits for its agent to answer. `otherwise` says what else to try.
+pub(super) async fn start_through(name: &str, otherwise: &str) -> Result<(), ErrorInfo> {
     let not_started = |why: String| {
-        ErrorInfo::new(
-            ErrorCode::AgentStartFailed,
-            format!("the task is installed, but the agent didn't start through it: {why}. `magicpipes agent start` starts it by hand; see {}", state::log_path().display()),
-        )
+        ErrorInfo::new(ErrorCode::AgentStartFailed, format!("the agent didn't start through its task (\"{name}\"): {why}. {otherwise}; see {}", state::log_path().display()))
     };
     let (ok, said) = scheduler(words(["/run", "/tn", name])).await?;
     if !ok {
@@ -352,7 +354,7 @@ pub async fn uninstall(dry_run: bool, json: bool) -> Result<(), ErrorInfo> {
 }
 
 /// Several lines for a terminal, each as [`shown`] writes it.
-fn shown_lines(text: &str) -> String {
+pub(super) fn shown_lines(text: &str) -> String {
     text.lines().map(|l| shown(l).into_owned()).collect::<Vec<_>>().join("\n")
 }
 

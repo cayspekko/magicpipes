@@ -20,6 +20,42 @@ use anyhow::Context;
 use magicpipes_core::proto::Kind;
 use serde::{Deserialize, Serialize};
 
+static SYSTEM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static SHELL_ALLOWED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether this process is the system agent or a command for it (`--system`): its home is the
+/// system's, it is started only as the system starts it, and it runs no terminal it wasn't
+/// installed to run.
+pub fn system() -> bool {
+    SYSTEM.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether the system agent was installed to run terminals (`agent run --allow-shell`, which is in
+/// its task's command line).
+pub fn shell_allowed() -> bool {
+    SHELL_ALLOWED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn allow_shell() {
+    SHELL_ALLOWED.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(windows)]
+static SYSTEM_TEST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// From here on this process is about the system agent; with `test`, a test's stand-in for it
+/// (`--system-home`, debug builds).
+#[cfg(windows)]
+pub fn enter_system(test: bool) {
+    SYSTEM.store(true, std::sync::atomic::Ordering::Relaxed);
+    SYSTEM_TEST.store(test, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(windows)]
+pub fn system_test() -> bool {
+    SYSTEM_TEST.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub fn home() -> PathBuf {
     if let Some(h) = std::env::var_os("MAGICPIPES_HOME") {
         return PathBuf::from(h);

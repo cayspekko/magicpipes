@@ -227,6 +227,13 @@ command that needs it, or, on Windows, at sign-in once the user ran `magicpipes 
 asks for tunnels that survive a restart: it changes what their account starts at sign-in. On Linux
 and macOS it answers `unsupported` (exit 6).
 
+`--system` on any command means the system agent: one that starts with the computer and belongs to
+no account (Windows; `magicpipes agent install --system`, in a terminal opened as administrator).
+Don't add `--system` unless the user asks for that agent: without administrator rights it answers
+`admin_unavailable` (exit 3), with none installed `not_found` (exit 6), and off Windows
+`unsupported`. It refuses `add --shell` (`forbidden`) unless installed with `--allow-shell`, and
+`up` altogether. `magicpipes status --json` says `"system_agent": true` where one is installed.
+
 To check whether tunnels are reachable from the internet, not just from the server, run
 `magicpipes probe --json` with an API token in `MAGICPIPES_API_TOKEN` (add `--server <management
 URL>` off an enrolled machine). It checks HTTP tunnels and public TCP ports the token's user manages,

@@ -16,7 +16,7 @@ use crate::platform::{self, IpcClient};
 use crate::state::{self, AgentConfig};
 
 const START_TIMEOUT: Duration = Duration::from_secs(10);
-const MAX_LOG_BYTES: u64 = 10 * 1024 * 1024;
+pub const MAX_LOG_BYTES: u64 = 10 * 1024 * 1024;
 
 pub async fn connect() -> Option<IpcClient> {
     platform::ipc_connect().await
@@ -44,8 +44,18 @@ pub async fn ensure_agent_for(enrolled: bool) -> Result<bool, ErrorInfo> {
     if connect().await.is_some() {
         return Ok(false);
     }
+    #[cfg(windows)]
+    if let Some(why) = platform::ipc_refused() {
+        return Err(ErrorInfo::new(ErrorCode::AgentUnavailable, why));
+    }
     if enrolled {
         require_login()?;
+    }
+    // The system agent runs as its own account: its task starts it, never this command.
+    #[cfg(windows)]
+    if state::system() {
+        crate::install::start_system_agent().await?;
+        return Ok(true);
     }
     state::ensure_home().map_err(|e| ErrorInfo::new(ErrorCode::ConfigError, format!("{e:#}")))?;
     let start_failed = |e: std::io::Error| ErrorInfo::new(ErrorCode::AgentStartFailed, format!("could not start agent: {e}"));
@@ -124,7 +134,13 @@ fn spawn_detached() -> std::io::Result<Child> {
 
 /// One IPC request to a running agent.
 pub async fn request(req: &IpcRequest, on_step: impl FnMut(Step, StepState)) -> Result<serde_json::Value, ErrorInfo> {
-    let stream = connect().await.ok_or_else(|| ErrorInfo::new(ErrorCode::AgentNotRunning, "the agent is not running"))?;
+    let stream = connect().await.ok_or_else(|| {
+        #[cfg(windows)]
+        if let Some(why) = platform::ipc_refused() {
+            return ErrorInfo::new(ErrorCode::AgentUnavailable, why);
+        }
+        ErrorInfo::new(ErrorCode::AgentNotRunning, "the agent is not running")
+    })?;
     ipc::call(stream, req, on_step).await.map_err(|mut e| {
         // A request this CLI builds is always valid, so the agent must be an older version.
         if e.is(ErrorCode::BadRequest) {

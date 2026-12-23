@@ -64,12 +64,14 @@ Prebuilt archives are attached to each
 | Linux ARM64 (static) | `magicpipes-v<version>-aarch64-unknown-linux-musl.tar.gz` |
 
 **On Windows, run the agent only on a machine where you trust every local user account.** On macOS
-and Linux the agent is protected from other users of the same machine; on Windows it isn't yet:
-another local user can answer the `magicpipes` command in the agent's place, and can change what a
-served folder serves if they can write to it. That includes an API token given to `magicpipes up`
-(`--api-token`, `--api-token-file`, `MAGICPIPES_API_TOKEN`): it goes to whatever answers as the
-agent, so such a user could take it. Signing in through the browser sends no secret to the agent.
-A Windows machine that only you use is not affected.
+and Linux the agent is protected from other users of the same machine; on Windows that isn't
+proven yet. Another local user can change what a served folder serves if they can write to it. And
+another local user could answer the `magicpipes` command in the agent's place: a command now looks
+at who made the pipe it found and sends nothing to one another account made, but nobody has tried
+that with a second account. It matters most for an API token given to `magicpipes up`
+(`--api-token`, `--api-token-file`, `MAGICPIPES_API_TOKEN`), which goes to the agent. Signing in
+through the browser sends no secret to the agent. A Windows machine that only you use is not
+affected.
 
 Or build from source:
 
@@ -1118,6 +1120,8 @@ magicpipes agent run                # foreground (systemd, launchd, containers, 
 magicpipes agent logs [-f]
 magicpipes agent install            # Windows: start the agent each time you sign in
 magicpipes agent uninstall
+magicpipes agent install --system   # Windows, as administrator: an agent that starts with the computer
+magicpipes --system add 8080 --name shop --public   # any command, for that agent
 ```
 
 Some names are reserved (`invalid_name`): the server's own (`admin`, `manage`, `www`, `api`, ...)
@@ -1799,6 +1803,51 @@ magicpipes agent uninstall           # a running agent keeps running
   ([roadmap](docs/ROADMAP.md#system-install-an-agent-that-outlives-its-users)).
 
 On Linux and macOS the command isn't built yet and says so (`unsupported`): use a service manager.
+
+### The system agent: tunnels that start with the computer
+
+For sites that should be up whoever is signed in, or nobody: an agent that belongs to no person.
+Built for Windows so far, and **not yet run by anyone with administrator rights** (see the
+[roadmap](docs/ROADMAP.md#system-install-an-agent-that-outlives-its-users), 16c): try it on a
+machine you can afford to before you rely on it. In a terminal opened as administrator:
+
+```sh
+magicpipes agent install --system              # what it does is below
+magicpipes --system login --server https://mp.example.com:8443 --token <enrollment token>
+magicpipes --system add 8080 --name shop --public
+magicpipes --system list                       # every command takes --system
+magicpipes agent install --system --dry-run    # print each step; needs no rights, changes nothing
+magicpipes agent uninstall --system            # its state stays unless --purge
+```
+
+* **It runs as Local Service**, an account of Windows' own that can't sign in, from when the
+  computer starts: a task in the Task Scheduler named `MagicPipes system agent`. It has no
+  administrator rights. It reaches local ports as any account does, and files that account may read.
+* **`install --system`** makes `C:\ProgramData\MagicPipes` for its state, open to administrators, the
+  system and Local Service and nobody else; copies the program to
+  `C:\Program Files\MagicPipes\magicpipes.exe`, where only administrators can replace it; makes the
+  task; and starts the agent if it is enrolled. Run again, it changes only what differs, and
+  `--json` says what (`changed`, `home`, `program`, `task`, `runs`, `allow_shell`, `enrolled`,
+  `started`). A folder someone else made at that place is taken only if it is empty; otherwise
+  `install` refuses and says to look at it (`install_failed`).
+* **Only administrators give it commands.** `--system` on any command means that agent, and
+  needs a terminal opened as administrator (`admin_unavailable`, exit 3, otherwise); with no
+  system agent installed it says so (`not_found`). Your own agent and the system agent run side by
+  side, each with its own identity on the server; `magicpipes status` without `--system` says in
+  one line that there is a system agent (`"system_agent": true`) and shows none of its tunnels.
+* **Its tunnels come back by themselves** after a restart of the computer. `--system agent stop`
+  stops it until the next restart or the next command that needs it. If it ever ends by itself,
+  nothing starts it again before then: Windows restarts a service, not a task (a true service is
+  later on the roadmap).
+* **No terminals unless you say so:** `add --shell` on the system agent is refused (`forbidden`)
+  unless it was installed with `--allow-shell`, since nobody sits behind that account.
+  `magicpipes up` isn't for it at all (`unsupported`).
+* **Its log** is `C:\ProgramData\MagicPipes\agent.log` (`magicpipes --system agent logs`).
+* **Upgrading:** `magicpipes --system --upgrade` from the copy in `Program Files` replaces it;
+  then `magicpipes --system agent stop` and `agent start`, a gap of a second or so. Or put a new
+  program anywhere and run `agent install --system` from it, which copies it and restarts the agent.
+* Other services that run as Local Service on the same computer could read its state; an account
+  of its own would need a password kept somewhere, which this doesn't do.
 
 ### Run the agent under a service manager
 

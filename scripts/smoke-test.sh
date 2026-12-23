@@ -682,10 +682,19 @@ if [[ -n "$WINDOWS" ]]; then
   grep -q '"removed": true' cmd.out
   AT_SIGN_IN=""
   run "$MP" agent stop
+  # The system agent needs administrator rights to install, which nothing here asks for: what it
+  # would do is printed, and nothing is done.
+  run "$MP" agent install --system --dry-run --json
+  grep -q '"system": true' cmd.out
+  grep -q -e '--system agent run' cmd.out
 else
   # Not built there yet: it says so, and makes nothing.
   rc=0
   run "$MP" agent install --json || rc=$?
+  [[ $rc -eq 6 ]] || { echo "expected exit code 6, got $rc"; exit 1; }
+  grep -q '"unsupported"' cmd.out
+  rc=0
+  run "$MP" --system status --json || rc=$?
   [[ $rc -eq 6 ]] || { echo "expected exit code 6, got $rc"; exit 1; }
   grep -q '"unsupported"' cmd.out
 fi

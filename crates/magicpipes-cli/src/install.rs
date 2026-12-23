@@ -5,22 +5,55 @@
 //! takes up the tunnels it had, with no password and no administrator rights. It is the same agent
 //! either way: the same home, log, upgrades and `agent stop`.
 //!
-//! Built for Windows ([`task`]). A systemd user unit on Linux and a LaunchAgent on macOS are still
-//! to come (ROADMAP 16a); until then the command says so there.
+//! With `--system` it is the system agent instead, which belongs to no account and starts when
+//! the computer does ([`system`]).
+//!
+//! Built for Windows ([`task`], [`system`]). A systemd unit on Linux and launchd on macOS are still
+//! to come (ROADMAP 16a to 16c); until then the commands say so there.
 
+#[cfg(windows)]
+mod system;
 #[cfg(windows)]
 mod task;
 #[cfg(windows)]
-pub use task::{install, uninstall};
+pub use system::{account as system_account, home as system_home, installed as system_installed, log_to_file as system_log, ready as system_ready, start as start_system_agent};
+
+#[cfg(windows)]
+pub async fn install(dry_run: bool, allow_shell: bool, json: bool) -> Result<(), crate::ipc::ErrorInfo> {
+    if crate::state::system() {
+        return system::install(dry_run, allow_shell, json).await;
+    }
+    if allow_shell {
+        return Err(crate::ipc::ErrorInfo::new(magicpipes_core::error::ErrorCode::InvalidRequest, "--allow-shell is for the system agent: `magicpipes agent install --system --allow-shell`"));
+    }
+    task::install(dry_run, json).await
+}
+
+#[cfg(windows)]
+pub async fn uninstall(dry_run: bool, purge: bool, json: bool) -> Result<(), crate::ipc::ErrorInfo> {
+    if crate::state::system() {
+        return system::uninstall(dry_run, purge, json).await;
+    }
+    if purge {
+        return Err(crate::ipc::ErrorInfo::new(magicpipes_core::error::ErrorCode::InvalidRequest, "--purge is for the system agent: `magicpipes agent uninstall --system --purge`"));
+    }
+    task::uninstall(dry_run, json).await
+}
 
 #[cfg(not(windows))]
-pub async fn install(_dry_run: bool, _json: bool) -> Result<(), crate::ipc::ErrorInfo> {
+pub async fn install(_dry_run: bool, _allow_shell: bool, _json: bool) -> Result<(), crate::ipc::ErrorInfo> {
     Err(not_here())
 }
 
 #[cfg(not(windows))]
-pub async fn uninstall(_dry_run: bool, _json: bool) -> Result<(), crate::ipc::ErrorInfo> {
+pub async fn uninstall(_dry_run: bool, _purge: bool, _json: bool) -> Result<(), crate::ipc::ErrorInfo> {
     Err(not_here())
+}
+
+/// Whether a system agent was installed on this computer.
+#[cfg(not(windows))]
+pub fn system_installed() -> bool {
+    false
 }
 
 #[cfg(not(windows))]

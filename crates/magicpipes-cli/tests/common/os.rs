@@ -37,6 +37,14 @@ impl Drop for Task {
     }
 }
 
+/// Windows: the account a process runs as, by its security identifier, as the system tells it.
+#[cfg(windows)]
+pub fn account_of(pid: i32) -> String {
+    let ask = format!("(Invoke-CimMethod -InputObject (Get-CimInstance Win32_Process -Filter 'ProcessId={pid}') -MethodName GetOwnerSid).Sid");
+    let out = std::process::Command::new("powershell.exe").args(["-NoProfile", "-NonInteractive", "-Command", &ask]).stdin(std::process::Stdio::null()).output().expect("powershell runs");
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
 /// Where the agent of a test answers (`MAGICPIPES_SOCKET`), for a socket file at `path`: that file,
 /// or on Windows a named pipe with a name made from it, since pipes aren't files in a folder.
 pub fn socket(path: &Path) -> PathBuf {
