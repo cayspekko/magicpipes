@@ -1,5 +1,4 @@
-//! End-to-end lifecycle tests with real `magicpipesd` and `magicpipes` processes (Unix only).
-#![cfg(unix)]
+//! End-to-end lifecycle tests with real `magicpipesd` and `magicpipes` processes.
 
 mod common;
 
@@ -290,9 +289,13 @@ async fn static_files() {
     std::fs::create_dir_all(site.join(".git")).unwrap();
     std::fs::write(site.join(".git/config"), "secret").unwrap();
     std::fs::write(env.root.join("outside.txt"), "outside").unwrap();
-    std::os::unix::fs::symlink(env.root.join("outside.txt"), site.join("escape.txt")).unwrap();
-    std::os::unix::fs::symlink(&env.root, site.join("escape-dir")).unwrap();
-    std::os::unix::fs::symlink(site.join("hello.txt"), site.join("inside.txt")).unwrap();
+    // Without the right to make links to files (Windows), those that lead out are
+    // left out, and the one inside is a file.
+    common::os::link(env.root.join("outside.txt"), site.join("escape.txt"));
+    assert!(common::os::link(&env.root, site.join("escape-dir")));
+    if !common::os::link(site.join("hello.txt"), site.join("inside.txt")) {
+        std::fs::write(site.join("inside.txt"), "hello world").unwrap();
+    }
     let dir = site.to_str().unwrap();
 
     let out = env.cli_ok(&["add", "--serve", dir, "--name", "files"]).await;
@@ -407,7 +410,7 @@ async fn static_files() {
     // Same directory again: same tunnel, now without a listing; index.html is still served.
     let t = add_json(&env, &["--serve", dir, "--no-list"]).await;
     assert_eq!((t["name"].as_str(), t["created"].as_bool()), (Some("files"), Some(false)));
-    assert!(t["target"].as_str().unwrap().starts_with("static:/"), "{t}");
+    assert!(t["target"].as_str().and_then(|t| t.strip_prefix("static:")).is_some_and(|dir| std::path::Path::new(dir).is_absolute()), "{t}");
     assert_eq!(env.get_public(&host, "/").await.0, 404);
     std::fs::write(site.join("index.html"), "<h1>home</h1>").unwrap();
     assert_eq!(env.get_public(&host, "/").await.2, "<h1>home</h1>");
@@ -464,10 +467,6 @@ async fn read_terminal(ws: &mut Terminal, want: &str, wait: Duration) -> (String
     }
 }
 
-fn process_alive(pid: &str) -> bool {
-    std::process::Command::new("kill").args(["-0", pid]).stderr(std::process::Stdio::null()).status().unwrap().success()
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn web_terminal() {
     let env = Env::new(Tls::DevCa).await;
@@ -475,9 +474,9 @@ async fn web_terminal() {
     let script = "echo READY; read line; echo GOT:$line";
 
     // --- read-only (the default) ----------------------------------------------------------------
-    let out = env.cli_ok(&["add", "--shell", "--name", "ro", "--", "/bin/sh", "-c", script]).await;
+    let out = env.cli_ok(&["add", "--shell", "--name", "ro", "--", common::os::sh(), "-c", script]).await;
     let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
-    assert!(stdout.contains("Shell:  /bin/sh -c 'echo READY; read line; echo GOT:$line' (read-only)"), "{stdout}");
+    assert!(stdout.contains(&format!("Shell:  {} -c 'echo READY; read line; echo GOT:$line' (read-only)", common::os::sh())), "{stdout}");
     assert!(stderr.contains("Checking program...") && stderr.contains("Visitors only watch"), "{stderr}");
     let listed = env.cli_json(&["list", "--json"]).await;
     let ro = &listed["tunnels"][0];
@@ -495,7 +494,7 @@ async fn web_terminal() {
     assert_eq!(page.status(), StatusCode::OK);
     let csp = page.headers()[header::CONTENT_SECURITY_POLICY].to_str().unwrap().to_string();
     let html = String::from_utf8(page.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
-    assert!(html.contains(r#"data-access="open""#) && html.contains("<title>sh · MagicPipes</title>"), "{html}");
+    assert!(html.contains(r#"data-access="open""#) && html.contains(&format!("<title>{} · MagicPipes</title>", common::os::exe("sh"))), "{html}");
     let nonce = csp.split("'nonce-").nth(1).unwrap().split('\'').next().unwrap();
     assert!(html.contains(&format!(r#"<script type="module" nonce="{nonce}">"#)));
     let js = env.send(&host, env.https_port, get("/assets/xterm.mjs", true)).await;
@@ -526,15 +525,15 @@ async fn web_terminal() {
     drop(ws);
 
     // --- read-write with the secret link -------------------------------------------------------
-    let rw = add_json(&env, &["--shell", "--write", "--name", "rw", "--", "/bin/sh", "-c", script]).await;
-    assert_eq!(rw["target"], "shell:/bin/sh -c 'echo READY; read line; echo GOT:$line' (read-write)");
+    let rw = add_json(&env, &["--shell", "--write", "--name", "rw", "--", common::os::sh(), "-c", script]).await;
+    assert_eq!(rw["target"], format!("shell:{} -c 'echo READY; read line; echo GOT:$line' (read-write)", common::os::sh()));
     let share = rw["share_url"].as_str().unwrap().to_string();
     let key = share.split_once("#k=").expect("share URL carries the key").1.to_string();
     assert!(key.len() >= 32 && !rw["public_url"].as_str().unwrap().contains(&key));
     let tunnels = std::fs::read_to_string(env.home().join("tunnels.json")).unwrap();
     assert!(tunnels.contains(&key), "the key is kept in tunnels.json");
     // Re-adding keeps the link.
-    let again = add_json(&env, &["--shell", "--write", "--name", "rw", "--", "/bin/sh", "-c", script]).await;
+    let again = add_json(&env, &["--shell", "--write", "--name", "rw", "--", common::os::sh(), "-c", script]).await;
     assert_eq!((again["share_url"].as_str(), again["created"].as_bool()), (Some(share.as_str()), Some(false)));
 
     let host = format!("rw.{BASE}");
@@ -553,7 +552,7 @@ async fn web_terminal() {
 
     // Re-adding read-only revokes the key and ends open sessions.
     let (mut ws, _) = terminal(&env, &host, Some(&key)).await;
-    let ro_again = add_json(&env, &["--shell", "--name", "rw", "--", "/bin/sh", "-c", script]).await;
+    let ro_again = add_json(&env, &["--shell", "--name", "rw", "--", common::os::sh(), "-c", script]).await;
     assert_eq!(ro_again["share_url"], ro_again["public_url"]);
     let (_, ended) = read_terminal(&mut ws, "", Duration::from_secs(10)).await;
     assert_eq!(ended.unwrap()["type"], "ended");
@@ -562,8 +561,8 @@ async fn web_terminal() {
 
     // --- session limit, and programs end with their session ------------------------------------
     let pidfile = env.root.join("pid");
-    let cmd = format!("echo $$ > {}; echo STARTED; exec sleep 60", pidfile.display());
-    add_json(&env, &["--shell", "--max-clients", "1", "--name", "one", "--", "/bin/sh", "-c", &cmd]).await;
+    let cmd = format!("echo $$ > {}; echo STARTED; exec sleep 60", common::os::in_script(&pidfile));
+    add_json(&env, &["--shell", "--max-clients", "1", "--name", "one", "--", common::os::sh(), "-c", &cmd]).await;
     let host = format!("one.{BASE}");
     let (mut first, ready) = terminal(&env, &host, None).await;
     assert_eq!(ready["type"], "ready");
@@ -571,10 +570,10 @@ async fn web_terminal() {
     let (_, busy) = terminal(&env, &host, None).await;
     assert_eq!(busy["code"], "busy");
     let pid = std::fs::read_to_string(&pidfile).unwrap().trim().to_string();
-    assert!(process_alive(&pid));
+    assert!(common::os::script_alive(&pid));
     let _ = first.close(None).await;
     drop(first);
-    env.eventually("program killed when its session closed", Duration::from_secs(10), || async { !process_alive(&pid) }).await;
+    env.eventually("program killed when its session closed", Duration::from_secs(10), || async { !common::os::script_alive(&pid) }).await;
     let (mut second, ready) = terminal(&env, &host, None).await;
     assert_eq!(ready["type"], "ready", "the slot was released");
     read_terminal(&mut second, "STARTED", Duration::from_secs(10)).await;
@@ -584,7 +583,7 @@ async fn web_terminal() {
     env.cli_ok(&["remove", "one"]).await;
     let (_, ended) = read_terminal(&mut second, "", Duration::from_secs(10)).await;
     assert_eq!(ended.unwrap()["type"], "ended");
-    env.eventually("program killed when its tunnel was removed", Duration::from_secs(10), || async { !process_alive(&pid) }).await;
+    env.eventually("program killed when its tunnel was removed", Duration::from_secs(10), || async { !common::os::script_alive(&pid) }).await;
 
     // --- input errors ---------------------------------------------------------------------------
     let out = env.cli(&["add", "--shell", "--json", "--", "no-such-program-mp"]).await;
@@ -1184,6 +1183,7 @@ async fn connect_reaches_private_port_tunnels() {
     approve(&approval_link(&mut lines).await, &ann).await;
     let at = app_at(&up_line(&mut child).await, "db");
     assert_eq!(tcp_roundtrip_at(at, b"signed in").await, b"signed in");
+    #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let mode = std::fs::metadata(env.home().join("connect.json")).unwrap().permissions().mode();
@@ -1774,8 +1774,9 @@ async fn up_reaches_several_private_apps_at_once() {
         assert!(app["port"].as_u64().unwrap() > 1024, "{line}");
     }
     let (db, dns) = (app_at(&line, "db"), app_at(&line, "dns"));
-    // On its own address on Linux, and on 127.0.0.1 on macOS, where those need administrator rights.
-    let want = if cfg!(target_os = "macos") { "127.0.0.1" } else { "127.77." };
+    // On its own address on Linux and Windows, and on 127.0.0.1 elsewhere (macOS gives those only
+    // to an administrator).
+    let want = if cfg!(any(target_os = "linux", windows)) { "127.77." } else { "127.0.0.1" };
     assert!(db.ip().to_string().starts_with(want) && dns.ip().to_string().starts_with(want), "{line}");
     assert_ne!(db, dns);
     assert_eq!(tcp_roundtrip_at(db, b"hello over up").await, b"hello over up");
@@ -1801,6 +1802,7 @@ async fn up_reaches_several_private_apps_at_once() {
     let book: Value = serde_json::from_str(&std::fs::read_to_string(env.home().join("addresses.json")).unwrap()).unwrap();
     let spot = &book["servers"][env.server_url()]["apps"]["db"];
     assert_eq!(spot["port"].as_u64(), Some(u64::from(db.port())), "{book}");
+    #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(std::fs::metadata(env.home().join("addresses.json")).unwrap().permissions().mode() & 0o777, 0o600);
@@ -1857,7 +1859,7 @@ async fn up_reaches_several_private_apps_at_once() {
     let want = format!("Connected to {}, as ann@example.com. 1 app:\n\n  dns  {dns}  UDP", env.server_url());
     assert!(text.starts_with(&want) && text.ends_with("\nPress Ctrl+C to disconnect.\n"), "{text}");
     // Ctrl+C: the command asks the agent to go down, and ends once it has, saying nothing.
-    unsafe { libc::kill(up.id().unwrap() as i32, libc::SIGINT) };
+    common::os::interrupt(up.id().unwrap() as i32);
     let out = tokio::time::timeout(Duration::from_secs(10), up.wait_with_output()).await.unwrap().unwrap();
     assert!(out.status.success() && !String::from_utf8_lossy(&out.stderr).contains("rror"), "{out:?}");
     assert_eq!(env.cli_json(&["status", "--json"]).await["up"], Value::Null);
@@ -1883,7 +1885,7 @@ async fn up_goes_down_with_its_command_and_with_the_agent() {
     let mut up = env.cli_spawn(&["up", "db", "--no-admin", "--api-token", &token, "--json"]);
     let db = app_at(&up_line(&mut up).await, "db");
     assert_eq!(tcp_roundtrip_at(db, b"hi").await, b"hi");
-    unsafe { libc::kill(up.id().unwrap() as i32, libc::SIGKILL) };
+    common::os::kill(up.id().unwrap() as i32);
     let _ = up.wait().await;
     env.eventually("the agent to go down", Duration::from_secs(10), || async { env.cli_json(&["status", "--json"]).await["up"].is_null() }).await;
     assert!(tokio::net::TcpStream::connect(db).await.is_err(), "db's listener is closed");
@@ -1912,14 +1914,14 @@ async fn up_goes_down_with_its_command_and_with_the_agent() {
 async fn up_works_on_a_machine_never_enrolled() {
     let (env, token, _echo, _dns) = two_private_apps().await;
     let other = env.root.join("h2");
-    let (home, sock) = (other.to_string_lossy().to_string(), env.root.join("b.sock").to_string_lossy().to_string());
+    let (home, sock) = (other.to_string_lossy().to_string(), common::os::socket(&env.root.join("b.sock")).to_string_lossy().to_string());
     let vars = [("MAGICPIPES_HOME", home.as_str()), ("MAGICPIPES_SOCKET", sock.as_str())];
     // Stops the agent this test starts there, if it fails half way.
     struct Stop(std::path::PathBuf);
     impl Drop for Stop {
         fn drop(&mut self) {
             if let Some(pid) = std::fs::read_to_string(self.0.join("agent.pid")).ok().and_then(|p| p.trim().parse::<i32>().ok()) {
-                unsafe { libc::kill(pid, libc::SIGTERM) };
+                common::os::stop(pid);
             }
         }
     }
@@ -1949,7 +1951,7 @@ async fn up_works_on_a_machine_never_enrolled() {
     let v = json(env.cli_with(&vars, &["down", "--json"]).await);
     assert_eq!((v["stopped"].as_bool(), v["cleared"].as_bool()), (Some(true), Some(false)), "{v}");
     assert!(tokio::net::TcpStream::connect(db).await.is_err(), "db's listener is closed");
-    env.eventually("the agent to exit, with nothing to do", Duration::from_secs(20), || async { (unsafe { libc::kill(pid, 0) }) != 0 }).await;
+    env.eventually("the agent to exit, with nothing to do", Duration::from_secs(20), || async { !common::os::alive(pid) }).await;
     assert!(!std::path::Path::new(&sock).exists());
 
     // Enrolling while it's up: a new agent, with the machine's identity, carries the apps on.
@@ -1957,7 +1959,16 @@ async fn up_works_on_a_machine_never_enrolled() {
     let db = app_at(&serde_json::from_slice(&out.stdout).unwrap(), "db");
     let pid = json(env.cli_with(&vars, &["status", "--json"]).await)["agent"]["pid"].as_i64().unwrap();
     let out = env.cli_with(&vars, &["login", "--server", &url, "--token", &env.enrollment_token(), "--ca-cert", &ca, "--name", "second"]).await;
-    assert!(String::from_utf8_lossy(&out.stdout).contains("handed over to one with the new identity"), "{out:?}");
+    let said = String::from_utf8_lossy(&out.stdout);
+    let db = if cfg!(windows) {
+        // No take-over there: the agent stops, `up` with it, and `login` says to run it again.
+        assert!(said.contains("The running agent was stopped") && said.contains("magicpipes up stopped with it: run it again"), "{out:?}");
+        let out = env.cli_with(&vars, &["up", "db", "--no-admin", "--detach", "--api-token", &token, "--json"]).await;
+        app_at(&serde_json::from_slice(&out.stdout).unwrap_or_else(|_| panic!("{out:?}")), "db")
+    } else {
+        assert!(said.contains("handed over to one with the new identity"), "{out:?}");
+        db
+    };
     let status = json(env.cli_with(&vars, &["status", "--json"]).await);
     assert!(status["logged_in"] == true && status["agent"]["pid"] != pid && status["up"]["apps"] == 1, "{status}");
     assert_eq!(tcp_roundtrip_at(db, b"enrolled").await, b"enrolled");
@@ -1968,6 +1979,7 @@ async fn up_works_on_a_machine_never_enrolled() {
 
 /// A connection open through `up` outlasts a new agent taking over, the command attaches to the
 /// new agent, which accepts new connections at the same places; Ctrl+C then takes it down.
+#[cfg_attr(windows, ignore = "Windows has no take-over: the program is restarted")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn up_carries_on_when_a_new_agent_takes_over() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1998,13 +2010,13 @@ async fn up_carries_on_when_a_new_agent_takes_over() {
     })
     .await;
     drop(open);
-    env.eventually("the old agent to exit", Duration::from_secs(40), || async { (unsafe { libc::kill(before, 0) }) != 0 }).await;
+    env.eventually("the old agent to exit", Duration::from_secs(40), || async { !common::os::alive(before) }).await;
     assert!(env.agent_log().contains("took over magicpipes up from the agent before"), "{}", env.agent_log());
     assert_eq!(tcp_roundtrip_at(db, b"still").await, b"still");
 
     // The command still runs, and Ctrl+C takes the new agent's `up` down.
     assert!(up.try_wait().unwrap().is_none(), "the command is still attached");
-    unsafe { libc::kill(up.id().unwrap() as i32, libc::SIGINT) };
+    common::os::interrupt(up.id().unwrap() as i32);
     let out = tokio::time::timeout(Duration::from_secs(15), up.wait_with_output()).await.unwrap().unwrap();
     assert!(out.status.success(), "{out:?}");
     assert_eq!(env.cli_json(&["status", "--json"]).await["up"], Value::Null);
@@ -2018,6 +2030,7 @@ async fn up_carries_on_when_a_new_agent_takes_over() {
 /// at the same place. Whom it's for and until when carry over too. (A single take-over passed by
 /// luck about a third of the time before; `up_carries_on_when_a_new_agent_takes_over` holds a
 /// connection open, which kept the old agent draining long enough.)
+#[cfg_attr(windows, ignore = "Windows has no take-over: the program is restarted")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn up_stays_attached_through_take_overs_with_nothing_open() {
     let (env, token, _echo, _dns) = two_private_apps().await;
@@ -2029,7 +2042,7 @@ async fn up_stays_attached_through_take_overs_with_nothing_open() {
         let said = env.cli_json(&["--upgrade", "--restart", "--json"]).await;
         let after = said["pid"].as_i64().unwrap_or_else(|| panic!("round {round}: {said}")) as i32;
         assert_ne!(after, before, "round {round}: {said}");
-        env.eventually("the old agent to exit", Duration::from_secs(40), || async { (unsafe { libc::kill(before, 0) }) != 0 }).await;
+        env.eventually("the old agent to exit", Duration::from_secs(40), || async { !common::os::alive(before) }).await;
         assert!(up.try_wait().unwrap().is_none(), "round {round}: the command ended\n{}", env.agent_log());
         env.eventually("the command to attach to the new agent", Duration::from_secs(15), || async {
             let status = env.cli_json(&["status", "--json"]).await;
@@ -2042,7 +2055,7 @@ async fn up_stays_attached_through_take_overs_with_nothing_open() {
         assert_eq!(tcp_roundtrip_at(db, b"same place").await, b"same place", "round {round}");
     }
     assert!(!env.agent_log().contains("didn't attach again"), "{}", env.agent_log());
-    unsafe { libc::kill(up.id().unwrap() as i32, libc::SIGINT) };
+    common::os::interrupt(up.id().unwrap() as i32);
     let out = tokio::time::timeout(Duration::from_secs(15), up.wait_with_output()).await.unwrap().unwrap();
     assert!(out.status.success(), "{out:?}");
     env.cli_ok(&["agent", "stop"]).await;
@@ -2051,6 +2064,8 @@ async fn up_stays_attached_through_take_overs_with_nothing_open() {
 /// What a command can make the reaching role do never touches what the agent publishes: a request
 /// with something else than the helper's socket where that goes is refused, as is one that sends
 /// more than its request; the agent carries on, and `up` works after.
+// Not on Windows: there is no helper there to hand over.
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_failing_up_leaves_published_tunnels_alone() {
     use std::io::{BufRead, Write};
@@ -2089,6 +2104,7 @@ async fn a_failing_up_leaves_published_tunnels_alone() {
 }
 
 /// Sends one byte with `fd` alongside it, as `magicpipes up` hands over the helper's socket.
+#[cfg(unix)]
 fn send_fd(conn: &std::os::unix::net::UnixStream, fd: i32) {
     use std::os::fd::AsRawFd;
     let size = std::mem::size_of::<libc::c_int>() as libc::c_uint;
@@ -2118,12 +2134,12 @@ async fn up_asks_an_older_agent_nothing() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
     let env = Env::new(Tls::DevCa).await;
     std::fs::create_dir_all(env.home()).unwrap();
-    let listener = tokio::net::UnixListener::bind(env.root.join("a.sock")).unwrap();
+    let mut agent = common::os::FakeAgent::bind(&env.root.join("a.sock"));
     let asked = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
     let seen = asked.clone();
     let fake = tokio::spawn(async move {
-        while let Ok((stream, _)) = listener.accept().await {
-            let (r, mut w) = stream.into_split();
+        while let Ok(stream) = agent.accept().await {
+            let (r, mut w) = tokio::io::split(stream);
             let mut line = String::new();
             if tokio::io::BufReader::new(r).read_line(&mut line).await.unwrap_or(0) == 0 {
                 continue;
@@ -2159,30 +2175,57 @@ async fn up_asks_an_older_agent_nothing() {
 /// are refused. Nothing is left after `down`, after the command is killed, or after the agent is
 /// killed (then the helper undoes when its socket closes, and `down` clears the redirect table only
 /// root can see). Elsewhere it returns at once, saying why.
+///
+/// On Windows the same from a terminal run as administrator, where the system's prompt asks nothing:
+/// the agent opens each address and usual port itself, and the helper writes the names.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs sudo without a password; changes /etc/hosts while it runs"]
+#[cfg_attr(unix, ignore = "needs sudo without a password; changes /etc/hosts while it runs")]
+#[cfg_attr(windows, ignore = "needs a terminal run as administrator; changes the hosts file while it runs")]
 async fn up_gives_apps_names_and_usual_ports_with_administrator_rights() {
-    let sudo_ok = std::process::Command::new("sudo").args(["-n", "true"]).stdin(std::process::Stdio::null()).output().is_ok_and(|o| o.status.success());
-    if !sudo_ok {
-        println!("skipped: `sudo -n true` failed, so sudo would ask for a password here");
+    #[cfg(unix)]
+    let (allowed, why) = (
+        std::process::Command::new("sudo").args(["-n", "true"]).stdin(std::process::Stdio::null()).output().is_ok_and(|o| o.status.success()),
+        "`sudo -n true` failed, so sudo would ask for a password here",
+    );
+    // Only an administrator may open the hosts file for writing.
+    #[cfg(windows)]
+    let (allowed, why) = (
+        std::fs::OpenOptions::new().append(true).open(common::os::hosts_file()).is_ok(),
+        "this terminal doesn't run as administrator, so Windows would ask at its prompt",
+    );
+    if !allowed {
+        println!("skipped: {why}");
         return;
     }
-    // The hosts file's bytes, mode and owner.
+    names_and_usual_ports(true).await;
+}
+
+/// The same on Windows as an ordinary user, with all but the system's prompt and the system's hosts
+/// file: the helper of a debug build is started as it is and writes the names to a file of the
+/// test's. Before it, `--no-names`: each address and usual port, with no helper at all.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn up_gives_apps_names_and_usual_ports_on_windows() {
+    names_and_usual_ports(false).await;
+}
+
+/// `real`: with administrator rights and the system's hosts file, where names are also asked of the
+/// system's resolver.
+async fn names_and_usual_ports(real: bool) {
+    let hosts_path = std::cell::OnceCell::<std::path::PathBuf>::new();
+    // The hosts file's bytes, and who may do what with it (mode and owner; on Windows, its
+    // permissions as `icacls` prints them).
     let hosts = || {
-        use std::os::unix::fs::MetadataExt;
-        let meta = std::fs::metadata("/etc/hosts").unwrap();
-        (std::fs::read("/etc/hosts").unwrap(), meta.mode() & 0o7777, meta.uid(), meta.gid())
-    };
-    let hosts_before = hosts();
-    let left = || async {
-        let aliases = if cfg!(target_os = "macos") {
-            String::from_utf8_lossy(&std::process::Command::new("/sbin/ifconfig").arg("lo0").output().unwrap().stdout).contains("inet 127.77.")
-        } else {
-            false
+        let path = hosts_path.get().expect("set below");
+        #[cfg(unix)]
+        let who = {
+            use std::os::unix::fs::MetadataExt;
+            let meta = std::fs::metadata(path).unwrap();
+            format!("{:o} {} {}", meta.mode() & 0o7777, meta.uid(), meta.gid())
         };
-        let table = cfg!(target_os = "linux")
-            && String::from_utf8_lossy(&std::process::Command::new("sudo").args(["-n", "nft", "list", "tables"]).output().unwrap().stdout).contains("magicpipes");
-        (hosts() != hosts_before, aliases, table)
+        #[cfg(windows)]
+        let who = String::from_utf8_lossy(&std::process::Command::new("icacls").arg(path).output().unwrap().stdout).into_owned();
+        (std::fs::read(path).unwrap(), who)
     };
     // Another program listening on a port on every address, as sshd does on 22.
     let wildcard_port = common::free_port();
@@ -2207,6 +2250,23 @@ async fn up_gives_apps_names_and_usual_ports_with_administrator_rights() {
     let gateway = common::free_port();
     let config = format!("[ssh]\nlisten = \"127.0.0.1:{gateway}\"\n\n[[tls.authorities]]\ndomain = \"home.example\"\n");
     let (env, token, _echo, _dns) = two_private_apps_with(&config).await;
+    env.real_hosts.store(real, std::sync::atomic::Ordering::SeqCst);
+    if !real {
+        // As Windows keeps its own: a mark at the start, and lines that end in CR LF.
+        std::fs::write(env.up_hosts(), b"\xef\xbb\xbf# Copyright (c) 1993-2009 Microsoft Corp.\r\n#\r\n127.0.0.1 kubernetes.docker.internal\r\n# End of section\r\n").unwrap();
+    }
+    hosts_path.set(if real { common::os::hosts_file() } else { env.up_hosts() }).unwrap();
+    let hosts_before = hosts();
+    let left = || async {
+        let aliases = if cfg!(target_os = "macos") {
+            String::from_utf8_lossy(&std::process::Command::new("/sbin/ifconfig").arg("lo0").output().unwrap().stdout).contains("inet 127.77.")
+        } else {
+            false
+        };
+        let table = cfg!(target_os = "linux")
+            && String::from_utf8_lossy(&std::process::Command::new("sudo").args(["-n", "nft", "list", "tables"]).output().unwrap().stdout).contains("magicpipes");
+        (hosts() != hosts_before, aliases, table)
+    };
     let (ssh_port, _ssh) = vnc_stand_in(Arc::new(std::sync::atomic::AtomicBool::new(false))).await;
     let t = add_json(&env, &[&ssh_port.to_string(), "--ssh", "--name", "shell"]).await;
     assert_eq!((t["status"].as_str(), t["kind"].as_str()), (Some("ready"), Some("ssh")), "{t}");
@@ -2240,7 +2300,25 @@ async fn up_gives_apps_names_and_usual_ports_with_administrator_rights() {
             _ => Vec::new(),
         }
     };
+    if cfg!(windows) {
+        // Without names nothing needs administrator rights: no helper, and nobody is asked.
+        let mut up = env.cli_spawn(&["up", "--no-names", "--api-token", &token, "--json"]);
+        let line = up_line(&mut up).await;
+        let (db, shell, wiki) = (app_at(&line, "db"), app_at(&line, "shell"), app_at(&line, "wiki"));
+        assert!(db.ip().to_string().starts_with("127.77.") && (db.port(), shell.port(), wiki.port()) == (_echo.port, 22, 443), "{line}");
+        assert!(line["apps"].as_array().unwrap().iter().all(|a| a.get("hostname").is_none()) && line["domains"] == serde_json::json!([]), "{line}");
+        assert_eq!(tcp_roundtrip_at(db, b"by address").await, b"by address");
+        assert_eq!(through_ssh(shell).await, b"SSH-2.0-OpenSSH\r\nby name");
+        let status = env.cli_json(&["status", "--json"]).await;
+        assert_eq!(status["up"]["admin"].as_bool(), Some(false), "{status}");
+        let v: Value = serde_json::from_slice(&env.cli_ok(&["down", "--json"]).await.stdout).unwrap();
+        assert_eq!((v["stopped"].as_bool(), v["cleared"].as_bool()), (Some(true), Some(false)), "{v}");
+        assert!(tokio::time::timeout(Duration::from_secs(10), up.wait()).await.unwrap().unwrap().success());
+        assert!(hosts() == hosts_before && !env.agent_log().contains("helper"), "no helper, and nothing written");
+    }
     let names = ["up", "--domain", BASE, "--domain", "home.example", "--api-token", &token, "--json"];
+    // What the hosts file says of `name`, as the helper writes it.
+    let written = |name: &str, at: std::net::SocketAddr| String::from_utf8_lossy(&hosts().0).lines().any(|l| l == format!("{}\t{name}", at.ip()));
     for ending in ["down", "kill -9", "kill -9 the agent"] {
         let mut up = env.cli_spawn(&names);
         let line = up_line(&mut up).await;
@@ -2255,33 +2333,36 @@ async fn up_gives_apps_names_and_usual_ports_with_administrator_rights() {
         for name in ["db", "dns", "shell"] {
             assert_eq!(hostname(name), Some(format!("{name}.{BASE}")), "{line}");
         }
-        // Through the system's resolver, the hosts file included, at the port the line gives.
+        // In the hosts file, and (the system's) through the system's resolver, at the port the line gives.
         use std::net::ToSocketAddrs;
-        let resolve = |name: &str, port: u16| -> Vec<std::net::SocketAddr> { (format!("{name}.{BASE}").as_str(), port).to_socket_addrs().unwrap().collect() };
-        let resolved = resolve("db", db.port());
+        let resolve = |name: &str, at: std::net::SocketAddr| -> Vec<std::net::SocketAddr> {
+            assert!(written(name, at), "{name} at {at}: {}", String::from_utf8_lossy(&hosts().0));
+            if real { (name, at.port()).to_socket_addrs().unwrap().collect() } else { vec![at] }
+        };
+        let resolved = resolve(&format!("db.{BASE}"), db);
         assert!(resolved.contains(&db), "{resolved:?}");
         assert_eq!(tcp_roundtrip_at(db, b"by name").await, b"by name");
-        let resolved = resolve("dns", dns.port());
+        let resolved = resolve(&format!("dns.{BASE}"), dns);
         assert!(resolved.contains(&dns), "{resolved:?}");
         assert_eq!(udp_roundtrip_at(dns, b"q").await, b"echo:q");
-        let resolved = resolve("shell", 22);
+        let resolved = resolve(&format!("shell.{BASE}"), shell);
         assert!(resolved.contains(&shell), "{resolved:?}");
         assert_eq!(through_ssh(shell).await, b"SSH-2.0-OpenSSH\r\nby name", "bytes go through at shell:22, to the tunnel");
         // The private name, through the resolver too.
         let pg = app_at(&line, "pg");
         assert_eq!(hostname("pg").as_deref(), Some("pg.home.example"), "{line}");
-        let resolved: Vec<std::net::SocketAddr> = ("pg.home.example", pg.port()).to_socket_addrs().unwrap().collect();
+        let resolved = resolve("pg.home.example", pg);
         assert!(resolved.contains(&pg), "{resolved:?}");
         assert_eq!(tcp_roundtrip_at(pg, b"private").await, b"private");
         let pbox = app_at(&line, "pbox");
         assert_eq!((hostname("pbox").as_deref(), pbox.port()), (Some("box.home.example"), 22), "{line}");
-        let resolved: Vec<std::net::SocketAddr> = ("box.home.example", 22).to_socket_addrs().unwrap().collect();
+        let resolved = resolve("box.home.example", pbox);
         assert!(resolved.contains(&pbox), "{resolved:?}");
         assert_eq!(through_ssh(pbox).await, b"SSH-2.0-OpenSSH\r\nby name", "an SSH machine at a private name, by name");
         // The private website at its name and 443, through the resolver, as a browser opens it.
         let wiki = app_at(&line, "wiki");
         assert_eq!((hostname("wiki").as_deref(), wiki.port()), (Some("wiki.home.example"), 443), "{line}");
-        let resolved: Vec<std::net::SocketAddr> = ("wiki.home.example", 443).to_socket_addrs().unwrap().collect();
+        let resolved = resolve("wiki.home.example", wiki);
         assert!(resolved.contains(&wiki), "{resolved:?}");
         let got = https_get_at(resolved[0], "wiki.home.example", &home_ca, "/whoami").await.unwrap();
         assert!(got.starts_with("HTTP/1.1 200") && got.contains("user=ann@example.com"), "{got}");
@@ -2295,9 +2376,12 @@ async fn up_gives_apps_names_and_usual_ports_with_administrator_rights() {
             String::from_utf8_lossy(&got).into_owned()
         };
         assert!(plain.starts_with("HTTP/1.1 308") && plain.contains("\r\nLocation: https://wiki.home.example/x?y\r\n"), "{plain}");
-        // The hosts file was replaced, keeping its mode and owner.
-        let (_, mode, uid, gid) = hosts();
-        assert_eq!((mode, uid, gid), (hosts_before.1, hosts_before.2, hosts_before.3));
+        // The hosts file was replaced, keeping who may do what with it, and what was in it.
+        let (text, who) = hosts();
+        assert!(who == hosts_before.1 && text.starts_with(&hosts_before.0) && text != hosts_before.0, "{who}\n{}", String::from_utf8_lossy(&text));
+        if cfg!(windows) && !real {
+            assert!(String::from_utf8_lossy(&text).contains("# End of section\r\n# magicpipes: begin") && text.ends_with(b"# magicpipes: end\r\n"), "its lines end as the file's do");
+        }
         if cfg!(target_os = "linux") {
             // Every other port in the range is refused, so no name leads to a program on this
             // computer that listens on every address: it answers on 127.0.0.1, not at db's address.
@@ -2321,7 +2405,7 @@ async fn up_gives_apps_names_and_usual_ports_with_administrator_rights() {
             assert_eq!(left().await, (false, false, false), "everything is gone after down");
             assert!(tokio::time::timeout(Duration::from_secs(10), up.wait()).await.unwrap().unwrap().success());
         } else if ending == "kill -9" {
-            std::process::Command::new("kill").args(["-9", &up.id().unwrap().to_string()]).status().unwrap();
+            common::os::kill(up.id().unwrap() as i32);
             env.eventually("the agent to go down after its command was killed", Duration::from_secs(10), || async { left().await == (false, false, false) }).await;
             // The slot is set down a moment after the helper has undone everything.
             env.eventually("status to say nothing is up", Duration::from_secs(5), || async { env.cli_json(&["status", "--json"]).await["up"] == Value::Null }).await;
@@ -2330,7 +2414,7 @@ async fn up_gives_apps_names_and_usual_ports_with_administrator_rights() {
             assert_eq!(left().await, (false, false, false));
         } else {
             let agent = env.agent_pid().unwrap();
-            std::process::Command::new("kill").args(["-9", &agent.to_string()]).status().unwrap();
+            common::os::kill(agent);
             // The helper sees its socket close and undoes; the command says the agent stopped.
             let out = tokio::time::timeout(Duration::from_secs(20), up.wait_with_output()).await.unwrap().unwrap();
             assert_eq!(last_json(&out)["error"]["code"].as_str(), Some("agent_unavailable"), "{out:?}");
@@ -3886,7 +3970,7 @@ async fn apps_shows_what_each_person_may_open() {
     let dir = env.root.join("drop");
     std::fs::create_dir_all(&dir).unwrap();
     add_json(&env, &["--serve", dir.to_str().unwrap(), "--name", "drop", "--tag", "team:dev"]).await;
-    add_json(&env, &["--shell", "--write", "--name", "term", "--tag", "team:dev", "--", "/bin/sh", "-c", "cat"]).await;
+    add_json(&env, &["--shell", "--write", "--name", "term", "--tag", "team:dev", "--", common::os::sh(), "-c", "cat"]).await;
     let wiki_id = wiki["id"].as_str().unwrap().to_string();
 
     // Each tile's title: `<span class="t" title="…">…</span>`.
@@ -4589,8 +4673,8 @@ async fn a_terminal_place_is_held_until_its_program_has_gone() {
     env.login().await;
     let pidfile = env.root.join("pid");
     // Ignores the hangup that ends most programs right away.
-    let cmd = format!("trap '' HUP; echo $$ > {}; echo STARTED; exec sleep 60", pidfile.display());
-    add_json(&env, &["--shell", "--max-clients", "1", "--name", "stubborn", "--", "/bin/sh", "-c", &cmd]).await;
+    let cmd = format!("trap '' HUP; echo $$ > {}; echo STARTED; exec sleep 60", common::os::in_script(&pidfile));
+    add_json(&env, &["--shell", "--max-clients", "1", "--name", "stubborn", "--", common::os::sh(), "-c", &cmd]).await;
     let host = format!("stubborn.{BASE}");
     let (mut first, ready) = terminal(&env, &host, None).await;
     assert_eq!(ready["type"], "ready");
@@ -4599,14 +4683,17 @@ async fn a_terminal_place_is_held_until_its_program_has_gone() {
     let _ = first.close(None).await;
     drop(first);
 
-    // Closing the page doesn't make room while the program is still running.
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    assert!(process_alive(&pid));
-    let (_, busy) = terminal(&env, &host, None).await;
-    assert_eq!(busy["code"], "busy", "{busy}");
+    // Closing the page doesn't make room while the program is still running. On Windows, which has
+    // no hangup to ignore, it's ended at once.
+    if cfg!(unix) {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(common::os::script_alive(&pid));
+        let (_, busy) = terminal(&env, &host, None).await;
+        assert_eq!(busy["code"], "busy", "{busy}");
+    }
 
     // The kill comes after a grace period, and only then is there room.
-    env.eventually("the program is killed", Duration::from_secs(10), || async { !process_alive(&pid) }).await;
+    env.eventually("the program is killed", Duration::from_secs(10), || async { !common::os::script_alive(&pid) }).await;
     env.eventually("the place is given back", Duration::from_secs(5), || async { terminal(&env, &host, None).await.1["type"] == "ready" }).await;
 }
 
@@ -5024,12 +5111,11 @@ async fn public_websockets_close_when_access_changes() {
 /// Anonymous visitors of a terminal learn the program's name, never its arguments.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_terminal_that_cannot_start_keeps_its_arguments_private() {
-    use std::os::unix::fs::PermissionsExt;
     let env = Env::new(Tls::DevCa).await;
     env.login().await;
-    let program = env.root.join("console-tool");
-    std::fs::write(&program, "#!/bin/sh\nread line\n").unwrap();
-    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // Any program: it's gone before it would run.
+    let program = env.root.join(common::os::exe("console-tool"));
+    std::fs::copy(common::bin("magicpipes"), &program).unwrap();
     env.cli_ok(&["add", "--shell", "--name", "gone", "--", program.to_str().unwrap(), "postgres://u:hunter2@db"]).await;
     std::fs::remove_file(&program).unwrap();
 
@@ -5103,7 +5189,7 @@ async fn tag_rules_give_tags_from_what_a_sign_in_says() {
     let gh = common::FakeOidc::start().await;
     let dir = std::env::temp_dir().join(format!("mp-rules-{}", std::process::id()));
     let config = format!(
-        "{}\n[[oidc]]\nid = \"gh\"\nlabel = \"Our GitHub\"\nkind = \"github\"\nissuer = \"{}\"\nclient_id = \"{}\"\nclient_secret_file = \"{}\"\nlink_by_email = true\n",
+        "{}\n[[oidc]]\nid = \"gh\"\nlabel = \"Our GitHub\"\nkind = \"github\"\nissuer = \"{}\"\nclient_id = \"{}\"\nclient_secret_file = '{}'\nlink_by_email = true\n",
         idp.config(&dir, r#"allowed_email_domains = ["team.example.com"]"#, true),
         gh.issuer,
         common::OIDC_CLIENT,
@@ -5495,7 +5581,7 @@ async fn a_proxys_plain_headers_sign_people_in() {
     let secret_file = dir.join("proxy-secret");
     std::fs::write(&secret_file, format!("{SECRET}\n")).unwrap();
     let extra = format!(
-        "[proxy_auth]\nmode = \"headers\"\nuser_header = \"X-Forwarded-Email\"\nsecret_header = \"X-Proxy-Secret\"\nsecret_file = \"{}\"\ntrust_email = true\nsign_out_url = \"https://auth.example.com/logout\"\n",
+        "[proxy_auth]\nmode = \"headers\"\nuser_header = \"X-Forwarded-Email\"\nsecret_header = \"X-Proxy-Secret\"\nsecret_file = '{}'\ntrust_email = true\nsign_out_url = \"https://auth.example.com/logout\"\n",
         secret_file.display()
     );
     let env = Env::with_settings(Tls::DevCa, "trusted_proxies = [\"127.0.0.1/32\"]", &extra).await;
@@ -5887,7 +5973,6 @@ async fn a_certificate_in_the_configuration_file_is_listed_and_kept() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn settings_page_adds_providers_without_a_restart() {
-    use std::os::unix::fs::PermissionsExt;
     let idp = common::FakeOidc::start().await;
     let mut env = Env::new(Tls::DevCa).await;
     let admin = admin_session(&env).await;
@@ -5948,9 +6033,13 @@ async fn settings_page_adds_providers_without_a_restart() {
     // The secret is a private file, and in neither the generated file nor the page.
     let secret_file = env.root.join("server/oidc-secrets/oidc");
     assert_eq!(std::fs::read_to_string(&secret_file).unwrap().trim(), common::OIDC_SECRET);
-    assert_eq!(std::fs::metadata(&secret_file).unwrap().permissions().mode() & 0o777, 0o600);
-    assert_eq!(std::fs::metadata(secret_file.parent().unwrap()).unwrap().permissions().mode() & 0o777, 0o700);
-    assert_eq!(std::fs::metadata(&generated).unwrap().permissions().mode() & 0o777, 0o600);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&secret_file).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(std::fs::metadata(secret_file.parent().unwrap()).unwrap().permissions().mode() & 0o777, 0o700);
+        assert_eq!(std::fs::metadata(&generated).unwrap().permissions().mode() & 0o777, 0o600);
+    }
     let text = on_disk();
     assert!(text.contains(&format!("issuer = \"{}\"", idp.issuer)) && text.contains("client_secret_file = ") && !text.contains("secret/with"), "{text}");
     let page = env.ui("/settings", Some(&admin), None).await;
@@ -6888,8 +6977,8 @@ async fn mail_is_encrypted_or_not_sent() {
     std::fs::write(&ca_file, &ca).unwrap();
     std::fs::write(&password_file, "smtp secret\n").unwrap();
     let config = |port: u16, trusted: bool| {
-        let ca = if trusted { format!("ca_file = \"{}\"\n", ca_file.display()) } else { String::new() };
-        format!("[smtp]\nhost = \"localhost\"\nport = {port}\nusername = \"mp@example.com\"\npassword_file = \"{}\"\nfrom = \"MagicPipes <mp@example.com>\"\n{ca}", password_file.display())
+        let ca = if trusted { format!("ca_file = '{}'\n", ca_file.display()) } else { String::new() };
+        format!("[smtp]\nhost = \"localhost\"\nport = {port}\nusername = \"mp@example.com\"\npassword_file = '{}'\nfrom = \"MagicPipes <mp@example.com>\"\n{ca}", password_file.display())
     };
     let invite = async |env: &Env| env.api_json("POST", "/api/v1/invitations", Some(&env.admin_token()), serde_json::json!({ "email": "ann@example.com" })).await;
     let offer = common::SmtpTlsOffer::Starttls { cert_pem: chain, key_pem: key };
@@ -6925,7 +7014,7 @@ async fn mail_is_encrypted_or_not_sent() {
     let root = std::env::temp_dir().join(format!("mp-smtp-bad-{}", std::process::id()));
     std::fs::create_dir_all(&root).unwrap();
     let path = root.join("server.toml");
-    let text = format!("base_domain = \"{BASE}\"\ndata_dir = \"{}\"\n[management]\nlisten = \"127.0.0.1:{}\"\nhostname = \"localhost\"\n[tls]\nmode = \"dev-ca\"\n{missing}", root.join("data").display(), common::free_port());
+    let text = format!("base_domain = \"{BASE}\"\ndata_dir = '{}'\n[management]\nlisten = \"127.0.0.1:{}\"\nhostname = \"localhost\"\n[tls]\nmode = \"dev-ca\"\n{missing}", root.join("data").display(), common::free_port());
     std::fs::write(&path, text).unwrap();
     let out = common::finished_blocking(std::process::Command::new(common::bin("magicpipesd")).arg("--config").arg(&path)).unwrap();
     let said = String::from_utf8_lossy(&out.stderr);
@@ -6942,7 +7031,7 @@ async fn behind_an_authenticating_proxy_nothing_offers_email() {
     std::fs::create_dir_all(&dir).unwrap();
     let secret = dir.join("proxy-secret");
     std::fs::write(&secret, "a shared secret for the proxy\n").unwrap();
-    let proxy = format!("[proxy_auth]\nmode = \"headers\"\nuser_header = \"X-Forwarded-Email\"\nsecret_header = \"X-Proxy-Secret\"\nsecret_file = \"{}\"\ntrust_email = true\nauto_create = true\n", secret.display());
+    let proxy = format!("[proxy_auth]\nmode = \"headers\"\nuser_header = \"X-Forwarded-Email\"\nsecret_header = \"X-Proxy-Secret\"\nsecret_file = '{}'\ntrust_email = true\nauto_create = true\n", secret.display());
     let env = Env::with_settings(Tls::DevCa, "trusted_proxies = [\"127.0.0.1/32\"]\n", &format!("{proxy}{}", smtp.config())).await;
     let (status, v) = env.api_json("POST", "/api/v1/invitations", Some(&env.admin_token()), serde_json::json!({ "email": "a@example.com" })).await;
     assert_eq!((status, v["error"]["code"].as_str()), (StatusCode::CONFLICT, Some("mail_not_configured")), "{v}");
@@ -7313,6 +7402,8 @@ async fn https_apps() {
     env.cli_ok(&["agent", "stop"]).await;
 }
 
+// Not on Windows: tokio has no Unix sockets there, and the agent refuses `--unix`.
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn unix_socket_tunnels() {
     let env = Env::new(Tls::DevCa).await;
@@ -7905,7 +7996,7 @@ async fn an_agent_in_a_container_serves_what_its_environment_declares() {
         let mut cmd = tokio::process::Command::new(common::bin("magicpipes"));
         cmd.args(["agent", "run"])
             .env("MAGICPIPES_HOME", &home)
-            .env("MAGICPIPES_SOCKET", env.root.join(format!("{}.sock", home.file_name().unwrap().to_string_lossy())))
+            .env("MAGICPIPES_SOCKET", common::os::socket(&env.root.join(format!("{}.sock", home.file_name().unwrap().to_string_lossy()))))
             .env("MAGICPIPES_PROBE_ADDR", "127.0.0.1")
             .env("MAGICPIPES_LOG", "info,magicpipes=debug")
             .env("MAGICPIPES_HEALTH_LISTEN", format!("127.0.0.1:{health}"))
@@ -7917,10 +8008,11 @@ async fn an_agent_in_a_container_serves_what_its_environment_declares() {
         for (k, v) in vars {
             cmd.env(k, v);
         }
+        common::os::interruptible(cmd.as_std_mut());
         cmd.spawn().expect("start the agent")
     };
     let stop = async |mut agent: tokio::process::Child| {
-        unsafe { libc::kill(agent.id().unwrap() as i32, libc::SIGTERM) };
+        common::os::stop_gently(agent.id().unwrap() as i32);
         tokio::time::timeout(Duration::from_secs(15), agent.wait()).await.expect("the agent stops").unwrap();
     };
     let ready = async || health_get(health, "/readyz").await;
@@ -8014,7 +8106,7 @@ async fn copies_of_one_machine_serve_a_tunnel_side_by_side() {
         let mut cmd = tokio::process::Command::new(common::bin("magicpipes"));
         cmd.args(["agent", "run"])
             .env("MAGICPIPES_HOME", &dir)
-            .env("MAGICPIPES_SOCKET", env.root.join(format!("{home}.sock")))
+            .env("MAGICPIPES_SOCKET", common::os::socket(&env.root.join(format!("{home}.sock"))))
             .env("MAGICPIPES_PROBE_ADDR", "127.0.0.1")
             .env("MAGICPIPES_LOG", "info,magicpipes=debug")
             .env("MAGICPIPES_HEALTH_LISTEN", format!("127.0.0.1:{health}"))
@@ -8026,6 +8118,7 @@ async fn copies_of_one_machine_serve_a_tunnel_side_by_side() {
         for (k, v) in vars {
             cmd.env(k, v);
         }
+        common::os::interruptible(cmd.as_std_mut());
         cmd.spawn().expect("start the agent")
     };
     let ready = |port: u16| async move { health_get(port, "/readyz").await.is_some_and(|(s, _)| s == 200) };
@@ -8057,7 +8150,7 @@ async fn copies_of_one_machine_serve_a_tunnel_side_by_side() {
     assert!(served.contains(&"from-a") && served.contains(&"from-b"), "{served:?}");
 
     // One copy stops; the other carries on alone.
-    unsafe { libc::kill(a.id().unwrap() as i32, libc::SIGTERM) };
+    common::os::stop_gently(a.id().unwrap() as i32);
     env.eventually("only the second copy", Duration::from_secs(20), || async { machine().await["runs"].as_u64() == Some(1) }).await;
     for _ in 0..4 {
         let (status, _, body) = env.get_public(&host, "/").await;
@@ -8095,7 +8188,7 @@ async fn ingress_objects_become_tunnels() {
     agent
         .args(["agent", "run"])
         .env("MAGICPIPES_HOME", env.root.join("gateway"))
-        .env("MAGICPIPES_SOCKET", env.root.join("gw.sock"))
+        .env("MAGICPIPES_SOCKET", common::os::socket(&env.root.join("gw.sock")))
         .env("MAGICPIPES_PROBE_ADDR", "127.0.0.1")
         .env("MAGICPIPES_LOG", "info,magicpipes=debug")
         .env("MAGICPIPES_HEALTH_LISTEN", format!("127.0.0.1:{health}"))
@@ -8110,6 +8203,7 @@ async fn ingress_objects_become_tunnels() {
         .stdout(std::process::Stdio::null())
         .stderr(std::fs::File::create(env.root.join("gateway.log")).unwrap())
         .kill_on_drop(true);
+    common::os::interruptible(agent.as_std_mut());
     let agent = agent.spawn().unwrap();
     let log = || std::fs::read_to_string(env.root.join("gateway.log")).unwrap_or_default();
     let host = |name: &str| format!("{name}.{BASE}");
@@ -8134,12 +8228,13 @@ async fn ingress_objects_become_tunnels() {
     kube.delete_ingress("web", "shop");
     env.eventually("the deleted one to go", Duration::from_secs(20), || async { env.public_status(&host("shop")).await != Some(StatusCode::OK) }).await;
     assert_eq!(env.get_public(&host("docs"), "/").await.0, StatusCode::OK);
-    unsafe { libc::kill(agent.id().unwrap() as i32, libc::SIGTERM) };
+    common::os::stop_gently(agent.id().unwrap() as i32);
 }
 
 /// `magicpipesd --upgrade --restart` hands the server over to a new process while requests keep
 /// coming: none fails, a response under way when it starts finishes, a port tunnel keeps its port,
 /// and the agent moves to the new process without going offline.
+#[cfg_attr(windows, ignore = "Windows has no handover: the service is restarted")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_server_hands_over_to_a_new_process_without_dropping_a_request() {
     use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -8237,6 +8332,8 @@ async fn the_server_hands_over_to_a_new_process_without_dropping_a_request() {
 /// handshake waits in the kernel's queue and gets the new process's certificate once it's in. (The
 /// new process used to start accepting first, and refused the odd handshake with "no server
 /// certificate chain resolved" when the machine was busy.)
+// Not on Windows: there is no handover there.
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_new_server_process_takes_no_connection_before_its_certificates_are_in() {
     let mut env = Env::new(Tls::DevCa).await;
@@ -8294,6 +8391,7 @@ async fn a_new_server_process_takes_no_connection_before_its_certificates_are_in
 /// once the signal is queued, and until the stop reaches every thread a busy process can still
 /// accept a connection and then freeze holding it. `WNOWAIT` leaves the child and its report as they
 /// were, so the harness's `std::process::Child` still waits for and reaps it as before.
+#[cfg(unix)]
 async fn stopped(pid: i32) -> bool {
     let start = std::time::Instant::now();
     loop {
@@ -8312,6 +8410,7 @@ async fn stopped(pid: i32) -> bool {
 /// `magicpipes --upgrade --restart` has a new agent take over from the running one while
 /// requests keep coming: none fails, a response under way on the old agent finishes there, and
 /// commands reach the new agent from then on.
+#[cfg_attr(windows, ignore = "Windows has no take-over: the program is restarted")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_new_agent_takes_over_without_dropping_a_request() {
     use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -8383,7 +8482,7 @@ async fn a_new_agent_takes_over_without_dropping_a_request() {
     assert!(tcp_failed == 0 && tcp_ok > 0, "{tcp_ok} round trips, {tcp_failed} failed");
     assert_eq!(rest, b"second", "the response under way finished on the old agent");
 
-    env.eventually("the old agent to exit", Duration::from_secs(40), || async { (unsafe { libc::kill(before, 0) }) != 0 }).await;
+    env.eventually("the old agent to exit", Duration::from_secs(40), || async { !common::os::alive(before) }).await;
     assert_eq!(env.agent_pid(), Some(after), "the new agent wrote its pid");
     assert!(env.agent_log().contains("took over from the agent before"), "{}", env.agent_log());
     assert!(env.server_log().contains("a new run of the agent takes over"), "{}", env.server_log());
@@ -8398,6 +8497,7 @@ async fn a_new_agent_takes_over_without_dropping_a_request() {
 /// `magicpipes --upgrade` reads a signed release, puts its binary in place of this one and has a
 /// new agent take over; a release whose signature doesn't match installs nothing. Allowed to, the
 /// agent upgrades itself when the server asks.
+#[cfg_attr(windows, ignore = "Windows has no take-over: `an_upgrade_and_a_rollback_there_wait_for_a_restart` has its half")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn magicpipes_upgrades_from_a_signed_release_and_when_the_server_asks() {
     let env = Env::new(Tls::DevCa).await;
@@ -8459,9 +8559,83 @@ async fn magicpipes_upgrades_from_a_signed_release_and_when_the_server_asks() {
     assert_eq!(env.public_status(&host).await, Some(StatusCode::OK));
 }
 
+/// Windows has no take-over and no handover, so there `--upgrade` and `--rollback` change the binary
+/// under a running agent and say to restart it; the agent runs on meanwhile, and one started from
+/// the binary now in place serves the same tunnels. The server doesn't offer to upgrade itself from
+/// the Settings page, saying why, and refuses to; its own `--upgrade` says to restart it.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_upgrade_and_a_rollback_there_wait_for_a_restart() {
+    use magicpipes_core::upgrade::kept_path;
+    let bins = [("magicpipes", common::bin("magicpipes")), ("magicpipesd", common::bin("magicpipesd"))];
+    // A release is this build with a byte after it, which Windows doesn't mind and tells them apart.
+    let marked = std::env::temp_dir().join(format!("mp-marked-{}", std::process::id()));
+    std::fs::create_dir_all(&marked).unwrap();
+    let bins = bins.map(|(name, path)| {
+        let to = marked.join(common::os::exe(name));
+        std::fs::write(&to, [std::fs::read(path).unwrap(), vec![1]].concat()).unwrap();
+        (name, to)
+    });
+    let release = common::FakeRelease::start("99.0.0", &bins, false).await;
+    let _ = std::fs::remove_dir_all(&marked);
+    let mut env = Env::with_config(Tls::DevCa, &format!("[upgrades]\nsource = \"{}\"\n", release.url)).await;
+    env.stop_server().await;
+    let server = env.copy_of("magicpipesd");
+    env.server_bin = Some(server.clone());
+    env.server_env.push(("MAGICPIPES_TEST_RELEASE_KEY".into(), release.key.clone()));
+    env.start_server().await;
+
+    let exe = env.copy_of("magicpipes");
+    let vars = release.vars();
+    let login = env.cli_from(&exe, &vars, &["login", "--server", &env.server_url(), "--token", &env.enrollment_token(), "--ca-cert", &env.ca_path.to_string_lossy()]).await;
+    assert!(login.status.success(), "{login:?}");
+    let app = common::http_app(Arc::new(tokio::sync::Notify::new())).await;
+    let json = |out: std::process::Output| serde_json::from_slice::<Value>(&out.stdout).unwrap_or_else(|_| panic!("{out:?}"));
+    let web = json(env.cli_from(&exe, &vars, &["add", &app.port.to_string(), "--public", "--name", "web", "--json"]).await);
+    let host = hostname(web["public_url"].as_str().unwrap());
+    let (old, agent) = (std::fs::read(&exe).unwrap(), env.agent_pid().unwrap());
+    let new = [&old[..], &[1]].concat();
+
+    // Up, back and up again, all with the agent from before still running.
+    for (args, now, kept) in [(&["--upgrade", "--json"][..], &new, &old), (&["--upgrade", "--rollback", "--json"], &old, &new), (&["--upgrade", "--json"], &new, &old)] {
+        let out = env.cli_from(&exe, &vars, args).await;
+        assert!(out.status.success(), "{args:?}: {out:?}\n{}", env.agent_log());
+        let said = json(out);
+        assert!(said["restarted"] == false && said["text"].as_str().unwrap().contains("`magicpipes agent stop`, then `magicpipes agent start`"), "{args:?}: {said}");
+        assert!(std::fs::read(&exe).unwrap() == *now && std::fs::read(kept_path(&exe)).unwrap() == *kept, "{args:?}: the binaries in place");
+        assert_eq!((env.agent_pid(), env.public_status(&host).await), (Some(agent), Some(StatusCode::OK)), "{args:?}: the agent runs on");
+    }
+    for args in [["agent", "stop"], ["agent", "start"]] {
+        let out = env.cli_from(&exe, &vars, &args).await;
+        assert!(out.status.success(), "{args:?}: {out:?}");
+    }
+    assert_ne!(env.agent_pid(), Some(agent));
+    env.eventually("the new agent to serve", Duration::from_secs(20), || async { env.public_status(&host).await == Some(StatusCode::OK) }).await;
+    let out = json(env.cli_from(&exe, &vars, &["--upgrade", "--allow-remote", "--json"]).await);
+    assert_eq!(out["error"]["code"], "unsupported", "{out}");
+
+    let token = env.admin_token();
+    let (_, view) = env.api("GET", "/api/v1/server/upgrade?check=true", Some(&token)).await;
+    assert!(view["latest"] == "99.0.0" && view["why_not"].as_str().is_some_and(|w| w.contains("restart the service")), "{view}");
+    let admin = admin_session(&env).await;
+    let settings = env.ui("/settings", Some(&admin), None).await;
+    assert!(settings.html.contains("magicpipesd 99.0.0 is available") && !settings.html.contains(r#"action="/settings/upgrade""#), "{}", settings.html);
+    let _ = env.ui("/settings/upgrade", Some(&admin), Some(&[("csrf", &settings.csrf())])).await;
+    assert!(std::fs::read(&server).unwrap() != [&std::fs::read(common::bin("magicpipesd")).unwrap()[..], &[1]].concat(), "the page's upgrade was refused");
+    let out = env.server_cli(&["--upgrade", "--json"], &[("MAGICPIPES_TEST_RELEASE_KEY", &release.key)]).await;
+    assert!(out.status.success(), "{out:?}");
+    let said = json(out);
+    assert!(said["upgraded"] == true && said["text"].as_str().unwrap().contains("Restart the service"), "{said}");
+    assert!(kept_path(&server).exists() && env.public_status(&host).await == Some(StatusCode::OK));
+    env.stop_server().await;
+    env.start_server().await;
+    env.eventually("the tunnel to be back", Duration::from_secs(30), || async { env.public_status(&host).await == Some(StatusCode::OK) }).await;
+}
+
 /// The server looks for a release, says on the Settings page that one is available, and an
 /// administrator upgrades it from there: it downloads the release in place of its binary and
 /// hands over to it.
+#[cfg_attr(windows, ignore = "Windows has no handover: `an_upgrade_and_a_rollback_there_wait_for_a_restart` has its half")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_server_upgrades_itself_from_the_settings_page() {
     let release = common::FakeRelease::start("99.0.0", &[("magicpipesd", common::bin("magicpipesd"))], false).await;

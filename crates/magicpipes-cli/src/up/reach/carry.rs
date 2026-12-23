@@ -120,6 +120,7 @@ impl Reach {
             since: c.since,
             detach: c.detach,
             link: Arc::new(link),
+            usual: helper.is_some(),
             helper,
             down: CancellationToken::new(),
             awaiting: c.attached,

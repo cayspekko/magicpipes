@@ -10,7 +10,8 @@
 //! which only the [`helper`] holds, an app is also at its usual port (22, 3389, 5432) and has a name
 //! under the domain, in a marked block of the hosts file ([`hosts`]). Without them (`--no-admin`),
 //! each app is at a port of its own above 1024, on its address where the system allows that
-//! (Linux) and on `127.0.0.1` where it doesn't (macOS).
+//! (Linux, Windows) and on `127.0.0.1` where it doesn't (macOS). On Windows only the names need
+//! the rights: the agent opens each app's usual port itself, and the helper writes the hosts file.
 //!
 //! Names lead to this server only under domains the person approved for it: the server's own, and
 //! those of private names (phase 15d). The first `up` that makes names under a domain shows it and
@@ -20,23 +21,24 @@
 //! The agent does the reaching ([`reach`]), as one of its two roles, and keeps the list current:
 //! the command makes sure an agent runs (on a machine not enrolled too), signs in, asks about the
 //! domain, starts the helper through `sudo` when the agent asks for it and hands the agent its
-//! socket, then stays attached, printing what changes and signing in again when the sign-in ends,
+//! socket (on Windows: through the system's prompt, to connect to the agent's pipe), then stays attached, printing what changes and signing in again when the sign-in ends,
 //! until stopped. The agent goes down when the command's connection closes, however it ends.
 //!
-//! The same on every system, apart from what needs administrator rights, Unix or a take-over:
-//! the helper, the hosts block, redirects, sockets passed between processes, and carrying `up` to a
-//! new agent (`cfg(up_unix)`, set by build.rs). Without those (Windows) `up` is `--no-admin` only,
-//! and `no_helper` stands in for the helper.
+//! The same on every system, apart from what needs Unix: redirects, sockets passed between
+//! processes, and carrying `up` to a new agent taking over (`cfg(up_unix)`, set by build.rs).
+//! Windows has a helper of its own (`names_helper`). A build with neither (build.rs says when) is
+//! `--no-admin` only, and `no_helper` stands in for the helper.
 
 mod book;
-#[cfg_attr(not(up_unix), path = "no_helper.rs")]
+#[cfg_attr(windows, path = "names_helper.rs")]
+#[cfg_attr(not(any(up_unix, windows)), path = "no_helper.rs")]
 mod helper;
-#[cfg(up_unix)]
+#[cfg(any(up_unix, windows))]
 mod hosts;
 mod list;
 mod plain;
 mod reach;
-// The helper's half of its protocol isn't used where there's no helper.
+// Not all of the helper's protocol is used where it only writes names, or where there's none.
 #[cfg_attr(not(up_unix), allow(dead_code))]
 mod rules;
 
@@ -64,13 +66,13 @@ use crate::ipc::{self, ErrorInfo, IpcEvent, IpcRequest, UpRequest};
 use crate::platform::{self, IpcClientRead, IpcClientWrite};
 use crate::{client, shown, state};
 
-/// Whether `up` can give apps names and their usual ports on this system: only through the helper,
-/// with administrator rights, which needs Unix.
-pub const NAMES_HERE: bool = cfg!(up_unix);
+/// Whether `up` can give apps names and their usual ports in this build: only with a helper, which
+/// has the administrator rights.
+pub const NAMES_HERE: bool = cfg!(any(up_unix, windows));
 
 /// What `up` says without `--no-admin` where it can't have administrator rights.
 fn no_admin() -> ErrorInfo {
-    ErrorInfo::new(ErrorCode::Unsupported, "names and usual ports aren't on Windows yet: run magicpipes up --no-admin")
+    ErrorInfo::new(ErrorCode::Unsupported, "names and usual ports aren't in this build: run magicpipes up --no-admin")
 }
 
 /// A command's connection to the agent, attached to an `up`.
@@ -236,6 +238,10 @@ pub async fn run(o: Options) -> Result<Option<u8>, ErrorInfo> {
     // 1. An agent, as `add` starts one, on a machine not enrolled too; one that can reach apps.
     client::ensure_agent_for(false).await?;
     client::require_agent(ipc::UP_VERSION, "reach apps").await?;
+    if cfg!(windows) && !o.no_admin {
+        // An agent from before would say Windows has no names.
+        client::require_agent(ipc::UP_WINDOWS_VERSION, "give apps names and their usual ports").await?;
+    }
     // 2. Signing in happens here, where there is a terminal and a browser: the agent never asks,
     //    and uses the pass kept in connect.json.
     let ca_pem = connect::read_ca(o.ca_cert.as_deref())?;
@@ -481,12 +487,12 @@ async fn go_up<S: std::future::Future<Output = u8>>(o: &Options, request: &UpReq
     let result = async {
         // Owned here, so however this ends the connection is closed before the helper is waited
         // for: the agent, seeing it close, undoes what it began and lets the helper go.
-        let (mut reader, w) = (BufReader::new(r), w);
+        let (mut reader, mut w) = (BufReader::new(r), w);
         let mut line = Vec::new();
         let until_up = async {
             loop {
                 match ipc::read_event(&mut reader, &mut line).await.map_err(Failed::Before)? {
-                    Some(IpcEvent::Helper { domain, domains }) => {
+                    Some(IpcEvent::Helper { domain, domains, pipe }) => {
                         let domains = if domains.is_empty() { domain.into_iter().collect() } else { domains };
                         // Only domains this command approved, which the agent was given.
                         if !request.helper || sudo.is_some() || !rules::valid_domains(&domains) || domains.iter().any(|d| !request.domains.contains(d)) {
@@ -494,7 +500,10 @@ async fn go_up<S: std::future::Future<Output = u8>>(o: &Options, request: &UpReq
                         }
                         // Its own copy closed once handed: from now on the agent's is the only one.
                         let domains = if request.no_names { Vec::new() } else { domains };
-                        sudo = Some(helper::hand_to_agent(&w, &domains).await.map_err(Failed::Before)?);
+                        if cfg!(windows) {
+                            notice(o, "Windows now asks whether magicpipes may make changes: it adds the apps' names to the hosts file, and takes them out again.");
+                        }
+                        sudo = Some(helper::hand_to_agent(&mut w, &domains, pipe.as_deref()).await.map_err(Failed::Before)?);
                     }
                     Some(IpcEvent::Notice { text, .. }) => notice(o, &text),
                     Some(IpcEvent::Up { data }) => return Ok(data),
@@ -820,9 +829,10 @@ pub async fn may_open() -> Option<Value> {
     Some(out)
 }
 
-/// `magicpipes up-helper`, the hidden command `up` runs through `sudo`.
-pub fn helper_main(domains: Vec<String>) -> std::process::ExitCode {
-    helper::main(domains)
+/// `magicpipes up-helper`, the hidden command `up` runs through `sudo`, or on Windows through the
+/// system's prompt, with the `pipe` it connects to.
+pub fn helper_main(domains: Vec<String>, pipe: Option<String>) -> std::process::ExitCode {
+    helper::main(domains, pipe)
 }
 
 #[cfg(test)]

@@ -401,23 +401,32 @@ run "$MP" connect pdb --json || rc=$?
 grep -q 'magicpipes up pdb' cmd.out
 
 step "private tcp and udp at once through magicpipes up"
+# Where `up --json` (its first line, in the file given or up.out) says an app is.
+at() { "$PY" -c 'import json, sys; v = json.loads(open(sys.argv[2]).readline()); a = [a for a in v["apps"] if a["name"] == sys.argv[1]][0]; print("%s:%s" % (a["address"], a["port"]))' "$1" "${2:-up.out}"; }
 if [[ -n "$WINDOWS" ]]; then
-  # Names and usual ports aren't on Windows yet: it says so, naming --no-admin, rather than going
-  # without them.
-  rc=0
-  MAGICPIPES_API_TOKEN=$SMOKE_TOKEN run "$MP" up pdb --json || rc=$?
-  [[ $rc -eq 6 ]] || { echo "expected exit code 6, got $rc"; exit 1; }
-  grep -q '"unsupported"' cmd.out
-  grep -q -e '--no-admin' cmd.out
+  # On Windows only names need administrator rights, which the system's prompt gives and nothing
+  # here can answer. Without names nobody is asked, and each app is at its own address and its
+  # usual port, which the agent opens itself.
+  MAGICPIPES_API_TOKEN=$SMOKE_TOKEN "$MP" up --no-names --json > up-usual.out 2> up-usual.err < /dev/null &
+  UPPID=$!
+  for _ in $(seq 1 100); do grep -q '"apps"' up-usual.out && break; sleep 0.2; done
+  cat up-usual.out up-usual.err | tee -a transcript.log
+  [[ "$(at pdb up-usual.out)" == 127.77.*:"$ECHO_TCP" ]] || { echo "pdb isn't at an address of its own and its usual port"; exit 1; }
+  run "$PY" ports.py tcp "$(at pdb up-usual.out)" "smoke over up at its usual port"
+  run "$MP" status --json
+  grep -q '"admin": false' cmd.out
+  run "$MP" down --json
+  grep -q '"stopped":true' cmd.out
+  wait "$UPPID"
+  UPPID=""
 fi
 # With nothing typed, every app the person may open: both, through the agent, without
 # administrator rights, each at the address and port its line says. Names and usual ports, which
-# need sudo, are in an ignored end-to-end test.
+# need sudo (on Windows, names and the system's prompt), are in an ignored end-to-end test.
 MAGICPIPES_API_TOKEN=$SMOKE_TOKEN "$MP" up --no-admin --json > up.out 2> up.err < /dev/null &
 UPPID=$!
 for _ in $(seq 1 100); do grep -q '"apps"' up.out && break; sleep 0.2; done
 cat up.out up.err | tee -a transcript.log
-at() { "$PY" -c 'import json, sys; v = json.loads(open(sys.argv[2]).readline()); a = [a for a in v["apps"] if a["name"] == sys.argv[1]][0]; print("%s:%s" % (a["address"], a["port"]))' "$1" "${2:-up.out}"; }
 run "$PY" ports.py tcp "$(at pdb)" "smoke over up"
 run "$PY" ports.py udp "$(at pdns)" "smoke over up"
 run "$PY" ports.py tcp "$(at pg)" "smoke over up at a private name"

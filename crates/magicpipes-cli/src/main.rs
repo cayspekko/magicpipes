@@ -301,7 +301,7 @@ Run it again with other options to change a tunnel.")]
         out: Output,
     },
     /// Reach the private apps you may open from this computer, at addresses and names of their own,
-    /// through the server, as you, until stopped (macOS and Linux). The agent does the reaching.
+    /// through the server, as you, until stopped. The agent does the reaching.
     #[command(after_help = "Examples:
   magicpipes up                          Every app you may open. Then: psql -h db.t.example.com
   magicpipes up db office-pc             Only these
@@ -312,7 +312,8 @@ Run it again with other options to change a tunnel.")]
 The server lists the apps you may open, with their kinds, ports and names; the first time names come
 under a domain, you're asked to approve it for this computer. Names and usual ports
 need administrator rights: it asks for your password through sudo, and only a small helper holds
-them. Apps shared with you later appear by themselves, and those no longer shared go. The first
+them. On Windows only the names need them: Windows asks whether magicpipes may make changes, and
+--no-names connects without asking. Apps shared with you later appear by themselves, and those no longer shared go. The first
 time, it signs you in: approve it in a browser on this computer, or on any other device with the
 address and code it prints. The agent starts if it isn't running, on a machine not enrolled too.")]
     Up {
@@ -329,7 +330,8 @@ address and code it prints. The agent starts if it isn't running, on a machine n
         /// 127.0.0.1 on macOS), for containers, CI and scripts.
         #[arg(long)]
         no_admin: bool,
-        /// Addresses and usual ports, but no names in the hosts file.
+        /// Addresses and usual ports, but no names in the hosts file. On Windows this needs no
+        /// administrator rights.
         #[arg(long, conflicts_with = "no_admin")]
         no_names: bool,
         /// Return once the apps are up, and leave the agent reaching them until `magicpipes down`
@@ -366,6 +368,9 @@ address and code it prints. The agent starts if it isn't running, on a machine n
     UpHelper {
         #[arg(long = "domain")]
         domains: Vec<String>,
+        /// Windows: the pipe it connects to.
+        #[arg(long)]
+        pipe: Option<String>,
     },
     /// Check your tunnels' public addresses from this computer, as a visitor would, and tell the server.
     #[command(after_help = "Run it outside the server's network, on a schedule, with an API token from your Account page:
@@ -507,8 +512,8 @@ fn main() -> ExitCode {
         return run_agent(detached);
     }
     // The helper runs as root: nothing else of the CLI's, no runtime, no files under the home.
-    if let Command::UpHelper { domains } = command {
-        return up::helper_main(domains);
+    if let Command::UpHelper { domains, pipe } = command {
+        return up::helper_main(domains, pipe);
     }
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("tokio runtime");
     rt.block_on(dispatch(command))

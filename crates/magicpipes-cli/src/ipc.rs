@@ -5,7 +5,8 @@
 //! [`IpcEvent::Ok`] or [`IpcEvent::Error`] line, then closes the connection.
 //!
 //! `Up` is the one request that lasts (`crate::up`): the agent may ask for the helper's socket
-//! ([`IpcEvent::Helper`], answered with one byte carrying the descriptor, `SCM_RIGHTS`), says
+//! ([`IpcEvent::Helper`], answered with one byte carrying the descriptor, `SCM_RIGHTS`; on Windows
+//! it names a pipe of its own for the helper to connect to, and the byte says it was started), says
 //! where the apps are ([`IpcEvent::Up`]), then sends [`IpcEvent::Notice`] lines while the
 //! command stays attached, and the terminal event once it has gone down; or [`IpcEvent::Moved`]
 //! when a new agent took over, which the command then rejoins. The command closing its side of
@@ -39,11 +40,15 @@ pub const MAX_ANSWER: usize = 4 << 20;
 /// says; an older agent would read only `domain`, and leave out every app under another. 17: the
 /// words public, protected and private (step 15d-3): `visibility` `client_only` for a website
 /// `--private` asks for, and `protected`, which an older agent would ignore and let a private name
-/// make a website private that was asked to be protected.
-pub const IPC_VERSION: u32 = 17;
+/// make a website private that was asked to be protected. 18: `up` with names and usual ports on
+/// Windows (the `pipe` of the `helper` event), which an agent before refuses there as unsupported.
+pub const IPC_VERSION: u32 = 18;
 
 /// The first [`IPC_VERSION`] whose agent reaches apps as this command asks (`Up`, `Down`).
 pub const UP_VERSION: u32 = 16;
+
+/// The first [`IPC_VERSION`] whose agent on Windows gives apps their usual ports and names.
+pub const UP_WINDOWS_VERSION: u32 = 18;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -275,12 +280,15 @@ pub enum IpcEvent {
     /// `Up`: start the helper, allowed to write names under `domains` (from IPC 16; else under
     /// `domain`, which is also the first of them for a command of IPC 15), and send its socket now,
     /// as one byte with the descriptor. Asked once the server has said what each app is, so a name
-    /// it refuses costs no password.
+    /// it refuses costs no password. On Windows, where no descriptor can be sent: start the helper
+    /// to connect to the agent's `pipe`, and send one byte once it is started.
     Helper {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         domain: Option<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         domains: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pipe: Option<String>,
     },
     /// `Up`: up, and where the apps are (what `up --json` prints).
     Up { data: Value },
@@ -447,11 +455,15 @@ mod tests {
         assert!(serde_json::from_str::<Before14>(&text).is_err() && serde_json::from_str::<Before14>(r#"{"op":"down"}"#).is_err());
         // The events, both ways.
         for (event, line) in [
-            (IpcEvent::Helper { domain: None, domains: vec![] }, r#"{"event":"helper"}"#),
-            (IpcEvent::Helper { domain: Some("t.example.com".into()), domains: vec![] }, r#"{"event":"helper","domain":"t.example.com"}"#),
+            (IpcEvent::Helper { domain: None, domains: vec![], pipe: None }, r#"{"event":"helper"}"#),
+            (IpcEvent::Helper { domain: Some("t.example.com".into()), domains: vec![], pipe: None }, r#"{"event":"helper","domain":"t.example.com"}"#),
             (
-                IpcEvent::Helper { domain: Some("t.example.com".into()), domains: vec!["t.example.com".into(), "home.example".into()] },
+                IpcEvent::Helper { domain: Some("t.example.com".into()), domains: vec!["t.example.com".into(), "home.example".into()], pipe: None },
                 r#"{"event":"helper","domain":"t.example.com","domains":["t.example.com","home.example"]}"#,
+            ),
+            (
+                IpcEvent::Helper { domain: None, domains: vec![], pipe: Some(r"\\.\pipe\magicpipes-up-x".into()) },
+                r#"{"event":"helper","pipe":"\\\\.\\pipe\\magicpipes-up-x"}"#,
             ),
             (IpcEvent::Moved, r#"{"event":"moved"}"#),
             (IpcEvent::Notice { text: "db: closed".into(), sign_in: false }, r#"{"event":"notice","text":"db: closed"}"#),

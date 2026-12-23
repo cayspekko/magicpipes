@@ -146,8 +146,12 @@ fn clear_leftovers() {
 
 /// `magicpipes up-helper`: serves requests on standard input until it ends, then undoes. It writes
 /// names only under `domains`, the ones the person approved.
-pub fn main(domains: Vec<String>) -> ExitCode {
+pub fn main(domains: Vec<String>, pipe: Option<String>) -> ExitCode {
     let exit = |code: i32| ExitCode::from(code as u8);
+    if pipe.is_some() {
+        eprintln!("magicpipes up-helper: --pipe is for Windows; here its standard input is the socket");
+        return exit(rules::EXIT_USAGE);
+    }
     if !access::stdin_is_socket() {
         eprintln!("magicpipes up-helper: its standard input isn't the socket `magicpipes up` gives it");
         return exit(rules::EXIT_NO_SOCKET);
@@ -432,7 +436,7 @@ impl Helper {
     pub async fn receive(stream: &mut tokio::net::UnixStream, domains: Vec<String>) -> Result<Helper, ErrorInfo> {
         let gone = |e: io::Error| unavailable(format!("the command didn't hand over the helper: {e}"));
         // `domain` too, for a command of IPC 15, which reads only that.
-        let event = crate::ipc::IpcEvent::Helper { domain: domains.first().cloned(), domains };
+        let event = crate::ipc::IpcEvent::Helper { domain: domains.first().cloned(), domains, pipe: None };
         crate::ipc::write_line(stream, &event).await.map_err(gone)?;
         let received = async {
             loop {
@@ -459,8 +463,8 @@ const HELPER_WITHIN: Duration = Duration::from_secs(330);
 
 /// In the command, when the agent asks: starts the helper, allowed to write names under `domains`,
 /// and hands its socket to the agent on `w`, closing this process's copy. Returns `sudo`, to wait
-/// for at the end.
-pub async fn hand_to_agent(w: &crate::platform::IpcClientWrite, domains: &[String]) -> Result<Option<std::process::Child>, ErrorInfo> {
+/// for at the end. (`pipe` is how the agent is reached on Windows, where no socket can be handed.)
+pub async fn hand_to_agent(w: &mut crate::platform::IpcClientWrite, domains: &[String], _pipe: Option<&str>) -> Result<Option<std::process::Child>, ErrorInfo> {
     let h = Helper::start(domains).await?;
     let fd = h.socket().map_err(super::unavailable)?;
     send_fd(w, fd).await.map_err(super::unavailable)?;

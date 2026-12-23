@@ -405,9 +405,14 @@ pub fn self_test(path: &Path, binary: &str) -> Result<String, UpgradeError> {
     Ok(out)
 }
 
+/// How many replaced binaries that still run are renamed aside, on Windows.
+#[cfg(not(unix))]
+const MAX_ASIDE: usize = 8;
+
 /// Puts `staged` in place of `exe`, keeping the binary it replaces at [`kept_path`]. The path
 /// never lacks a binary: on Unix the new one is renamed over the old, which a running process
-/// keeps using; on Windows the running binary is renamed aside first, which Windows allows.
+/// keeps using; on Windows the running binary is renamed aside first, which Windows allows, and so
+/// is a kept one that still runs (an agent not restarted since), which can't be replaced.
 pub fn swap(exe: &Path, staged: &Path) -> std::io::Result<()> {
     let kept = kept_path(exe);
     #[cfg(unix)]
@@ -426,15 +431,20 @@ pub fn swap(exe: &Path, staged: &Path) -> std::io::Result<()> {
     }
     #[cfg(not(unix))]
     {
-        let _ = std::fs::remove_file(&kept);
-        std::fs::rename(exe, &kept)?;
-        match std::fs::rename(staged, exe) {
-            Ok(()) => Ok(()),
-            Err(e) => {
-                let _ = std::fs::rename(&kept, exe);
-                Err(e)
-            }
+        // Those renamed aside before go once they no longer run; the first free name is the next one's.
+        let aside: Vec<PathBuf> = (1..=MAX_ASIDE).map(|n| sibling(exe, &format!("old-{n}"))).collect();
+        for path in &aside {
+            let _ = std::fs::remove_file(path);
         }
+        if let Err(e) = std::fs::remove_file(&kept)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            std::fs::rename(&kept, aside.iter().find(|p| !p.exists()).ok_or(e)?)?;
+        }
+        std::fs::rename(exe, &kept)?;
+        std::fs::rename(staged, exe).inspect_err(|_| {
+            let _ = std::fs::rename(&kept, exe);
+        })
     }
 }
 
@@ -509,6 +519,44 @@ mod tests {
         assert_eq!(package_manager(Path::new("/usr/bin/magicpipesd")), Some("the system's package manager"));
         assert_eq!(package_manager(Path::new("/usr/local/bin/magicpipesd")), None);
         assert_eq!(package_manager(Path::new("/home/ann/bin/magicpipes")), None);
+    }
+
+    /// Windows neither deletes nor replaces a program that runs. The agent from before an upgrade
+    /// runs on as the kept binary until it's restarted, and mustn't stop a roll back or another upgrade.
+    #[cfg(windows)]
+    #[test]
+    fn a_swap_and_a_roll_back_work_while_the_replaced_binaries_run() {
+        let d = dir();
+        let exe = d.join("magicpipes.exe");
+        // Something that stays until it's ended, told apart by a byte after the program's own.
+        let ping = std::fs::read(Path::new(&std::env::var_os("SystemRoot").unwrap()).join(r"System32\PING.EXE")).unwrap();
+        let version = |n: u8| [&ping[..], &[n]].concat();
+        let run = || std::process::Command::new(&exe).args(["-n", "60", "127.0.0.1"]).stdout(std::process::Stdio::null()).spawn().unwrap();
+        std::fs::write(&exe, version(1)).unwrap();
+        let mut running = vec![run()];
+        std::fs::write(staged_path(&exe), version(2)).unwrap();
+        swap(&exe, &staged_path(&exe)).unwrap();
+        running.push(run());
+        assert!(std::fs::remove_file(kept_path(&exe)).is_err(), "the control: the kept binary runs");
+        let back = roll_back(&exe);
+        let after_back = (std::fs::read(&exe).unwrap(), std::fs::read(kept_path(&exe)).unwrap());
+        running.push(run());
+        std::fs::write(staged_path(&exe), version(3)).unwrap();
+        let again = swap(&exe, &staged_path(&exe));
+        let after_again = (std::fs::read(&exe).unwrap(), std::fs::read(kept_path(&exe)).unwrap());
+        for mut p in running {
+            p.kill().unwrap();
+            p.wait().unwrap();
+        }
+        assert!(back.unwrap() && after_back == (version(1), version(2)));
+        again.unwrap();
+        assert!(after_again == (version(3), version(1)));
+
+        // With none running any more, the next swap leaves only the binary and the kept one.
+        std::fs::write(staged_path(&exe), version(4)).unwrap();
+        swap(&exe, &staged_path(&exe)).unwrap();
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 2);
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[cfg(unix)]

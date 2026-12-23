@@ -1017,8 +1017,8 @@ connection made with the person's pass, as for a private port; the agent ends no
 certificate. With administrator rights it gets its name, `https://wiki.home.example`, at port 443,
 and port 80 of that address answers on the computer itself with a redirect to the same path at
 `https://` (it never goes to the server, and the redirect names the website's hostname from the
-server's list, never the `Host` the request sent). Without names (`up --no-admin`, and on
-Windows), it still gets its address and a port of its own, but a browser can't open it there: it
+server's list, never the `Host` the request sent). Without names (`up --no-admin` or
+`--no-names`), it still gets its address and a port, but a browser can't open it there: it
 needs its name for TLS and its cookies, so `up` and `list` say "needs its name: run up without
 --no-admin, or tell your program the name", and `--json` has `"needs_name": true`; a program told
 the name (`curl --connect-to wiki.home.example:443:127.77.0.5:49152 https://wiki.home.example/`)
@@ -1518,8 +1518,8 @@ Tunnel active in background. Private: only you, people with dev can reach it, at
 ```
 
 `magicpipes up` reaches every app you may open from your computer, each at an address of its own
-and, with administrator rights, at its usual port and under its name (macOS and Linux; on Windows,
-only `--no-admin` for now): the private TCP and UDP tunnels, private websites, SSH machines and
+and, with administrator rights, at its usual port and under its name (on Windows only the name
+needs them): the private TCP and UDP tunnels, private websites, SSH machines and
 remote desktops shared with you, whoever published them. The server says which those are, their
 ports, and the name of each: under the server's domain, or under a [private
 name](#your-own-hostnames) such as `db.home.example`. That is the list the Apps page shows. The
@@ -1574,11 +1574,21 @@ ssh nas.t.example.com                   # an SSH machine, with your key on your 
   `--no-names` keeps the addresses and usual ports but writes no names.
 * **Without administrator rights** (`--no-admin`, for containers, CI and scripts): no names, no
   domain to approve, and each app at its own port above 1024, on its own address on Linux and on
-  `127.0.0.1` on macOS (where other loopback addresses need administrator rights) and Windows. The
-  list says where each is.
-* **On Windows** `up` works only with `--no-admin`, attached or `--detach`, and `down` with it:
-  names and usual ports aren't there yet, and `up` without `--no-admin` says so (`unsupported`)
-  rather than going without them. An API token given to `up` there is exposed to other local
+  `127.0.0.1` on macOS (where other loopback addresses need administrator rights). The list says
+  where each is.
+* **On Windows** only the names need administrator rights: an ordinary user may listen on each
+  app's address and at its usual port there, so the agent opens those itself. For the names, `up`
+  has Windows ask whether magicpipes may make changes to the computer (User Account Control; the
+  program isn't signed, so Windows shows an unknown publisher). The helper that starts then only
+  writes the marked block in `C:\Windows\System32\drivers\etc\hosts`, and takes it out again
+  as above; answering No ends `up` with `admin_unavailable`. `up --no-names` asks nothing and
+  needs no administrator rights there: addresses and usual ports, without names. An app whose
+  port Windows itself holds on every address and doesn't share (135 and 445 where this was tried)
+  is at its own port, without a name, and `up` says so. A block left behind (the computer lost
+  power) is cleared by the next `up` that makes names, or by `magicpipes down`, which then asks at
+  the same prompt.
+  An agent still running from 0.4.0 or before can't do this and `up` says so (`agent_outdated`):
+  `magicpipes agent stop`, then `up` again. An API token given to `up` there is exposed to other local
   users (see the Windows warning under "Get the binaries"); signing in through the browser isn't.
 * **`--json`** prints one line, then keeps running:
   `{"server", "domain", "domains", "signed_in", "as", "apps": [{"name", "kind", "address", "port",
@@ -1643,7 +1653,7 @@ ssh nas.t.example.com                   # an SSH machine, with your key on your 
   this computer can use the apps' addresses, as yours (as with `ssh -L`). Two accounts on one
   computer running `up` at the same time take each other's names and addresses away. Once
   disconnected, a name means what it meant before: `db.t.example.com` resolves on the internet to
-  the server again. On macOS, a port an app doesn't use answers with this computer's own programs
+  the server again. On macOS and Windows, a port an app doesn't use answers with this computer's own programs
   that listen on every address (`ssh db.t.example.com` reaches this Mac's own sshd if Remote Login
   is on); on Linux, the redirect table refuses those ports at once (a TCP connection is reset, and
   sending a UDP datagram fails). Programs that ask a DNS server directly (`dig`, `nslookup`) don't
@@ -1709,7 +1719,7 @@ A tunnel whose certificate comes from one of the server's own certificate author
 `"protected"` or `"private"`, as [Public, protected and private](#public-protected-and-private)
 says; in 0.3.0 and earlier a protected tunnel read `"private"`. A website reached only through `up` also
 has `"up_only": true`. In `up --json` and under `up` in `list --json`, a website that has no name
-there (`--no-admin`, Windows) has `"needs_name": true` beside its `address` and `port`, and one
+there (`--no-admin`, `--no-names`) has `"needs_name": true` beside its `address` and `port`, and one
 whose certificate is from a server authority has `"authority"`, that authority's domain.
 
 On failure:

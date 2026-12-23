@@ -540,8 +540,7 @@ impl Drop for HostileServer {
         }
         self.note_agent();
         for pid in self.agents.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-            // SAFETY: a signal to a process this test's commands started.
-            unsafe { libc::kill(*pid, libc::SIGTERM) };
+            super::os::stop(*pid);
         }
     }
 }
@@ -694,8 +693,10 @@ impl HostileServer {
     pub fn vars(&self) -> Vec<(String, String)> {
         vec![
             ("MAGICPIPES_HOME".into(), self.home.to_string_lossy().into_owned()),
-            ("MAGICPIPES_SOCKET".into(), self.home.join("a.sock").to_string_lossy().into_owned()),
+            ("MAGICPIPES_SOCKET".into(), super::os::socket(&self.home.join("a.sock")).to_string_lossy().into_owned()),
             ("MAGICPIPES_LOG".into(), "info,magicpipes=debug".into()),
+            // Windows: no test waits at the system's prompt for administrator rights.
+            (super::os::UP_HOSTS.into(), self.home.join("hosts").to_string_lossy().into_owned()),
         ]
     }
 

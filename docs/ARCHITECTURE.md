@@ -862,7 +862,9 @@ key (constant-time comparison) is refused before anything is spawned; `Origin` m
 `Host`; `max_clients` bounds the programs running at once, since a session's place is given back
 only once its program has gone, and a tunnel starts at most 60 programs a minute, because each
 visit runs the program and its login scripts and read-only visitors are anonymous. Pings every
-30 s keep idle sessions under the server's WebSocket idle timeout.
+30 s keep idle sessions under the server's WebSocket idle timeout. On Windows the agent answers what
+ConPTY asks before it starts the program (where the cursor is), since a read-only viewer's answer is
+dropped, and gives the program the agent's own environment, not the registry's.
 
 A session ends when the browser goes away, the program exits (output still in flight is
 forwarded for 300 ms, since a background process may hold the pty open, and ConPTY reports no
@@ -1369,19 +1371,44 @@ connect-pass connection (above), through `connect::Link` and its loops (`connect
   alone can list nftables tables, so `down` assumes a table may be left when the `up` that made
   one didn't finish, and runs the helper to make sure.
 * **Without administrator rights** (`--no-admin`: containers, CI, the tests): no helper and no
-  names; each app at its own port, on its address (Linux) or `127.0.0.1` (macOS, Windows).
-* **Windows: `--no-admin` only, the same code.** The `--no-admin` path has no `cfg` in it: the
+  names; each app at its own port, on its address (Linux, Windows) or `127.0.0.1` (macOS).
+* **Windows: the agent listens, and a helper of its own writes the names.** An ordinary user may
+  listen there on any address in `127.0.0.0/8` and at any port (tried: 22, 53, 80, 443, 3389 and
+  5432 on `127.77.0.12`, TCP and UDP; a connection to an app's address reaches the app even where
+  another program listens at that port on every address; 135 and 445, which Windows holds without
+  sharing, are refused, and that app gets its own port and no name, as on macOS). So the agent
+  opens each app's address and usual port, and a website's port 80, itself
+  (`platform::USUAL_PORTS_NEED_ADMIN`), and only the hosts file needs administrator rights. With
+  `--no-names` there is no helper and nobody is asked. For names, no handle can pass between
+  processes, so the agent makes a named pipe with a random name (first instance, one instance, no
+  remote clients) and names it in the `helper` event; the command, because the prompt is the
+  person's, starts `magicpipes up-helper --pipe NAME --domain D...` through User Account Control
+  (`ShellExecuteExW`, verb `runas`, no window), sends the agent one byte once it is started, and
+  closes the connection if the person said no (`admin_unavailable`); the helper connects to the
+  pipe (`up/names_helper.rs`). It answers `hello` with the mode `names`, takes `names` and `undo`,
+  refuses everything else, and checks each request with the same `rules::check` as on Unix. It
+  connects only to a pipe on this computer with the prefix `up` uses, and with
+  `SECURITY_IDENTIFICATION`, so whatever serves the pipe can't act as the helper; all such a
+  program could have it do is write names under the domains on its command line, which the prompt
+  showed, at addresses in `127.77.0.0/16`. The block's lines end as the file's do (CR LF), the
+  file is replaced through `ReplaceFileW`, which keeps its permissions, and a file in use is tried
+  again for a second. The helper takes the block out when told, when the pipe closes (the agent
+  ended, however), and when its session ends; a block left by a power cut is cleared by the next
+  `up` that makes names, or by `down`, which asks at the prompt for that. A debug build reads
+  `MAGICPIPES_TEST_UP_HOSTS`: the tests' helper is started as it is and writes that file, so no
+  test waits at the prompt; a release build ignores it.
+* **One code otherwise.** The `--no-admin` path has no `cfg` in it: the
   command, the agent's role, the list, the book and the IPC events are one code on every system,
   over `platform::split_client` / `split_conn` (a Unix socket's halves; a named pipe's through
   `tokio::io::split`, which works because mio keeps a read and a write of a pipe's own in flight,
   and a broken pipe reads as end of file, as a closed socket does). Only what needs Unix is behind
-  `cfg(up_unix)`: the helper (`up/helper.rs`, with `up/no_helper.rs`, an uninhabited `Helper`,
-  standing in elsewhere), the hosts block, redirects, passed sockets, and carrying `up` to a new
-  agent (`up/reach/carry.rs`; `no_carry.rs` elsewhere). `build.rs` sets `up_unix` on Unix, and
-  leaves it unset when `MAGICPIPES_CHECK_UP_WITHOUT_UNIX` is set, so the Windows shape is linted
-  and tested on macOS and Linux, where no Windows target is installed; nothing ships built that
-  way. `up` without `--no-admin` is `unsupported` there, naming `--no-admin`, rather than going
-  without names. Windows has no take-over, so an agent restarted or upgraded there stops: the
+  `cfg(up_unix)`: the Unix helper (`up/helper.rs`), redirects, passed sockets, and carrying `up`
+  to a new agent (`up/reach/carry.rs`; `no_carry.rs` elsewhere). `build.rs` sets `up_unix` on
+  Unix, and leaves it unset when `MAGICPIPES_CHECK_UP_WITHOUT_UNIX` is set, so what Windows shares
+  with Unix (everything but its helper) is linted and tested on macOS and Linux, where no Windows
+  target is installed; nothing ships built that way. In that build `up/no_helper.rs`, an
+  uninhabited `Helper`, stands in, and `up` without `--no-admin` is `unsupported`, naming
+  `--no-admin`, rather than going without names. Windows has no take-over, so an agent restarted or upgraded there stops: the
   apps go with it, an attached `up` ends with `agent_unavailable` (exit 5), a `--detach` one is
   gone (`status` shows no `up`), and `--upgrade` and `login` say to run `up` again. Nothing is
   left listening: the listeners are the agent's.
@@ -1416,8 +1443,8 @@ connect-pass connection (above), through `connect::Link` and its loops (`connect
   the request sent is never read, so a request can't send the browser anywhere else. Its
   connections have their own bound, 64 at a time for the whole `up` (one more is closed at once),
   apart from the 64 that reach the server, and 5 s for each read and write. Where port 80 can't be
-  had, the website still opens at `https://`, and `up` says so. Without names (`--no-admin`,
-  Windows) there is no port 80, and the website is at its address and a port of its own, which a
+  had, the website still opens at `https://`, and `up` says so. Without administrator rights
+  (`--no-admin`) there is no port 80, and the website is at its address and a port of its own, which a
   browser can't use (TLS and cookies need the name): `up`, `list` and `--json` (`needs_name`) say
   so. A website's certificates from a server authority are named once per authority (the list's
   `authority`, valid domains only, a few named and the rest counted, through `shown()`), with the
@@ -1618,7 +1645,8 @@ its own; it downloads to `<binary>.new` beside itself, checking size and SHA-256
 256 MiB, 30 s between pieces, 10 minutes in all, redirects never from `https` to `http`), runs its
 `--version`, links the running binary to `<binary>.old`, and renames the new one over it, so the
 path is never without a binary (`upgrade.rs`). On Windows the running binary is renamed aside first,
-which Windows allows. Debug builds also trust `MAGICPIPES_TEST_RELEASE_KEY`, for the tests.
+which Windows allows; a kept one that an agent not restarted since still runs is renamed aside too
+(`<binary>.old-1`), and removed by a later upgrade. Debug builds also trust `MAGICPIPES_TEST_RELEASE_KEY`, for the tests.
 
 **The server hands over** (`handover.rs`, Unix), asked by `magicpipesd --upgrade` (which writes a
 request file and sends `SIGUSR2`, the pid from `magicpipesd.pid`), the Settings page, or `systemctl
@@ -2021,9 +2049,12 @@ place of that minute, so a test can ask past it without waiting.
   an API token (`--api-token`, `--api-token-file`, `MAGICPIPES_API_TOKEN`), `UpRequest.api_token`
   holds it, so that user would be handed it. A browser sign-in sends none: the command keeps the
   pass in `connect.json`, which the agent reads (SEC-051).
-* Windows support is newer and less tested than Unix: it is covered by the CI smoke test on a
-  Windows runner (login, `add`, a public request, `up --no-admin` attached and detached, `down`,
-  `agent stop`), not by the full end-to-end suite, which is Unix-only. Files in `%USERPROFILE%\.magicpipes` rely on the profile's
+* Windows support is newer and less tested than Unix: CI runs only clippy and the smoke test there
+  (login, `add`, a public request, `up --no-admin` attached and detached, `down`, `agent stop`). The
+  unit tests and the end-to-end suites run on Windows too, by hand; the tests of what it doesn't
+  have (take-over and handover, Unix sockets) are left out. Names there are tested with a helper
+  started as it is, writing a file of the test's; the system's prompt and the system's hosts file
+  are in an ignored test, for a terminal run as administrator. Files in `%USERPROFILE%\.magicpipes` rely on the profile's
   default ACL rather than explicit permissions.
 * One server node, one agent per tunnel; no load balancing. Upgrades hand over without downtime
   (above), but a crash or a plain restart is still an outage until it's back.

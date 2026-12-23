@@ -248,9 +248,13 @@ pub fn raise_open_files(want: u64) {
 
 /// Whether a program needs administrator rights before it may listen on an address in
 /// `127.0.0.0/8` other than `127.0.0.1`. Linux answers for the whole range; macOS only for
-/// addresses added to `lo0`. On Windows `up` takes `127.0.0.1` too: the rest of the range isn't
-/// tried there yet.
-pub const APP_ADDRESSES_NEED_ADMIN: bool = !cfg!(target_os = "linux");
+/// addresses added to `lo0`, and Windows for the whole range too.
+pub const APP_ADDRESSES_NEED_ADMIN: bool = !cfg!(any(target_os = "linux", windows));
+
+/// Whether a program needs administrator rights before it may listen on a port below 1024, and so
+/// before `magicpipes up` can give an app the port its clients expect (22, 443). Not on Windows,
+/// where the agent opens each app's address and usual port itself and only names need the rights.
+pub const USUAL_PORTS_NEED_ADMIN: bool = !cfg!(windows);
 
 /// Opens `url` in the user's browser, best effort: errors are ignored, because the URL is also
 /// printed. `url` is built by the CLI itself (never taken from the server as is).
@@ -491,6 +495,11 @@ mod windows_ipc {
 /// Can tunnels connect to Unix sockets here? Not on Windows, where tokio has no such stream.
 pub const UNIX_SOCKETS: bool = cfg!(unix);
 
+/// What a new pty asks its terminal before it starts the program, and the agent's answer. ConPTY,
+/// as portable-pty opens it, asks where the cursor is and holds everything back until it's told; a
+/// read-only viewer's answer would be dropped. The terminal is empty, so the cursor is at the top left.
+pub const PTY_ASKS: Option<(&[u8], &[u8])> = if cfg!(windows) { Some((b"\x1b[6n", b"\x1b[1;1R")) } else { None };
+
 /// A connection to a Unix socket. Never made on Windows, where this only gives the rest of the agent
 /// one type to compile against.
 #[cfg(unix)]
@@ -534,6 +543,8 @@ pub async fn connect_app(host: &str, port: u16) -> io::Result<tokio::net::TcpStr
 /// would cost that on every connection. So each address of such a name is first asked once, which
 /// is answered at once. If none accepts, they're tried as usual: an app whose queue is full for a
 /// moment refuses too, and asking again is what gets those connections through.
+///
+/// The server is dialed this way too, for one on this machine: `list` waits 2 seconds for it.
 #[cfg(windows)]
 pub async fn connect_app(host: &str, port: u16) -> io::Result<tokio::net::TcpStream> {
     /// Loopback answers at once; this is for a listener that something keeps from answering.
@@ -1064,6 +1075,347 @@ pub mod access {
             then(sig);
         })?;
         Ok(())
+    }
+}
+
+/// What `magicpipes up` asks of Windows for names: the hosts file, which only an administrator may
+/// write, and a program started with administrator rights through the system's own prompt.
+/// Addresses in `127.0.0.0/8` and ports below 1024 need no rights there.
+#[cfg(windows)]
+pub mod access {
+    use std::ffi::{OsStr, OsString, c_void};
+    use std::io::{self, Read, Write};
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use std::path::{Path, PathBuf};
+
+    type Handle = *mut c_void;
+
+    /// `SHELLEXECUTEINFOW`.
+    #[repr(C)]
+    struct ShellExecuteInfo {
+        size: u32,
+        mask: u32,
+        window: Handle,
+        verb: *const u16,
+        file: *const u16,
+        parameters: *const u16,
+        directory: *const u16,
+        show: i32,
+        instance: Handle,
+        id_list: *mut c_void,
+        class: *const u16,
+        class_key: Handle,
+        hot_key: u32,
+        icon_or_monitor: Handle,
+        process: Handle,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetSystemDirectoryW(buffer: *mut u16, size: u32) -> u32;
+        fn GetCurrentProcess() -> Handle;
+        fn CloseHandle(handle: Handle) -> i32;
+        fn WaitForSingleObject(handle: Handle, millis: u32) -> u32;
+        fn GetExitCodeProcess(handle: Handle, code: *mut u32) -> i32;
+        fn ReplaceFileW(replaced: *const u16, replacement: *const u16, backup: *const u16, flags: u32, exclude: *mut c_void, reserved: *mut c_void) -> i32;
+        fn SetConsoleCtrlHandler(handler: Option<unsafe extern "system" fn(u32) -> i32>, add: i32) -> i32;
+    }
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn OpenProcessToken(process: Handle, access: u32, token: *mut Handle) -> i32;
+        fn GetTokenInformation(token: Handle, class: u32, information: *mut c_void, size: u32, needed: *mut u32) -> i32;
+    }
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn ShellExecuteExW(info: *mut ShellExecuteInfo) -> i32;
+    }
+    #[link(name = "ole32")]
+    unsafe extern "system" {
+        fn CoInitializeEx(reserved: *mut c_void, model: u32) -> i32;
+        fn CoUninitialize();
+    }
+
+    const TOKEN_QUERY: u32 = 0x0008;
+    /// `TokenElevation`, answered with one `DWORD`.
+    const TOKEN_ELEVATION: u32 = 20;
+    const SEE_MASK_NOCLOSEPROCESS: u32 = 0x0000_0040;
+    const SEE_MASK_NOASYNC: u32 = 0x0000_0100;
+    const SEE_MASK_FLAG_NO_UI: u32 = 0x0000_0400;
+    const SW_HIDE: i32 = 0;
+    const COINIT_APARTMENTTHREADED: u32 = 0x2;
+    const COINIT_DISABLE_OLE1DDE: u32 = 0x4;
+    const ERROR_CANCELLED: i32 = 1223;
+    const WAIT_OBJECT_0: u32 = 0;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    const SECURITY_IDENTIFICATION: u32 = 0x0001_0000;
+    const REPLACEFILE_IGNORE_MERGE_ERRORS: u32 = 0x2;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const ERROR_ACCESS_DENIED: i32 = 5;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    /// How often a file in use is tried again before replacing it is given up.
+    const REPLACE_TRIES: u32 = 20;
+
+    fn wide(s: &OsStr) -> Vec<u16> {
+        s.encode_wide().chain(std::iter::once(0)).collect()
+    }
+
+    /// The system's folder (`C:\Windows\System32`), as Windows says, not the environment.
+    fn system_directory() -> io::Result<PathBuf> {
+        let mut buffer = [0u16; 512];
+        // SAFETY: writes at most `buffer.len()` units into `buffer`.
+        let n = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
+        match buffer.get(..n) {
+            Some(text) if n > 0 => Ok(PathBuf::from(OsString::from_wide(text))),
+            _ => Err(io::Error::last_os_error()),
+        }
+    }
+
+    /// The system's hosts file.
+    pub fn hosts_path() -> io::Result<PathBuf> {
+        Ok(system_directory()?.join(r"drivers\etc\hosts"))
+    }
+
+    /// Whether this process has administrator rights (an elevated token).
+    pub fn is_elevated() -> bool {
+        let mut token: Handle = std::ptr::null_mut();
+        // SAFETY: opens this process's own token, closed below; `elevated` is the one DWORD asked for.
+        unsafe {
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+                return false;
+            }
+            let (mut elevated, mut needed) = (0u32, 0u32);
+            let ok = GetTokenInformation(token, TOKEN_ELEVATION, (&raw mut elevated).cast(), std::mem::size_of::<u32>() as u32, &mut needed) != 0;
+            CloseHandle(token);
+            ok && elevated != 0
+        }
+    }
+
+    /// A program started with administrator rights.
+    pub struct Elevated(Handle);
+
+    // SAFETY: a process handle, which any thread may wait on and close.
+    unsafe impl Send for Elevated {}
+
+    impl Elevated {
+        /// Its exit status, once it has ended.
+        pub fn try_wait(&self) -> Option<u32> {
+            let mut code = 0u32;
+            // SAFETY: the handle is open until dropped; `code` is the one DWORD written.
+            unsafe { (WaitForSingleObject(self.0, 0) == WAIT_OBJECT_0 && GetExitCodeProcess(self.0, &mut code) != 0).then_some(code) }
+        }
+    }
+
+    impl Drop for Elevated {
+        fn drop(&mut self) {
+            // SAFETY: opened by `ShellExecuteExW`, closed once.
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+
+    /// Why [`spawn_elevated`] started nothing.
+    pub enum NotElevated {
+        /// The person answered no at the system's prompt.
+        Declined,
+        Failed(io::Error),
+    }
+
+    /// Starts `exe` with `args` with administrator rights, through the system's own prompt (User
+    /// Account Control), which shows the program and waits for the person; without a window, in the
+    /// system's folder. Blocks until the prompt is answered. `args` must need no quoting.
+    pub fn spawn_elevated(exe: &Path, args: &[&str]) -> Result<Elevated, NotElevated> {
+        shell_start("runas", exe, args)
+    }
+
+    /// Has the shell start `exe` with `args` as `verb` says: `runas` for administrator rights.
+    fn shell_start(verb: &str, exe: &Path, args: &[&str]) -> Result<Elevated, NotElevated> {
+        let invalid = |why: &str| NotElevated::Failed(io::Error::new(io::ErrorKind::InvalidInput, why.to_string()));
+        if args.iter().any(|a| a.is_empty() || a.chars().any(|c| c.is_whitespace() || c == '"')) {
+            return Err(invalid("an argument would need quoting"));
+        }
+        let directory = system_directory().map_err(NotElevated::Failed)?;
+        let (verb, file, parameters, directory) = (wide(OsStr::new(verb)), wide(exe.as_os_str()), wide(OsStr::new(&args.join(" "))), wide(directory.as_os_str()));
+        let mut info = ShellExecuteInfo {
+            size: std::mem::size_of::<ShellExecuteInfo>() as u32,
+            mask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+            window: std::ptr::null_mut(),
+            verb: verb.as_ptr(),
+            file: file.as_ptr(),
+            parameters: parameters.as_ptr(),
+            directory: directory.as_ptr(),
+            show: SW_HIDE,
+            instance: std::ptr::null_mut(),
+            id_list: std::ptr::null_mut(),
+            class: std::ptr::null(),
+            class_key: std::ptr::null_mut(),
+            hot_key: 0,
+            icon_or_monitor: std::ptr::null_mut(),
+            process: std::ptr::null_mut(),
+        };
+        // SAFETY: `info` and the strings it points to outlive the call; COM, which the shell may
+        // use, is set up on this thread for the call alone, and left only if this set it up.
+        let (started, error) = unsafe {
+            let com = CoInitializeEx(std::ptr::null_mut(), COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+            let started = ShellExecuteExW(&mut info) != 0;
+            let error = io::Error::last_os_error();
+            if com >= 0 {
+                CoUninitialize();
+            }
+            (started, error)
+        };
+        match (started, info.process.is_null()) {
+            (true, false) => Ok(Elevated(info.process)),
+            (true, true) => Err(invalid("Windows started it without saying which process it is")),
+            (false, _) if error.raw_os_error() == Some(ERROR_CANCELLED) => Err(NotElevated::Declined),
+            (false, _) => Err(NotElevated::Failed(error)),
+        }
+    }
+
+    /// Starts `exe` with `args` as it is, without a window: a console of its own, so Ctrl+C in this
+    /// one doesn't reach it, as a program started by [`spawn_elevated`] has.
+    pub fn spawn_hidden(exe: &Path, args: &[&str]) -> io::Result<std::process::Child> {
+        use std::os::windows::process::CommandExt;
+        use std::process::Stdio;
+        std::process::Command::new(exe).args(args).creation_flags(CREATE_NO_WINDOW).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()
+    }
+
+    /// The agent's end of the pipe a helper connects to.
+    pub type HelperPipe = tokio::net::windows::named_pipe::NamedPipeServer;
+
+    /// A new named pipe for one program on this computer to connect to, and its name: `prefix` and
+    /// random letters and digits. Nothing else has a pipe of that name, or the system refuses.
+    pub fn helper_pipe(prefix: &str) -> io::Result<(String, HelperPipe)> {
+        let name = format!("{prefix}{}", magicpipes_core::secret::random_string(32));
+        let pipe = tokio::net::windows::named_pipe::ServerOptions::new().first_pipe_instance(true).reject_remote_clients(true).max_instances(1).create(&name)?;
+        Ok((name, pipe))
+    }
+
+    /// The client's end of the local named pipe `name`, for reading and writing one after the
+    /// other. Whatever serves the pipe learns who this is and no more: it can't act as this process.
+    pub fn open_pipe(name: &str) -> io::Result<std::fs::File> {
+        std::fs::OpenOptions::new().read(true).write(true).security_qos_flags(SECURITY_IDENTIFICATION).open(name)
+    }
+
+    fn regular(meta: &std::fs::Metadata, path: &Path) -> io::Result<()> {
+        if meta.file_attributes() & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, format!("{} isn't a regular file", path.display())));
+        }
+        Ok(())
+    }
+
+    /// The file at `path`, if it is a regular file of at most `max` bytes, opened without following
+    /// a link in its last component.
+    pub fn read_regular(path: &Path, max: u64) -> io::Result<Vec<u8>> {
+        let file = std::fs::OpenOptions::new().read(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(path)?;
+        let meta = file.metadata()?;
+        regular(&meta, path)?;
+        let too_large = || io::Error::new(io::ErrorKind::InvalidData, format!("{} is larger than {max} bytes", path.display()));
+        if meta.len() > max {
+            return Err(too_large());
+        }
+        let mut data = Vec::with_capacity(meta.len() as usize);
+        file.take(max + 1).read_to_end(&mut data)?;
+        if data.len() as u64 > max { Err(too_large()) } else { Ok(data) }
+    }
+
+    /// Replaces the regular file at `path` with `data`, keeping who may read and write it and its
+    /// attributes: a new file beside it, written and flushed to disk, then put in its place
+    /// (`ReplaceFileW`), so a reader sees the old file or the new one and never half of either.
+    /// With no file there, the new one is it.
+    pub fn replace_regular(path: &Path, data: &[u8]) -> io::Result<()> {
+        let exists = match std::fs::symlink_metadata(path) {
+            Ok(meta) => regular(&meta, path).map(|()| true)?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+            Err(e) => return Err(e),
+        };
+        let mut tmp = path.as_os_str().to_os_string();
+        tmp.push(".magicpipes");
+        let tmp = PathBuf::from(tmp);
+        // One left by a run that died midway; removing a name never follows a link.
+        let _ = std::fs::remove_file(&tmp);
+        let written = (|| {
+            let mut file = std::fs::OpenOptions::new().write(true).create_new(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(&tmp)?;
+            file.write_all(data)?;
+            file.sync_all()?;
+            drop(file);
+            if !exists {
+                return std::fs::rename(&tmp, path);
+            }
+            let (replaced, replacement) = (wide(path.as_os_str()), wide(tmp.as_os_str()));
+            // Another program may have the file open for a moment (the system's resolver reads it).
+            let mut tries = 0;
+            loop {
+                // SAFETY: two strings that end in a zero and outlive the call.
+                let ok = unsafe { ReplaceFileW(replaced.as_ptr(), replacement.as_ptr(), std::ptr::null(), REPLACEFILE_IGNORE_MERGE_ERRORS, std::ptr::null_mut(), std::ptr::null_mut()) } != 0;
+                if ok {
+                    return Ok(());
+                }
+                let e = io::Error::last_os_error();
+                tries += 1;
+                if tries >= REPLACE_TRIES || !matches!(e.raw_os_error(), Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION)) {
+                    return Err(e);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        })();
+        if written.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        written
+    }
+
+    static ON_END: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+    unsafe extern "system" fn ended(_event: u32) -> i32 {
+        if let Some(then) = ON_END.get() {
+            then();
+        }
+        std::process::exit(0)
+    }
+
+    /// Calls `then`, on a thread of Windows' own, when this process is told to end: its console
+    /// closing, the person logging off, or the computer shutting down; the process ends after it.
+    pub fn on_end_signal(then: fn()) -> io::Result<()> {
+        let _ = ON_END.set(then);
+        // SAFETY: registers a function that lives as long as the program.
+        if unsafe { SetConsoleCtrlHandler(Some(ended), 1) } != 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// Everything about starting the helper but the system's prompt: the shell starts a program
+        /// with its arguments, without a window, and its end and exit status are seen.
+        #[test]
+        fn the_shell_starts_a_program_whose_end_is_seen() {
+            let cmd = system_directory().unwrap().join("cmd.exe");
+            let Ok(started) = shell_start("open", &cmd, &["/c", "exit", "7"]) else { panic!("cmd.exe wasn't started") };
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            let status = loop {
+                match started.try_wait() {
+                    Some(status) => break status,
+                    None if std::time::Instant::now() < until => std::thread::sleep(std::time::Duration::from_millis(20)),
+                    None => panic!("cmd.exe never ended"),
+                }
+            };
+            assert_eq!(status, 7);
+            // Arguments that would need quoting are refused, and so is a program that isn't there.
+            assert!(matches!(shell_start("open", &cmd, &["/c", "exit 7"]), Err(NotElevated::Failed(_))));
+            assert!(matches!(shell_start("open", &cmd, &["/c", "\"x\""]), Err(NotElevated::Failed(_))));
+            assert!(matches!(shell_start("open", Path::new(r"C:\no\such\program.exe"), &[]), Err(NotElevated::Failed(_))));
+        }
+
+        /// Only an administrator may write the hosts file, which is where this system keeps it.
+        #[test]
+        fn the_hosts_file_is_the_systems_and_an_ordinary_user_isnt_elevated() {
+            let hosts = hosts_path().unwrap();
+            assert!(hosts.is_absolute() && hosts.to_string_lossy().to_lowercase().ends_with(r"\system32\drivers\etc\hosts"), "{}", hosts.display());
+            let may_write = std::fs::OpenOptions::new().append(true).open(&hosts).is_ok();
+            assert_eq!(is_elevated(), may_write);
+        }
     }
 }
 

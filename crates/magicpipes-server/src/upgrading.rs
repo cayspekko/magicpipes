@@ -152,7 +152,8 @@ async fn upgrade(cfg: &Config, json: bool) -> Result<serde_json::Value, UpgradeE
     say(json, &format!("Downloading magicpipesd {} to {}…", manifest.version, exe.display()));
     upgrade::install(&manifest, "magicpipesd", &exe).await?;
     let Some(running) = running else {
-        let text = format!("Installed magicpipesd {} at {}. No server is running; start it to use it.", manifest.version, exe.display());
+        let next = if cfg!(windows) { "Restart the service to use it." } else { "No server is running; start it to use it." };
+        let text = format!("Installed magicpipesd {} at {}. {next}", manifest.version, exe.display());
         return Ok(json!({ "upgraded": true, "from": magicpipes_core::VERSION, "to": manifest.version, "running": false, "text": text }));
     };
     match hand_over(cfg, &running, Some(manifest.version.clone()), json).await {
