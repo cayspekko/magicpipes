@@ -664,26 +664,50 @@ mod tests {
     /// stack a blocking thread of the agent's runtime has (Tokio's 2 MiB), without overflowing it.
     /// An overflow aborts the process, so the archive is written in a copy of this test binary; the
     /// control: the archive holds the deepest folder.
+    ///
+    /// Windows allows some 16,000 folders, and looks up every one of them each time a path is opened:
+    /// half an hour. There an eighth of the depth gets an eighth of the stack, which leaves each
+    /// folder as little as the whole depth would; the test below does the whole.
     #[test]
     fn an_archive_of_the_deepest_folder_possible_fits_a_blocking_threads_stack() {
-        const CHILD: &str = "MAGICPIPES_TEST_DEEP_ARCHIVE";
-        if let Some(root) = std::env::var_os(CHILD) {
-            let root = PathBuf::from(root);
-            let written = std::thread::Builder::new()
-                .stack_size(2 << 20)
-                .spawn(move || {
-                    let mut tar = tar::Builder::new(Vec::new());
-                    archive::add(&mut tar, &root, &root.join("a"), Path::new("a"))
-                        .map(|()| tar.into_inner().is_ok_and(|b| b.windows(7).any(|w| w == b"deepest")))
-                })
-                .unwrap()
-                .join()
-                .unwrap();
-            assert!(matches!(written, Ok(true)), "{written:?}");
-            println!("ARCHIVED");
-            return;
+        if let Some(root) = std::env::var_os(DEEP_ARCHIVE) {
+            return write_deep_archive(PathBuf::from(root));
         }
-        let root = std::fs::canonicalize(std::env::temp_dir()).unwrap().join(format!("mpdeep{}", std::process::id()));
+        if cfg!(windows) { deep_archive(2048, BLOCKING_STACK / 8) } else { deep_archive(usize::MAX, BLOCKING_STACK) }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "takes half an hour"]
+    fn an_archive_of_the_deepest_folder_windows_allows_fits_a_blocking_threads_stack() {
+        deep_archive(usize::MAX, BLOCKING_STACK);
+    }
+
+    /// Tokio's default.
+    const BLOCKING_STACK: usize = 2 << 20;
+    const DEEP_ARCHIVE: &str = "MAGICPIPES_TEST_DEEP_ARCHIVE";
+    const DEEP_ARCHIVE_STACK: &str = "MAGICPIPES_TEST_DEEP_ARCHIVE_STACK";
+
+    /// What the copy of this test binary does.
+    fn write_deep_archive(root: PathBuf) {
+        let stack = std::env::var(DEEP_ARCHIVE_STACK).unwrap().parse().unwrap();
+        let written = std::thread::Builder::new()
+            .stack_size(stack)
+            .spawn(move || {
+                let mut tar = tar::Builder::new(Vec::new());
+                archive::add(&mut tar, &root, &root.join("a"), Path::new("a"))
+                    .map(|()| tar.into_inner().is_ok_and(|b| b.windows(7).any(|w| w == b"deepest")))
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        assert!(matches!(written, Ok(true)), "{written:?}");
+        println!("ARCHIVED");
+    }
+
+    /// Archives a folder `limit` deep, or as deep as the system allows, on a thread with this stack.
+    fn deep_archive(limit: usize, stack: usize) {
+        let root = std::fs::canonicalize(std::env::temp_dir()).unwrap().join(format!("mpdeep{}-{stack}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         // Folders are made until one can't be, then those that can't be canonicalized are taken back
@@ -693,7 +717,7 @@ mod tests {
         // half of this test's time.
         let mut deepest = root.clone();
         let mut depth = 0;
-        while std::fs::create_dir(deepest.join("a")).is_ok() {
+        while depth < limit && std::fs::create_dir(deepest.join("a")).is_ok() {
             deepest.push("a");
             depth += 1;
         }
@@ -711,7 +735,8 @@ mod tests {
         }
         let out = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "agent::serve::tests::an_archive_of_the_deepest_folder_possible_fits_a_blocking_threads_stack", "--nocapture"])
-            .env(CHILD, &root)
+            .env(DEEP_ARCHIVE, &root)
+            .env(DEEP_ARCHIVE_STACK, stack.to_string())
             .output()
             .unwrap();
         // Removed bottom up: a path this deep is too long to remove in one call.

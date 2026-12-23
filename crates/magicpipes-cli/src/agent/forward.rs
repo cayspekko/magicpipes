@@ -10,7 +10,6 @@ use std::time::Duration;
 use magicpipes_core::mux::{COPY_BUFFER, MuxStream};
 use magicpipes_core::proto::{self, Kind, REASONS_PROTOCOL, ServerOpen, StreamStatus, Unreachable, UnreachableReason};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
-use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -133,7 +132,7 @@ async fn handle(mut stream: MuxStream, tunnels: Arc<Tunnels>, reasons: bool, ask
                     pipe(stream, local, counter, over(ended)).await;
                 }
                 Target::Port { host, port, https: None } => {
-                    let connecting = TcpStream::connect((host.as_str(), port));
+                    let connecting = platform::connect_app(&host, port);
                     let at = || format!("{host}:{port}");
                     let Some(local) = connect_local(&mut stream, connecting, at, reasons, |e| tracing::debug!(%host, port, error = %e, "local target unreachable")).await else { return };
                     let _ = local.set_nodelay(true);

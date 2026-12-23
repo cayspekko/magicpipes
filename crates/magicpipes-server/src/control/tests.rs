@@ -57,7 +57,7 @@ fn fixture_tls(dir: std::path::PathBuf, management: &str, tls: &str, extra: &str
     let cfg: Config = toml::from_str(&format!(
         r#"
 base_domain = "t.example.test"
-data_dir = "{}"
+data_dir = '{}'
 [management]
 hostname = "{management}"
 [tls]
@@ -1680,7 +1680,7 @@ async fn accounts_for_single_sign_on_only() {
     let secret = dir.join("google-secret");
     std::fs::write(&secret, "s\n").unwrap();
     let provider = |link: bool, id: &str, label: &str| {
-        format!("[[oidc]]\nid = \"{id}\"\nlabel = \"{label}\"\nissuer = \"https://{id}.example.test\"\nclient_id = \"c\"\nclient_secret_file = \"{}\"\nlink_by_email = {link}\n", secret.display())
+        format!("[[oidc]]\nid = \"{id}\"\nlabel = \"{label}\"\nissuer = \"https://{id}.example.test\"\nclient_id = \"c\"\nclient_secret_file = '{}'\nlink_by_email = {link}\n", secret.display())
     };
     let f = fixture_in(dir, &format!("{}{}", provider(true, "google", "Google"), provider(false, "gh", "GitHub")));
     assert_eq!(f.cp.sign_ons_that_link(), vec!["Google".to_string()], "only providers that link accounts by address");
@@ -1712,7 +1712,7 @@ async fn tags_a_sign_in_gets_through_rules_are_in_the_audit_log() {
     let secret = dir.join("idp-secret");
     std::fs::write(&secret, "s\n").unwrap();
     let issuer = "https://idp.example.test";
-    let provider = format!("[[oidc]]\nid = \"idp\"\nlabel = \"IdP\"\nissuer = \"{issuer}\"\nclient_id = \"c\"\nclient_secret_file = \"{}\"\n", secret.display());
+    let provider = format!("[[oidc]]\nid = \"idp\"\nlabel = \"IdP\"\nissuer = \"{issuer}\"\nclient_id = \"c\"\nclient_secret_file = '{}'\n", secret.display());
     let f = fixture_in(dir, &provider);
     let admin = Principal::AdminToken;
     f.cp.create_tag(&admin, "team:eng", "", true).unwrap();
@@ -1741,7 +1741,7 @@ async fn tags_a_rule_gives_are_logged_with_their_source_as_the_actor() {
     let secret = dir.join("idp-secret");
     std::fs::write(&secret, "s\n").unwrap();
     let issuer = "https://idp.example.test";
-    let provider = format!("[[oidc]]\nid = \"idp\"\nlabel = \"IdP\"\nissuer = \"{issuer}\"\nclient_id = \"c\"\nclient_secret_file = \"{}\"\n", secret.display());
+    let provider = format!("[[oidc]]\nid = \"idp\"\nlabel = \"IdP\"\nissuer = \"{issuer}\"\nclient_id = \"c\"\nclient_secret_file = '{}'\n", secret.display());
     let f = fixture_in(dir, &provider);
     let admin = Principal::AdminToken;
     f.cp.create_tag(&admin, "team:eng", "", true).unwrap();
@@ -1909,7 +1909,7 @@ async fn no_value_a_member_or_provider_chooses_stops_the_directory_loading() {
     let secret_file = dir.join("idp-secret");
     std::fs::write(&secret_file, "s\n").unwrap();
     let issuer = "https://idp.example.test";
-    let provider = format!("[[oidc]]\nid = \"idp\"\nlabel = \"IdP\"\nissuer = \"{issuer}\"\nclient_id = \"c\"\nclient_secret_file = \"{}\"\n", secret_file.display());
+    let provider = format!("[[oidc]]\nid = \"idp\"\nlabel = \"IdP\"\nissuer = \"{issuer}\"\nclient_id = \"c\"\nclient_secret_file = '{}'\n", secret_file.display());
     let f = fixture_in(dir, &provider);
     let admin = Principal::AdminToken;
     f.cp.create_tag(&admin, "dev", "", true).unwrap();
@@ -1981,7 +1981,7 @@ async fn an_invitation_accepted_through_a_provider_is_logged_as_its_person() {
     let secret_file = dir.join("idp-secret");
     std::fs::write(&secret_file, "s\n").unwrap();
     let provider = format!(
-        "[[oidc]]\nid = \"idp\"\nlabel = \"IdP\"\nissuer = \"https://idp.example.test\"\nclient_id = \"c\"\nclient_secret_file = \"{}\"\n",
+        "[[oidc]]\nid = \"idp\"\nlabel = \"IdP\"\nissuer = \"https://idp.example.test\"\nclient_id = \"c\"\nclient_secret_file = '{}'\n",
         secret_file.display()
     );
     let f = fixture_in(dir, &provider);
@@ -2074,7 +2074,7 @@ async fn the_rules_list_says_which_organization_a_github_rule_is_bound_to() {
     let secret_file = dir.join("gh-secret");
     std::fs::write(&secret_file, "s\n").unwrap();
     let provider = format!(
-        "[[oidc]]\nid = \"github\"\nkind = \"github\"\nlabel = \"GitHub\"\nissuer = \"https://github.com\"\nclient_id = \"g\"\nclient_secret_file = \"{}\"\n",
+        "[[oidc]]\nid = \"github\"\nkind = \"github\"\nlabel = \"GitHub\"\nissuer = \"https://github.com\"\nclient_id = \"g\"\nclient_secret_file = '{}'\n",
         secret_file.display()
     );
     let f = fixture_in(dir, &provider);
@@ -2105,7 +2105,7 @@ async fn unbinding_a_github_rule_lets_the_next_sign_in_bind_it() {
     let secret_file = dir.join("gh-secret");
     std::fs::write(&secret_file, "s\n").unwrap();
     let provider = format!(
-        "[[oidc]]\nid = \"github\"\nkind = \"github\"\nlabel = \"GitHub\"\nissuer = \"https://github.com\"\nclient_id = \"g\"\nclient_secret_file = \"{}\"\n",
+        "[[oidc]]\nid = \"github\"\nkind = \"github\"\nlabel = \"GitHub\"\nissuer = \"https://github.com\"\nclient_id = \"g\"\nclient_secret_file = '{}'\n",
         secret_file.display()
     );
     let f = fixture_in(dir, &provider);

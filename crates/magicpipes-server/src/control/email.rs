@@ -612,18 +612,25 @@ mod tests {
         assert!(a.allow(1) && a.allow(1));
     }
 
+    /// A mail server that ends every connection at once, so that sending fails; its port. A port
+    /// nothing listens on would do, but Windows takes 2 seconds to report each refused connection.
+    async fn a_mail_server_that_hangs_up() -> u16 {
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = server.local_addr().unwrap().port();
+        tokio::spawn(async move { while server.accept().await.is_ok() {} });
+        port
+    }
+
     /// LR-15, ISO-Q4. Asking for sign-in links takes no credentials, so a few client addresses must
     /// not be able to use up what the whole server may send in an hour: after 50 IPv6 /64s (one /58)
     /// ask 10 times each, the per-client limit, for links to 170 real accounts with confirmed
     /// addresses, 3 each (the per-account limit), an administrator's invitation still goes to the
-    /// mail server. The mail server here refuses connections, so a message that gets past the budget
+    /// mail server. The mail server here hangs up on everyone, so a message that gets past the budget
     /// fails with `mail_failed`, and one that doesn't with `rate_limited`. The control: an invitation
     /// before the flood gets as far as the mail server.
     #[tokio::test]
     async fn a_few_addresses_cannot_use_up_the_servers_mail() {
-        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = closed.local_addr().unwrap().port();
-        drop(closed);
+        let port = a_mail_server_that_hangs_up().await;
         let dir = crate::control::tests::fixture().stop();
         let smtp = format!("[smtp]\nhost = \"127.0.0.1\"\nport = {port}\ntls = \"none\"\nfrom = \"MagicPipes <mp@example.com>\"\n");
         let f = crate::control::tests::fixture_in(dir, &smtp);
@@ -661,14 +668,12 @@ mod tests {
     /// SEC-068, ISO-Q4: 30 client addresses asking 10 times each (their limit) for links to 100
     /// real accounts (3 each, their limit) use the links' share of 300 an hour. An account that has
     /// had no link this hour then asks from a new address and must still get one, within the
-    /// server's total (which has 200 left). The mail server here refuses connections, so "got one"
+    /// server's total (which has 200 left). The mail server here hangs up on everyone, so "got one"
     /// is a message counted against the server's total on its way to the mail server. Control: the
     /// first account's link went the same way.
     #[tokio::test]
     async fn an_account_with_no_link_this_hour_gets_one_after_thirty_addresses_used_the_share() {
-        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = closed.local_addr().unwrap().port();
-        drop(closed);
+        let port = a_mail_server_that_hangs_up().await;
         let dir = crate::control::tests::fixture().stop();
         let smtp = format!("[smtp]\nhost = \"127.0.0.1\"\nport = {port}\ntls = \"none\"\nfrom = \"MagicPipes <mp@example.com>\"\n");
         let f = crate::control::tests::fixture_in(dir, &smtp);

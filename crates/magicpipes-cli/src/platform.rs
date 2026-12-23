@@ -521,6 +521,91 @@ pub async fn unix_connect(_path: &Path) -> io::Result<UnixConnection> {
     Err(io::Error::new(io::ErrorKind::Unsupported, "Unix sockets aren't supported on this system"))
 }
 
+/// Connects to a local application at `host:port`, trying each address the name has.
+#[cfg(unix)]
+pub async fn connect_app(host: &str, port: u16) -> io::Result<tokio::net::TcpStream> {
+    tokio::net::TcpStream::connect((host, port)).await
+}
+
+/// Connects to a local application at `host:port`, trying each address the name has.
+///
+/// Windows takes 2 seconds to report a refused connection, even on loopback: it asks again a few
+/// times first. `localhost` is `::1` and then `127.0.0.1`, so an app listening only on the second
+/// would cost that on every connection. So each address of such a name is first asked once, which
+/// is answered at once. If none accepts, they're tried as usual: an app whose queue is full for a
+/// moment refuses too, and asking again is what gets those connections through.
+#[cfg(windows)]
+pub async fn connect_app(host: &str, port: u16) -> io::Result<tokio::net::TcpStream> {
+    /// Loopback answers at once; this is for a listener that something keeps from answering.
+    const ONCE: std::time::Duration = std::time::Duration::from_millis(250);
+    if host.parse::<std::net::IpAddr>().is_ok() {
+        return tokio::net::TcpStream::connect((host, port)).await;
+    }
+    let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host, port)).await?.collect();
+    if addrs.len() > 1 && addrs.iter().all(|a| a.ip().is_loopback()) {
+        for addr in &addrs {
+            if let Ok(Ok(tcp)) = tokio::time::timeout(ONCE, connect_once(*addr)).await {
+                return Ok(tcp);
+            }
+        }
+    }
+    tokio::net::TcpStream::connect(&addrs[..]).await
+}
+
+/// Connects without asking again when refused (`SIO_TCP_INITIAL_RTO`, <mstcpip.h>).
+#[cfg(windows)]
+async fn connect_once(addr: std::net::SocketAddr) -> io::Result<tokio::net::TcpStream> {
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawSocket;
+    /// `TCP_INITIAL_RTO_PARAMETERS`.
+    #[repr(C)]
+    struct InitialRto {
+        rtt: u16,
+        max_syn_retransmissions: u8,
+    }
+    #[link(name = "ws2_32")]
+    unsafe extern "system" {
+        fn WSAIoctl(
+            socket: usize,
+            code: u32,
+            input: *const c_void,
+            input_len: u32,
+            output: *mut c_void,
+            output_len: u32,
+            returned: *mut u32,
+            overlapped: *mut c_void,
+            completion: *const c_void,
+        ) -> i32;
+    }
+    const SIO_TCP_INITIAL_RTO: u32 = 0x9800_0011;
+    const UNSPECIFIED_RTT: u16 = u16::MAX;
+    const NO_SYN_RETRANSMISSIONS: u8 = u8::MAX - 1;
+
+    let socket = if addr.is_ipv4() { tokio::net::TcpSocket::new_v4()? } else { tokio::net::TcpSocket::new_v6()? };
+    let once = InitialRto { rtt: UNSPECIFIED_RTT, max_syn_retransmissions: NO_SYN_RETRANSMISSIONS };
+    let (size, mut returned) = (std::mem::size_of::<InitialRto>() as u32, 0u32);
+    // SAFETY: the socket is open, `once` and `returned` outlive the call, which isn't overlapped and
+    // is given no output buffer.
+    let failed = unsafe {
+        WSAIoctl(
+            socket.as_raw_socket() as usize,
+            SIO_TCP_INITIAL_RTO,
+            (&raw const once).cast(),
+            size,
+            std::ptr::null_mut(),
+            0,
+            &mut returned,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+        )
+    } != 0;
+    if failed {
+        // Then a refusal takes as long as it always does, and the caller's limit ends the attempt.
+        tracing::debug!(error = %io::Error::last_os_error(), "could not turn off connection retries");
+    }
+    socket.connect(addr).await
+}
+
 #[cfg(unix)]
 pub fn is_socket(meta: &std::fs::Metadata) -> bool {
     std::os::unix::fs::FileTypeExt::is_socket(&meta.file_type())
