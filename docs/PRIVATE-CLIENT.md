@@ -549,7 +549,10 @@ except names and port numbers the client has already validated, which it validat
 Windows it is started through the system's elevation prompt and only writes the hosts file (15f).
 
 Asking for a password on every `up` is the first version. The lasting form is an installed system
-service that holds the same narrow helper, which the desktop app needs anyway (15e).
+service that holds the same narrow helper, which the desktop app needs anyway (15e). Since 2026-12-22 the
+roadmap plans one `magicpipes agent install` command for it, for a person's agent at login and for
+a system agent that serves sites ([ROADMAP.md](ROADMAP.md), "System install"). The agent stays
+unprivileged in all three: only this helper has administrator rights.
 
 **Who starts it, and who talks to it** (revised 2026-12-15). The command starts the helper, because
 the password prompt needs its terminal. The agent is the one that talks to it, because the agent

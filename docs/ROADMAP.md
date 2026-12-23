@@ -902,6 +902,118 @@ The audit compared MagicPipes with Zscaler Private Access, Cloudflare Access and
 6. **Separate browser sites for public deployments.** How to put a base domain on the Public
    Suffix List, so that browsers treat each tunnel as its own site.
 
+## System install: an agent that outlives its users
+
+Asked for 2026-12-22: on an ordinary server, without Docker, sites should be served by something
+that belongs to no person, starts at boot and comes back after a restart, while anyone on the same
+computer can still open a dev tunnel without a password. And it should be one command to set up.
+
+**Decided: two agents from one program, and neither is root.** Being a service and being privileged
+are separate choices. Tailscale's daemon is root and takes commands from an unprivileged "operator"
+user, and that has cost it a line of security bulletins of one kind, where the daemon did for a user
+what the user couldn't do themselves: serving files they couldn't read (TS-2024-001), proxying to
+root-only sockets such as Docker's (TS-2026-005, TS-2026-016), SSH forwarding as root (TS-2026-004,
+TS-2026-014). Serving files there now needs `sudo`. `add --serve`, `--unix` and `--shell` are
+those same three features. ngrok's agent runs as its user, and its installed service
+starts what a config file names. An agent also reads everything the server and public visitors send,
+so what it runs as is what a bug in it costs.
+
+| | Your agent (today) | The system agent (new) |
+|---|---|---|
+| For | dev tunnels, and reaching private apps with `up` | sites that outlive any login |
+| Runs as | you | an account of its own, `magicpipes`, that can't sign in |
+| Starts | when a command needs it; at login once installed (16a) | at boot |
+| State (`MAGICPIPES_HOME`) | `~/.magicpipes` | a system folder: `/var/lib/magicpipes`, `/Library/Application Support/MagicPipes`, `%ProgramData%\MagicPipes` |
+| Who gives it commands | you | administrators |
+| On the server | your machine | a service agent, which nobody owns and which has tags of its own |
+
+Both run on one computer at once: one agent per `MAGICPIPES_HOME` is the rule already, and the two
+have different homes, sockets and identities. A hostname belongs to one agent on the server, so they
+can't take each other's names.
+
+**The same commands for both.** `magicpipes add 3000` goes to your agent, as today.
+`sudo magicpipes --system add 8080 --name shop --public` goes to the system agent, and so does every
+other command with `--system`: `list`, `status`, `remove`, `login`, `agent logs`. `--system` only
+chooses the home; nothing else about a command changes. What a system agent is told is kept in its
+own `tunnels.json` and resumes at boot, exactly as your agent's tunnels resume when it next starts,
+so a server needs no file of declarations. Without `--system`, `status` says in one line that a
+system agent is installed and how to see it; it shows none of its tunnels.
+
+**Or a file, for configuration management.** Where `/etc/magicpipes/tunnels` exists, the system
+agent serves what it lists (one line of `add` arguments each: `MAGICPIPES_TUNNELS_FILE`, as in
+containers). Then the file is the whole list: `add` and `remove` are refused, naming the file,
+since the agent removes at its next start whatever the file doesn't declare. `systemctl reload`
+reads the file again (today it is read only at a start).
+
+**One command to install.**
+
+```text
+magicpipes agent install             # your agent, at every login; no password
+sudo magicpipes agent install --system --server https://mp.example.com --token-file ./token
+sudo magicpipes agent install --system --dry-run    # print every file and command, change nothing
+sudo magicpipes agent uninstall --system            # the state stays unless --purge
+```
+
+`install --system`, in order: puts the binary where only administrators can write if it isn't
+already (a service must never run a file its users can replace); makes the account and the folders
+(state 0700 and the account's, settings root's); writes the service and turns it on; enrolls, when
+given a server and a token (from a file, the environment or the prompt, never a flag that other
+users can read in the process list); then says what it did and the command that adds the first
+site. Run again, it changes only what differs. `--json` and error codes as for every command.
+
+| | Your agent at login (`agent install`) | The system agent (`agent install --system`) |
+|---|---|---|
+| Linux | a systemd user unit (and `loginctl enable-linger` where it should run with nobody signed in) | a systemd unit: `User=magicpipes`, `StateDirectory=`, `Restart=always`, after the network; `NoNewPrivileges`, `ProtectSystem=strict`, `ProtectHome`, `PrivateTmp`, no capabilities |
+| macOS | a LaunchAgent in `~/Library/LaunchAgents` (`RunAtLoad`, `KeepAlive`) | a LaunchDaemon with `UserName` |
+| Windows | a task at log on, as you | a task at startup under a service account, which needs no new code; a true Windows service (the agent answering the service control manager) later |
+
+The same command installs the helper that `magicpipes up` needs (15e): three things to install, one
+way to do it.
+
+**What it means for security.**
+
+- Serving sites needs no administrator rights at all: the agent dials out and listens on nothing.
+  They are needed once, to install.
+- Publishing a site from a server is its administrators' decision, so commanding the system agent
+  takes `sudo`. That is where the privilege sits: in who may tell it, not in what it runs as.
+- Whoever breaks into the system agent has an account that owns nothing but its own state. It
+  reaches local ports, as any local user does, and files that account may read; no home folder, and
+  no root-only socket.
+- `add --shell` on a system agent is refused unless it was installed with `--allow-shell`: nobody
+  sits behind that account. `--serve` and `--unix` work where the account may read, such as
+  `/srv/www`, which is the limit and the point.
+- `magicpipes up` isn't for a system agent: it has no helper and no person to sign in.
+- The two rules hold unchanged: the agent always dials out, and the server names a tunnel, never an
+  address.
+- Upgrading: `sudo magicpipes --upgrade` puts the new binary in place and restarts the service, a
+  gap of a second or so; a take-over under systemd, without the gap, later (16e).
+
+**Checked in the code (2026-12-22), and what has to change.**
+
+- The home and the socket follow `MAGICPIPES_HOME` and `MAGICPIPES_SOCKET` everywhere (`state.rs`),
+  so `--system` is a way to set them, not a new mechanism.
+- On Unix the agent's socket admits only its own uid (`platform.rs`), so a system agent's would
+  refuse root. A system agent's socket has to admit root too, and nobody else.
+- On Windows the pipe's default permissions already admit the creating account, SYSTEM and
+  Administrators.
+- With declarations, the agent removes every tunnel nothing declares (`declared.rs`,
+  `remove_others`), so today an `add` into an agent that has a file is lost at its next start:
+  hence the refusal above.
+- Enrolling at the first start from a server and a token file, service agents and their tags, and
+  `/readyz` all exist (containers use them).
+
+**To decide (the owner's).**
+
+1. Whether anyone but administrators may command the system agent: members of a `magicpipes` group,
+   as Tailscale's operator. Suggested: administrators only, until someone needs more.
+2. Whether `list` without `sudo` shows the system agent's tunnels. Suggested: no, only that it
+   exists.
+3. Whether `--shell` can be turned on for a system agent at all. Suggested: only at install, with
+   `--allow-shell`.
+4. Getting the program itself with one command (a script that downloads a release and checks its
+   signature, then packages). Suggested: after 16b, as its own piece of work.
+5. On Windows, a startup task first or a true service at once. Suggested: the task first.
+
 ## Compatibility
 
 - New protocol fields default so old agents keep working (missing `kind` = `http`).
@@ -962,7 +1074,12 @@ Each phase ships on its own with end-to-end tests and a case in the cross-platfo
 | 15c | One list, one wording: the Apps list answers a pass, with each app's port and how it's reached; `up` with no names; SSH tunnels through `connect`; the pages and messages name `up`; `magicpipes connect` retired; `up --no-admin` on Windows | yes, small | built; checked on macOS and Linux; the Windows part passes the lint and the smoke test on a Windows runner (2026-12-17): the next row has what is left |
 | 15c, Windows | The Windows part of 15c, run on Windows: the smoke test with `up --no-admin`, attached and detached, and `down` on a Windows runner (**passed 2026-12-17** in the release workflow's dry run, which publishes nothing), then by hand on a Windows machine (not done). No release before this: 0.3.0 reaches private apps from Windows with `connect`, which 15c retires. With it, for the owner: whether an API token may go to the agent's pipe as it is ([findings still open](#outstanding)) | none | outstanding |
 | 15d | Three levels of access: a website reached only through the client, the words public, protected and private everywhere, and private names: a registered hostname or domain, marked private and unknown to public DNS, for any private app | yes | done, and on `main` since 2026-12-18 with 15a to 15c; released in 0.4.0 on 2026-12-21 (its upgrade note is in the README, "From 0.3.0 to 0.4.0"). Designed 2026-12-17 in [PRIVATE-CLIENT.md](PRIVATE-CLIENT.md) and built in three steps, each with its record there: 15d-1, private names for ports, SSH and desktops; 15d-2, private websites on the server; 15d-3, private websites in `magicpipes up` and the words (`add --protected`; `--private` on a website now means only through `up`, and on an SSH machine or a desktop it is refused without a private hostname, decision 15). Left: HTTP/2 inside the connection (a browser takes five to seven of a person's 64 places for a page), `up` with a password on macOS, and anything on Windows |
-| 15e | The helper as an installed service: no password each time, and `--detach` with names | none | planned |
+| 15e | The helper as an installed service: no password each time, and `--detach` with names; installed by the same `agent install` command as phase 16 | none | planned |
 | 15f | Names and usual ports on Windows | none | planned |
 | 15g | A resolver with per-name rules, where the hosts file isn't enough | none | planned |
 | 15h | Measure a connection each against one session for the client | maybe | planned |
+| 16a | Your agent at every login: `magicpipes agent install` and `uninstall` (a systemd user unit, a LaunchAgent, a task at log on), with `--dry-run` ([plan](#system-install-an-agent-that-outlives-its-users)) | none | planned |
+| 16b | The system agent on Linux: `sudo magicpipes agent install --system` (the account, the folders, a hardened unit, enrolling as a service agent), `--system` on every command, a socket that admits root, `--shell` refused unless allowed at install | none | planned |
+| 16c | The system agent on macOS (a LaunchDaemon with `UserName`) and Windows (a task at startup under a service account) | none | planned |
+| 16d | A system agent run from a file: `/etc/magicpipes/tunnels` read again on reload, and `add` and `remove` refused while the file is the list | none | planned |
+| 16e | A take-over for an agent under systemd, so upgrading a system agent leaves no gap; a true Windows service; getting the program itself with one command | none | later |
