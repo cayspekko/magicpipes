@@ -1627,6 +1627,17 @@ a connection to the public port that must arrive back at the agent (a warning, n
   `--system`), the system, or administrators, whose pipe an agent started from an elevated
   terminal has. Otherwise the command fails saying so, and doesn't start an agent. Tried with one
   account only: the refusal itself has unit tests of the rule and none with a second account.
+* **Who may open the pipe, and the state folder** (Windows, EXC-11). Both are made with their
+  permissions, never left to the system's choice. A pipe (`access::private_pipe`: the agent's, and
+  the one a names helper connects to) admits the account that makes it, the system and
+  administrators; the system's own list for a pipe also lets everyone open it for reading (seen
+  on Windows 11 on 2026-12-23), which is enough to hold one of its connections. The state folder
+  (`access::private_dir`, Unix's 0700) gets the same three, for itself and all it holds, with
+  nothing passed down from the folder above, which matters where `MAGICPIPES_HOME` is outside the
+  profile; one that exists is looked at by each process once and closed if it differs. Where it
+  can't be closed (a drive without permissions, another account's folder) the process warns and
+  goes on, where Unix refuses: such a setup worked before, and nobody could try one here. The
+  system agent's home is left as `agent install --system` made it.
 * **In a container** (`agent run` in the foreground; [KUBERNETES.md](KUBERNETES.md)): tunnels can be
   declared in `MAGICPIPES_TUNNELS` or `MAGICPIPES_TUNNELS_FILE`, one per line as `add` arguments,
   parsed by the same clap definition and checks as the command (`declared.rs`), so a declaration
@@ -2112,9 +2123,9 @@ place of that minute, so a test can ask past it without waiting.
   users, and buffer more for them. Measured with 225 visitors who read nothing (SEC-082, macOS): the
   server grew by 136-155 MiB, from over 300 MiB with hyper's default buffers (about 400 KiB each way). UDP flow queues are bounded by datagram count (64 per flow), not
   bytes.
-* Windows IPC relies on `first_pipe_instance`, the default pipe ACL and, since 2026-12-23, the
-  command's check of who made the pipe ("Who answers at the pipe"), which nobody has tried with a
-  second account; an explicit owner-only ACL is still to do. Since `magicpipes up`, a request can carry a secret: with
+* Windows IPC relies on `first_pipe_instance`, the pipe's own list of who may open it and the
+  command's check of who made the pipe (both since 2026-12-23: "Who answers at the pipe" and the
+  item after it), none of which anyone has tried with a second account. Since `magicpipes up`, a request can carry a secret: with
   an API token (`--api-token`, `--api-token-file`, `MAGICPIPES_API_TOKEN`), `UpRequest.api_token`
   holds it, so that user would be handed it. A browser sign-in sends none: the command keeps the
   pass in `connect.json`, which the agent reads (SEC-051).
@@ -2123,8 +2134,8 @@ place of that minute, so a test can ask past it without waiting.
   unit tests and the end-to-end suites run on Windows too, by hand; the tests of what it doesn't
   have (take-over and handover, Unix sockets) are left out. Names there are tested with a helper
   started as it is, writing a file of the test's; the system's prompt and the system's hosts file
-  are in an ignored test, for a terminal run as administrator. Files in `%USERPROFILE%\.magicpipes` rely on the profile's
-  default ACL rather than explicit permissions.
+  are in an ignored test, for a terminal run as administrator. The server's `data_dir` on Windows relies on the
+  permissions of the folder it is in; the agent's state folder has its own (above).
 * One server node, one agent per tunnel; no load balancing. Upgrades hand over without downtime
   (above), but a crash or a plain restart is still an outage until it's back.
 * Upgrades without downtime need Linux or macOS: a Windows server or agent restarts.

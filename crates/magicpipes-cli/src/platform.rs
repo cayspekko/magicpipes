@@ -53,8 +53,11 @@ pub fn create_private_dir(dir: &Path) -> io::Result<()> {
         // Tighten permissions if the directory already existed.
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
     }
-    #[cfg(not(unix))]
-    std::fs::create_dir_all(dir)
+    #[cfg(windows)]
+    {
+        // The system agent's home has permissions of its own, from `agent install --system`.
+        if crate::state::system() { std::fs::create_dir_all(dir) } else { access::private_dir(dir) }
+    }
 }
 
 /// Opens `relative` beneath `root`, one component at a time and following no symlink, so a path
@@ -431,7 +434,7 @@ mod windows_ipc {
     use std::time::Duration;
 
     use anyhow::Context;
-    use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient, NamedPipeServer, ServerOptions};
+    use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient, NamedPipeServer};
 
     use crate::state;
 
@@ -520,18 +523,15 @@ mod windows_ipc {
     impl IpcListener {
         pub fn bind() -> anyhow::Result<Self> {
             let name = ipc_name();
-            // first_pipe_instance fails if another process already owns this pipe name.
-            let next = ServerOptions::new()
-                .first_pipe_instance(true)
-                .reject_remote_clients(true)
-                .create(&name)
-                .with_context(|| format!("creating named pipe {name}"))?;
+            // The first of its name, which fails if another process already has a pipe of it; and
+            // for this account, the system and administrators only (`private_pipe`).
+            let next = super::access::private_pipe(&name, true, false).with_context(|| format!("creating named pipe {name}"))?;
             Ok(Self { name, next })
         }
 
         pub async fn accept(&mut self) -> io::Result<IpcConn> {
             self.next.connect().await?;
-            let fresh = ServerOptions::new().reject_remote_clients(true).create(&self.name)?;
+            let fresh = super::access::private_pipe(&self.name, false, false)?;
             Ok(std::mem::replace(&mut self.next, fresh))
         }
     }
@@ -1486,7 +1486,6 @@ pub mod access {
         }
     }
 
-    /// Whether `path` is a link or a junction to somewhere else, which a folder of ours never is.
     /// Opens `name`, one name and no path, in the open folder `folder`, for reading: the file or
     /// folder of that name itself, and where that is a link, the link and not what it leads to.
     /// Nothing but the name is looked up, so nothing that happens to the folder's own path
@@ -1533,8 +1532,73 @@ pub mod access {
         }
     }
 
+    /// Whether `path` is a link or a junction to somewhere else, which a folder of ours never is.
     pub fn is_link(metadata: &std::fs::Metadata) -> bool {
         metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+
+    /// Makes the folder `dir`, and those above it, for this account's secrets: this account, the
+    /// system and administrators may open it and what is in it, and nobody else, whatever the folder
+    /// above lets through (Unix's 0700). One that is there already is given the same, with all it
+    /// holds. Where that can't be done (a drive without permissions, a folder that is another
+    /// account's) the folder is used as it is, and this process says so once.
+    pub fn private_dir(dir: &Path) -> io::Result<()> {
+        static DONE: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+        static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let mut done = DONE.lock().unwrap_or_else(|e| e.into_inner());
+        if done.as_deref() == Some(dir) {
+            return Ok(());
+        }
+        let me = user_sid()?;
+        let wanted = format!("O:{me}D:P(A;OICI;FA;;;{me})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)");
+        if let Some(above) = dir.parent() {
+            std::fs::create_dir_all(above)?;
+        }
+        match create_dir_with(dir, &wanted) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && dir.is_dir() => {
+                let closed = permissions_of(dir).and_then(|has| if has == spelled(&wanted)? { Ok(()) } else { set_permissions(dir, &wanted) });
+                if let Err(e) = closed
+                    && !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed)
+                {
+                    eprintln!("warning: can't make {} private ({e}): other accounts on this computer may be able to read what is in it, this machine's identity too", dir.display());
+                }
+            }
+            Err(e) => return Err(e),
+        }
+        *done = Some(dir.to_path_buf());
+        Ok(())
+    }
+
+    /// The server's end of the named pipe `name`, for programs on this computer that run as this
+    /// account, as the system or as an administrator, and for nobody else. The system's own choice
+    /// for a pipe also lets every account open it for reading, which is enough to take up one of
+    /// its connections. `first`: fail if a pipe of this name exists; `only`: no second connection.
+    pub fn private_pipe(name: &str, first: bool, only: bool) -> io::Result<tokio::net::windows::named_pipe::NamedPipeServer> {
+        let me = user_sid()?;
+        // No owner: it stays the account that makes the pipe, which is what a client checks.
+        let descriptor = descriptor(&format!("D:P(A;;FA;;;{me})(A;;FA;;;SY)(A;;FA;;;BA)"))?;
+        let mut attributes = SecurityAttributes { size: size_of::<SecurityAttributes>() as u32, descriptor: descriptor.0, inherit: 0 };
+        let mut options = tokio::net::windows::named_pipe::ServerOptions::new();
+        options.first_pipe_instance(first).reject_remote_clients(true);
+        if only {
+            options.max_instances(1);
+        }
+        // SAFETY: the attributes and their descriptor outlive the call, which copies what it keeps.
+        unsafe { options.create_with_security_attributes_raw(name, (&raw mut attributes).cast()) }
+    }
+
+    /// Who owns what `handle` is open on (a pipe) and who may open it, in the system's own spelling.
+    #[cfg(test)]
+    fn permissions_of_open(handle: std::os::windows::io::RawHandle) -> io::Result<String> {
+        let mut found: *mut c_void = std::ptr::null_mut();
+        let null = std::ptr::null_mut;
+        // SAFETY: an open handle of the caller's; only the descriptor is asked for, freed by `Local`.
+        let result = unsafe { GetSecurityInfo(handle.cast(), SE_KERNEL_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, null(), null(), null(), null(), &mut found) };
+        if result != 0 {
+            return Err(failed(result));
+        }
+        spelling(&Local(found))
     }
 
     /// The account that owns what `handle` is open on (a pipe), as text: whoever made it.
@@ -1750,7 +1814,7 @@ pub mod access {
     /// random letters and digits. Nothing else has a pipe of that name, or the system refuses.
     pub fn helper_pipe(prefix: &str) -> io::Result<(String, HelperPipe)> {
         let name = format!("{prefix}{}", magicpipes_core::secret::random_string(32));
-        let pipe = tokio::net::windows::named_pipe::ServerOptions::new().first_pipe_instance(true).reject_remote_clients(true).max_instances(1).create(&name)?;
+        let pipe = private_pipe(&name, true, true)?;
         Ok((name, pipe))
     }
 
@@ -1915,6 +1979,54 @@ pub mod access {
             assert!(spelled("not permissions").is_err());
             assert!(permissions_of(&root.join("missing")).is_err());
             std::fs::remove_dir_all(&root).unwrap();
+        }
+
+        /// A pipe of this program's admits this account, the system and administrators, and the
+        /// list ends there; the control: a pipe made the system's way lets everyone read. A folder
+        /// for secrets likewise, whatever it and its files let through before.
+        #[test]
+        fn pipes_and_private_folders_are_for_this_account_alone() {
+            use std::os::windows::io::AsRawHandle;
+            let me = user_sid().unwrap();
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            runtime.block_on(async {
+                let name = format!(r"\\.\pipe\magicpipes-test-private-{}", magicpipes_core::secret::random_string(16));
+                let server = private_pipe(&name, true, false).unwrap();
+                let list = |pipe: &str| permissions_of_open(open_pipe(pipe).unwrap().as_raw_handle()).unwrap().split_once("D:").unwrap().1.to_string();
+                assert_eq!(list(&name), format!("P(A;;FA;;;{me})(A;;FA;;;SY)(A;;FA;;;BA)"));
+                // The next connection's end has the same, and no second pipe of the name is made.
+                let second = private_pipe(&name, false, false).unwrap();
+                assert_eq!(list(&name), format!("P(A;;FA;;;{me})(A;;FA;;;SY)(A;;FA;;;BA)"));
+                assert!(private_pipe(&name, true, false).is_err());
+                drop((server, second));
+
+                let plain = format!("{name}-plain");
+                let server = tokio::net::windows::named_pipe::ServerOptions::new().first_pipe_instance(true).create(&plain).unwrap();
+                assert!(list(&plain).contains(";;;WD)"), "{}", list(&plain));
+                drop(server);
+            });
+
+            let root = std::env::temp_dir().join(format!("mp-private-{}", magicpipes_core::secret::random_string(8)));
+            let wanted = spelled(&format!("O:{me}D:P(A;OICI;FA;;;{me})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)")).unwrap();
+            // A new one, with the folders above it.
+            let new = root.join("above").join("home");
+            private_dir(&new).unwrap();
+            assert_eq!(permissions_of(&new).unwrap(), wanted);
+            assert_ne!(permissions_of(&root.join("above")).unwrap(), wanted, "the folders above are as any folder made there");
+            // One that everyone could read, with a file in it that everyone could read.
+            let open = root.join("open");
+            std::fs::create_dir(&open).unwrap();
+            set_permissions(&open, &format!("O:{me}D:(A;OICI;FA;;;{me})(A;OICI;FR;;;WD)")).unwrap();
+            std::fs::write(open.join("config.json"), b"{}").unwrap();
+            assert!(permissions_of(&open.join("config.json")).unwrap().contains(";;;WD)"), "the control: the file is everyone's to read");
+            private_dir(&open).unwrap();
+            assert_eq!(permissions_of(&open).unwrap(), wanted);
+            let file = permissions_of(&open.join("config.json")).unwrap();
+            assert!(!file.contains(";;;WD)") && file.contains(&format!(";FA;;;{me})")), "{file}");
+            // A file where the folder should be is an error, as it was.
+            std::fs::write(root.join("file"), b"x").unwrap();
+            assert!(private_dir(&root.join("file")).is_err());
+            std::fs::remove_dir_all(root).unwrap();
         }
 
         /// The system's folders are the system's, and a pipe's owner is whoever made it.
