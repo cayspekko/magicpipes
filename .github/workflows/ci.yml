@@ -81,6 +81,16 @@ jobs:
           exit $missing
       - if: matrix.part == 'rest'
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      # The runner's own web server holds port 80 of every address, which `magicpipes up` answers
+      # at a private website's address. Stopped, so that test tries it; if it can't be stopped the
+      # test says what it left out.
+      - name: Free port 80
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          try { Stop-Service W3SVC -Force -ErrorAction Stop; "stopped W3SVC" } catch { "W3SVC not stopped: $_" }
+          $held = Get-NetTCPConnection -LocalPort 80 -State Listen -ErrorAction SilentlyContinue
+          if ($held) { $held | Format-Table LocalAddress, LocalPort, OwningProcess } else { "nothing listens on port 80" }
       - run: cargo test --locked --workspace ${{ matrix.tests }}
       - if: matrix.part == 'rest'
         run: cargo test --locked --workspace --doc
@@ -103,6 +113,16 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: e2e
+      # The runner's own web server holds port 80 of every address, which `magicpipes up` answers
+      # at a private website's address. Stopped, so that test tries it; if it can't be stopped the
+      # test says what it left out.
+      - name: Free port 80
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          try { Stop-Service W3SVC -Force -ErrorAction Stop; "stopped W3SVC" } catch { "W3SVC not stopped: $_" }
+          $held = Get-NetTCPConnection -LocalPort 80 -State Listen -ErrorAction SilentlyContinue
+          if ($held) { $held | Format-Table LocalAddress, LocalPort, OwningProcess } else { "nothing listens on port 80" }
       - run: >
           cargo test --locked --workspace --test e2e --
           --ignored --exact --test-threads=1

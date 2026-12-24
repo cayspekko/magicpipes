@@ -3578,7 +3578,7 @@ async fn w4(top: Option<&str>, ports: &str, ssh: &str, sshd: &str) -> Option<W4>
     std::fs::write(principals.join(&me), "carol@example.com\n").unwrap();
     let extra = format!("TrustedUserCAKeys {}\nAuthorizedPrincipalsFile {}/%u\n{sshd}", env.root.join("ca.pub").display(), principals.display());
     let Some(sshd) = common::Sshd::start(&env.root, &extra).await else {
-        assert!(std::env::var_os("CI").is_none(), "CI needs OpenSSH's server and client for this test");
+        assert!(common::os::may_lack_sshd(), "CI needs OpenSSH's server and client for this test");
         eprintln!("no OpenSSH here: skipping");
         return None;
     };

@@ -2135,7 +2135,8 @@ place of that minute, so a test can ask past it without waiting.
   to pass on a runner when this was written); the release workflow runs the smoke test (login,
   `add`, a public request, `up --no-admin` attached and detached, `down`, `agent stop`, `agent
   install`). The tests of what Windows doesn't have (take-over and handover, Unix sockets) are
-  left out. Names there are tested with a helper
+  left out, and so are those that need an SSH server to connect to: the tests run Unix's `sshd`
+  as an ordinary user, and nothing like it has been made for Windows (`common::os::may_lack_sshd`). Names there are tested with a helper
   started as it is, writing a file of the test's; the system's prompt and the system's hosts file
   are in an ignored test, for a terminal run as administrator, which CI's administrator job runs. The server's `data_dir` on Windows relies on the
   permissions of the folder it is in; the agent's state folder has its own (above).

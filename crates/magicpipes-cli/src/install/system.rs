@@ -189,7 +189,9 @@ impl Setup {
             (system.join(CONSOLE_HOST).display().to_string(), arguments, String::new(), format!("<UserId>{}</UserId>\n      <LogonType>InteractiveToken</LogonType>", escaped(&self.account)))
         } else {
             let trigger = "\n    <BootTrigger>\n      <Enabled>true</Enabled>\n    </BootTrigger>\n  ".to_string();
-            (program, format!("--system agent run{shell}"), trigger, format!("<UserId>{}</UserId>\n      <LogonType>ServiceAccount</LogonType>", escaped(&self.account)))
+            // A service account is named and nothing more: the scheduler refuses the file with a
+            // logon type for one ("ServiceAccount" is its API's word, not one the file may hold).
+            (program, format!("--system agent run{shell}"), trigger, format!("<UserId>{}</UserId>", escaped(&self.account)))
         };
         let runs = format!("{} {arguments}", quoted(&command));
         Task::made(self.task_name(), runs, |mark| {
@@ -458,7 +460,6 @@ mod tests {
         for part in [
             "<BootTrigger>",
             "<UserId>S-1-5-19</UserId>",
-            "<LogonType>ServiceAccount</LogonType>",
             "<RunLevel>LeastPrivilege</RunLevel>",
             "<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>",
             "<StopIfGoingOnBatteries>false<",
@@ -467,11 +468,35 @@ mod tests {
         ] {
             assert!(t.xml.contains(part), "{part} isn't in:\n{}", t.xml);
         }
-        assert!(!t.xml.contains("LogonTrigger") && !t.xml.contains("HighestAvailable") && !t.xml.contains("conhost"), "{}", t.xml);
+        assert!(!t.xml.contains("LogonTrigger") && !t.xml.contains("HighestAvailable") && !t.xml.contains("conhost") && !t.xml.contains("LogonType"), "{}", t.xml);
         // Terminals are in the task's own command line, and make it another task to the digest.
         let with_shell = real().task(true, system);
         assert!(with_shell.xml.contains("<Arguments>--system agent run --allow-shell</Arguments>"));
         assert!(t.is(&t.xml) && !with_shell.is(&t.xml) && !t.is(&with_shell.xml));
+    }
+
+    /// The scheduler itself reads the real task's file, which takes no rights: it refuses a file
+    /// it can't read before it asks who is asking. (It refused `<LogonType>ServiceAccount`, which
+    /// nothing here saw until a machine with administrator rights tried the install.)
+    #[tokio::test]
+    async fn the_scheduler_can_read_the_system_task() {
+        let dir = std::env::temp_dir().join(format!("mp-system-task-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let system = access::system_program("").unwrap();
+        let name = format!("MagicPipes system agent test definition {}", std::process::id());
+        for allow_shell in [false, true] {
+            let file = dir.join("task.xml");
+            std::fs::write(&file, utf16(&real().task(allow_shell, &system).xml)).unwrap();
+            let (made, said) = scheduler(vec!["/create".into(), "/tn".into(), name.clone().into(), "/xml".into(), file.into_os_string(), "/f".into()]).await.unwrap();
+            if made {
+                // An administrator's terminal: it was made, so it is taken away again.
+                let (gone, said) = scheduler(words(["/delete", "/tn", &name, "/f"])).await.unwrap();
+                assert!(gone, "{said}");
+            } else {
+                assert!(said.to_lowercase().contains("access is denied"), "refused for what the file says, not for who asks: {said}");
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

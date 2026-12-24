@@ -476,7 +476,7 @@ async fn web_terminal() {
     // --- read-only (the default) ----------------------------------------------------------------
     let out = env.cli_ok(&["add", "--shell", "--name", "ro", "--", common::os::sh(), "-c", script]).await;
     let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
-    assert!(stdout.contains(&format!("Shell:  {} -c 'echo READY; read line; echo GOT:$line' (read-only)", common::os::sh())), "{stdout}");
+    assert!(stdout.contains(&format!("Shell:  {} -c 'echo READY; read line; echo GOT:$line' (read-only)", common::os::sh_shown())), "{stdout}");
     assert!(stderr.contains("Checking program...") && stderr.contains("Visitors only watch"), "{stderr}");
     let listed = env.cli_json(&["list", "--json"]).await;
     let ro = &listed["tunnels"][0];
@@ -526,7 +526,7 @@ async fn web_terminal() {
 
     // --- read-write with the secret link -------------------------------------------------------
     let rw = add_json(&env, &["--shell", "--write", "--name", "rw", "--", common::os::sh(), "-c", script]).await;
-    assert_eq!(rw["target"], format!("shell:{} -c 'echo READY; read line; echo GOT:$line' (read-write)", common::os::sh()));
+    assert_eq!(rw["target"], format!("shell:{} -c 'echo READY; read line; echo GOT:$line' (read-write)", common::os::sh_shown()));
     let share = rw["share_url"].as_str().unwrap().to_string();
     let key = share.split_once("#k=").expect("share URL carries the key").1.to_string();
     assert!(key.len() >= 32 && !rw["public_url"].as_str().unwrap().contains(&key));
@@ -1252,7 +1252,7 @@ async fn up_reaches_what_the_apps_list_gives_a_pass() {
     if let Some(sshd) = &sshd {
         add_json(&env, &[&sshd.port.to_string(), "--ssh", "--name", "box", "--tag", "team:dev"]).await;
     } else {
-        assert!(std::env::var_os("CI").is_none(), "CI needs OpenSSH's server and client for this test");
+        assert!(common::os::may_lack_sshd(), "CI needs OpenSSH's server and client for this test");
         eprintln!("no OpenSSH here: no SSH machine in this test");
     }
 
@@ -1468,7 +1468,7 @@ async fn private_names_lead_to_apps_only_through_up() {
         let (out, err, ok) = person.ssh(&["gw"]).await;
         assert!(ok && !out.contains("shell") && out.contains("No machines are shared with you"), "{out} {err}");
     } else {
-        assert!(std::env::var_os("CI").is_none(), "CI needs OpenSSH's server and client for this test");
+        assert!(common::os::may_lack_sshd(), "CI needs OpenSSH's server and client for this test");
         eprintln!("no OpenSSH here: the gateway part is skipped");
     }
 
@@ -2664,6 +2664,13 @@ async fn names_and_usual_ports(real: bool) {
         let got = https_get_at(resolved[0], "wiki.home.example", &home_ca, "/whoami").await.unwrap();
         assert!(got.starts_with("HTTP/1.1 200") && got.contains("user=ann@example.com"), "{got}");
         // Port 80 of its name answers on this computer: to the same path at https://, never further.
+        // Where another program holds port 80 of every address (a web server of the system's, as
+        // on CI's Windows machines unless it is stopped first), `up` says so and the website
+        // opens at https:// only, which was just shown; what answers at port 80 isn't ours to test.
+        let held = cfg!(windows) && std::net::TcpListener::bind((std::net::Ipv4Addr::new(127, 77, 255, 250), 80)).is_err();
+        if held {
+            eprintln!("another program holds port 80 on this computer: the redirect from it is left out");
+        }
         let plain = {
             use tokio::io::{AsyncReadExt, AsyncWriteExt};
             let mut s = tokio::net::TcpStream::connect((wiki.ip(), 80)).await.expect("port 80 of the website's name");
@@ -2672,7 +2679,7 @@ async fn names_and_usual_ports(real: bool) {
             let _ = tokio::time::timeout(Duration::from_secs(10), s.read_to_end(&mut got)).await;
             String::from_utf8_lossy(&got).into_owned()
         };
-        assert!(plain.starts_with("HTTP/1.1 308") && plain.contains("\r\nLocation: https://wiki.home.example/x?y\r\n"), "{plain}");
+        assert!(held || (plain.starts_with("HTTP/1.1 308") && plain.contains("\r\nLocation: https://wiki.home.example/x?y\r\n")), "{plain}");
         // The hosts file was replaced, keeping who may do what with it, and what was in it.
         let (text, who) = hosts();
         assert!(who == hosts_before.1 && text.starts_with(&hosts_before.0) && text != hosts_before.0, "{who}\n{}", String::from_utf8_lossy(&text));
@@ -7871,7 +7878,7 @@ async fn ssh_gateway() {
     let env = Env::with_config(Tls::DevCa, &format!("[ssh]\nlisten = \"127.0.0.1:{gateway}\"\n")).await;
     let Some(mut sshd) = common::Sshd::start(&env.root, "").await else {
         // CI must really run this: a skipped test looks the same as a passing one there.
-        assert!(std::env::var_os("CI").is_none(), "CI needs OpenSSH's server and client for this test");
+        assert!(common::os::may_lack_sshd(), "CI needs OpenSSH's server and client for this test");
         return eprintln!("no OpenSSH here: skipping");
     };
     let admin = env.admin_token();
@@ -8105,7 +8112,7 @@ async fn browser_ssh_terminal() {
     std::fs::write(principals.join(&me), "ann@example.com\n").unwrap();
     let extra = format!("TrustedUserCAKeys {}\nAuthorizedPrincipalsFile {}/%u\n", env.root.join("ca.pub").display(), principals.display());
     let Some(mut sshd) = common::Sshd::start(&env.root, &extra).await else {
-        assert!(std::env::var_os("CI").is_none(), "CI needs OpenSSH's server for this test");
+        assert!(common::os::may_lack_sshd(), "CI needs OpenSSH's server for this test");
         return eprintln!("no OpenSSH here: skipping");
     };
     env.api_json("POST", "/api/v1/tags", Some(&admin), serde_json::json!({ "name": "team:dev" })).await;

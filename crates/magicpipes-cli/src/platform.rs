@@ -1960,6 +1960,12 @@ pub mod access {
             assert!(ok && said.split_whitespace().any(|word| word == sid), "{sid} isn't in: {said}");
         }
 
+        /// An account as the system writes it in permissions: its short name where it has one.
+        fn named(sid: &str) -> String {
+            let one = spelled(&format!("D:(A;;FA;;;{sid})")).unwrap();
+            one.rsplit(";;;").next().unwrap().trim_end_matches(')').to_string()
+        }
+
         /// A folder is made with its owner and permissions, which are read back as written; one
         /// that is there already isn't taken over by making it, and is given them by setting them.
         #[test]
@@ -1967,7 +1973,10 @@ pub mod access {
             let me = user_sid().unwrap();
             let root = std::env::temp_dir().join(format!("mp-acl-{}", std::process::id()));
             std::fs::create_dir_all(&root).unwrap();
-            let ours = format!("O:{me}D:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;0x1301bf;;;{me})");
+            // The system has short names for some accounts (a computer's first administrator is
+            // `LA`), and writes those where it can.
+            let ours = spelled(&format!("O:{me}D:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;0x1301bf;;;{me})")).unwrap();
+            let me = named(&me);
             assert_eq!(spelled(&ours).unwrap(), ours);
             let made = root.join("made");
             create_dir_with(&made, &ours).unwrap();
@@ -1995,7 +2004,7 @@ pub mod access {
         #[test]
         fn pipes_and_private_folders_are_for_this_account_alone() {
             use std::os::windows::io::AsRawHandle;
-            let me = user_sid().unwrap();
+            let me = named(&user_sid().unwrap());
             let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
             runtime.block_on(async {
                 let name = format!(r"\\.\pipe\magicpipes-test-private-{}", magicpipes_core::secret::random_string(16));

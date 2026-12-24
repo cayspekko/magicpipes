@@ -61,6 +61,19 @@ pub fn sh() -> &'static str {
     find_sh().expect("Git for Windows on PATH: the terminal tests run its shell")
 }
 
+/// [`sh`] as a command is shown: in quotes where its path has a space (`C:\Program Files\Git`).
+pub fn sh_shown() -> String {
+    if sh().contains(' ') { format!("'{}'", sh()) } else { sh().to_string() }
+}
+
+/// Whether a test may go without [`super::Sshd`] here. CI must really run those tests, since a
+/// skipped test looks the same as a passing one there; but `Sshd` is Unix's `sshd` run by an
+/// ordinary user from a folder of the test's, and nothing like it has been made for Windows, where
+/// these tests are left out, in CI too.
+pub fn may_lack_sshd() -> bool {
+    cfg!(windows) || std::env::var_os("CI").is_none()
+}
+
 fn find_sh() -> Option<&'static str> {
     static SH: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     let found = SH.get_or_init(|| {
