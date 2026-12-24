@@ -2131,8 +2131,8 @@ place of that minute, so a test can ask past it without waiting.
   holds it, so that user would be handed it. A browser sign-in sends none: the command keeps the
   pass in `connect.json`, which the agent reads (SEC-051).
 * Windows support is newer and less tested than Unix. The unit tests and the end-to-end suites run
-  there, by hand since 2026-12-23 and in CI from the first run after that (`ci.yml`; not yet seen
-  to pass on a runner when this was written); the release workflow runs the smoke test (login,
+  there, by hand since 2026-12-23 (Windows 11) and in CI since 2026-12-24 (`ci.yml`, Windows Server
+  2022, where the two tests that need administrator rights run too); the release workflow runs the smoke test (login,
   `add`, a public request, `up --no-admin` attached and detached, `down`, `agent stop`, `agent
   install`). The tests of what Windows doesn't have (take-over and handover, Unix sockets) are
   left out, and so are those that need an SSH server to connect to: the tests run Unix's `sshd`

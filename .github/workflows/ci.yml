@@ -4,9 +4,8 @@
 # images from the Dockerfile. The tests run in three jobs per OS, side by side: the trust suite, the
 # e2e suite, and the rest (unit tests, the flood test, doc tests) with clippy; the rest job first
 # checks that every test target is run by one of them. On Windows one more job runs the two tests
-# that need administrator rights, which a runner has and a developer's terminal usually doesn't; it
-# doesn't fail the run until it has passed once (see the job). The release workflow repeats the
-# tests and adds builds and smoke tests.
+# that need administrator rights, which a runner has and a developer's terminal usually doesn't.
+# The release workflow repeats the tests and adds builds and smoke tests.
 
 name: CI
 
@@ -100,13 +99,12 @@ jobs:
   # Service) and `magicpipes up` writing names to the system's hosts file. A runner is a machine
   # nobody keeps, and its account is an administrator.
   #
-  # Added 2026-12-23 and never run before that anywhere: until it has passed, it tells and doesn't
-  # gate (continue-on-error). Take that line out once it has.
+  # They ran for the first time here (2026-12-24), and found that the scheduler refused the system
+  # agent's task as it was written; nothing short of administrator rights had shown it.
   windows-administrator:
     name: Administrator tests (windows-2022)
     timeout-minutes: 45
     runs-on: windows-2022
-    continue-on-error: true
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: dtolnay/rust-toolchain@263313d2989f864a2b8613f97277288638e7d8f8 # 1.99

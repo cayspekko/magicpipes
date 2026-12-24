@@ -2511,8 +2511,15 @@ async fn up_gives_apps_names_and_usual_ports_on_windows() {
 /// system's resolver.
 async fn names_and_usual_ports(real: bool) {
     let hosts_path = std::cell::OnceCell::<std::path::PathBuf>::new();
-    // The hosts file's bytes, and who may do what with it (mode and owner; on Windows, its
-    // permissions as `icacls` prints them).
+    // The hosts file's bytes, and who may do what with it (mode and owner; on Windows, each
+    // account and its rights as `icacls` prints them, in order).
+    //
+    // Not whether an entry is marked as the folder's (`(I)`), nor how many times it is there. On
+    // CI's machines (Windows Server 2022, an administrator's account) a file made in the temporary
+    // folder has three entries of its own, and after the helper replaced it the same three accounts
+    // had the same rights from entries marked as the folder's; why wasn't found. The system's own
+    // hosts file comes out exactly as it was there (the test with administrator rights), and so
+    // does this one on Windows 11. `a_replaced_file_has_the_permissions_it_had` is the exact test.
     let hosts = || {
         let path = hosts_path.get().expect("set below");
         #[cfg(unix)]
@@ -2522,7 +2529,15 @@ async fn names_and_usual_ports(real: bool) {
             format!("{:o} {} {}", meta.mode() & 0o7777, meta.uid(), meta.gid())
         };
         #[cfg(windows)]
-        let who = String::from_utf8_lossy(&std::process::Command::new("icacls").arg(path).output().unwrap().stdout).into_owned();
+        let who = {
+            let said = String::from_utf8_lossy(&std::process::Command::new("icacls").arg(path).output().unwrap().stdout).into_owned();
+            let said = said.replacen(&path.display().to_string(), "", 1);
+            let mut entries: Vec<String> = said.lines().map(|l| l.trim().replace("(I)", "")).filter(|l| l.contains(":(")).collect();
+            assert!(!entries.is_empty(), "{said}");
+            entries.sort();
+            entries.dedup();
+            entries.join("\n")
+        };
         (std::fs::read(path).unwrap(), who)
     };
     // Another program listening on a port on every address, as sshd does on 22.

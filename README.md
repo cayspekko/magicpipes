@@ -2288,9 +2288,9 @@ file under `crates/*/tests/` fails CI until it's added to the `tests:` lines of 
 On Windows one more job runs the two end-to-end tests that need administrator rights, which a
 runner's account has: the system agent installed for real, and `magicpipes up` writing names to the
 system's hosts file. The Windows jobs were added on 2026-12-23, after the suites passed on a
-Windows 11 machine by hand, and had not run on a runner when this was written. The administrator
-job in particular had never run anywhere, so it reports and doesn't fail the run
-(`continue-on-error`) until it has passed once.
+Windows 11 machine by hand, and pass on the runner (Windows Server 2022) since 2026-12-24. The
+tests that need an SSH server to connect to are left out on Windows: the tests' own is Unix's
+`sshd`.
 
 [`.github/workflows/release.yml`](.github/workflows/release.yml) runs when a GitHub release is
 published:
