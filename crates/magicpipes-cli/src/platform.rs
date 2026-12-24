@@ -1920,7 +1920,9 @@ pub mod access {
     /// `ReplaceFileW` carries the permissions over, and not alike everywhere: Windows 11 leaves
     /// them as they were, Windows Server 2022 left each entry of the folder above twice (once as
     /// the file's own). So they are read first and compared after, and where they differ the
-    /// file's own entries are set again, which leaves the folder's to the system.
+    /// file's own entries are set again, which leaves the folder's to the system. The owner is
+    /// whoever replaces it: for the hosts file an administrator, who may do everything with it
+    /// already.
     pub fn replace_regular(path: &Path, data: &[u8]) -> io::Result<()> {
         let exists = match std::fs::symlink_metadata(path) {
             Ok(meta) => regular(&meta, path).map(|()| true)?,
@@ -2051,11 +2053,14 @@ pub mod access {
             set_permissions(&closed, &format!("O:{me}D:P(A;;FA;;;{me})(A;;FR;;;WD)")).unwrap();
             let plain = root.join("plain");
             std::fs::write(&plain, b"old").unwrap();
+            // Who may do what, without the owner: that is whoever put the new file there (for an
+            // administrator, the administrators).
+            let list = |file: &Path| permissions_of(file).unwrap().split_once("D:").unwrap().1.to_string();
             for file in [&mixed, &closed, &plain] {
-                let before = permissions_of(file).unwrap();
+                let before = list(file);
                 replace_regular(file, b"new").unwrap();
                 replace_regular(file, b"newer").unwrap();
-                assert_eq!(permissions_of(file).unwrap(), before, "{}", file.display());
+                assert_eq!(list(file), before, "{}", file.display());
                 assert_eq!(std::fs::read(file).unwrap(), b"newer");
             }
             assert!(permissions_of(&mixed).unwrap().contains(";;;WD)") && permissions_of(&mixed).unwrap().contains(";ID;"), "the control: both kinds were there");

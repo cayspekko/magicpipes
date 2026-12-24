@@ -2683,7 +2683,8 @@ async fn names_and_usual_ports(real: bool) {
         assert!(held || (plain.starts_with("HTTP/1.1 308") && plain.contains("\r\nLocation: https://wiki.home.example/x?y\r\n")), "{plain}");
         // The hosts file was replaced, keeping who may do what with it, and what was in it.
         let (text, who) = hosts();
-        assert!(who == hosts_before.1 && text.starts_with(&hosts_before.0) && text != hosts_before.0, "{who}\n{}", String::from_utf8_lossy(&text));
+        assert_eq!(who, hosts_before.1, "after {ending}: who may do what with the hosts file");
+        assert!(text.starts_with(&hosts_before.0) && text != hosts_before.0, "after {ending}: {}", String::from_utf8_lossy(&text));
         if cfg!(windows) && !real {
             assert!(String::from_utf8_lossy(&text).contains("# End of section\r\n# magicpipes: begin") && text.ends_with(b"# magicpipes: end\r\n"), "its lines end as the file's do");
         }
