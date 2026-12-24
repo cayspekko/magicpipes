@@ -52,9 +52,21 @@ use crate::ipc::ErrorInfo;
 const MAX_MESSAGE: usize = 1024 * 1024;
 pub const DEFAULT_MAX_CLIENTS: u16 = 5;
 
+/// Whether this agent runs terminals at all: yours does; the system agent only if it was installed
+/// to (`agent install --system --allow-shell`).
+pub fn allowed() -> bool {
+    !crate::state::system() || crate::state::shell_allowed()
+}
+
 /// Validates a `--shell` command before the tunnel is registered: the working directory exists
 /// and the program can be found (on the agent's `PATH`, as it will be run).
 pub fn check(command: &[String], cwd: &Path) -> Result<(), ErrorInfo> {
+    if !allowed() {
+        return Err(ErrorInfo::new(
+            ErrorCode::Forbidden,
+            "the system agent runs no terminals: nobody sits behind its account. An administrator turns them on with `magicpipes agent install --system --allow-shell`",
+        ));
+    }
     let Some(program) = command.first().filter(|p| !p.is_empty()) else {
         return Err(ErrorInfo::new(ErrorCode::InvalidCommand, "no program given"));
     };

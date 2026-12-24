@@ -61,7 +61,7 @@ impl Machine {
     fn vars(&self) -> Vec<(String, String)> {
         vec![
             ("MAGICPIPES_HOME".into(), self.home.to_string_lossy().into_owned()),
-            ("MAGICPIPES_SOCKET".into(), self.home.join("a.sock").to_string_lossy().into_owned()),
+            ("MAGICPIPES_SOCKET".into(), super::os::socket(&self.home.join("a.sock")).to_string_lossy().into_owned()),
         ]
     }
 }
@@ -84,7 +84,7 @@ impl Drop for Cast {
         for m in [&self.laptop_a, &self.laptop_b, &self.laptop_m, &self.svc_1] {
             let pid = std::fs::read_to_string(m.home.join("agent.pid")).ok().and_then(|p| p.trim().parse::<i32>().ok());
             if let Some(pid) = pid {
-                unsafe { libc::kill(pid, libc::SIGTERM) };
+                super::os::stop(pid);
             }
         }
     }

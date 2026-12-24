@@ -1,7 +1,8 @@
-//! Where `up` has no helper (Windows): there are no administrator rights to start, so no names, usual
-//! ports or redirects, and nothing a killed agent could leave behind. `up` refuses to go without
-//! `--no-admin` before it gets here; these are what the rest of `up` asks of a helper, on one that
-//! can't exist.
+//! Where `up` has no helper (a build for neither Unix nor Windows, which build.rs makes for checking
+//! on Unix what Windows shares with it): there are no administrator rights to start, so no names,
+//! usual ports or redirects, and nothing a killed agent could leave behind. `up` refuses to go
+//! without `--no-admin` before it gets here; these are what the rest of `up` asks of a helper, on
+//! one that can't exist.
 
 use std::process::{Child, ExitCode};
 
@@ -40,7 +41,7 @@ impl Helper {
     }
 }
 
-pub async fn hand_to_agent(_: &crate::platform::IpcClientWrite, _: &[String]) -> Result<Option<Child>, ErrorInfo> {
+pub async fn hand_to_agent(_: &mut crate::platform::IpcClientWrite, _: &[String], _: Option<&str>) -> Result<Option<Child>, ErrorInfo> {
     Err(no_admin())
 }
 
@@ -51,7 +52,7 @@ pub async fn clear_what_was_left() -> Result<bool, ErrorInfo> {
 
 pub async fn wait_for(_: Option<Child>) {}
 
-pub fn main(_: Vec<String>) -> ExitCode {
+pub fn main(_: Vec<String>, _: Option<String>) -> ExitCode {
     eprintln!("magicpipes: {}", no_admin().message);
     ExitCode::from(ErrorCode::Unsupported.exit_code())
 }

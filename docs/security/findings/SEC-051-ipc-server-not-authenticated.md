@@ -31,3 +31,9 @@ Before sending anything the CLI checks that the peer is its own user (Unix: `pee
 ## Verification
 
 T06: reviewer verified (`turns/T06/REVIEW.md`); the auditor reran the gates and this finding's test on `3bd4470` (`turns/T06/VERDICT.md`). The peer check was read, not tested (one user on this machine).
+
+## Windows, after the audit (2026-12-23, on a Windows 11 machine; not reviewed by the auditor)
+
+- The command asks who owns the pipe it opened and sends nothing unless that is the account the agent runs as, the system or administrators (`platform` `windows_ipc::trusted`; commit `9dde130`). It then fails with `agent_unavailable` and starts no agent.
+- The agent's pipe is made with its own list: that account, the system and administrators (`access::private_pipe`). The system's list for a pipe also let everyone open it for reading.
+- Tested with one account: the rule's unit tests, `pipes_and_private_folders_are_for_this_account_alone` (the pipe's list as the system reports it, beside a pipe made the system's way), and every end-to-end test, whose commands all pass the check. **Not tested: a pipe that another account made.** That takes a second local account, which takes administrator rights to create. Until then this half stays open.

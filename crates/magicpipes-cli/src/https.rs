@@ -71,7 +71,7 @@ pub async fn connect(host: &str, port: u16, tls: &Arc<ClientConfig>, addr: Optio
     let tcp = tokio::time::timeout(CONNECT_TIMEOUT, async {
         match addr {
             Some(ip) => TcpStream::connect(SocketAddr::new(ip, port)).await,
-            None => TcpStream::connect((host, port)).await,
+            None => crate::platform::connect_app(host, port).await,
         }
     })
     .await

@@ -61,7 +61,7 @@ from anywhere else it doesn't exist. `--public` and `--protected` are refused on
 (`invalid_request`), and `unsupported` means the server has no certificate for that name that
 needs no public check (an administrator's to set up). `server_outdated` for `--private` on a
 website means the server is too old for it: offer `--protected`. In `up --json`, such a website
-without its name (`--no-admin`, Windows) has `"needs_name": true`: a browser can't open it at the
+without its name (`--no-admin`, `--no-names`) has `"needs_name": true`: a browser can't open it at the
 address and port given, only a program told the name; `"authority"` there names the server
 authority whose certificate the computer must trust.
 
@@ -89,7 +89,7 @@ present a URL. Act on the code:
 | 5 | `server_unreachable`, `agent_start_failed` | Check `magicpipes status`; see `magicpipes agent logs`. |
 | 5 | `agent_outdated` | The background agent is older than the CLI: run `magicpipes agent stop`, then the command again (the agent restarts). If the message says to upgrade magicpipes, the machine's install is too old for its server. |
 | 6 | `name_conflict`, `name_taken`, `invalid_name` | Choose another `--name`, or `magicpipes remove <name>` first. `name_taken` is also the answer for a name someone else's tunnel had until it was removed in the last 30 days: choose another name. |
-| 6 | `server_outdated`, `unsupported` | The server is too old for this request (for a private `--tcp`/`--udp` tunnel, or `up`). Tell the user it needs a newer `magicpipesd`. With `--unix`, `unsupported` means this machine is on Windows: use a port; from `up` without `--no-admin` too: run it with `--no-admin`. From `connect`, which is retired: use `up` as its message says. |
+| 6 | `server_outdated`, `unsupported` | The server is too old for this request (for a private `--tcp`/`--udp` tunnel, or `up`). Tell the user it needs a newer `magicpipesd`. With `--unix`, `unsupported` means this machine is on Windows: use a port; from `up` without `--no-admin` on Windows with magicpipes 0.4.0 or older too: run it with `--no-admin`. From `connect`, which is retired: use `up` as its message says. |
 | 3 | `domain_not_approved` | From `up`: the server's apps' names are under a domain the user hasn't approved on this computer. Show the user the domain in the message and ask; only if they agree, run the same `up` with `--domain <that domain>` (repeat it for several). Or use `--no-admin` or `--no-names`, which make no names. When only some apps are under an unapproved domain, `up` goes up without them and says so on stderr, with the command: ask the user the same way. |
 | 6 | `public_not_allowed` | This machine may only publish private tunnels, or the tunnel exists already as a private one, which an `add` never makes public, or its name was a private tunnel's until lately. Retry without `--public`, or use another `--name`. Removing the tunnel and adding it again with `--public` does not work: the name stays private for 30 days unless an administrator releases it, so tell the user that. |
 | 6 | `tag_unknown` | The tag doesn't exist. Ask the user which tag to use. |
@@ -193,9 +193,12 @@ again. On Windows (and with an agent run in the foreground) a restart or upgrade
 which takes the apps away: an attached `up` ends with `agent_unavailable` (exit 5), a `--detach`
 one is gone; run `up` again afterwards. `magicpipes agent stop --json` says `"up_stopped": true`
 when it ended an `up` this way; `agent start` doesn't bring it back. Don't run `up` without `--no-admin` for the user: it asks for their password through `sudo`
+(on Windows, at the system's prompt on their screen, which only they can answer)
 to give apps names and usual ports, and the first time asks them to approve each domain those
 names are under, which they should do themselves in a terminal. `admin_unavailable` means those rights were refused:
-suggest `--no-admin`. `magicpipes connect` is retired: it only says to use `up`.
+suggest `--no-admin`. On Windows `up --no-names` is the exception: it needs no administrator rights
+and asks nothing, and puts each app at its own address and its usual port (`127.77.0.12:5432`),
+without names; it stays attached (`--detach` needs `--no-admin`). `magicpipes connect` is retired: it only says to use `up`.
 
 ## Other commands
 
@@ -217,6 +220,20 @@ agent serves the cluster's Ingress objects of that class instead of (or as well 
 one tunnel per host, one path `/`, options in `magicpipes.io/*` annotations. See
 `docs/KUBERNETES.md`.
 
+After a restart of the computer, tunnels come back only once the agent runs again: with the next
+command that needs it, or, on Windows, at sign-in once the user ran `magicpipes agent install`
+(no administrator rights; `--json` gives `installed`, `changed`, `task`, `enrolled`, `started`;
+`--dry-run` changes nothing; `magicpipes agent uninstall` takes it out). Run it only when the user
+asks for tunnels that survive a restart: it changes what their account starts at sign-in. On Linux
+and macOS it answers `unsupported` (exit 6).
+
+`--system` on any command means the system agent: one that starts with the computer and belongs to
+no account (Windows; `magicpipes agent install --system`, in a terminal opened as administrator).
+Don't add `--system` unless the user asks for that agent: without administrator rights it answers
+`admin_unavailable` (exit 3), with none installed `not_found` (exit 6), and off Windows
+`unsupported`. It refuses `add --shell` (`forbidden`) unless installed with `--allow-shell`, and
+`up` altogether. `magicpipes status --json` says `"system_agent": true` where one is installed.
+
 To check whether tunnels are reachable from the internet, not just from the server, run
 `magicpipes probe --json` with an API token in `MAGICPIPES_API_TOKEN` (add `--server <management
 URL>` off an enrolled machine). It checks HTTP tunnels and public TCP ports the token's user manages,
@@ -230,7 +247,10 @@ whether a newer release is available (`newer`, `latest`, `can_upgrade`, `why_not
 agent take over without dropping a connection (`upgraded`, `from`, `to`, `pid`). Don't run
 `--allow-remote`, which lets the server ask this machine to upgrade itself, unless the user asks
 for exactly that. From 0.3.0 to 0.4.0, the README's "From 0.3.0 to 0.4.0" says what changes (the
-server goes first; `--private` and `"visibility"` changed): tell the user before upgrading.
+server goes first; `--private` and `"visibility"` changed): tell the user before upgrading. From
+0.4.0 to 0.5.0 only Windows changes ("From 0.4.0 to 0.5.0"): restart the agent after upgrading it
+(`magicpipes agent stop`), and `magicpipes up` without `--no-admin` or `--no-names` opens the
+system's prompt for administrator rights, which nobody answers in a script.
 
 ## Notes
 

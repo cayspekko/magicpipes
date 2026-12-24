@@ -104,14 +104,14 @@ fn server_name(host: &str) -> io::Result<ServerName<'static>> {
 
 /// TLS to the app at `host:port`, which must show the certificate `pin` names.
 pub async fn connect(host: &str, port: u16, pin: &str) -> io::Result<TlsStream<TcpStream>> {
-    let tcp = TcpStream::connect((host, port)).await?;
+    let tcp = crate::platform::connect_app(host, port).await?;
     tcp.set_nodelay(true)?;
     tokio_rustls::TlsConnector::from(config(Some(pin))).connect(server_name(host)?, tcp).await
 }
 
 /// The fingerprint of the certificate the app at `host:port` shows now.
 pub async fn fetch(host: &str, port: u16) -> io::Result<String> {
-    let tcp = TcpStream::connect((host, port)).await?;
+    let tcp = crate::platform::connect_app(host, port).await?;
     let tls = tokio_rustls::TlsConnector::from(config(None)).connect(server_name(host)?, tcp).await?;
     let cert = tls.get_ref().1.peer_certificates().and_then(|c| c.first()).ok_or_else(|| io::Error::other("the app showed no certificate"))?;
     Ok(fingerprint(cert))

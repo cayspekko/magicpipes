@@ -7,6 +7,7 @@ pub mod cast;
 pub mod entry;
 pub mod flood;
 pub mod hostile;
+pub mod os;
 pub mod routes;
 
 use std::net::SocketAddr;
@@ -100,7 +101,7 @@ pub fn bin(name: &str) -> PathBuf {
             .expect("running cargo build");
         assert!(status.success(), "building magicpipesd failed");
     });
-    cli.with_file_name(name)
+    cli.with_file_name(os::exe(name))
 }
 
 /// The code an authenticator app shows for a base 32 `key` at `unix` seconds (RFC 6238: HMAC-SHA1,
@@ -179,6 +180,12 @@ pub struct Env {
     pub server_env: Vec<(String, String)>,
     /// `management.hostname`: `localhost` unless [`Env::with_management_host`] says otherwise.
     pub mgmt_host: String,
+    /// Windows: `magicpipes up` writes names to the system's hosts file, through the system's
+    /// prompt, and not to [`Env::up_hosts`]. Only for a test run as administrator.
+    pub real_hosts: std::sync::atomic::AtomicBool,
+    /// Commands get no `MAGICPIPES_SOCKET`, so the home alone says which agent they mean: as for
+    /// an agent started at sign-in, which has no environment of the test's.
+    pub home_names_the_agent: std::sync::atomic::AtomicBool,
 }
 
 impl Env {
@@ -246,7 +253,7 @@ impl Env {
                     var("MAGICPIPES_PEBBLE_API_CA"),
                 ));
                 let (ca, crt, key) = test_certs(&root);
-                mgmt_extra = format!("cert_file = \"{}\"\nkey_file = \"{}\"\n", crt.display(), key.display());
+                mgmt_extra = format!("cert_file = '{}'\nkey_file = '{}'\n", crt.display(), key.display());
                 // Clients must trust both the management test CA and Pebble's issuing root.
                 let bundle = root.join("trust.pem");
                 let mut pem = std::fs::read_to_string(&ca).unwrap();
@@ -260,7 +267,7 @@ impl Env {
                     "mode = \"acme\"\nacme_directory = \"https://127.0.0.1:{dead}/directory\"\nissuance_timeout_secs = 10\n"
                 ));
                 let (ca, crt, key) = test_certs(&root);
-                mgmt_extra = format!("cert_file = \"{}\"\nkey_file = \"{}\"\n", crt.display(), key.display());
+                mgmt_extra = format!("cert_file = '{}'\nkey_file = '{}'\n", crt.display(), key.display());
                 ca_path = ca;
             }
         }
@@ -268,7 +275,7 @@ impl Env {
         let upgrades = if extra.contains("[upgrades]") { "" } else { "[upgrades]\ncheck = false\n" };
         let cfg = format!(
             r#"base_domain = "{BASE}"
-data_dir = "{data}"
+data_dir = '{data}'
 {top}
 [public]
 https_listen = "127.0.0.1:{https_port}"
@@ -308,6 +315,8 @@ udp_idle_timeout_secs = 5
             server_bin: None,
             server_env: Vec::new(),
             mgmt_host: mgmt_host.to_string(),
+            real_hosts: std::sync::atomic::AtomicBool::new(false),
+            home_names_the_agent: std::sync::atomic::AtomicBool::new(false),
         };
         env.start_server().await;
         env
@@ -320,7 +329,9 @@ udp_idle_timeout_secs = 5
     pub async fn start_server(&mut self) {
         assert!(self.server.is_none());
         let log = std::fs::OpenOptions::new().create(true).append(true).open(self.root.join("server.log")).unwrap();
-        let child = std::process::Command::new(self.server_bin.clone().unwrap_or_else(|| bin("magicpipesd")))
+        let mut cmd = std::process::Command::new(self.server_bin.clone().unwrap_or_else(|| bin("magicpipesd")));
+        os::interruptible(&mut cmd);
+        let child = cmd
             .arg("--config")
             .arg(self.root.join("server.toml"))
             // `server_env` may set its own `MAGICPIPESD_LOG`.
@@ -364,7 +375,7 @@ udp_idle_timeout_secs = 5
 
     pub async fn stop_server(&mut self) {
         if let Some(mut c) = self.server.take() {
-            unsafe { libc::kill(c.id() as i32, libc::SIGTERM) };
+            os::stop_gently(c.id() as i32);
             let start = Instant::now();
             while c.try_wait().unwrap().is_none() {
                 if start.elapsed() > Duration::from_secs(20) {
@@ -393,7 +404,7 @@ udp_idle_timeout_secs = 5
     pub fn copy_of(&self, name: &str) -> PathBuf {
         let dir = self.root.join("bin");
         std::fs::create_dir_all(&dir).unwrap();
-        let to = dir.join(name);
+        let to = dir.join(os::exe(name));
         std::fs::copy(bin(name), &to).unwrap();
         to
     }
@@ -438,12 +449,29 @@ udp_idle_timeout_secs = 5
         let mut cmd = tokio::process::Command::new(exe);
         cmd.args(args)
             .env("MAGICPIPES_HOME", self.home())
-            .env("MAGICPIPES_SOCKET", self.root.join("a.sock"))
+            .env("MAGICPIPES_SOCKET", os::socket(&self.root.join("a.sock")))
             .env("MAGICPIPES_PROBE_ADDR", "127.0.0.1")
             .env("MAGICPIPES_LOG", "info,magicpipes=debug")
             .env_remove("MAGICPIPES_TOKEN")
             .stdin(Stdio::null());
+        if self.home_names_the_agent.load(std::sync::atomic::Ordering::SeqCst) {
+            cmd.env_remove("MAGICPIPES_SOCKET");
+        }
+        if let Some(path) = os::shell_path() {
+            cmd.env("PATH", path);
+        }
+        if cfg!(windows) {
+            // No test waits at the system's prompt for administrator rights: the helper of a debug
+            // build writes names to this file instead, as it is. Empty: the real hosts file.
+            let real = self.real_hosts.load(std::sync::atomic::Ordering::SeqCst);
+            cmd.env(os::UP_HOSTS, if real { PathBuf::new() } else { self.up_hosts() });
+        }
         cmd
+    }
+
+    /// Where `magicpipes up` writes names on Windows, in place of the system's hosts file.
+    pub fn up_hosts(&self) -> PathBuf {
+        self.root.join("hosts")
     }
 
     /// As [`Env::cli`], run from `dir`.
@@ -464,8 +492,9 @@ udp_idle_timeout_secs = 5
 
     /// Starts the CLI with stdout and stderr piped (and no browser), for commands that wait.
     pub fn cli_spawn(&self, args: &[&str]) -> tokio::process::Child {
-        self.cli_command(args)
-            .env("MAGICPIPES_NO_BROWSER", "1")
+        let mut cmd = self.cli_command(args);
+        os::interruptible(cmd.as_std_mut());
+        cmd.env("MAGICPIPES_NO_BROWSER", "1")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true)
@@ -767,11 +796,11 @@ udp_idle_timeout_secs = 5
 impl Drop for Env {
     fn drop(&mut self) {
         if let Some(pid) = self.agent_pid() {
-            unsafe { libc::kill(pid, libc::SIGTERM) };
+            os::stop(pid);
         }
         // A server that took over in a handover isn't the process started here.
         if let Some(pid) = self.server_pid().filter(|p| Some(*p as u32) != self.server.as_ref().map(|c| c.id())) {
-            unsafe { libc::kill(pid, libc::SIGKILL) };
+            os::kill(pid);
         }
         if let Some(mut c) = self.server.take() {
             let _ = c.kill();
@@ -798,8 +827,7 @@ fn magicpipes_core_rand_u16() -> u16 {
 }
 
 fn getrandom_fill(buf: &mut [u8]) {
-    use std::io::Read;
-    std::fs::File::open("/dev/urandom").unwrap().read_exact(buf).unwrap();
+    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), buf).unwrap();
 }
 
 /// A CA and a `localhost` certificate signed by it.
@@ -948,6 +976,7 @@ fn http_app_on(listener: tokio::net::TcpListener, release: Arc<tokio::sync::Noti
 }
 
 /// A Unix socket at `path`, replacing what's left of an earlier one, as applications do.
+#[cfg(unix)]
 fn bind_unix(path: &Path) -> tokio::net::UnixListener {
     let _ = std::fs::remove_file(path);
     tokio::net::UnixListener::bind(path).unwrap()
@@ -955,6 +984,7 @@ fn bind_unix(path: &Path) -> tokio::net::UnixListener {
 
 /// An HTTP application on a Unix socket: `GET /` -> `hello over <name>`, `POST /echo` streams the
 /// body back, anything else -> 404.
+#[cfg(unix)]
 pub fn unix_http_app(path: &Path, name: &'static str) -> App {
     use http_body_util::combinators::BoxBody;
     use hyper::service::service_fn;
@@ -981,6 +1011,7 @@ pub fn unix_http_app(path: &Path, name: &'static str) -> App {
 }
 
 /// An echo service on a Unix socket.
+#[cfg(unix)]
 pub fn unix_echo_app(path: &Path) -> App {
     let listener = bind_unix(path);
     let task = tokio::spawn(async move {
@@ -1357,7 +1388,7 @@ impl FakeOidc {
         let secret = root.join("oidc-secret");
         std::fs::write(&secret, format!("{OIDC_SECRET}\n")).unwrap();
         format!(
-            "[users]\n{users}\n[[oidc]]\nid = \"fake\"\nlabel = \"Fake ID\"\nissuer = \"{}\"\nclient_id = \"{OIDC_CLIENT}\"\nclient_secret_file = \"{}\"\nlink_by_email = {link_by_email}\n",
+            "[users]\n{users}\n[[oidc]]\nid = \"fake\"\nlabel = \"Fake ID\"\nissuer = \"{}\"\nclient_id = \"{OIDC_CLIENT}\"\nclient_secret_file = '{}'\nlink_by_email = {link_by_email}\n",
             self.issuer,
             secret.display(),
         )

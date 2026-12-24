@@ -5,6 +5,7 @@ mod client;
 mod connect;
 mod declared;
 mod https;
+mod install;
 mod ipc;
 mod platform;
 mod probe;
@@ -72,6 +73,14 @@ struct Cli {
     /// With --upgrade: print the result as JSON on stdout.
     #[arg(long = "json", id = "upgrade_json", requires = "upgrade")]
     json: bool,
+    /// The system agent instead of yours: the one that starts with the computer and belongs to no
+    /// account (`magicpipes agent install --system`). Windows; in a terminal opened as
+    /// administrator.
+    #[arg(long, global = true)]
+    system: bool,
+    /// A debug build's stand-in for the system agent, in this folder, for tests.
+    #[arg(long, global = true, hide = true, value_name = "DIR")]
+    system_home: Option<PathBuf>,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -301,7 +310,7 @@ Run it again with other options to change a tunnel.")]
         out: Output,
     },
     /// Reach the private apps you may open from this computer, at addresses and names of their own,
-    /// through the server, as you, until stopped (macOS and Linux). The agent does the reaching.
+    /// through the server, as you, until stopped. The agent does the reaching.
     #[command(after_help = "Examples:
   magicpipes up                          Every app you may open. Then: psql -h db.t.example.com
   magicpipes up db office-pc             Only these
@@ -312,7 +321,8 @@ Run it again with other options to change a tunnel.")]
 The server lists the apps you may open, with their kinds, ports and names; the first time names come
 under a domain, you're asked to approve it for this computer. Names and usual ports
 need administrator rights: it asks for your password through sudo, and only a small helper holds
-them. Apps shared with you later appear by themselves, and those no longer shared go. The first
+them. On Windows only the names need them: Windows asks whether magicpipes may make changes, and
+--no-names connects without asking. Apps shared with you later appear by themselves, and those no longer shared go. The first
 time, it signs you in: approve it in a browser on this computer, or on any other device with the
 address and code it prints. The agent starts if it isn't running, on a machine not enrolled too.")]
     Up {
@@ -329,7 +339,8 @@ address and code it prints. The agent starts if it isn't running, on a machine n
         /// 127.0.0.1 on macOS), for containers, CI and scripts.
         #[arg(long)]
         no_admin: bool,
-        /// Addresses and usual ports, but no names in the hosts file.
+        /// Addresses and usual ports, but no names in the hosts file. On Windows this needs no
+        /// administrator rights.
         #[arg(long, conflicts_with = "no_admin")]
         no_names: bool,
         /// Return once the apps are up, and leave the agent reaching them until `magicpipes down`
@@ -366,6 +377,9 @@ address and code it prints. The agent starts if it isn't running, on a machine n
     UpHelper {
         #[arg(long = "domain")]
         domains: Vec<String>,
+        /// Windows: the pipe it connects to.
+        #[arg(long)]
+        pipe: Option<String>,
     },
     /// Check your tunnels' public addresses from this computer, as a visitor would, and tell the server.
     #[command(after_help = "Run it outside the server's network, on a schedule, with an API token from your Account page:
@@ -430,9 +444,15 @@ enum AgentCommand {
     Run {
         #[arg(long, hide = true)]
         detached: bool,
+        /// The system agent may run terminals: what its task says when installed with --allow-shell.
+        #[arg(long, hide = true)]
+        allow_shell: bool,
     },
     /// Start the background agent if it is not running.
     Start {
+        /// The agent's home, where the environment can't say it: the task `agent install` makes.
+        #[arg(long, hide = true)]
+        home: Option<PathBuf>,
         #[command(flatten)]
         out: Output,
     },
@@ -455,6 +475,45 @@ enum AgentCommand {
         #[arg(short, long)]
         follow: bool,
     },
+    /// Start the agent each time you sign in, so its tunnels come back after a restart (Windows).
+    #[command(after_help = "It needs no administrator rights and no password: on Windows it is a task of the system's
+scheduler that runs `magicpipes agent start` as you, when you sign in. If this machine is enrolled
+and its agent isn't running, the agent is started now, through that task. Run again, it changes only
+what differs: after moving the program, say.
+
+With --system it installs the system agent instead, in a terminal opened as administrator: it
+runs from when Windows starts, as Local Service, with its state in C:\\ProgramData\\MagicPipes
+and its program in C:\\Program Files\\MagicPipes. Give it commands with --system on any command.
+
+Examples:
+  magicpipes agent install
+  magicpipes agent install --dry-run     # print the task and the command, change nothing
+  magicpipes agent install --system      # as administrator: the agent that starts with Windows
+  magicpipes --system login --server https://mp.example.com:8443 --token <enrollment token>
+  magicpipes --system add 8080 --name shop --public")]
+    Install {
+        /// Print what would be made and the commands that make it, and change nothing.
+        #[arg(long)]
+        dry_run: bool,
+        /// With --system: let the system agent run terminals (`add --shell`), which it refuses otherwise.
+        #[arg(long)]
+        allow_shell: bool,
+        #[command(flatten)]
+        out: Output,
+    },
+    /// No longer start the agent when you sign in. A running agent keeps running.
+    #[command(after_help = "With --system it stops the system agent and removes its task. Its state, the machine's identity
+and tunnels, stays for the next install unless --purge.")]
+    Uninstall {
+        /// Print the command that removes it, and change nothing.
+        #[arg(long)]
+        dry_run: bool,
+        /// With --system: remove the agent's state too.
+        #[arg(long)]
+        purge: bool,
+        #[command(flatten)]
+        out: Output,
+    },
 }
 
 /// Exit codes (documented in the README).
@@ -464,6 +523,15 @@ fn main() -> ExitCode {
     #[cfg(unix)]
     magicpipes_core::fds::adopt_from_env();
     let cli = Cli::parse();
+    if (cli.system || cli.system_home.is_some())
+        && let Err(e) = enter_system(&cli)
+    {
+        if std::env::args().any(|a| a == "--json") {
+            println!("{}", json!({ "error": e }));
+        }
+        eprintln!("\nError: {}", shown(&e.message));
+        return ExitCode::from(magicpipes_core::error::exit_code(&e.code));
+    }
     if cli.upgrade {
         if cli.command.is_some() {
             use clap::CommandFactory;
@@ -503,15 +571,75 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     };
     check_add_args(&command);
-    if let Command::Agent { command: AgentCommand::Run { detached } } = command {
+    // A task that starts the agent at sign-in (`agent install`) has no environment of its own to
+    // say which home its agent is for.
+    if let Command::Agent { command: AgentCommand::Start { home: Some(home), .. } } = &command {
+        // SAFETY: this process has one thread: no runtime is built yet.
+        unsafe { std::env::set_var("MAGICPIPES_HOME", home) };
+    }
+    if let Command::Agent { command: AgentCommand::Run { detached, allow_shell } } = command {
+        if allow_shell {
+            state::allow_shell();
+        }
         return run_agent(detached);
     }
     // The helper runs as root: nothing else of the CLI's, no runtime, no files under the home.
-    if let Command::UpHelper { domains } = command {
-        return up::helper_main(domains);
+    if let Command::UpHelper { domains, pipe } = command {
+        return up::helper_main(domains, pipe);
     }
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("tokio runtime");
     rt.block_on(dispatch(command))
+}
+
+/// `--system`: from here on this process is about the system agent. Its home is the system's,
+/// whatever the environment says, and only an administrator gives it commands; the agent itself,
+/// and a command that only prints what it would do, need no rights.
+#[cfg(windows)]
+fn enter_system(cli: &Cli) -> Result<(), ErrorInfo> {
+    if cli.system_home.as_ref().is_some_and(|home| !cfg!(debug_assertions) || !home.is_absolute()) {
+        return Err(ErrorInfo::new(ErrorCode::InvalidRequest, "--system-home is for this program's own tests"));
+    }
+    if matches!(&cli.command, Some(Command::Up { .. } | Command::Down { .. } | Command::UpHelper { .. })) {
+        return Err(ErrorInfo::new(ErrorCode::Unsupported, "`magicpipes up` isn't for the system agent: nobody signs in as it, and it reaches apps for nobody"));
+    }
+    let installing = matches!(&cli.command, Some(Command::Agent { command: AgentCommand::Install { .. } | AgentCommand::Uninstall { .. } }));
+    let changes_nothing = matches!(&cli.command, Some(Command::Agent { command: AgentCommand::Install { dry_run: true, .. } | AgentCommand::Uninstall { dry_run: true, .. } }));
+    let is_the_agent = matches!(&cli.command, Some(Command::Agent { command: AgentCommand::Run { .. } }));
+    let home = match &cli.system_home {
+        Some(home) => home.clone(),
+        None => install::system_home()?,
+    };
+    if cli.system_home.is_none() && !changes_nothing && !is_the_agent && !platform::access::is_elevated() {
+        return Err(ErrorInfo::new(
+            ErrorCode::AdminUnavailable,
+            "the system agent takes commands from administrators only: run this in a terminal opened as administrator",
+        ));
+    }
+    // SAFETY: this process has one thread: no runtime is built yet.
+    unsafe {
+        std::env::set_var("MAGICPIPES_HOME", &home);
+        std::env::remove_var("MAGICPIPES_SOCKET");
+        std::env::remove_var("MAGICPIPES_CONFIG");
+        // A test's stand-in is started by a task, which has none of the test's environment: what
+        // it needs of it is in a file of its home.
+        if let Some(home) = &cli.system_home
+            && let Ok(extra) = std::fs::read_to_string(home.join("test-env"))
+        {
+            for (name, value) in extra.lines().filter_map(|line| line.split_once('=')) {
+                std::env::set_var(name, value);
+            }
+        }
+    }
+    state::enter_system(cli.system_home.is_some());
+    if !installing {
+        install::system_ready()?;
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn enter_system(_cli: &Cli) -> Result<(), ErrorInfo> {
+    Err(ErrorInfo::new(ErrorCode::Unsupported, "the system agent is built for Windows only so far"))
 }
 
 /// Argument rules clap cannot express: a bool flag such as `--shell` always counts as present
@@ -753,6 +881,11 @@ fn parse_local(s: &str) -> Result<std::net::SocketAddr, String> {
 
 fn run_agent(detached: bool) -> ExitCode {
     use tracing_subscriber::field::MakeExt;
+    // The system agent's log is a file in its home: nothing reads what a task writes.
+    #[cfg(windows)]
+    if !detached && state::system() {
+        install::system_log();
+    }
     // Every field's value, and the message, written with its control characters escaped: what a
     // server sent (a peer address, an error's text, a tunnel's name) can't start a line of its own
     // in the log or reach a terminal reading it as escape sequences (SEC-040).
@@ -843,7 +976,9 @@ async fn dispatch(cmd: Command) -> ExitCode {
         Command::Status { out } => (out, status(out).await),
         Command::Remove { tunnel, force, out } => (out, remove(tunnel, force, out).await),
         Command::Agent { command } => match command {
-            AgentCommand::Start { out } => (out, agent_start(out).await),
+            AgentCommand::Start { out, .. } => (out, agent_start(out).await),
+            AgentCommand::Install { dry_run, allow_shell, out } => (out, install::install(dry_run, allow_shell, out.json).await),
+            AgentCommand::Uninstall { dry_run, purge, out } => (out, install::uninstall(dry_run, purge, out.json).await),
             AgentCommand::Stop { out } => (out, agent_stop(out).await),
             AgentCommand::Status { out } => (out, status(out).await),
             AgentCommand::Logs { lines, follow } => {
@@ -1085,6 +1220,10 @@ async fn login(
             }
         }
         println!("\nNext: magicpipes add <port>");
+    }
+    // The system agent has an identity now, and is started as the system starts it.
+    if state::system() {
+        client::ensure_agent().await?;
     }
     Ok(())
 }
@@ -1462,6 +1601,8 @@ async fn status(out: Output) -> Result<(), ErrorInfo> {
         "tunnels": agent.as_ref().map(|a| a["tunnels"].clone()).unwrap_or(json!(state::load_tunnels().map(|t| t.len()).unwrap_or(0))),
         // Reaching apps (`magicpipes up`), or null.
         "up": agent.as_ref().map(|a| a["up"].clone()).unwrap_or(Value::Null),
+        // Whether this computer has a system agent (`--system` shows it, to administrators).
+        "system_agent": install::system_installed(),
     });
     if out.json {
         print_json(&data);
@@ -1487,6 +1628,9 @@ async fn status(out: Output) -> Result<(), ErrorInfo> {
         None => println!("Agent:      not running"),
     }
     println!("Tunnels:    {}", data["tunnels"]);
+    if !state::system() && install::system_installed() {
+        println!("System:     this computer has a system agent too (in a terminal opened as administrator: magicpipes --system status)");
+    }
     let up = &data["up"];
     if !up.is_null() {
         let apps = match up["apps"].as_u64() {

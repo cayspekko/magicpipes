@@ -10,9 +10,10 @@
 //! - Hidden entries (names starting with `.`) are neither listed, served nor archived.
 //! - The path is decoded segment by segment; `.`/`..`, backslashes, NUL and (on Windows) `:` are
 //!   refused, and the canonical result must lie inside the canonical root, so symlinks that point
-//!   outside the root are refused (and not listed). That result is then opened one component at a
-//!   time without following anything ([`open_servable`]), and only the open file is used: someone
-//!   who can write to the directory can't swap in a symlink between the check and the read.
+//!   outside the root are refused (and not listed). That result is then opened without following
+//!   anything ([`open_servable`]), and only the open file is used: someone who can write to the
+//!   directory can't swap in a link between the check and the read. On Windows the open file is
+//!   handed to tower-http as it is (`checked`), since it has no path there.
 //! - HTML, SVG and XML can't run scripts on the tunnel's origin unless the tunnel was added with
 //!   `--site`: a file in a shared folder shouldn't be able to read the rest of it, with a signed-in
 //!   visitor's session, and send it elsewhere.
@@ -24,6 +25,8 @@
 //! * `archive` — streamed `.tar.gz` downloads.
 
 mod archive;
+#[cfg(windows)]
+mod checked;
 mod kinds;
 mod listing;
 
@@ -43,6 +46,7 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 use magicpipes_core::error::ErrorCode;
 use magicpipes_core::url;
 use tokio::io::{AsyncRead, AsyncWrite};
+#[cfg(unix)]
 use tower_http::services::ServeFile;
 
 use listing::{Entry, Page};
@@ -334,6 +338,7 @@ pub(super) struct Opened {
 
 impl Opened {
     /// A path to the open file or directory itself.
+    #[cfg(unix)]
     fn handle(&self) -> PathBuf {
         crate::platform::handle_path(&self.file).unwrap_or_else(|| self.path.clone())
     }
@@ -380,7 +385,12 @@ fn servable_path(root: &Path, real: &Path) -> bool {
 
 async fn file(opened: &Opened, name: &str, download: bool, scripts: bool, req: Request<Incoming>) -> Response<Body> {
     let mime = kinds::content_type(name);
-    match ServeFile::new_with_mime(opened.handle(), &mime).try_call(req).await {
+    // Either way from the file that was opened and checked, not from whatever has its name by now.
+    #[cfg(unix)]
+    let answered = ServeFile::new_with_mime(opened.handle(), &mime).try_call(req).await;
+    #[cfg(windows)]
+    let answered = checked::answer(opened.file(), &opened.meta, &mime, req).await;
+    match answered {
         Ok(resp) => {
             let mut resp = resp.map(|b| b.boxed_unsync());
             let h = resp.headers_mut();
@@ -579,6 +589,245 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// Makes `link` a junction to the folder `to`: the link Windows lets any account make. (A link
+    /// to a file needs a privilege ordinary accounts don't have.)
+    #[cfg(windows)]
+    fn junction(link: &Path, to: &Path) {
+        let made = std::process::Command::new("cmd").args(["/d", "/c", "mklink", "/j"]).arg(link).arg(to).output().unwrap();
+        assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+    }
+
+    /// A served folder with a file in a folder of its own, and beside it, outside, a folder with a
+    /// file of the same name and one more: (the folder of it all, the canonical root).
+    #[cfg(windows)]
+    fn site_with_a_neighbour() -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("mp-serve-{}", magicpipes_core::secret::random_string(8)));
+        std::fs::create_dir_all(dir.join("site").join("sub")).unwrap();
+        std::fs::create_dir_all(dir.join("elsewhere")).unwrap();
+        std::fs::write(dir.join("site").join("sub").join("b.txt"), "fine").unwrap();
+        std::fs::write(dir.join("elsewhere").join("b.txt"), "SECRET").unwrap();
+        std::fs::write(dir.join("elsewhere").join("only-outside.txt"), "SECRET").unwrap();
+        let root = std::fs::canonicalize(dir.join("site")).unwrap();
+        (dir, root)
+    }
+
+    /// Windows (SEC-050): a folder on the way to a file is a junction to a folder outside. Opening
+    /// "the path that was checked" by name would follow it, so each name is opened in the folder
+    /// before it, as itself.
+    #[cfg(windows)]
+    #[test]
+    fn a_junction_on_the_way_to_a_file_is_not_followed() {
+        let (dir, root) = site_with_a_neighbour();
+        junction(&dir.join("site").join("away"), &dir.join("elsewhere"));
+        // Asked for by its name, the link is resolved first and found to lead outside.
+        assert!(open_servable(&root, &root.join("away").join("b.txt")).is_none());
+        assert!(open_servable(&root, &root.join("away")).is_none());
+        // Swapped in after that check, it is refused when opened: as a link itself, and on the way.
+        assert!(crate::platform::open_beneath(&root, Path::new("away")).is_err());
+        assert!(crate::platform::open_beneath(&root, Path::new("away\\b.txt")).is_err(), "a junction on the way was followed");
+        assert!(crate::platform::open_beneath(&root, Path::new("away\\only-outside.txt")).is_err());
+        // What is really there opens, the root itself too.
+        let mut inside = crate::platform::open_beneath(&root, Path::new("sub\\b.txt")).unwrap();
+        assert_eq!(std::io::read_to_string(&mut inside).unwrap(), "fine");
+        assert!(crate::platform::open_beneath(&root, Path::new("")).unwrap().metadata().unwrap().is_dir());
+        assert!(crate::platform::open_beneath(&root, Path::new("sub")).unwrap().metadata().unwrap().is_dir());
+        // Names as Windows compares them, and nothing that isn't a plain name under the root.
+        assert!(crate::platform::open_beneath(&root, Path::new("SUB\\B.TXT")).is_ok());
+        for not_beneath in ["..\\elsewhere\\b.txt", "sub\\..\\sub\\b.txt", ".\\sub", "sub\\missing.txt", "sub\\b.txt\\x"] {
+            assert!(crate::platform::open_beneath(&root, Path::new(not_beneath)).is_err(), "{not_beneath}");
+        }
+        assert!(crate::platform::open_beneath(&root, &dir.join("elsewhere").join("b.txt")).is_err());
+        std::fs::remove_dir(dir.join("site").join("away")).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Windows (SEC-050): the file that was opened and checked is the one a request is answered
+    /// from, whatever has its name by then. Another file stands in for a link here, which an
+    /// ordinary account can't make for a file; a folder on the way is swapped for a real one.
+    #[cfg(windows)]
+    #[test]
+    fn the_file_that_was_checked_is_the_one_served() {
+        let (dir, root) = site_with_a_neighbour();
+        let site = dir.join("site");
+        let opened = open_servable(&root, &root.join("sub").join("b.txt")).unwrap();
+        std::fs::rename(site.join("sub").join("b.txt"), site.join("sub").join("b.old")).unwrap();
+        std::fs::write(site.join("sub").join("b.txt"), "SWAPPED").unwrap();
+        assert_eq!(read_as_served(&opened).unwrap(), "fine", "the name was opened again");
+        drop(opened);
+
+        // The folder it is in, swapped for a junction to a folder outside. Windows refuses to move
+        // a folder while a file in it is open; where it doesn't, the answer is still the file.
+        std::fs::rename(site.join("sub").join("b.old"), site.join("sub").join("c.txt")).unwrap();
+        let opened = open_servable(&root, &root.join("sub").join("c.txt")).unwrap();
+        junction(&site.join("sub.link"), &dir.join("elsewhere"));
+        std::fs::write(dir.join("elsewhere").join("c.txt"), "SECRET").unwrap();
+        let swapped = std::fs::rename(site.join("sub"), site.join("sub.keep")).and_then(|()| std::fs::rename(site.join("sub.link"), site.join("sub"))).is_ok();
+        assert_eq!(read_as_served(&opened).unwrap(), "fine", "served from outside the folder (swapped: {swapped})");
+        drop(opened);
+        for link in ["sub.link", if swapped { "sub" } else { "sub.link" }] {
+            let _ = std::fs::remove_dir(site.join(link));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Windows (SEC-050): someone who can write to the served folder flips a folder on the way to
+    /// a file between itself and a junction to a folder outside, while the file is requested.
+    /// Whatever they manage, what is read is never the outside file. A swap takes two renames
+    /// here, so it seldom lands between the check and the open (this test passed before the fix
+    /// too): the two tests above put the link there on purpose. This one shows that requests are
+    /// still answered while it goes on.
+    #[cfg(windows)]
+    #[test]
+    fn swapping_in_a_junction_never_leaves_the_root() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let (dir, root) = site_with_a_neighbour();
+        let (sub, link, keep) = (dir.join("site").join("sub"), dir.join("site").join("sub.link"), dir.join("site").join("sub.keep"));
+        junction(&link, &dir.join("elsewhere"));
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let swapper = {
+            let (stop, sub, link, keep) = (stop.clone(), sub.clone(), link.clone(), keep.clone());
+            std::thread::spawn(move || {
+                // A folder with a file open in it can't be renamed for that moment: tried again.
+                let moved = |from: &Path, to: &Path| {
+                    while std::fs::rename(from, to).is_err() {
+                        std::thread::yield_now();
+                    }
+                };
+                let mut swaps = 0u32;
+                while !stop.load(Ordering::Relaxed) {
+                    moved(&sub, &keep);
+                    moved(&link, &sub);
+                    std::thread::yield_now();
+                    moved(&sub, &link);
+                    moved(&keep, &sub);
+                    std::thread::yield_now();
+                    swaps += 1;
+                }
+                swaps
+            })
+        };
+        let (mut served, mut listed, mut archived) = (0, 0, 0);
+        for i in 0..4000 {
+            if let Some(opened) = open_servable(&root, &root.join("sub").join("b.txt"))
+                && let Ok(body) = read_as_served(&opened)
+            {
+                assert_ne!(body, "SECRET", "read a file outside the root (request {i})");
+                served += 1;
+            }
+            if i % 16 == 0 {
+                if let Some(opened) = open_servable(&root, &root.join("sub"))
+                    && let Ok((entries, _)) = list_entries(&root, &opened)
+                {
+                    assert!(entries.iter().all(|e| e.name != "only-outside.txt"), "listed a file outside the root");
+                    listed += 1;
+                }
+                let mut tar = tar::Builder::new(Vec::new());
+                archived += usize::from(archive::add(&mut tar, &root, &root.join("sub"), Path::new("sub")).is_ok());
+                let bytes = tar.into_inner().unwrap();
+                let contains = |needle: &[u8]| bytes.windows(needle.len()).any(|w| w == needle);
+                assert!(!contains(b"only-outside.txt") && !contains(b"SECRET"), "archived a file outside the root");
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        let swaps = swapper.join().unwrap();
+        assert!(served > 0 && listed > 0 && archived > 0, "the checks don't simply refuse everything");
+        assert!(swaps > 20, "the folder was swapped only {swaps} times");
+        std::fs::remove_dir(&link).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// What a request for this file is answered with.
+    #[cfg(windows)]
+    fn read_as_served(opened: &Opened) -> std::io::Result<String> {
+        let asked = Request::new(http_body_util::Empty::<Bytes>::new());
+        let answered = async { Ok::<_, std::io::Error>(checked::answer(opened.file(), &opened.meta, &mime::TEXT_PLAIN, asked).await?.into_body().collect().await?.to_bytes()) };
+        let body = tokio::runtime::Builder::new_current_thread().build()?.block_on(answered)?;
+        String::from_utf8(body.to_vec()).map_err(std::io::Error::other)
+    }
+
+    /// Windows: the answers from the open file are tower-http's own for the file by its name, to
+    /// the byte and the header: whole, in part, to conditions, and to what it refuses.
+    #[cfg(windows)]
+    #[test]
+    fn answers_from_the_open_file_are_those_for_its_name() {
+        use tower_http::services::ServeFile;
+
+        let dir = std::env::temp_dir().join(format!("mp-serve-{}", magicpipes_core::secret::random_string(8)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let root = std::fs::canonicalize(&dir).unwrap();
+        let content: Vec<u8> = (0..200_000u32).flat_map(|n| n.to_le_bytes()).collect();
+        std::fs::write(root.join("page.html"), &content).unwrap();
+        std::fs::write(root.join("empty.bin"), b"").unwrap();
+        let mime: mime::Mime = "text/html; charset=utf-8".parse().unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        type Answer = (StatusCode, Vec<(String, Vec<u8>)>, Bytes);
+        let told = |resp: Response<tower_http::services::fs::ServeFileSystemResponseBody>| -> Answer {
+            let (parts, body) = resp.into_parts();
+            let mut headers: Vec<_> = parts.headers.iter().map(|(name, value)| (name.to_string(), value.as_bytes().to_vec())).collect();
+            headers.sort();
+            (parts.status, headers, runtime.block_on(body.collect()).unwrap().to_bytes())
+        };
+        let asked = |method: &Method, headers: &[(header::HeaderName, &str)]| {
+            let mut req = Request::new(http_body_util::Empty::<Bytes>::new());
+            *req.method_mut() = method.clone();
+            // The path a visitor asked for, which is no file's name to either.
+            *req.uri_mut() = http::Uri::from_static("/some%20folder/");
+            for (name, value) in headers {
+                req.headers_mut().insert(name, HeaderValue::from_str(value).unwrap());
+            }
+            req
+        };
+        let mut compared = 0;
+        for name in ["page.html", "empty.bin"] {
+            let opened = open_servable(&root, &root.join(name)).unwrap();
+            let by_name = |method: &Method, headers: &[(header::HeaderName, &str)]| told(runtime.block_on(ServeFile::new_with_mime(&opened.path, &mime).try_call(asked(method, headers))).unwrap());
+            let from_open = |method: &Method, headers: &[(header::HeaderName, &str)]| told(runtime.block_on(checked::answer(opened.file(), &opened.meta, &mime, asked(method, headers))).unwrap());
+            let whole = by_name(&Method::GET, &[]);
+            assert_eq!((whole.0, whole.2.len()), (StatusCode::OK, std::fs::read(root.join(name)).unwrap().len()));
+            let header_of = |wanted: &str| whole.1.iter().find(|(name, _)| name == wanted).map(|(_, value)| String::from_utf8(value.clone()).unwrap()).unwrap_or_default();
+            let (etag, modified) = (header_of("etag"), header_of("last-modified"));
+            assert!(!modified.is_empty() && header_of("content-type") == "text/html; charset=utf-8", "{:?}", whole.1);
+            let cases: Vec<(Method, Vec<(header::HeaderName, &str)>)> = vec![
+                (Method::GET, vec![]),
+                (Method::HEAD, vec![]),
+                (Method::GET, vec![(header::RANGE, "bytes=2-5")]),
+                (Method::GET, vec![(header::RANGE, "bytes=700000-")]),
+                (Method::GET, vec![(header::RANGE, "bytes=-3")]),
+                (Method::HEAD, vec![(header::RANGE, "bytes=0-0")]),
+                (Method::GET, vec![(header::RANGE, "bytes=900000-900001")]),
+                (Method::GET, vec![(header::RANGE, "bytes=0-1,4-5")]),
+                (Method::GET, vec![(header::RANGE, "lines=1-2")]),
+                (Method::GET, vec![(header::IF_MODIFIED_SINCE, &modified)]),
+                (Method::GET, vec![(header::IF_MODIFIED_SINCE, "Sat, 01 Jan 2000 00:00:00 GMT")]),
+                (Method::GET, vec![(header::IF_UNMODIFIED_SINCE, "Sat, 01 Jan 2000 00:00:00 GMT")]),
+                (Method::GET, vec![(header::IF_NONE_MATCH, &etag)]),
+                (Method::HEAD, vec![(header::IF_NONE_MATCH, &etag)]),
+                (Method::GET, vec![(header::IF_NONE_MATCH, "\"another\"")]),
+                (Method::GET, vec![(header::IF_MATCH, "\"another\"")]),
+                (Method::GET, vec![(header::IF_MATCH, &etag), (header::RANGE, "bytes=10-19")]),
+                (Method::GET, vec![(header::ACCEPT_ENCODING, "gzip, br")]),
+                (Method::POST, vec![]),
+                (Method::DELETE, vec![]),
+            ];
+            let mut statuses = std::collections::BTreeSet::new();
+            for (method, headers) in &cases {
+                let (named, open) = (by_name(method, headers), from_open(method, headers));
+                assert_eq!((open.0, &open.1), (named.0, &named.1), "{name}: {method} {headers:?}");
+                assert!(open.2 == named.2, "{name}: {method} {headers:?}: the bodies differ ({} and {} bytes)", open.2.len(), named.2.len());
+                statuses.insert(named.0.as_u16());
+                compared += 1;
+            }
+            // The cases are worth something only if they reach each kind of answer.
+            for status in [200, 304, 405, 412, 416] {
+                assert!(statuses.contains(&status), "{name}: no case was answered {status}: {statuses:?}");
+            }
+            assert!(name == "empty.bin" || statuses.contains(&206), "{statuses:?}");
+        }
+        assert_eq!(compared, 40);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// A folder is read by its path, so it can be swapped for a link between being opened and being
     /// listed. Each entry's own check is what keeps that from showing anything outside.
     #[cfg(unix)]
@@ -664,26 +913,51 @@ mod tests {
     /// stack a blocking thread of the agent's runtime has (Tokio's 2 MiB), without overflowing it.
     /// An overflow aborts the process, so the archive is written in a copy of this test binary; the
     /// control: the archive holds the deepest folder.
+    ///
+    /// Windows allows some 16,000 folders, and every one of them on the way is opened each time a
+    /// path is (`open_beneath`): hours, by the arithmetic. There a sixteenth of the depth gets a sixteenth of the
+    /// stack, which leaves each folder as little as the whole depth would; the test below does the
+    /// whole.
     #[test]
     fn an_archive_of_the_deepest_folder_possible_fits_a_blocking_threads_stack() {
-        const CHILD: &str = "MAGICPIPES_TEST_DEEP_ARCHIVE";
-        if let Some(root) = std::env::var_os(CHILD) {
-            let root = PathBuf::from(root);
-            let written = std::thread::Builder::new()
-                .stack_size(2 << 20)
-                .spawn(move || {
-                    let mut tar = tar::Builder::new(Vec::new());
-                    archive::add(&mut tar, &root, &root.join("a"), Path::new("a"))
-                        .map(|()| tar.into_inner().is_ok_and(|b| b.windows(7).any(|w| w == b"deepest")))
-                })
-                .unwrap()
-                .join()
-                .unwrap();
-            assert!(matches!(written, Ok(true)), "{written:?}");
-            println!("ARCHIVED");
-            return;
+        if let Some(root) = std::env::var_os(DEEP_ARCHIVE) {
+            return write_deep_archive(PathBuf::from(root));
         }
-        let root = std::fs::canonicalize(std::env::temp_dir()).unwrap().join(format!("mpdeep{}", std::process::id()));
+        if cfg!(windows) { deep_archive(1024, BLOCKING_STACK / 16) } else { deep_archive(usize::MAX, BLOCKING_STACK) }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "takes hours, by the arithmetic: not run since each folder on the way is opened"]
+    fn an_archive_of_the_deepest_folder_windows_allows_fits_a_blocking_threads_stack() {
+        deep_archive(usize::MAX, BLOCKING_STACK);
+    }
+
+    /// Tokio's default.
+    const BLOCKING_STACK: usize = 2 << 20;
+    const DEEP_ARCHIVE: &str = "MAGICPIPES_TEST_DEEP_ARCHIVE";
+    const DEEP_ARCHIVE_STACK: &str = "MAGICPIPES_TEST_DEEP_ARCHIVE_STACK";
+
+    /// What the copy of this test binary does.
+    fn write_deep_archive(root: PathBuf) {
+        let stack = std::env::var(DEEP_ARCHIVE_STACK).unwrap().parse().unwrap();
+        let written = std::thread::Builder::new()
+            .stack_size(stack)
+            .spawn(move || {
+                let mut tar = tar::Builder::new(Vec::new());
+                archive::add(&mut tar, &root, &root.join("a"), Path::new("a"))
+                    .map(|()| tar.into_inner().is_ok_and(|b| b.windows(7).any(|w| w == b"deepest")))
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        assert!(matches!(written, Ok(true)), "{written:?}");
+        println!("ARCHIVED");
+    }
+
+    /// Archives a folder `limit` deep, or as deep as the system allows, on a thread with this stack.
+    fn deep_archive(limit: usize, stack: usize) {
+        let root = std::fs::canonicalize(std::env::temp_dir()).unwrap().join(format!("mpdeep{}-{stack}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         // Folders are made until one can't be, then those that can't be canonicalized are taken back
@@ -693,7 +967,7 @@ mod tests {
         // half of this test's time.
         let mut deepest = root.clone();
         let mut depth = 0;
-        while std::fs::create_dir(deepest.join("a")).is_ok() {
+        while depth < limit && std::fs::create_dir(deepest.join("a")).is_ok() {
             deepest.push("a");
             depth += 1;
         }
@@ -711,7 +985,8 @@ mod tests {
         }
         let out = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "agent::serve::tests::an_archive_of_the_deepest_folder_possible_fits_a_blocking_threads_stack", "--nocapture"])
-            .env(CHILD, &root)
+            .env(DEEP_ARCHIVE, &root)
+            .env(DEEP_ARCHIVE_STACK, stack.to_string())
             .output()
             .unwrap();
         // Removed bottom up: a path this deep is too long to remove in one call.

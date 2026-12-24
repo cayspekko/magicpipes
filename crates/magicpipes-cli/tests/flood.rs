@@ -3,15 +3,15 @@
 //! may fail: an unrelated download beside the flood was cut 12 times in one run (T10, lead LR-61).
 //! So they live in a test binary of their own, which `cargo test` runs after the others have
 //! finished and before the next starts: nothing of this suite runs beside them. Keep this file
-//! to one test, or run it with `--test-threads 1`. Unix only, like `trust.rs`.
-#![cfg(unix)]
+//! to one test, or run it with `--test-threads 1`.
 
 mod common;
 
 use std::time::Duration;
 
 use common::cast::CountingApp;
-use common::flood::{deaf_app, resident_kib};
+use common::flood::deaf_app;
+use common::os::resident_kib;
 use common::{BASE, Env, Tls};
 use http::StatusCode;
 

@@ -10,7 +10,7 @@
 //!
 //! | `op` | fields | what the helper does |
 //! |---|---|---|
-//! | `hello` | | answers which way it reaches apps: `listen` (it opens their ports) or `redirect` (an nftables table) |
+//! | `hello` | | answers which way it reaches apps: `listen` (it opens their ports), `redirect` (an nftables table) or `names` (Windows: the client opens them itself, and the helper only writes names) |
 //! | `add_address` | `address` | adds the address to the loopback interface (macOS; nothing to do on Linux) |
 //! | `remove_address` | `address` | removes an address it added |
 //! | `listen` | `address`, `port`, `protocol` | opens a listening socket there and passes it back with the answer (`SCM_RIGHTS`) |
@@ -40,15 +40,18 @@ pub const MAX_LINE: usize = 64 * 1024;
 pub const MIN_OWN_PORT: u16 = 1024;
 /// The helper's nftables table, `ip` family.
 pub const NFT_TABLE: &str = "magicpipes";
-/// The helper's exit status when its standard input isn't the socket it is told things on: `sudo`
-/// didn't leave it there.
+/// The helper's exit status when its standard input isn't the socket it is told things on (`sudo`
+/// didn't leave it there), or, on Windows, when the pipe it was given isn't there.
 pub const EXIT_NO_SOCKET: i32 = 78;
-/// The helper's exit status when it isn't root.
+/// The helper's exit status when it isn't root (on Windows: has no administrator rights).
 pub const EXIT_NOT_ROOT: i32 = 77;
 /// The helper's exit status for a request line longer than [`MAX_LINE`].
 pub const EXIT_TOO_LONG: i32 = 65;
 /// The helper's exit status for a bad domain argument, or too many.
 pub const EXIT_USAGE: i32 = 64;
+/// How the name of the pipe a helper connects to starts (Windows); random letters and digits follow.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub const PIPE_PREFIX: &str = r"\\.\pipe\magicpipes-up-";
 /// The most domains approved for one server's names, and given to the helper: a server's private
 /// names may be under several (docs/PRIVATE-CLIENT.md, phase 15d).
 pub const MAX_DOMAINS: usize = 16;
@@ -79,6 +82,16 @@ pub enum Mode {
     /// The client listens at the app's address above port 1024, and the helper's nftables table
     /// leads the app's port there (Linux).
     Redirect,
+    /// The client listens at the app's address and port itself, which needs no rights there, and
+    /// the helper only writes names (Windows).
+    Names,
+}
+
+/// Whether `name` is a pipe on this computer that `magicpipes up` makes for its helper, and so
+/// never a file, a device or another computer's pipe.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn valid_pipe(name: &str) -> bool {
+    name.strip_prefix(PIPE_PREFIX).is_some_and(|rest| (16..=64).contains(&rest.len()) && rest.bytes().all(|b| b.is_ascii_alphanumeric()))
 }
 
 /// A request as it is written on the wire. Addresses are strings, so that parsing them is ours.
@@ -333,6 +346,19 @@ mod tests {
         }
         for bad in ["127.77.0.0", "127.77.255.255", "127.0.0.1", "10.0.0.1", "0.0.0.0", "127.78.0.1", "::1", "127.77.0.012", "127.77.0", " 127.77.0.10", "127.77.0.10\n"] {
             assert!(app_address(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    /// The helper connects only to a pipe on this computer with the name `up` gives its own.
+    #[test]
+    fn only_a_pipe_of_ups_own_is_the_helpers() {
+        let name = format!("{PIPE_PREFIX}{}", "aZ09".repeat(8));
+        assert!(valid_pipe(&name) && name.starts_with(r"\\.\pipe\"));
+        let other_computer = name.replacen(r"\\.\", r"\\server\", 1);
+        let longer = format!("{name}{}", "a".repeat(64));
+        let path = format!(r"{name}\..\..\C:\Windows\System32\drivers\etc\hosts");
+        for bad in ["", PIPE_PREFIX, r"C:\Windows\System32\drivers\etc\hosts", r"\\.\pipe\magicpipes-0123456789abcdef", &other_computer, &longer, &path, &format!("{name} x"), &format!("{name}\n")] {
+            assert!(!valid_pipe(bad), "{bad:?}");
         }
     }
 

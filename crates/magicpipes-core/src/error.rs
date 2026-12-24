@@ -61,6 +61,8 @@ codes! {
     Unsupported = "unsupported", http 501, exit 6;
     /// The local agent is busy with a conflicting operation.
     Busy = "busy", http 409, exit 1;
+    /// `agent install` or `uninstall`: the system wouldn't make or remove what starts the agent.
+    InstallFailed = "install_failed", http 500, exit 1;
 
     // ---- credentials -------------------------------------------------------------------------
     NotLoggedIn = "not_logged_in", http 401, exit 3;

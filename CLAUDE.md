@@ -21,8 +21,10 @@ cargo deny check
 
 - The toolchain is pinned to Rust 1.99 (workspace `rust-version`, CI, Dockerfile). Don't use
   newer language or library features.
-- `tests/e2e.rs` runs a real server, agent and apps on localhost and is Unix-only. New
-  user-visible behavior gets an e2e test; parsing and validation get unit tests next to the code.
+- `tests/e2e.rs` runs a real server, agent and apps on localhost, on Windows too (from a terminal
+  with Git on `PATH`); what differs between systems is in `tests/common/os.rs`, and a test of
+  something Windows doesn't have says so where it is left out. New user-visible behavior gets an
+  e2e test; parsing and validation get unit tests next to the code.
 - `scripts/smoke-test.sh <bin dir>` is the release smoke test (all platforms, including Windows).
   Extend it when you add a tunnel kind or CLI command.
 - Changes to sign-in, cookies, redirects or CSPs: also run the ignored e2e test
@@ -34,7 +36,8 @@ cargo deny check
 - Changes to a page: also look at it in a browser, as "UI rules" describes.
 - The code is hand-formatted at roughly 120 columns. Do not run `cargo fmt` over whole files; it
   rewrites hundreds of lines. Match the surrounding style instead.
-- CI (`.github/workflows/ci.yml`) runs the three commands above plus a Windows clippy check.
+- CI (`.github/workflows/ci.yml`) runs the three commands above, the tests and clippy on Windows
+  too, and there the two tests that need administrator rights.
   Report only results you actually ran or saw, and after pushing, look at the result: "passes
   locally" isn't CI passing.
 

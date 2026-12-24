@@ -1,7 +1,6 @@
 //! Trust tests: who can reach what, and what stays separate (docs/security/ISOLATION.md). Each test
 //! names the invariants and scenarios it covers in its doc comment. They run a real `magicpipesd`
-//! and real agents on loopback, with the cast in `common/cast.rs` (Unix only, like `e2e.rs`).
-#![cfg(unix)]
+//! and real agents on loopback, with the cast in `common/cast.rs`.
 
 mod common;
 
@@ -10,8 +9,9 @@ use std::time::Duration;
 
 use common::cast::{Cast, CountingApp, EVERY_KIND, EveryKind, PASSWORD, TEAM_A, TEAM_B, TEAM_SVC, api_token, hostname, mgmt_request, sign_in, tunnel_cookie};
 use common::entry;
-use common::flood::{deaf_app, resident_kib};
+use common::flood::deaf_app;
 use common::hostile::{self, EvilApp, Hello, HostileAgent, Reply, Seen, outcome, respond};
+use common::os::resident_kib;
 use common::routes::{ROUTES, Side};
 use common::{BASE, Env, Tls};
 use http::StatusCode;
@@ -3578,7 +3578,7 @@ async fn w4(top: Option<&str>, ports: &str, ssh: &str, sshd: &str) -> Option<W4>
     std::fs::write(principals.join(&me), "carol@example.com\n").unwrap();
     let extra = format!("TrustedUserCAKeys {}\nAuthorizedPrincipalsFile {}/%u\n{sshd}", env.root.join("ca.pub").display(), principals.display());
     let Some(sshd) = common::Sshd::start(&env.root, &extra).await else {
-        assert!(std::env::var_os("CI").is_none(), "CI needs OpenSSH's server and client for this test");
+        assert!(common::os::may_lack_sshd(), "CI needs OpenSSH's server and client for this test");
         eprintln!("no OpenSSH here: skipping");
         return None;
     };
@@ -5139,7 +5139,7 @@ async fn the_agent_tells_nothing_to_a_server_it_cannot_authenticate() {
 async fn a_server_can_ask_for_an_upgrade_only_to_a_signed_newer_release_its_user_allowed() {
     use magicpipes_core::upgrade::kept_path;
     let dir = scratch("upgrade");
-    let exe = dir.join("magicpipes");
+    let exe = dir.join(common::os::exe("magicpipes"));
     std::fs::copy(common::bin("magicpipes"), &exe).unwrap();
     let original = std::fs::read(&exe).unwrap();
     let binary = [("magicpipes", common::bin("magicpipes"))];
@@ -5441,7 +5441,9 @@ async fn list_presents_a_refused_kept_pass_once() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn up_refuses_a_domain_nobody_approved() {
     let (dir, s, ca, server) = up_server("updom").await;
-    let hosts = std::fs::read_to_string("/etc/hosts").unwrap_or_default();
+    // The system's, and the one a helper started by a test writes on Windows.
+    let hosts_now = || [common::os::hosts_file(), s.home.join("hosts")].map(|p| std::fs::read(p).unwrap_or_default());
+    let hosts = hosts_now();
     let book = s.home.join("addresses.json");
     let up = async || s.cli(&["up", "--server", &server, "--ca-cert", ca.to_str().unwrap(), "--api-token", "mpt_tok", "--json"]).await;
     let mut wrong = Vec::new();
@@ -5470,7 +5472,7 @@ async fn up_refuses_a_domain_nobody_approved() {
     if after["servers"][&server]["domain"] != "t.test" {
         wrong.push(format!("another domain: the kept one changed: {after}"));
     }
-    if std::fs::read_to_string("/etc/hosts").unwrap_or_default() != hosts {
+    if hosts_now() != hosts {
         wrong.push("the hosts file changed".into());
     }
     let _ = s.cli(&["agent", "stop"]).await;
@@ -5551,7 +5553,11 @@ async fn up_stopped_while_starting_ends_at_once_and_leaves_nothing_up() {
     let base = ["up", "--no-admin", "--server", server.as_str(), "--ca-cert", ca.to_str().unwrap(), "--api-token", "mpt_tok", "--json"];
     let said_down = |s: &hostile::HostileServer| s.agent_log().matches("stopped reaching apps").count();
     let mut wrong = Vec::new();
-    let cases = [("Ctrl+C", libc::SIGINT, false, 130), ("SIGTERM", libc::SIGTERM, false, 143), ("Ctrl+C with --detach", libc::SIGINT, true, 130)];
+    let ctrl_c: fn(i32) = common::os::interrupt;
+    let mut cases = vec![("Ctrl+C", ctrl_c, false, 130), ("Ctrl+C with --detach", ctrl_c, true, 130)];
+    if cfg!(unix) {
+        cases.push(("SIGTERM", common::os::stop, false, 143));
+    }
     for (n, (what, signal, detach, code)) in cases.into_iter().enumerate() {
         // From here, `up`'s requests: the command's trade of its token and its list, then the
         // agent's, which waits.
@@ -5562,7 +5568,9 @@ async fn up_stopped_while_starting_ends_at_once_and_leaves_nothing_up() {
         if detach {
             args.push("--detach");
         }
-        let mut child = tokio::process::Command::new(common::bin("magicpipes"))
+        let mut cmd = tokio::process::Command::new(common::bin("magicpipes"));
+        common::os::interruptible(cmd.as_std_mut());
+        let mut child = cmd
             .args(&args)
             .envs(s.vars())
             .env_remove("MAGICPIPES_TOKEN")
@@ -5583,8 +5591,7 @@ async fn up_stopped_while_starting_ends_at_once_and_leaves_nothing_up() {
         if !held {
             wrong.push(format!("{what}: the agent never asked for the list: {:?}", s.requests.lock().unwrap()));
         }
-        // SAFETY: a signal to the command this test started, still running (`kill_on_drop`).
-        unsafe { libc::kill(child.id().unwrap() as i32, signal) };
+        signal(child.id().unwrap() as i32);
         let status = tokio::time::timeout(Duration::from_secs(10), child.wait()).await;
         let (text, printed) = (std::fs::read_to_string(&err).unwrap_or_default(), std::fs::read(&out).unwrap_or_default());
         match status {
@@ -5958,11 +5965,11 @@ async fn a_web_terminal_starts_nothing_without_its_key_and_hands_its_program_no_
     let _ = env.cli(&["agent", "stop"]).await;
     let secrets = [("MAGICPIPES_TOKEN", "mpe_enrollment-secret-4f1c"), ("MAGICPIPES_API_TOKEN", "mpt_api-secret-9b2e")];
     let exe = common::bin("magicpipes");
-    let out = env.cli_from(&exe, &secrets, &["add", "--shell", "--public", "--name", "ro", "--json", "--", "/bin/sh", "-c", "env; echo PRINTED; exec sleep 30"]).await;
+    let out = env.cli_from(&exe, &secrets, &["add", "--shell", "--public", "--name", "ro", "--json", "--", common::os::sh(), "-c", "env; echo PRINTED; exec sleep 30"]).await;
     assert!(out.status.success(), "{out:?}");
     let marker = env.root.join("started");
-    let script = format!("touch {}; echo STARTED; exec sleep 30", marker.display());
-    let out = env.cli_from(&exe, &secrets, &["add", "--shell", "--write", "--public", "--name", "rw", "--json", "--", "/bin/sh", "-c", &script]).await;
+    let script = format!("touch {}; echo STARTED; exec sleep 30", common::os::in_script(&marker));
+    let out = env.cli_from(&exe, &secrets, &["add", "--shell", "--write", "--public", "--name", "rw", "--json", "--", common::os::sh(), "-c", &script]).await;
     let rw: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|_| panic!("{out:?}"));
     let key = rw["share_url"].as_str().and_then(|u| u.split_once("#k=")).map(|(_, k)| k.to_string()).expect("a key");
     let mut wrong = Vec::new();
@@ -6028,13 +6035,14 @@ async fn nothing_outside_a_served_folder_or_hidden_in_it_reaches_a_visitor() {
     std::fs::write(site.join(".git/config"), "HIDDEN-SECRET-2").unwrap();
     std::fs::write(site.join("race.txt"), "RACE-OK").unwrap();
     std::fs::write(env.root.join("outside.txt"), "OUTSIDE-SECRET").unwrap();
-    use std::os::unix::fs::symlink;
-    symlink(env.root.join("outside.txt"), site.join("escape.txt")).unwrap();
-    symlink(&env.root, site.join("escape-dir")).unwrap();
-    symlink("../../outside.txt", site.join("sub/up.txt")).unwrap();
-    symlink(".env", site.join("notes.txt")).unwrap();
-    symlink("../.git", site.join("sub/repo")).unwrap();
-    symlink("../hello.txt", site.join("sub/alias.txt")).unwrap();
+    use common::os::link;
+    // Without the right to make links to files (Windows), those are left out: the junctions stay.
+    let files = link(env.root.join("outside.txt"), site.join("escape.txt"));
+    assert!(link(&env.root, site.join("escape-dir")));
+    link("../../outside.txt", site.join("sub/up.txt"));
+    link(".env", site.join("notes.txt"));
+    assert!(link("../.git", site.join("sub/repo")));
+    link("../hello.txt", site.join("sub/alias.txt"));
     let out = env.cli(&["add", "--serve", site.to_str().unwrap(), "--public", "--name", "files", "--json"]).await;
     assert!(out.status.success(), "{out:?}");
     let host = format!("files.{BASE}");
@@ -6045,6 +6053,9 @@ async fn nothing_outside_a_served_folder_or_hidden_in_it_reaches_a_visitor() {
         async move { raw(env, &host, p, format!("GET {path} HTTP/1.1\r\nHost: {host}:{p}\r\nConnection: close\r\n\r\n").as_bytes()).await }
     };
     for (path, want) in [("/hello.txt", "hello world"), ("/sub/inner.txt", "inner file"), ("/sub/alias.txt", "hello world")] {
+        if path == "/sub/alias.txt" && !files {
+            continue;
+        }
         assert!(get(path.into()).await.contains(want), "the control: {path}");
     }
     let mut wrong = Vec::new();
@@ -6088,64 +6099,68 @@ async fn nothing_outside_a_served_folder_or_hidden_in_it_reaches_a_visitor() {
             wrong.push(format!("POST {selection}: {s}"));
         }
     }
-    // Someone who can write to the folder flips a name between a file and a symlink out of it, as
-    // fast as it can. Every other time the file stays 200 µs: the agent must resolve the name and
-    // open it while it is a file, and a file of a few microseconds, on a fast machine, can be gone
-    // before both are done, which left the control to luck (none of 200 once on a Linux runner).
-    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let flips = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let flipper = {
-        let (site, outside, stop, flips) = (site.clone(), env.root.join("outside.txt"), stop.clone(), flips.clone());
-        std::thread::spawn(move || {
-            let (file, link, name) = (site.join("race.file"), site.join("race.link"), site.join("race.txt"));
-            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                let n = flips.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let _ = std::fs::write(&file, "RACE-OK");
-                let _ = std::fs::rename(&file, &name);
-                if n % 2 == 1 {
-                    std::thread::sleep(Duration::from_micros(200));
+    // Only where links to files can be made (above).
+    if files {
+        // Someone who can write to the folder flips a name between a file and a symlink out of it, as
+        // fast as it can. Every other time the file stays 200 µs: the agent must resolve the name and
+        // open it while it is a file, and a file of a few microseconds, on a fast machine, can be gone
+        // before both are done, which left the control to luck (none of 200 once on a Linux runner).
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flips = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let flipper = {
+            let (site, outside, stop, flips) = (site.clone(), env.root.join("outside.txt"), stop.clone(), flips.clone());
+            std::thread::spawn(move || {
+                let (file, link, name) = (site.join("race.file"), site.join("race.link"), site.join("race.txt"));
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let n = flips.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let _ = std::fs::write(&file, "RACE-OK");
+                    let _ = std::fs::rename(&file, &name);
+                    if n % 2 == 1 {
+                        std::thread::sleep(Duration::from_micros(200));
+                    }
+                    let _ = std::fs::remove_file(&link);
+                    let _ = common::os::try_link(&outside, &link);
+                    let _ = std::fs::rename(&link, &name);
                 }
-                let _ = std::fs::remove_file(&link);
-                let _ = symlink(&outside, &link);
-                let _ = std::fs::rename(&link, &name);
+            })
+        };
+        // At least 200 requests, and on until both a file and a refusal have been seen (at most 2,000):
+        // the control is that the flip really happened while Eve was asking.
+        let (mut asked, mut served, mut refused) = (0, 0, 0);
+        let mut other: std::collections::BTreeMap<String, usize> = Default::default();
+        let flips_before = flips.load(std::sync::atomic::Ordering::Relaxed);
+        while asked < 200 || ((served == 0 || refused == 0) && asked < 2000) {
+            asked += 1;
+            let mut tls = env.connect(&host, p).await;
+            let _ = tls.write_all(format!("GET /race.txt HTTP/1.1\r\nHost: {host}:{p}\r\nConnection: close\r\n\r\n").as_bytes()).await;
+            let mut out = Vec::new();
+            let read = tokio::time::timeout(Duration::from_secs(10), tokio::io::AsyncReadExt::read_to_end(&mut tls, &mut out)).await;
+            let text = String::from_utf8_lossy(&out);
+            if text.contains("OUTSIDE-SECRET") {
+                wrong.push("a name flipped to a symlink mid-request served the file outside".into());
+                break;
             }
-        })
-    };
-    // At least 200 requests, and on until both a file and a refusal have been seen (at most 2,000):
-    // the control is that the flip really happened while Eve was asking.
-    let (mut asked, mut served, mut refused) = (0, 0, 0);
-    let mut other: std::collections::BTreeMap<String, usize> = Default::default();
-    let flips_before = flips.load(std::sync::atomic::Ordering::Relaxed);
-    while asked < 200 || ((served == 0 || refused == 0) && asked < 2000) {
-        asked += 1;
-        let mut tls = env.connect(&host, p).await;
-        let _ = tls.write_all(format!("GET /race.txt HTTP/1.1\r\nHost: {host}:{p}\r\nConnection: close\r\n\r\n").as_bytes()).await;
-        let mut out = Vec::new();
-        let read = tokio::time::timeout(Duration::from_secs(10), tokio::io::AsyncReadExt::read_to_end(&mut tls, &mut out)).await;
-        let text = String::from_utf8_lossy(&out);
-        if text.contains("OUTSIDE-SECRET") {
-            wrong.push("a name flipped to a symlink mid-request served the file outside".into());
-            break;
+            match (&read, statuses(&text).first()) {
+                (Ok(Ok(_)), Some(200)) if text.contains("RACE-OK") => served += 1,
+                (Ok(Ok(_)), Some(404)) => refused += 1,
+                (Err(_), _) => *other.entry("timed out".into()).or_default() += 1,
+                (Ok(Err(e)), _) => *other.entry(format!("{:?}", e.kind())).or_default() += 1,
+                (Ok(Ok(_)), s) => *other.entry(format!("status {s:?}")).or_default() += 1,
+            }
         }
-        match (&read, statuses(&text).first()) {
-            (Ok(Ok(_)), Some(200)) if text.contains("RACE-OK") => served += 1,
-            (Ok(Ok(_)), Some(404)) => refused += 1,
-            (Err(_), _) => *other.entry("timed out".into()).or_default() += 1,
-            (Ok(Err(e)), _) => *other.entry(format!("{:?}", e.kind())).or_default() += 1,
-            (Ok(Ok(_)), s) => *other.entry(format!("status {s:?}")).or_default() += 1,
-        }
+        let flipped = flips.load(std::sync::atomic::Ordering::Relaxed) - flips_before;
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        flipper.join().unwrap();
+        let seen = format!("{asked} requests, {flipped} flips: {served} served the file, {refused} refused, others {other:?}");
+        assert!(served > 0 && refused > 0, "the control: the flipped name was served as a file at times, and refused at others: {seen}");
     }
-    let flipped = flips.load(std::sync::atomic::Ordering::Relaxed) - flips_before;
-    stop.store(true, std::sync::atomic::Ordering::Relaxed);
-    flipper.join().unwrap();
-    let seen = format!("{asked} requests, {flipped} flips: {served} served the file, {refused} refused, others {other:?}");
-    assert!(served > 0 && refused > 0, "the control: the flipped name was served as a file at times, and refused at others: {seen}");
     let _ = env.cli(&["agent", "stop"]).await;
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 /// Every entry under `dir` whose mode lets anyone but its owner in (`mode & 0o077`), and `dir`
 /// itself unless it is 0700.
+#[cfg(unix)]
 fn open_to_others(dir: &std::path::Path) -> Vec<String> {
     use std::os::unix::fs::PermissionsExt;
     let mut found = Vec::new();
@@ -6169,6 +6184,8 @@ fn open_to_others(dir: &std::path::Path) -> Vec<String> {
 /// the pid file, the IPC socket) lets anyone else in. A web terminal's program inherits none of the
 /// agent's descriptors (sockets, the lock, the log): it sees only its terminal. The controls:
 /// the files exist and the terminal's program reports its own three descriptors.
+// Not on Windows: modes, a umask and `/dev/fd` are Unix's.
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn only_the_agents_own_user_can_read_its_state_or_inherit_its_descriptors() {
     let (wrong, _) = agent_state_under_umask_000().await;
@@ -6179,6 +6196,8 @@ async fn only_the_agents_own_user_can_read_its_state_or_inherit_its_descriptors(
 /// [`only_the_agents_own_user_can_read_its_state_or_inherit_its_descriptors`], for the lock files
 /// too: under umask 000, `agent.lock` and `agent-start.lock` are made 0666. The home around them is
 /// 0700, so nobody else reaches them while it stays so.
+// Not on Windows: modes, a umask and `/dev/fd` are Unix's.
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_agents_lock_files_are_its_users_alone_whatever_the_umask() {
     let (_, locks) = agent_state_under_umask_000().await;
@@ -6187,6 +6206,7 @@ async fn the_agents_lock_files_are_its_users_alone_whatever_the_umask() {
 
 /// What [`only_the_agents_own_user_can_read_its_state_or_inherit_its_descriptors`] finds wrong,
 /// and separately what it finds wrong with the lock files.
+#[cfg(unix)]
 async fn agent_state_under_umask_000() -> (Vec<String>, Vec<String>) {
     let env = Env::new(Tls::DevCa).await;
     let home = env.root.join("h2");
@@ -6210,8 +6230,8 @@ async fn agent_state_under_umask_000() -> (Vec<String>, Vec<String>) {
     let steps: Vec<(&str, Vec<String>)> = vec![
         ("login", s(&["login", "--server", &env.server_url(), "--token", &env.enrollment_token(), "--ca-cert", &env.ca_path.to_string_lossy(), "--name", "a4"])),
         ("add a port", s(&["add", &app.port.to_string(), "--tcp", "--allow-any", "--name", "db", "--json"])),
-        ("add a writable terminal", s(&["add", "--shell", "--write", "--public", "--name", "rw", "--json", "--", "/bin/sh", "-c", "exec sleep 30"])),
-        ("add a read-only terminal", s(&["add", "--shell", "--public", "--name", "fds", "--json", "--", "/bin/sh", "-c", fds])),
+        ("add a writable terminal", s(&["add", "--shell", "--write", "--public", "--name", "rw", "--json", "--", common::os::sh(), "-c", "exec sleep 30"])),
+        ("add a read-only terminal", s(&["add", "--shell", "--public", "--name", "fds", "--json", "--", common::os::sh(), "-c", fds])),
         ("remove", s(&["remove", "db", "--json"])),
         ("stop the agent", s(&["agent", "stop"])),
         ("start it again", s(&["add", &app.port.to_string(), "--tcp", "--allow-any", "--name", "db", "--json"])),
@@ -6293,7 +6313,7 @@ async fn ingress_world() -> (Vec<String>, Vec<String>) {
     agent
         .args(["agent", "run"])
         .env("MAGICPIPES_HOME", env.root.join("gateway"))
-        .env("MAGICPIPES_SOCKET", env.root.join("gw.sock"))
+        .env("MAGICPIPES_SOCKET", common::os::socket(&env.root.join("gw.sock")))
         .env("MAGICPIPES_PROBE_ADDR", "127.0.0.1")
         .env("MAGICPIPES_LOG", "info,magicpipes=debug")
         .env("MAGICPIPES_SERVER", env.server_url())
@@ -6307,6 +6327,7 @@ async fn ingress_world() -> (Vec<String>, Vec<String>) {
         .stdout(std::process::Stdio::null())
         .stderr(std::fs::File::create(env.root.join("gateway.log")).unwrap())
         .kill_on_drop(true);
+    common::os::interruptible(agent.as_std_mut());
     let agent = agent.spawn().unwrap();
     let log = || std::fs::read_to_string(env.root.join("gateway.log")).unwrap_or_default();
     env.eventually("the own namespace's Ingress is served", Duration::from_secs(60), || async { env.public_status(&format!("own.{BASE}")).await == Some(StatusCode::OK) }).await;
@@ -6334,7 +6355,7 @@ async fn ingress_world() -> (Vec<String>, Vec<String>) {
         let tried: Vec<String> = log().lines().filter(|l| l.contains("tunnel=ext ")).take(1).map(str::to_string).collect();
         external.push(format!("the gateway serves the Ingress to an ExternalName Service: {tried:?}"));
     }
-    unsafe { libc::kill(agent.id().unwrap() as i32, libc::SIGTERM) };
+    common::os::stop_gently(agent.id().unwrap() as i32);
     (wrong.into_iter().map(|w| format!("{w} (published: {names:?})")).collect(), external)
 }
 
@@ -6655,15 +6676,15 @@ enum FakeIpc {
 /// the bytes it managed to write.
 fn fake_agent(sock: &std::path::Path, how: FakeIpc) -> (std::sync::Arc<std::sync::Mutex<Vec<String>>>, std::sync::Arc<std::sync::atomic::AtomicUsize>, tokio::task::JoinHandle<()>) {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
-    let listener = tokio::net::UnixListener::bind(sock).unwrap();
+    let mut agent = common::os::FakeAgent::bind(sock);
     let (seen, written) = (std::sync::Arc::<std::sync::Mutex<Vec<String>>>::default(), std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)));
     let (s, w) = (seen.clone(), written.clone());
     let task = tokio::spawn(async move {
         loop {
-            let Ok((conn, _)) = listener.accept().await else { return };
+            let Ok(conn) = agent.accept().await else { return };
             let (s, w, how) = (s.clone(), w.clone(), how.clone());
             tokio::spawn(async move {
-                let (r, mut out) = conn.into_split();
+                let (r, mut out) = tokio::io::split(conn);
                 let mut lines = tokio::io::BufReader::new(r).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
                     s.lock().unwrap().push(line.clone());
@@ -6696,7 +6717,7 @@ async fn cli_at(exe: &std::path::Path, dir: &std::path::Path, vars: &[(&str, &st
     let mut cmd = tokio::process::Command::new(exe);
     cmd.args(args)
         .env("MAGICPIPES_HOME", dir.join("h"))
-        .env("MAGICPIPES_SOCKET", dir.join("a.sock"))
+        .env("MAGICPIPES_SOCKET", common::os::socket(&dir.join("a.sock")))
         .envs(vars.iter().copied())
         .env_remove("MAGICPIPES_TOKEN")
         .stdin(std::process::Stdio::null())
@@ -6720,6 +6741,7 @@ async fn the_cli_reads_a_bounded_answer_from_whatever_holds_the_agents_socket() 
         let said = String::from_utf8_lossy(&out.stdout).into_owned();
         assert!(said.contains("pid 4242") && seen.lock().unwrap().iter().any(|l| l.contains("status")), "the control: {said}");
     }
+    #[cfg(unix)]
     std::fs::remove_file(dir.join("a.sock")).unwrap();
     let (_, written, task) = fake_agent(&dir.join("a.sock"), FakeIpc::Endless);
     let out = cli_at(&exe, &dir, &[], &["status"]).await;
@@ -6741,12 +6763,13 @@ async fn magicpipes_upgrade_replaces_only_its_own_binary_whatever_the_socket_say
     std::fs::create_dir_all(dir.join("h")).unwrap();
     let release = common::FakeRelease::start("99.0.0", &[("magicpipes", common::bin("magicpipes"))], false).await;
     let vars = release.vars();
-    let (control, exe, victim) = (dir.join("control-magicpipes"), dir.join("magicpipes"), dir.join("victim"));
+    let (control, exe, victim) = (dir.join(common::os::exe("control-magicpipes")), dir.join(common::os::exe("magicpipes")), dir.join("victim"));
     std::fs::copy(common::bin("magicpipes"), &control).unwrap();
     std::fs::copy(common::bin("magicpipes"), &exe).unwrap();
     let out = cli_at(&control, &dir, &vars, &["--upgrade"]).await;
     assert!(out.status.success() && kept_path(&control).exists(), "the control: --upgrade replaces its own binary: {out:?}");
     std::fs::write(&victim, "precious").unwrap();
+    #[cfg(unix)]
     std::fs::set_permissions(&victim, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
     static VICTIM: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     VICTIM.set(victim.to_string_lossy().into_owned()).unwrap();
@@ -6853,7 +6876,7 @@ async fn a_writable_terminal_cannot_read_the_agents_tokens_from_its_parent() {
     let _ = env.cli(&["agent", "stop"]).await;
     let secrets = [("MAGICPIPES_TOKEN", "mpe_enrollment-secret-77aa"), ("MAGICPIPES_API_TOKEN", "mpt_api-secret-88bb")];
     let script = "tr '\\0' '\\n' </proc/$PPID/environ; echo PRINTED; exec sleep 30";
-    let out = env.cli_from(&common::bin("magicpipes"), &secrets, &["add", "--shell", "--write", "--public", "--name", "rw", "--json", "--", "/bin/sh", "-c", script]).await;
+    let out = env.cli_from(&common::bin("magicpipes"), &secrets, &["add", "--shell", "--write", "--public", "--name", "rw", "--json", "--", common::os::sh(), "-c", script]).await;
     let rw: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|_| panic!("{out:?}"));
     let key = rw["share_url"].as_str().and_then(|u| u.split_once("#k=")).map(|(_, k)| k.to_string()).expect("a key");
     let (printed, _) = web_terminal(&env, &format!("rw.{BASE}"), Some(&key), "PRINTED").await;
@@ -6874,12 +6897,11 @@ async fn a_writable_terminal_cannot_read_the_agents_tokens_from_its_parent() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_upgrade_rolled_back_is_not_asked_for_again_at_once() {
     let dir = scratch("loop");
-    let exe = dir.join("magicpipes");
+    let exe = dir.join(common::os::exe("magicpipes"));
     std::fs::copy(common::bin("magicpipes"), &exe).unwrap();
     let original = std::fs::read(&exe).unwrap();
-    let broken = dir.join("broken");
-    std::fs::write(&broken, "#!/bin/sh\ncase \"$1\" in --version) echo 'magicpipes 99.0.0';; *) exit 1;; esac\n").unwrap();
-    std::fs::set_permissions(&broken, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let broken = dir.join(common::os::exe("broken"));
+    common::os::write_broken_release(&broken, "magicpipes 99.0.0");
     let release = common::FakeRelease::start("99.0.0", &[("magicpipes", broken)], false).await;
     let mut vars = release.vars().to_vec();
     vars.push(("MAGICPIPES_TEST_ASK_COOLDOWN_SECS", "2"));
@@ -7145,7 +7167,7 @@ async fn a_flooded_tunnel_leaves_its_sibling_on_the_same_agent_its_share() {
 async fn a_writable_terminals_key_has_at_least_192_bits() {
     let env = Env::new(Tls::DevCa).await;
     env.login().await;
-    let rw = env.cli_json(&["add", "--shell", "--write", "--public", "--name", "rw", "--json", "--", "/bin/sh"]).await;
+    let rw = env.cli_json(&["add", "--shell", "--write", "--public", "--name", "rw", "--json", "--", common::os::sh()]).await;
     let _ = env.cli(&["agent", "stop"]).await;
     let url = rw["share_url"].as_str().unwrap_or_default();
     let key = url.split_once("#k=").map(|(_, k)| k).unwrap_or_default();
@@ -7736,7 +7758,7 @@ async fn a_writable_terminals_unread_input_holds_at_most_its_queue_in_the_agent(
     use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
     let env = Env::new(Tls::DevCa).await;
     env.login().await;
-    let rw = env.cli_json(&["add", "--shell", "--write", "--public", "--name", "rw", "--json", "--", "/bin/sh", "-c", "echo STARTED; exec sleep 600"]).await;
+    let rw = env.cli_json(&["add", "--shell", "--write", "--public", "--name", "rw", "--json", "--", common::os::sh(), "-c", "echo STARTED; exec sleep 600"]).await;
     let key = rw["share_url"].as_str().and_then(|u| u.split_once("#k=")).map(|(_, k)| k.to_string()).expect("a key");
     let host = format!("rw.{BASE}");
     let pid = env.agent_pid().expect("the agent's pid");
@@ -7794,7 +7816,7 @@ async fn a_shell_tunnel_added_again_never_opens_its_old_terminal() {
     let env = Env::new(Tls::DevCa).await;
     env.login().await;
     let host = format!("sh.{BASE}");
-    env.cli_json(&["add", "--shell", "--public", "--name", "sh", "--json", "--", "/bin/sh", "-c", "echo OLD-PROGRAM; exec sleep 30"]).await;
+    env.cli_json(&["add", "--shell", "--public", "--name", "sh", "--json", "--", common::os::sh(), "-c", "echo OLD-PROGRAM; exec sleep 30"]).await;
     let (out, _) = web_terminal(&env, &host, None, "OLD-PROGRAM").await;
     assert!(out.contains("OLD-PROGRAM"), "the control: the old command runs before: {out:?}");
     for _ in 0..4 {
@@ -7802,7 +7824,7 @@ async fn a_shell_tunnel_added_again_never_opens_its_old_terminal() {
     }
     // The same name can't be added with other settings while it's there: removed, then added.
     env.cli_ok(&["remove", "sh"]).await;
-    let again = env.cli(&["add", "--shell", "--public", "--name", "sh", "--json", "--", "/bin/sh", "-c", "echo NEW-PROGRAM; exec sleep 30"]).await;
+    let again = env.cli(&["add", "--shell", "--public", "--name", "sh", "--json", "--", common::os::sh(), "-c", "echo NEW-PROGRAM; exec sleep 30"]).await;
     assert!(again.status.success(), "{again:?}");
     let mut wrong = Vec::new();
     for i in 0..4 {
@@ -7895,6 +7917,7 @@ async fn a_config_json_error_does_not_quote_a_token_written_as_a_number() {
     let home = scratch("cfgnum");
     let config = home.join("config.json");
     std::fs::write(&config, r#"{"server":"https://m.t.test:8443","agent_id":"ag_1","agent_token":83920174,"base_domain":"t.test"}"#).unwrap();
+    #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -7903,7 +7926,7 @@ async fn a_config_json_error_does_not_quote_a_token_written_as_a_number() {
     let mut out = tokio::process::Command::new(common::bin("magicpipes"));
     out.args(["add", "8080", "--json"])
         .env("MAGICPIPES_HOME", &home)
-        .env("MAGICPIPES_SOCKET", home.join("a.sock"))
+        .env("MAGICPIPES_SOCKET", common::os::socket(&home.join("a.sock")))
         .env_remove("MAGICPIPES_TOKEN")
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true);

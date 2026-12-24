@@ -1,11 +1,5 @@
-//! Applications and measurements for the tests that fill buffers on purpose (`trust.rs` and
+//! Applications for the tests that fill buffers on purpose (`trust.rs` and
 //! `flood.rs`).
-
-/// The server's resident size, in KiB, as `ps` reports it.
-pub fn resident_kib(pid: i32) -> u64 {
-    let out = super::finished_blocking(std::process::Command::new("ps").args(["-o", "rss=", "-p", &pid.to_string()])).expect("ps");
-    String::from_utf8_lossy(&out.stdout).trim().parse().unwrap_or_else(|_| panic!("ps said {:?}", String::from_utf8_lossy(&out.stdout)))
-}
 
 /// An application that answers every request's head at once and never reads its body: with
 /// `writes`, a body that never ends, as fast as it is taken (as `trust.rs`'s `firehose`); without, nothing

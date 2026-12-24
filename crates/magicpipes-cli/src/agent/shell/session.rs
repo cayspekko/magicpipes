@@ -278,9 +278,20 @@ struct Pty {
 
 impl Pty {
     fn spawn(term: &Terminal, size: PtySize) -> anyhow::Result<Self> {
+        // A terminal tunnel kept from before it was installed without them.
+        if !super::allowed() {
+            anyhow::bail!("terminals are off for the system agent");
+        }
         let pair = native_pty_system().openpty(size)?;
         let mut cmd = CommandBuilder::from_argv(term.command.iter().map(OsString::from).collect());
         cmd.cwd(&term.cwd);
+        if cfg!(windows) {
+            // portable-pty puts the registry's variables over the agent's, `PATH` too, where
+            // `check` found the program.
+            for (name, value) in std::env::vars_os() {
+                cmd.env(name, value);
+            }
+        }
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
         for var in crate::platform::SECRET_VARS {
@@ -295,7 +306,21 @@ impl Pty {
         let mut writer = pair.master.take_writer()?;
 
         let (out_tx, output) = mpsc::channel::<Vec<u8>>(32);
+        let (input, mut in_rx) = mpsc::channel::<Vec<u8>>(256);
+        let answers = input.clone();
         std::thread::Builder::new().name("pty-read".into()).spawn(move || {
+            // Answered here, and kept from the viewer, whose own answer would reach the program.
+            if let Some((ask, answer)) = crate::platform::PTY_ASKS {
+                let mut first = vec![0u8; ask.len()];
+                if reader.read_exact(&mut first).is_err() {
+                    return;
+                }
+                let passed_on = if first == ask { answers.try_send(answer.to_vec()).is_ok() } else { out_tx.blocking_send(first).is_ok() };
+                if !passed_on {
+                    return;
+                }
+            }
+            drop(answers);
             let mut buf = vec![0u8; 16 * 1024];
             loop {
                 match reader.read(&mut buf) {
@@ -308,7 +333,6 @@ impl Pty {
                 }
             }
         })?;
-        let (input, mut in_rx) = mpsc::channel::<Vec<u8>>(256);
         std::thread::Builder::new().name("pty-write".into()).spawn(move || {
             while let Some(data) = in_rx.blocking_recv() {
                 if writer.write_all(&data).and_then(|()| writer.flush()).is_err() {

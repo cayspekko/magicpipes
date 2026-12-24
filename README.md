@@ -64,11 +64,21 @@ Prebuilt archives are attached to each
 | Linux ARM64 (static) | `magicpipes-v<version>-aarch64-unknown-linux-musl.tar.gz` |
 
 **On Windows, run the agent only on a machine where you trust every local user account.** On macOS
-and Linux the agent is protected from other users of the same machine; on Windows it isn't yet:
-another local user can answer the `magicpipes` command in the agent's place, and can change what a
-served folder serves if they can write to it. That includes an API token given to `magicpipes up`
-(`--api-token`, `--api-token-file`, `MAGICPIPES_API_TOKEN`): it goes to whatever answers as the
-agent, so such a user could take it. Signing in through the browser sends no secret to the agent.
+and Linux the agent is protected from other users of the same machine. On Windows the same
+protections are now there, and none of them has been tried with a second account, so the advice
+stands until someone has:
+
+- A served folder serves nothing from outside itself, whatever links someone who can write to it
+  puts there.
+- The agent's state folder (`.magicpipes` in your profile, or `MAGICPIPES_HOME`) is made for your
+  account, the system and administrators only, and one that is there already is closed the same
+  way. Where that can't be done (a drive without permissions, a folder that is another account's),
+  commands refuse to use it and say so: set `MAGICPIPES_HOME` to a folder of your own.
+- The agent's pipe admits those same three and nobody else, and a command looks at who made the
+  pipe it found and sends nothing to one another account made. That matters most for an API token
+  given to `magicpipes up` (`--api-token`, `--api-token-file`, `MAGICPIPES_API_TOKEN`), which goes
+  to the agent; signing in through the browser sends it no secret.
+
 A Windows machine that only you use is not affected.
 
 Or build from source:
@@ -1017,8 +1027,8 @@ connection made with the person's pass, as for a private port; the agent ends no
 certificate. With administrator rights it gets its name, `https://wiki.home.example`, at port 443,
 and port 80 of that address answers on the computer itself with a redirect to the same path at
 `https://` (it never goes to the server, and the redirect names the website's hostname from the
-server's list, never the `Host` the request sent). Without names (`up --no-admin`, and on
-Windows), it still gets its address and a port of its own, but a browser can't open it there: it
+server's list, never the `Host` the request sent). Without names (`up --no-admin` or
+`--no-names`), it still gets its address and a port, but a browser can't open it there: it
 needs its name for TLS and its cookies, so `up` and `list` say "needs its name: run up without
 --no-admin, or tell your program the name", and `--json` has `"needs_name": true`; a program told
 the name (`curl --connect-to wiki.home.example:443:127.77.0.5:49152 https://wiki.home.example/`)
@@ -1116,6 +1126,10 @@ magicpipes agent stop               # tunnels stay registered and resume on next
 magicpipes agent start
 magicpipes agent run                # foreground (systemd, launchd, containers, debugging)
 magicpipes agent logs [-f]
+magicpipes agent install            # Windows: start the agent each time you sign in
+magicpipes agent uninstall
+magicpipes agent install --system   # Windows, as administrator: an agent that starts with the computer
+magicpipes --system add 8080 --name shop --public   # any command, for that agent
 ```
 
 Some names are reserved (`invalid_name`): the server's own (`admin`, `manage`, `www`, `api`, ...)
@@ -1158,8 +1172,7 @@ Checking directory...         ✓
   listed, served or archived. Symlinks are followed only if they stay inside the served
   directory (folder symlinks are not followed into archives).
   The check and the read can't be separated: someone who can write to the directory can't swap a
-  file for a symlink at the right moment to leave it (on Windows, only the last part of the path is
-  protected this way).
+  file for a symlink at the right moment to leave it (on Windows since 0.5.0).
 * **Pages can't run scripts unless you say so.** HTML, SVG and XML files open with scripts and
   forms turned off, so a file in a shared folder can't read the rest of it with a visitor's session
   and send it elsewhere. Their own styles and images still load. For a web app or a site you trust,
@@ -1518,8 +1531,8 @@ Tunnel active in background. Private: only you, people with dev can reach it, at
 ```
 
 `magicpipes up` reaches every app you may open from your computer, each at an address of its own
-and, with administrator rights, at its usual port and under its name (macOS and Linux; on Windows,
-only `--no-admin` for now): the private TCP and UDP tunnels, private websites, SSH machines and
+and, with administrator rights, at its usual port and under its name (on Windows only the name
+needs them): the private TCP and UDP tunnels, private websites, SSH machines and
 remote desktops shared with you, whoever published them. The server says which those are, their
 ports, and the name of each: under the server's domain, or under a [private
 name](#your-own-hostnames) such as `db.home.example`. That is the list the Apps page shows. The
@@ -1574,11 +1587,21 @@ ssh nas.t.example.com                   # an SSH machine, with your key on your 
   `--no-names` keeps the addresses and usual ports but writes no names.
 * **Without administrator rights** (`--no-admin`, for containers, CI and scripts): no names, no
   domain to approve, and each app at its own port above 1024, on its own address on Linux and on
-  `127.0.0.1` on macOS (where other loopback addresses need administrator rights) and Windows. The
-  list says where each is.
-* **On Windows** `up` works only with `--no-admin`, attached or `--detach`, and `down` with it:
-  names and usual ports aren't there yet, and `up` without `--no-admin` says so (`unsupported`)
-  rather than going without them. An API token given to `up` there is exposed to other local
+  `127.0.0.1` on macOS (where other loopback addresses need administrator rights). The list says
+  where each is.
+* **On Windows** only the names need administrator rights: an ordinary user may listen on each
+  app's address and at its usual port there, so the agent opens those itself. For the names, `up`
+  has Windows ask whether magicpipes may make changes to the computer (User Account Control; the
+  program isn't signed, so Windows shows an unknown publisher). The helper that starts then only
+  writes the marked block in `C:\Windows\System32\drivers\etc\hosts`, and takes it out again
+  as above; answering No ends `up` with `admin_unavailable`. `up --no-names` asks nothing and
+  needs no administrator rights there: addresses and usual ports, without names. An app whose
+  port Windows itself holds on every address and doesn't share (135 and 445 where this was tried)
+  is at its own port, without a name, and `up` says so. A block left behind (the computer lost
+  power) is cleared by the next `up` that makes names, or by `magicpipes down`, which then asks at
+  the same prompt.
+  An agent still running from 0.4.0 or before can't do this and `up` says so (`agent_outdated`):
+  `magicpipes agent stop`, then `up` again. An API token given to `up` there is exposed to other local
   users (see the Windows warning under "Get the binaries"); signing in through the browser isn't.
 * **`--json`** prints one line, then keeps running:
   `{"server", "domain", "domains", "signed_in", "as", "apps": [{"name", "kind", "address", "port",
@@ -1643,7 +1666,7 @@ ssh nas.t.example.com                   # an SSH machine, with your key on your 
   this computer can use the apps' addresses, as yours (as with `ssh -L`). Two accounts on one
   computer running `up` at the same time take each other's names and addresses away. Once
   disconnected, a name means what it meant before: `db.t.example.com` resolves on the internet to
-  the server again. On macOS, a port an app doesn't use answers with this computer's own programs
+  the server again. On macOS and Windows, a port an app doesn't use answers with this computer's own programs
   that listen on every address (`ssh db.t.example.com` reaches this Mac's own sshd if Remote Login
   is on); on Linux, the redirect table refuses those ports at once (a TCP connection is reset, and
   sending a UDP datagram fails). Programs that ask a DNS server directly (`dig`, `nslookup`) don't
@@ -1709,7 +1732,7 @@ A tunnel whose certificate comes from one of the server's own certificate author
 `"protected"` or `"private"`, as [Public, protected and private](#public-protected-and-private)
 says; in 0.3.0 and earlier a protected tunnel read `"private"`. A website reached only through `up` also
 has `"up_only": true`. In `up --json` and under `up` in `list --json`, a website that has no name
-there (`--no-admin`, Windows) has `"needs_name": true` beside its `address` and `port`, and one
+there (`--no-admin`, `--no-names`) has `"needs_name": true` beside its `address` and `port`, and one
 whose certificate is from a server authority has `"authority"`, that authority's domain.
 
 On failure:
@@ -1721,7 +1744,7 @@ On failure:
 | Exit | Codes | Meaning |
 |---|---|---|
 | 0 | | Success (for `add`: verified ready) |
-| 1 | `internal`, `invalid_request`, `bad_request`, `protocol`, `busy`, `rate_limited`, `invalid_server`, ... | Unexpected error, or a request that can't be served as it is |
+| 1 | `internal`, `invalid_request`, `bad_request`, `protocol`, `busy`, `install_failed`, `rate_limited`, `invalid_server`, ... | Unexpected error, or a request that can't be served as it is |
 | 2 | | Invalid command-line usage |
 | 3 | `not_logged_in`, `unauthorized`, `invalid_enrollment_token`, `config_error`, `forbidden`, `unauthenticated`, `admin_unavailable`, `domain_not_approved` | Enrollment, credentials or local configuration; for `magicpipes up`, administrator rights refused or not set up, or the server's domain not approved on this computer |
 | 4 | `local_unreachable`, `invalid_port`, `invalid_host`, `invalid_directory`, `invalid_command`, `invalid_socket`, `spawn_failed` | Nothing listening locally, `--serve` directory missing, `--unix` path not a socket or refused, or `--shell` program not found |
@@ -1754,6 +1777,85 @@ header, so a script can tell them from the application's own answers:
 | 502 | `local_unreachable`, `upstream_error`, `bad_upstream` | The application couldn't be reached, broke off, or sent an invalid answer |
 | 503 | `agent_busy` | The agent's connections are all full (224 each), or this visitor has 64 open; try again shortly |
 | 504 | `upstream_timeout` | The application didn't answer in time |
+
+### Start the agent when you sign in
+
+The agent starts when a command first needs it, so after a restart a machine's tunnels stay down
+until someone runs one. On Windows, one command has it start each time you sign in:
+
+```sh
+magicpipes agent install             # no administrator rights, no password
+magicpipes agent install --dry-run   # print the task and the command that makes it; change nothing
+magicpipes agent uninstall           # a running agent keeps running
+```
+
+* It makes a task in the system's Task Scheduler, named `MagicPipes agent` and sixteen characters
+  that stand for your account and home. At your sign-in the task runs `magicpipes agent start` as
+  you, without elevation and without a window, on battery too. The agent it starts is the one any
+  command would start: the same home, log, `agent stop` and `--upgrade`, and it takes up the tunnels
+  it had.
+* If this machine is enrolled and no agent is running, `install` starts it at once, through the
+  task, so you see the task work. On a machine not enrolled yet it only makes the task.
+* Run again, it changes only what differs and says so (`"changed": false`): run it again after
+  moving the program, or to switch back on a task someone disabled.
+* `--json` prints `installed`, `changed`, `task`, `runs` (the task's command line), `enrolled` and
+  `started`; `uninstall` prints `removed` and `task`. With `--dry-run` both print `dry_run`,
+  `installed`, `task` and `commands`, and `install` also `changed`, `runs` and `files` (the task as
+  XML). If the scheduler refuses, the error is `install_failed` with what it said.
+* The task carries `MAGICPIPES_HOME` when the command has it, and nothing else of the environment:
+  where `MAGICPIPES_SOCKET` or `MAGICPIPES_CONFIG` is set, `install` refuses (`invalid_request`),
+  since the agent started at sign-in would be another one.
+* It starts when **you** sign in, not when the computer starts: for tunnels that must be up with
+  nobody signed in, that is the system agent, which isn't built yet
+  ([roadmap](docs/ROADMAP.md#system-install-an-agent-that-outlives-its-users)).
+
+On Linux and macOS the command isn't built yet and says so (`unsupported`): use a service manager.
+
+### The system agent: tunnels that start with the computer
+
+For sites that should be up whoever is signed in, or nobody: an agent that belongs to no person.
+Built for Windows so far. With administrator rights **only the tests in CI have run it** (Windows
+Server 2022), and nobody has restarted a computer with it (see the
+[roadmap](docs/ROADMAP.md#system-install-an-agent-that-outlives-its-users), 16c): try it on a
+machine you can afford to before you rely on it. In a terminal opened as administrator:
+
+```sh
+magicpipes agent install --system              # what it does is below
+magicpipes --system login --server https://mp.example.com:8443 --token <enrollment token>
+magicpipes --system add 8080 --name shop --public
+magicpipes --system list                       # every command takes --system
+magicpipes agent install --system --dry-run    # print each step; needs no rights, changes nothing
+magicpipes agent uninstall --system            # its state stays unless --purge
+```
+
+* **It runs as Local Service**, an account of Windows' own that can't sign in, from when the
+  computer starts: a task in the Task Scheduler named `MagicPipes system agent`. It has no
+  administrator rights. It reaches local ports as any account does, and files that account may read.
+* **`install --system`** makes `C:\ProgramData\MagicPipes` for its state, open to administrators, the
+  system and Local Service and nobody else; copies the program to
+  `C:\Program Files\MagicPipes\magicpipes.exe`, where only administrators can replace it; makes the
+  task; and starts the agent if it is enrolled. Run again, it changes only what differs, and
+  `--json` says what (`changed`, `home`, `program`, `task`, `runs`, `allow_shell`, `enrolled`,
+  `started`). A folder someone else made at that place is taken only if it is empty; otherwise
+  `install` refuses and says to look at it (`install_failed`).
+* **Only administrators give it commands.** `--system` on any command means that agent, and
+  needs a terminal opened as administrator (`admin_unavailable`, exit 3, otherwise); with no
+  system agent installed it says so (`not_found`). Your own agent and the system agent run side by
+  side, each with its own identity on the server; `magicpipes status` without `--system` says in
+  one line that there is a system agent (`"system_agent": true`) and shows none of its tunnels.
+* **Its tunnels come back by themselves** after a restart of the computer. `--system agent stop`
+  stops it until the next restart or the next command that needs it. If it ever ends by itself,
+  nothing starts it again before then: Windows restarts a service, not a task (a true service is
+  later on the roadmap).
+* **No terminals unless you say so:** `add --shell` on the system agent is refused (`forbidden`)
+  unless it was installed with `--allow-shell`, since nobody sits behind that account.
+  `magicpipes up` isn't for it at all (`unsupported`).
+* **Its log** is `C:\ProgramData\MagicPipes\agent.log` (`magicpipes --system agent logs`).
+* **Upgrading:** `magicpipes --system --upgrade` from the copy in `Program Files` replaces it;
+  then `magicpipes --system agent stop` and `agent start`, a gap of a second or so. Or put a new
+  program anywhere and run `agent install --system` from it, which copies it and restarts the agent.
+* Other services that run as Local Service on the same computer could read its state; an account
+  of its own would need a password kept somewhere, which this doesn't do.
 
 ### Run the agent under a service manager
 
@@ -1824,6 +1926,30 @@ signature itself, and installs nothing else, so the server can only ask. It take
 at most; after an upgrade that fails and is rolled back, the next ask waits 10 minutes, then twice as
 long after each further failure (up to a day), until the agent restarts or upgrades. Off unless you
 turn it on; `--deny-remote` turns it off again.
+
+#### From 0.4.0 to 0.5.0
+
+* **In any order.** The protocol (17) and the database are 0.4.0's: a 0.4.0 server works with
+  0.5.0 machines and a 0.5.0 server with 0.4.0 ones, and a server goes back to 0.4.0 as it came.
+  On Linux and macOS nothing changes; `magicpipes agent install` and `uninstall` are new and say
+  `unsupported` there.
+* **On Windows, restart the agent** after upgrading it: `magicpipes agent stop`, then any command.
+  Windows has no take-over, and `magicpipes up` says `agent_outdated` to an agent still running
+  from 0.4.0.
+* **`magicpipes up` on Windows** needed `--no-admin` in 0.4.0. Without it, it now gives each app
+  its usual port and its name, and has Windows ask for administrator rights for the names (User
+  Account Control); `up --no-names` asks nothing. With `--no-admin` each app is now at its own
+  address (`127.77.x.y`) where it was at `127.0.0.1`, at a port of its own as before: the list and
+  `--json` say where.
+* **The agent on Windows is for its account alone.** Its pipe admits that account, the system and
+  administrators, and its state folder (`.magicpipes`, or `MAGICPIPES_HOME`) is closed to everyone
+  else at the first command. A state folder that can't be closed (a drive without permissions,
+  another account's folder) is refused, where 0.4.0 used it: set `MAGICPIPES_HOME` to a folder of
+  your own. Another account that used your agent through `MAGICPIPES_SOCKET` no longer can.
+* **New on Windows:** `magicpipes agent install` starts the agent each time you sign in, and
+  `magicpipes agent install --system` installs [one that starts with the
+  computer](#the-system-agent-tunnels-that-start-with-the-computer). A new error code,
+  `install_failed` (exit 1), is theirs.
 
 #### From 0.3.0 to 0.4.0
 
@@ -2172,7 +2298,7 @@ scripts/bench/compare.sh base new
 ### CI and releases
 
 [`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs on every push to `main` and every
-pull request: clippy and the test suite on Linux and macOS, clippy on Windows, `cargo deny
+pull request: clippy and the test suite on Linux, macOS and Windows, `cargo deny
 check`, and a build of both images from the `Dockerfile` (the server, and `--target agent`),
 each of which then runs its binary's `--version`. Images are built, never pushed. A push or pull
 request that changes only documentation (files under `docs/`, and Markdown files anywhere) doesn't
@@ -2182,6 +2308,13 @@ The test suite runs in three jobs per OS at once: the trust suite (`--test trust
 (`--test e2e`), and the rest (every package's unit tests, `--test flood` and the doc tests) with
 clippy. The rest job first checks that every test target is named by one of the three, so a new
 file under `crates/*/tests/` fails CI until it's added to the `tests:` lines of `ci.yml`.
+
+On Windows one more job runs the two end-to-end tests that need administrator rights, which a
+runner's account has: the system agent installed for real, and `magicpipes up` writing names to the
+system's hosts file. The Windows jobs were added on 2026-12-23, after the suites passed on a
+Windows 11 machine by hand, and pass on the runner (Windows Server 2022) since 2026-12-24. The
+tests that need an SSH server to connect to are left out on Windows: the tests' own is Unix's
+`sshd`.
 
 [`.github/workflows/release.yml`](.github/workflows/release.yml) runs when a GitHub release is
 published:

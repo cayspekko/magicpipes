@@ -7,7 +7,8 @@ checked" to "Phase 15d-3: built and checked"; a record's "not pushed" is what wa
 was written. A private website opens through `magicpipes up`. They are in release 0.4.0, published
 2026-12-21 ("Merged, and 0.4.0 prepared"). Not run by anyone: `up` with a password on macOS for a private website, and
 anything by hand on a Windows machine (the Windows part of 15c passes the smoke test on a Windows
-runner). All fifteen decisions are made.** Written 2026-12-14 from the owner's architecture
+runner). All fifteen decisions are made. 15f, names and usual ports on Windows, was built on
+2026-12-23 and is in 0.5.0 ("Phase 15f: built and checked").** Written 2026-12-14 from the owner's architecture
 conversation of 2026-12-12 and a reading of the code at `cc0a390`. "The trial (15-0)" has what was
 tried and what it changed; "Not yet proven" lists what is still an assumption.
 
@@ -298,8 +299,8 @@ agent serving wiki ── http://127.0.0.1:8080                     unchanged: a
 - **The serving agent** changes only in knowing the level's name. It forwards requests exactly as
   for a protected website, with the same `x-magicpipes-user` headers saying who is asking.
 - **It needs the name.** A website is its name (the certificate and the `Host` header), so it
-  can't be opened at `127.0.0.1:40123`. With `up --no-admin`, and on Windows until names are
-  there (15f), `up` lists a private website as "needs names" and doesn't offer it.
+  can't be opened at `127.0.0.1:40123`. With `up --no-admin` (and on Windows before 15f), `up`
+  lists a private website as "needs names" and doesn't offer it.
 
 **From anywhere else.** A request for a private website that didn't come through `up` gets the
 answer an address with no tunnel gets, before any other check, sign-in paths included, signed in
@@ -404,7 +405,8 @@ working:
 
 ### Not in this phase
 
-- Private websites on Windows and with `--no-admin` (they need names: 15f).
+- Private websites on Windows and with `--no-admin` (they need names: 15f, built since for
+  Windows).
 - A resolver that answers DNS questions (15g); names more than one label under a wildcard, as
   for public ones.
 - A protected website reached through `up` without its sign-in page.
@@ -520,12 +522,12 @@ Three things need them, and nothing else does:
 
 | | macOS | Linux | Windows |
 |---|---|---|---|
-| Using `127.77.0.12` at all | yes (`ifconfig lo0 alias`) | no | no (believed) |
+| Using `127.77.0.12` at all | yes (`ifconfig lo0 alias`) | no | no |
 | Listening on a port below 1024 | yes | yes | no |
 | Writing the hosts file | yes | yes | yes |
 
-The macOS and Linux columns were tried ("The trial (15-0)"); the Windows column is from
-documentation and is in "Not yet proven". The trial changed one thing here: on Linux a program that
+The macOS and Linux columns were tried ("The trial (15-0)"), and the Windows column on Windows 11
+on 2026-12-23 ("Phase 15f: built and checked"). The trial changed one thing here: on Linux a program that
 listens on a port on every address, such as the machine's own sshd, holds that port on the app
 addresses too, so there the helper installs redirect rules instead of opening low ports.
 
@@ -546,7 +548,9 @@ its only way to be told anything. The helper:
 
 It never opens a network connection, never reads the pass and never sees anything the server sent
 except names and port numbers the client has already validated, which it validates again. On
-Windows it is started through the system's elevation prompt and only writes the hosts file (15f).
+Windows it is started through the system's elevation prompt and only writes the hosts file: the
+agent opens the addresses and ports itself, and the helper connects to a pipe the agent made,
+since no socket can be handed there (15f).
 
 Asking for a password on every `up` is the first version. The lasting form is an installed system
 service that holds the same narrow helper, which the desktop app needs anyway (15e). Since 2026-12-22 the
@@ -613,7 +617,7 @@ interface the desktop app will need.
 |---|---|
 | One app, without administrator rights | `magicpipes up db --no-admin`: the app on a port of its own, which stays the same between runs and is in the `--json` line |
 | A script or a container | the same, with `--api-token-file` and `--detach` |
-| Windows | `up --no-admin` works there from 15c: plain listeners need nothing Windows-specific. Names and usual ports on Windows are 15f |
+| Windows | `up --no-admin` works there from 15c: plain listeners need nothing Windows-specific. Names and usual ports on Windows are 15f, built since; `up --no-names` there needs no administrator rights |
 | A server too old to list apps | nothing: `up` needs a server that can. Released 0.3.0 clients keep working against new servers, since the server's side of `connect` is what `up` uses |
 
 Typing `magicpipes connect` afterwards prints one line saying to use `magicpipes up <name>`, for a
@@ -904,7 +908,7 @@ fixer and are reviewed, as during the audit.
 | 15c | **One list, one wording.** Server: the Apps list answers a pass, with `port`, `reach` and `domain`; SSH tunnels through `connect`; the pages and messages in "What changes on the server". Client: `up` with nothing typed, the list kept current while up, both halves in `list`, the domain approval; `up --no-admin` on Windows; `:PORT` and `--domain` as a source removed; `connect` retired ("Commands"). | yes, small | e2e: what a pass reads is exactly what a connection is given (yours, shared by tag; another's absent; a web app listed with `reach: false`); an app shared while up appears and one taken away goes; an SSH tunnel is reached with `ssh` through its name; an older server gives `server_outdated`. trust: a server naming another domain, a name outside it, a bad port, an oversized list and terminal controls in a title are all refused. The pages at 1180, 1024 and 320 px, light and dark; the browser sign-in test. **Built 2026-12-16 ("Phase 15c: built and checked"): checked on macOS and Linux; the Windows part is written and has not been compiled or run on Windows.** |
 | 15d | **Level 3 for websites** ("Three levels of access"): the third value of `Visibility`, a website reached only through the client, and the words public, protected and private everywhere (decision 11): options, pages, `--json`, the README. With it, private names: a registered hostname or domain marked private, for any private app (decision 12). Designed 2026-12-17 in "Phase 15d: the design", in three steps (15d-1 to 15d-3); **15d-1, private names, built and checked 2026-12-17 and pushed as the branch `private-names`; 15d-2, private websites on the server, and 15d-3, private websites in the client and the words, built and checked 2026-12-18. All three on `main` since 2026-12-18.** | yes: wire, a migration, the data path | with the design; `scripts/bench` on macOS and static Linux |
 | 15e | **The helper as an installed service**, so no password each time, and `--detach` with names. | none | e2e for detach, down and status; the service by hand per system, then in CI where the runner allows |
-| 15f | **Names and usual ports on Windows.** | none | on the owner's Windows machine; smoke test |
+| 15f | **Names and usual ports on Windows.** Built and checked 2026-12-23 on the owner's Windows machine ("Phase 15f: built and checked"); in 0.5.0. | none | on the owner's Windows machine; smoke test |
 | 15g | **A resolver** with per-name rules, where the hosts file isn't enough; the phones need it. | none | unit for the wire format; per system by hand |
 | 15h | **Measure** a connection each against one session; decide with the numbers. | maybe | `scripts/bench` |
 
@@ -2192,7 +2196,7 @@ name without them.
   one `up`. Nothing of it reaches the server.
 - **The helper** takes two redirects per app (443 and 80 on one address): its cap is 512 entries,
   tested at 512 and 513. Every other check is as it was.
-- **Without names** (`up --no-admin`, Windows) a website still gets a listener, at an address and
+- **Without names** (`up --no-admin`, and Windows before 15f) a website still gets a listener, at an address and
   a port of its own, and `up`, `list` and `--json` (`"needs_name": true`) say that a browser can't
   open it there; a program told the name can
   (`curl --connect-to wiki.home.example:443:127.0.0.1:<port> https://wiki.home.example/`).
@@ -2566,6 +2570,111 @@ built on the machine itself:
 **Not done:** `up` with a password on macOS for a private website, and anything by hand on
 Windows.
 
+## Phase 15f: built and checked
+
+**Status, 2026-12-23: built and checked on the owner's Windows 11 machine, on the branch
+`windows-test-fixes`, not committed and not pushed. Everything was run there as an ordinary user.
+Two things were not run by anyone: the system's prompt for administrator rights, and a helper that
+writes the system's own hosts file. macOS and Linux share some of the changed code, and nothing was
+compiled there.**
+
+**Since, 2026-12-24: pushed (pull request 4) and in 0.5.0. CI passes on macOS, Linux and Windows
+Server 2022, where its administrator job runs the helper that writes the system's own hosts file.
+The system's prompt itself still hasn't been answered by anyone.**
+
+### What was tried first
+
+As an ordinary user on Windows 11 (build 26300), with a short script:
+
+- Listening on `127.77.0.12` and `127.77.0.13` at ports 22, 53, 80, 443, 3389, 5432, 5900 and
+  5985, TCP and UDP, needs no rights, and a connection to the address is accepted there.
+- TCP ports 135 and 445, which Windows holds on every address without sharing, are refused
+  (error 10013). UDP on both was allowed.
+- Where another program listens at a port on every address and shares it, the app's address at
+  that port can still be opened, and a connection to the app's address reaches the app. A
+  connection to an address no app has reaches the other program, as on macOS.
+- A second program can't take an address and port that a listener holds, with or without
+  `SO_REUSEADDR` (error 10013).
+- The hosts file is `C:\Windows\System32\drivers\etc\hosts`, UTF-8 with a byte order mark and
+  CR LF line ends; Users may read it and only Administrators and SYSTEM may write it.
+
+So the first two rows of the table in "Administrator rights, in one small helper" hold for
+Windows, and only the names need a helper.
+
+### What was built
+
+- **The agent opens each app's address and usual port itself**, and a private website's port 80
+  (`platform::USUAL_PORTS_NEED_ADMIN` is false on Windows; `reach::open_apps`). An app whose
+  usual port can't be had is at its own port, without a name, and `up` says so, as on macOS.
+- **A helper for the names** (`up/names_helper.rs`). No handle passes between processes on
+  Windows, so the agent makes a named pipe with a random name and says it in the `helper` event
+  (a new optional field, `pipe`); the command starts `magicpipes up-helper --pipe NAME --domain
+  D...` through User Account Control and sends the agent one byte; the helper connects to the
+  pipe. It answers `hello` with the new mode `names`, takes `names` and `undo`, refuses the
+  rest, and checks every request with `rules::check`, as the Unix helper does. It takes the
+  block out when told, when the pipe closes, and when its session ends, and clears a block left
+  behind before anything else.
+- **`up --no-names` on Windows needs no administrator rights**: no helper is started and nobody
+  is asked. `up --no-admin` there puts each app at its own address now (`127.77.x.y`, as on
+  Linux) with a port of its own; before, it was `127.0.0.1`.
+- **The hosts block's lines end as the file's do** on Windows (CR LF). Taking the block out
+  still gives back the exact bytes, which the tests check for ten shapes of file.
+- **IPC 18.** A command on Windows asks for an agent of IPC 18 before `up` without `--no-admin`;
+  an older one would answer that Windows has no names.
+- **`magicpipes down`** clears a block left behind, and asks at the prompt only if there is one.
+
+### Where it departs from what the design said
+
+- The design had the command hand the helper to the agent. On Windows the agent makes the pipe
+  and the helper comes to it, since nothing can be handed.
+- `--no-admin` on Windows changed address (above). `--json` says where each app is, as before.
+
+### What was run
+
+All on Windows 11, as an ordinary user, on 2026-12-23:
+
+| | |
+|---|---|
+| `cargo clippy --locked --workspace --all-targets -- -D warnings` | passes |
+| Unit tests | core 53; server 367, 3 ignored; client 109, 1 ignored (it takes half an hour); bench 1 and 2 |
+| `tests/e2e.rs` | 96 pass, 16 ignored |
+| `tests/trust.rs` | 132 pass, 11 ignored |
+| `tests/flood.rs` | 2 pass |
+| Release build and `scripts/smoke-test.sh` | pass; on Windows it now runs `up --no-names` and reaches an app at `127.77.x.y` and its usual port |
+
+New or switched on: `up_gives_apps_names_and_usual_ports_on_windows` (six apps at their
+addresses and usual ports, ports 22 and 443 among them, port 80 redirecting; names written and
+taken out again after `down`, after the command is killed and after the agent is killed; the
+file's other bytes and its permissions unchanged; `--no-names` with no helper);
+`up_refuses_a_domain_nobody_approved` on Windows; unit tests of the helper's loop, a real pipe
+between the agent's side and the helper's, a file replaced in place, pipe names, and starting a
+program through the shell and seeing it end.
+
+**How names were tested without the prompt:** a debug build reads `MAGICPIPES_TEST_UP_HOSTS`.
+With it, the command starts the helper as it is, with no rights, and the helper writes that file
+instead of the system's. A release build ignores the variable. So the tests ran the agent, the
+pipe, the helper's loop, the checks and the file replacement, and did not run `ShellExecuteExW`
+with `runas`, a helper that is elevated, or the system's hosts file.
+
+### Known gaps
+
+- **The system's prompt and the system's hosts file were not run.** The same test,
+  `up_gives_apps_names_and_usual_ports_with_administrator_rights`, does both from a terminal run
+  as administrator, where Windows asks nothing; it also asks the system's resolver for each name.
+  Nobody has run it. Trying `magicpipes up` by hand, with the prompt answered Yes and then No, is
+  not done either.
+- **macOS and Linux: nothing was compiled.** `reach.rs`, `mod.rs`, `ipc.rs`, `rules.rs`,
+  `hosts.rs`, the Unix `helper.rs` and the admin test changed. The Unix halves were read, not
+  built. CI's Linux and macOS jobs will be their first compile.
+- **A Windows machine with other users.** Any user there may listen on an app's address, and
+  SEC-051 (another user answering as the agent) is still open, so the README's warning stands:
+  run it only where every local user is trusted.
+- The program isn't signed, so the prompt shows an unknown publisher.
+- A block left by a power cut stays until the next `up` that makes names, or `down`. Its names then lead to
+  addresses where nothing listens.
+- `--detach` still needs `--no-admin`, on Windows too.
+- CI has no job that runs the tests on Windows: only the lint and the smoke test.
+
 ## Not yet proven
 
 Settled by 15b ("Phase 15b: built and checked"): a take-over with `up` active, with and without
@@ -2589,8 +2698,9 @@ For the revision of 2026-12-15, none of it tried:
 
 From before, still open:
 
-- Windows: that `127.77.x` addresses and low ports need no elevation, and how quickly a hosts file
-  change is seen.
+- Windows: the system's prompt, a helper that runs with administrator rights, the system's own
+  hosts file, and how quickly the resolver sees a change to it. That `127.77.x` addresses and low
+  ports need no elevation was tried in 15f, and so was everything else there.
 - That 64 connections per person is enough once every app shares them; a database pool or two may
   not leave room. The limit is the server's `connect::MAX_PER_PERSON`.
 - 15b with administrator rights on macOS, all of it: `up`, Ctrl+C, `down`, a take-over. On Linux

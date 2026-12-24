@@ -120,6 +120,8 @@ struct Running {
     filter: Vec<Typed>,
     since: i64,
     admin: bool,
+    /// Asked for without `--no-admin` ([`Start::usual`]).
+    usual: bool,
     detach: bool,
     link: Arc<Link>,
     helper: Option<Helper>,
@@ -199,6 +201,8 @@ struct Start {
     detach: bool,
     link: Arc<Link>,
     helper: Option<Helper>,
+    /// Asked for without `--no-admin`: apps are at their usual ports where they can be.
+    usual: bool,
     down: CancellationToken,
     awaiting: bool,
 }
@@ -217,6 +221,7 @@ impl Running {
             filter,
             since: s.since,
             admin: s.helper.is_some(),
+            usual: s.usual,
             detach: s.detach,
             link: s.link,
             helper: s.helper,
@@ -833,7 +838,7 @@ async fn changes(r: &Arc<Running>, chosen: Vec<Listed>) {
     if !new.is_empty() {
         match place(&r.server, &new, &keep, Vec::new()).await {
             Ok((spots, _)) => {
-                let opened = open_apps(&new, &spots, r.helper.as_ref(), &mut warn).await;
+                let opened = open_apps(&new, &spots, r.helper.as_ref(), r.usual, &mut warn).await;
                 let mut apps = r.apps.lock().unwrap_or_else(|e| e.into_inner());
                 for (mut app, o) in opened {
                     if r.names_wanted() && app.nameable {
@@ -1013,7 +1018,9 @@ async fn set_up(req: UpRequest, stream: &mut IpcConn, held: &mut Option<Helper>,
         before.push(format!("{} of your apps are at a whole domain rather than a name under one (or a name longer than DNS allows), which magicpipes up can't give them; they're left out.", listed.unnamed));
     }
 
-    if req.helper {
+    // Where only names need administrator rights (Windows), there is no helper without names to
+    // make, and nobody is asked for anything.
+    if req.helper && (platform::USUAL_PORTS_NEED_ADMIN || !domains.is_empty()) {
         *held = Some(Helper::receive(stream, domains.clone()).await?);
     }
     let helper = held.as_ref();
@@ -1026,7 +1033,7 @@ async fn set_up(req: UpRequest, stream: &mut IpcConn, held: &mut Option<Helper>,
         })
         .await;
     }
-    let opened = open_apps(&chosen, &spots, helper, &mut before).await;
+    let opened = open_apps(&chosen, &spots, helper, req.helper, &mut before).await;
     if opened.is_empty() && !chosen.is_empty() {
         return Err(ErrorInfo::new(ErrorCode::InvalidPort, "none of the apps could be given a listener here"));
     }
@@ -1055,7 +1062,7 @@ async fn set_up(req: UpRequest, stream: &mut IpcConn, held: &mut Option<Helper>,
         }
     }
     let mut after = Vec::new();
-    if helper.is_none() {
+    if !req.helper {
         after.push("Without --no-admin, apps also get names and their usual ports.".to_string());
     }
     let helper = held.take();
@@ -1065,7 +1072,7 @@ async fn set_up(req: UpRequest, stream: &mut IpcConn, held: &mut Option<Helper>,
         entries.push(Entry { app, stop: CancellationToken::new(), handed: o.handed, plain_handed: o.plain_handed });
         serving.push((o.main, o.plain));
     }
-    let start = Start { server, domains, names: req.names, since: magicpipes_core::unix_now(), detach: req.detach, link, helper, down, awaiting: false };
+    let start = Start { server, domains, names: req.names, since: magicpipes_core::unix_now(), detach: req.detach, link, helper, usual: req.helper, down, awaiting: false };
     let running = Running::new(start, entries);
     *running.left_out.lock().unwrap_or_else(|e| e.into_inner()) = left_out;
     *running.as_whom.lock().unwrap_or_else(|e| e.into_inner()) = listed.as_whom;
@@ -1074,10 +1081,13 @@ async fn set_up(req: UpRequest, stream: &mut IpcConn, held: &mut Option<Helper>,
 
 /// Each app's listener, and another descriptor for it to hand on: where an ordinary user may listen
 /// without the helper; with it, at its address and usual port (macOS, which the helper opens) or
-/// redirected there (Linux, `nft`). A private website with the helper also gets port 80 of its
-/// address, which the agent answers with a redirect to `https://` ([`plain`]). An app that can't be
-/// given a listener is left out, saying why.
-async fn open_apps(chosen: &[Listed], spots: &[Spot], helper: Option<&Helper>, warn: &mut Vec<String>) -> Vec<(App, Opened)> {
+/// redirected there (Linux, `nft`). With `usual` (asked for without `--no-admin`) where that needs
+/// no rights (Windows), at its address and usual port too, opened here, with a helper or without. A
+/// private website at its usual port also gets port 80 of its address, which the agent answers with
+/// a redirect to `https://` ([`plain`]). An app that can't be given a listener is left out, saying why.
+async fn open_apps(chosen: &[Listed], spots: &[Spot], helper: Option<&Helper>, usual: bool, warn: &mut Vec<String>) -> Vec<(App, Opened)> {
+    // The agent itself opens usual ports.
+    let direct = usual && !platform::USUAL_PORTS_NEED_ADMIN;
     let mut opened = Vec::with_capacity(chosen.len());
     for (a, spot) in chosen.iter().zip(spots) {
         let protocol = if a.kind == Kind::Udp { Protocol::Udp } else { Protocol::Tcp };
@@ -1101,9 +1111,25 @@ async fn open_apps(chosen: &[Listed], spots: &[Spot], helper: Option<&Helper>, w
         };
         let own = SocketAddrV4::new(app.spot.address, app.spot.port);
         let listener = match helper.map(|h| (h, h.mode())) {
-            None => {
-                // Where an ordinary user may listen: the app's own address, or 127.0.0.1 on macOS
-                // and Windows.
+            None | Some((_, Mode::Names)) if direct => {
+                let port = a.port.unwrap_or(app.spot.port);
+                let at = SocketAddrV4::new(app.spot.address, port);
+                match Listener::bind(at, app.protocol).await {
+                    Ok(listener) => {
+                        (app.port, app.nameable) = (port, true);
+                        Ok(listener)
+                    }
+                    // Another program holds that port on every address and shares none of it: at
+                    // its own port instead, and without a name, which would lead to that program.
+                    Err(e) if at != own => {
+                        warn.push(format!("{}: port {port} isn't free on this computer ({e}); it's at {own} instead, without a name.", app.label));
+                        Listener::bind(own, app.protocol).await.map_err(|e| format!("can't listen on {own}: {e}"))
+                    }
+                    Err(e) => Err(format!("can't listen on {at}: {e}")),
+                }
+            }
+            None | Some((_, Mode::Names)) => {
+                // Where an ordinary user may listen: the app's own address, or 127.0.0.1 on macOS.
                 let at = if platform::APP_ADDRESSES_NEED_ADMIN { SocketAddrV4::new(Ipv4Addr::LOCALHOST, app.spot.port) } else { own };
                 app.address = *at.ip();
                 Listener::bind(at, app.protocol).await.map_err(|e| format!("can't listen on {at}: {e}"))
@@ -1141,8 +1167,8 @@ async fn open_apps(chosen: &[Listed], spots: &[Spot], helper: Option<&Helper>, w
             Ok(l) => {
                 // A website at its name and port 443: port 80 too, so a name typed without
                 // `https://` opens. Without it the website still opens at `https://`.
-                let plain = match helper {
-                    Some(h) if app.kind == Kind::Http && app.nameable => match plain_listener(h, &mut app).await {
+                let plain = match helper.map(Helper::mode) {
+                    mode if app.kind == Kind::Http && app.nameable && (mode.is_some() || direct) => match plain_listener(helper, &mut app).await {
                         Ok(p) => Some(p),
                         Err(e) => {
                             warn.push(format!("{}: port 80 can't be answered ({e}); it opens at https:// only.", app.label));
@@ -1169,10 +1195,17 @@ async fn open_apps(chosen: &[Listed], spots: &[Spot], helper: Option<&Helper>, w
 /// The port of a private website's address that plain HTTP comes to.
 const PLAIN_PORT: u16 = 80;
 
-/// A listener for a private website's port 80: opened by the helper (macOS), or on a free port of
-/// the website's own address that the redirect table leads port 80 to (Linux). Sets `app.plain`.
-async fn plain_listener(h: &Helper, app: &mut App) -> Result<Listener, String> {
+/// A listener for a private website's port 80: opened by the helper (macOS), on a free port of the
+/// website's own address that the redirect table leads port 80 to (Linux), or opened here (Windows,
+/// with a helper for names or without). Sets `app.plain`.
+async fn plain_listener(helper: Option<&Helper>, app: &mut App) -> Result<Listener, String> {
+    let Some(h) = helper.filter(|h| h.mode() != Mode::Names) else {
+        let l = tokio::net::TcpListener::bind(SocketAddrV4::new(app.spot.address, PLAIN_PORT)).await.map_err(|e| e.to_string())?;
+        app.plain = Some(Plain { redirect: None });
+        return Ok(Listener::Tcp(l));
+    };
     match h.mode() {
+        Mode::Names => Err("this helper opens no ports".into()),
         Mode::Listen => {
             let l = h.listen(app.spot.address, PLAIN_PORT, Protocol::Tcp).await?.map_err(|e| e.to_string())?;
             app.plain = Some(Plain { redirect: None });

@@ -22,7 +22,6 @@ use magicpipes_core::level::Level;
 use magicpipes_core::proto::{self, CertState, Kind, RegisterTunnel, Request as Rpc, Response as RpcResponse, TunnelInfo, Visibility};
 use rustls::ClientConfig;
 use serde_json::{Value, json};
-use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -35,6 +34,7 @@ use super::shell;
 use super::tunnels::{Registration, Tunnels};
 use super::unix;
 use crate::ipc::{AddRequest, ErrorInfo, IpcEvent, Step, StepState};
+use crate::platform;
 use crate::state::{LocalTunnel, Target, address, target_url};
 
 pub struct Agent {
@@ -950,7 +950,7 @@ async fn resolve_local(host: Option<&str>, port: u16, kind: Kind) -> Result<Stri
         None => vec!["127.0.0.1", "::1"],
     };
     for h in &candidates {
-        if let Ok(Ok(_)) = tokio::time::timeout(Duration::from_secs(2), TcpStream::connect((*h, port))).await {
+        if let Ok(Ok(_)) = tokio::time::timeout(Duration::from_secs(2), platform::connect_app(h, port)).await {
             return Ok(h.to_string());
         }
     }
@@ -1005,6 +1005,23 @@ mod tests {
             assert_eq!(a_domain_name(name), domain, "{name}");
         }
         assert!(!ours(&info("x.0x7f", "https://x.0x7f", None), Some("x.0x7f")), "a custom name that reads as an address");
+    }
+
+    /// `localhost` is two addresses, and an app may listen on either one alone. On Windows a refused
+    /// connection takes 2 seconds to say so, as long as the whole look may take, so an app on the
+    /// second address was reported as not running.
+    #[tokio::test]
+    async fn an_app_on_one_of_localhosts_addresses_is_found() {
+        for ip in ["127.0.0.1", "::1"] {
+            // A machine may have no IPv6, or a `localhost` without it.
+            let Ok(app) = tokio::net::TcpListener::bind((ip, 0)).await else { continue };
+            let at = app.local_addr().unwrap();
+            if !tokio::net::lookup_host(("localhost", at.port())).await.unwrap().any(|a| a == at) {
+                continue;
+            }
+            let found = resolve_local(Some("localhost"), at.port(), Kind::Http).await;
+            assert!(matches!(&found, Ok(h) if h == "localhost"), "an app on {ip}: {found:?}");
+        }
     }
 
     /// SEC-049's port (decided after the audit): once this machine has been told the port of the

@@ -3,7 +3,7 @@
 //! Other software edits the hosts file too, so only the block between the markers is ever
 //! rewritten, and everything outside it stays byte for byte as it was, line endings and a missing
 //! last line break included. Taking the block out again gives back the exact bytes there were
-//! before it went in.
+//! before it went in. On Windows the block's lines end as the file's do (CR LF there, as a rule).
 
 use std::net::Ipv4Addr;
 
@@ -64,7 +64,13 @@ fn without_block(text: &[u8]) -> Vec<u8> {
     // A block at the very end with no break after it was written onto a file that had no last
     // line break: the break before it was ours too.
     if end == text.len() && !text.ends_with(b"\n") && start > 0 && text.get(start - 1) == Some(&b'\n') {
+        // As the block's own lines end: with a CR before it, or without.
+        let lines = text.get(start..end).unwrap_or_default();
+        let cr = lines.iter().position(|&b| b == b'\n').is_some_and(|i| i > 0 && lines.get(i - 1) == Some(&b'\r'));
         start -= 1;
+        if cr && start > 0 && text.get(start - 1) == Some(&b'\r') {
+            start -= 1;
+        }
     }
     let mut out = text.get(..start).unwrap_or_default().to_vec();
     out.extend_from_slice(text.get(end..).unwrap_or_default());
@@ -75,22 +81,31 @@ fn without_block(text: &[u8]) -> Vec<u8> {
 /// of the file; with no entries, the block is taken out altogether. The names must have been
 /// checked (`rules::name_under`): they are written as they are.
 pub fn with_block(text: &[u8], entries: &[(Ipv4Addr, String)]) -> Vec<u8> {
+    with_block_ending(text, entries, cfg!(windows))
+}
+
+/// [`with_block`]; with `as_the_file`, the block's lines end in CR LF where the file's do, or where
+/// it has no line break to go by.
+fn with_block_ending(text: &[u8], entries: &[(Ipv4Addr, String)], as_the_file: bool) -> Vec<u8> {
     let mut out = without_block(text);
     if entries.is_empty() {
         return out;
     }
+    let cr = as_the_file && (out.windows(2).any(|w| w == b"\r\n") || !out.contains(&b'\n'));
+    let eol: &[u8] = if cr { b"\r\n" } else { b"\n" };
     let no_last_break = !out.is_empty() && !out.ends_with(b"\n");
     if no_last_break {
-        out.push(b'\n');
+        out.extend_from_slice(eol);
     }
     out.extend_from_slice(BEGIN.as_bytes());
-    out.push(b'\n');
+    out.extend_from_slice(eol);
     for (address, name) in entries {
-        out.extend_from_slice(format!("{address}\t{name}\n").as_bytes());
+        out.extend_from_slice(format!("{address}\t{name}").as_bytes());
+        out.extend_from_slice(eol);
     }
     out.extend_from_slice(END.as_bytes());
     if !no_last_break {
-        out.push(b'\n');
+        out.extend_from_slice(eol);
     }
     out
 }
@@ -106,24 +121,40 @@ mod tests {
     #[test]
     fn a_block_goes_in_and_comes_out_leaving_the_rest_as_it_was() {
         let two = entries(&[("127.77.0.10", "db.t.example.com"), ("127.77.0.11", "dns.t.example.com")]);
-        let originals: [&[u8]; 6] = [
-            b"127.0.0.1\tlocalhost\n::1\tlocalhost\n",
-            b"127.0.0.1 localhost",
-            b"",
-            b"\n\n",
-            b"127.0.0.1 localhost\r\n# a comment\r\n10.0.0.5 nas\r\n",
-            b"\xff\xfe not text \x00\n",
+        // Each with whether its lines end in CR LF, which the block's then do where asked to.
+        let originals: [(&[u8], bool); 10] = [
+            (b"127.0.0.1\tlocalhost\n::1\tlocalhost\n", false),
+            (b"127.0.0.1 localhost", true),
+            (b"", true),
+            (b"\n\n", false),
+            (b"127.0.0.1 localhost\r\n# a comment\r\n10.0.0.5 nas\r\n", true),
+            (b"\xef\xbb\xbf# a comment\r\n127.0.0.1 localhost\r\n10.0.0.5 nas", true),
+            (b"127.0.0.1 localhost\r", true),
+            (b"127.0.0.1 localhost\n10.0.0.5 nas\r", false),
+            (b"\r\n", true),
+            (b"\xff\xfe not text \x00\n", false),
         ];
-        for original in originals {
-            let with = with_block(original, &two);
-            assert!(has_block(&with) && !has_block(original));
-            let text = String::from_utf8_lossy(&with);
-            assert!(text.contains("\n127.77.0.10\tdb.t.example.com\n127.77.0.11\tdns.t.example.com\n# magicpipes: end"), "{text:?}");
-            assert!(with.starts_with(original), "what was there stays as it was, and first");
-            assert_eq!(with_block(&with, &[]), original, "an empty set restores the exact bytes: {original:?}");
+        for (original, cr) in originals {
+            for as_the_file in [false, true] {
+                let with = with_block_ending(original, &two, as_the_file);
+                assert!(has_block(&with) && !has_block(original));
+                let eol = if cr && as_the_file { "\r\n" } else { "\n" };
+                let text = String::from_utf8_lossy(&with);
+                assert!(text.contains(&format!("{BEGIN}{eol}127.77.0.10\tdb.t.example.com{eol}127.77.0.11\tdns.t.example.com{eol}# magicpipes: end")), "{text:?}");
+                assert!(with.starts_with(original), "what was there stays as it was, and first");
+                assert_eq!(with.ends_with(b"\n"), original.is_empty() || original.ends_with(b"\n"), "a last line break only where there was one: {text:?}");
+                assert_eq!(with_block(&with, &[]), original, "an empty set restores the exact bytes: {original:?}");
+                // Replaced, the block keeps its place and its line ends; taken out, the same bytes again.
+                let again = with_block_ending(&with, &two[..1], as_the_file);
+                assert_eq!(with_block(&again, &[]), original, "{original:?}");
+            }
         }
-        let written = with_block(b"127.0.0.1 localhost", &two);
+        let written = with_block_ending(b"127.0.0.1 localhost", &two, false);
         assert_eq!(String::from_utf8_lossy(&written), format!("127.0.0.1 localhost\n{BEGIN}\n127.77.0.10\tdb.t.example.com\n127.77.0.11\tdns.t.example.com\n{END}"));
+        let written = with_block_ending(b"127.0.0.1 localhost\r\n", &two[..1], true);
+        assert_eq!(String::from_utf8_lossy(&written), format!("127.0.0.1 localhost\r\n{BEGIN}\r\n127.77.0.10\tdb.t.example.com\r\n{END}\r\n"));
+        // As this system writes it.
+        assert_eq!(with_block(b"a\r\n", &two[..1]).ends_with(b"\r\n"), cfg!(windows));
     }
 
     #[test]

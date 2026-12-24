@@ -120,6 +120,11 @@ pub fn run(detached: bool) -> anyhow::Result<Start> {
     let res = rt.block_on(async {
         let cfg = match AgentConfig::load()? {
             Some(cfg) => Some(cfg),
+            // The system agent before anyone enrolled it: nothing to do, and nothing failed.
+            None if state::system() => {
+                tracing::info!("the system agent isn't enrolled yet: `magicpipes --system login` enrolls it and starts it");
+                return Ok(false);
+            }
             // In a container, the first start enrolls it.
             None if !detached => match crate::enroll_from_env().await.map_err(|e| anyhow::anyhow!("enrolling: {}", e.message))? {
                 Some(cfg) => Some(cfg),
