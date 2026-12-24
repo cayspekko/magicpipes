@@ -819,8 +819,14 @@ paths, so it gets one that reaches the handle (`platform::handle_path`: `/proc/s
 `/dev/fd/N` on macOS). A folder is read by its path, because on macOS 15 it reads as empty through
 `/dev/fd`. That gives nothing away, since a listing shows an entry only if its own resolved path is
 inside the root, and a download opens each one with `open_servable`; a folder that can't be read
-answers 500, never an empty listing. Windows has no such path and no relative open in std, so there
-only the last component is protected (symlinks need privileges there). An archive entry is exactly the size in its header (`archive::exactly`): bytes appended while it's being read
+answers 500, never an empty listing. Windows has neither in std, so there the walk is made with
+the system's own call for opening one name in an open folder (`access::open_in`: `NtCreateFile`
+with a root directory and `FILE_OPEN_REPARSE_POINT`), refusing a junction or symlink at each step,
+and `ServeFile`'s place is taken by tower-http's `ServeDir` over a file system of one file, the
+open one (`serve/checked.rs`), since no path reaches a handle there (SEC-050). That costs an open
+for each folder on the way, and saves the second open by name: measured on Windows 11 with 16
+clients and a 6-byte file, about 9,400 requests a second where it was 7,700 at the top of the
+folder, and no difference beyond the noise four folders down. An archive entry is exactly the size in its header (`archive::exactly`): bytes appended while it's being read
 would otherwise be read as further entries.
 
 HTML, SVG and XML get `Content-Security-Policy: sandbox` without `allow-scripts` unless the tunnel

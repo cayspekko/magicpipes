@@ -663,9 +663,9 @@ really bounded as the documentation says, is the person told, and does a test ho
   who creates the pipe first can receive the CLI's requests and answer them (SEC-051); state
   files rely on the profile's default ACL; static folder serving refuses a link only in the
   last path component, so a folder another local user can write to can be made to serve
-  files outside it (SEC-050)
+  files outside it (SEC-050; that part fixed on a Windows 11 machine on 2026-12-23, outside the audit: reproduced there first, then fixed and tested by the fix's author; not yet reviewed by the auditor, and not pushed)
 - **Edges**: nothing remote; a machine with one user, or only trusted ones, is not exposed
-- **Pinned by**: none (no Windows machine; the release smoke test is the only Windows run)
+- **Pinned by**: none in the audit (no Windows machine; the release smoke test was the only Windows run). Since 2026-12-23, for served folders: the Windows unit tests in `agent/serve/` (SEC-050)
 - **Told where**: the README, under "Get the binaries" (added 2026-12-03 on the owner's decision:
   run the agent on Windows only where every local user is trusted, and what another local user
   can do); ARCHITECTURE.md (the pipe and ACL parts)

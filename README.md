@@ -65,10 +65,11 @@ Prebuilt archives are attached to each
 
 **On Windows, run the agent only on a machine where you trust every local user account.** On macOS
 and Linux the agent is protected from other users of the same machine; on Windows that isn't
-proven yet. Another local user can change what a served folder serves if they can write to it. And
-another local user could answer the `magicpipes` command in the agent's place: a command now looks
-at who made the pipe it found and sends nothing to one another account made, but nobody has tried
-that with a second account. It matters most for an API token given to `magicpipes up`
+proven yet. A served folder now serves nothing from outside itself, whatever links someone who can
+write to it puts there, as on macOS and Linux; that was tried with one account. And another local
+user could answer the `magicpipes` command in the agent's place: a command now looks at who made
+the pipe it found and sends nothing to one another account made, but nobody has tried that with a
+second account either. It matters most for an API token given to `magicpipes up`
 (`--api-token`, `--api-token-file`, `MAGICPIPES_API_TOKEN`), which goes to the agent. Signing in
 through the browser sends no secret to the agent. A Windows machine that only you use is not
 affected.

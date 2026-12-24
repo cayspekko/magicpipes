@@ -828,7 +828,9 @@ outstanding**, and what the audit proposed.
 **Findings still open.**
 
 - Windows (Medium): a served file swapped for a link (SEC-050), and the agent's pipe answered by
-  another local user (SEC-051). For SEC-051 a command now refuses a pipe that another account made
+  another local user (SEC-051). SEC-050 was reproduced on a Windows 11 machine and fixed there on
+  2026-12-23 (its finding has the tests and what wasn't tried); it stays in this list until the
+  fix has been reviewed. For SEC-051 a command now refuses a pipe that another account made
   (2026-12-23, ARCHITECTURE "Who answers at the pipe"); that was tried with one account only, so
   the finding stays open until someone tries it with two. Nothing on Windows was tested in the audit. The README says to
   run the agent on Windows only where every local user is trusted. To fix and test on a Windows

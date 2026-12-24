@@ -9,7 +9,9 @@
 
 use std::fs::{File, OpenOptions};
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(unix)]
+use std::path::PathBuf;
 use std::process::Command;
 
 /// The agent's own secrets that can be in its environment: an enrollment token and a person's API
@@ -59,8 +61,8 @@ pub fn create_private_dir(dir: &Path) -> io::Result<()> {
 /// checked a moment ago can't be swapped for one that leads somewhere else: the open fails
 /// instead. A FIFO doesn't block the open.
 ///
-/// On Windows only the last component is checked this way (symlinks there need privileges, and
-/// std has no `NtCreateFile`-relative open).
+/// On Windows it is the same walk with the system's own call for opening a name in an open folder
+/// (`access::open_in`), and a junction or symlink at any step is refused (SEC-050).
 #[cfg(unix)]
 pub fn open_beneath(root: &Path, relative: &Path) -> io::Result<File> {
     use std::ffi::CString;
@@ -88,19 +90,28 @@ pub fn open_beneath(root: &Path, relative: &Path) -> io::Result<File> {
 #[cfg(windows)]
 pub fn open_beneath(root: &Path, relative: &Path) -> io::Result<File> {
     use std::os::windows::fs::OpenOptionsExt;
-    // Directories can only be opened with BACKUP_SEMANTICS; OPEN_REPARSE_POINT doesn't follow a
-    // link in the last component, which is then refused below.
+    // Directories can only be opened with BACKUP_SEMANTICS.
     const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
-    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-    let file = OpenOptions::new().read(true).custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT).open(root.join(relative))?;
-    if !relative.as_os_str().is_empty() && file.metadata()?.file_type().is_symlink() {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "a link"));
+    let mut at = OpenOptions::new().read(true).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(root)?;
+    for component in relative.components() {
+        let std::path::Component::Normal(name) = component else {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a plain relative path"));
+        };
+        // Opening the whole path by name would follow a link at any step but the last: a
+        // junction, which any account can make, put where a folder was a moment ago. Each name is
+        // opened in the folder that is already open, as itself, and a link is as far as it goes.
+        at = access::open_in(&at, name)?;
+        if at.metadata()?.file_type().is_symlink() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "a link"));
+        }
     }
-    Ok(file)
+    Ok(at)
 }
 
 /// A path that reaches the file `file` has open, whatever has happened to its name since, for
-/// libraries that only take paths. `None` where there is no such path.
+/// libraries that only take paths. Windows has no such path: what is read there is the open file
+/// itself (`agent/serve/checked.rs`).
+#[cfg(unix)]
 pub fn handle_path(file: &File) -> Option<PathBuf> {
     #[cfg(target_os = "linux")]
     return Some(PathBuf::from(format!("/proc/self/fd/{}", std::os::fd::AsRawFd::as_raw_fd(file))));
@@ -1160,6 +1171,56 @@ pub mod access {
         fn CreateDirectoryW(path: *const u16, attributes: *const SecurityAttributes) -> i32;
         fn SetStdHandle(which: u32, handle: Handle) -> i32;
     }
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtCreateFile(
+            handle: *mut Handle,
+            access: u32,
+            object: *const ObjectAttributes,
+            status: *mut IoStatusBlock,
+            allocation_size: *const i64,
+            file_attributes: u32,
+            share: u32,
+            disposition: u32,
+            options: u32,
+            extended_attributes: *mut c_void,
+            extended_attributes_size: u32,
+        ) -> i32;
+        fn RtlNtStatusToDosError(status: i32) -> u32;
+    }
+
+    /// `UNICODE_STRING`: sizes in bytes.
+    #[repr(C)]
+    struct UnicodeString {
+        size: u16,
+        capacity: u16,
+        text: *const u16,
+    }
+
+    /// `OBJECT_ATTRIBUTES`.
+    #[repr(C)]
+    struct ObjectAttributes {
+        size: u32,
+        root_directory: Handle,
+        name: *const UnicodeString,
+        attributes: u32,
+        security_descriptor: *mut c_void,
+        security_quality_of_service: *mut c_void,
+    }
+
+    /// `IO_STATUS_BLOCK`.
+    #[repr(C)]
+    struct IoStatusBlock {
+        status: usize,
+        information: usize,
+    }
+
+    const FILE_GENERIC_READ: u32 = 0x0012_0089;
+    const FILE_SHARE_ALL: u32 = 7;
+    const FILE_OPEN: u32 = 1;
+    const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x20;
+    const FILE_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const OBJ_CASE_INSENSITIVE: u32 = 0x40;
     #[link(name = "advapi32")]
     unsafe extern "system" {
         fn OpenProcessToken(process: Handle, access: u32, token: *mut Handle) -> i32;
@@ -1426,6 +1487,52 @@ pub mod access {
     }
 
     /// Whether `path` is a link or a junction to somewhere else, which a folder of ours never is.
+    /// Opens `name`, one name and no path, in the open folder `folder`, for reading: the file or
+    /// folder of that name itself, and where that is a link, the link and not what it leads to.
+    /// Nothing but the name is looked up, so nothing that happens to the folder's own path
+    /// meanwhile changes what is opened (Unix's `openat` with `O_NOFOLLOW`).
+    pub fn open_in(folder: &std::fs::File, name: &OsStr) -> io::Result<std::fs::File> {
+        use std::os::windows::io::{AsRawHandle, FromRawHandle};
+        let text: Vec<u16> = name.encode_wide().collect();
+        // To this call a separator would make it a path, and it has no "." or "..".
+        if text.is_empty() || text.len() > 255 || text.iter().any(|&c| c == u16::from(b'\\') || c == u16::from(b'/') || c == 0) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "not one name"));
+        }
+        let size = (text.len() * 2) as u16;
+        let name = UnicodeString { size, capacity: size, text: text.as_ptr() };
+        let object = ObjectAttributes {
+            size: size_of::<ObjectAttributes>() as u32,
+            root_directory: folder.as_raw_handle().cast(),
+            name: &name,
+            attributes: OBJ_CASE_INSENSITIVE,
+            security_descriptor: std::ptr::null_mut(),
+            security_quality_of_service: std::ptr::null_mut(),
+        };
+        let mut opened: Handle = std::ptr::null_mut();
+        let mut status = IoStatusBlock { status: 0, information: 0 };
+        // SAFETY: `object` and what it points to (the name, and its text) live through the call;
+        // `folder` is an open handle; the handle that comes back is nobody else's.
+        unsafe {
+            let result = NtCreateFile(
+                &mut opened,
+                FILE_GENERIC_READ,
+                &object,
+                &mut status,
+                std::ptr::null(),
+                0,
+                FILE_SHARE_ALL,
+                FILE_OPEN,
+                FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_REPARSE_POINT,
+                std::ptr::null_mut(),
+                0,
+            );
+            if result < 0 {
+                return Err(failed(RtlNtStatusToDosError(result)));
+            }
+            Ok(std::fs::File::from_raw_handle(opened.cast()))
+        }
+    }
+
     pub fn is_link(metadata: &std::fs::Metadata) -> bool {
         metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
     }
