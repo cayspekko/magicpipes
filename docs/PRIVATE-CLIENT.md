@@ -8,7 +8,7 @@ was written. A private website opens through `magicpipes up`. They are in releas
 2026-12-21 ("Merged, and 0.4.0 prepared"). Not run by anyone: `up` with a password on macOS for a private website, and
 anything by hand on a Windows machine (the Windows part of 15c passes the smoke test on a Windows
 runner). All fifteen decisions are made. 15f, names and usual ports on Windows, was built on
-2026-12-23 and is not pushed ("Phase 15f: built and checked").** Written 2026-12-14 from the owner's architecture
+2026-12-23 and is in 0.5.0 ("Phase 15f: built and checked").** Written 2026-12-14 from the owner's architecture
 conversation of 2026-12-12 and a reading of the code at `cc0a390`. "The trial (15-0)" has what was
 tried and what it changed; "Not yet proven" lists what is still an assumption.
 
@@ -908,7 +908,7 @@ fixer and are reviewed, as during the audit.
 | 15c | **One list, one wording.** Server: the Apps list answers a pass, with `port`, `reach` and `domain`; SSH tunnels through `connect`; the pages and messages in "What changes on the server". Client: `up` with nothing typed, the list kept current while up, both halves in `list`, the domain approval; `up --no-admin` on Windows; `:PORT` and `--domain` as a source removed; `connect` retired ("Commands"). | yes, small | e2e: what a pass reads is exactly what a connection is given (yours, shared by tag; another's absent; a web app listed with `reach: false`); an app shared while up appears and one taken away goes; an SSH tunnel is reached with `ssh` through its name; an older server gives `server_outdated`. trust: a server naming another domain, a name outside it, a bad port, an oversized list and terminal controls in a title are all refused. The pages at 1180, 1024 and 320 px, light and dark; the browser sign-in test. **Built 2026-12-16 ("Phase 15c: built and checked"): checked on macOS and Linux; the Windows part is written and has not been compiled or run on Windows.** |
 | 15d | **Level 3 for websites** ("Three levels of access"): the third value of `Visibility`, a website reached only through the client, and the words public, protected and private everywhere (decision 11): options, pages, `--json`, the README. With it, private names: a registered hostname or domain marked private, for any private app (decision 12). Designed 2026-12-17 in "Phase 15d: the design", in three steps (15d-1 to 15d-3); **15d-1, private names, built and checked 2026-12-17 and pushed as the branch `private-names`; 15d-2, private websites on the server, and 15d-3, private websites in the client and the words, built and checked 2026-12-18. All three on `main` since 2026-12-18.** | yes: wire, a migration, the data path | with the design; `scripts/bench` on macOS and static Linux |
 | 15e | **The helper as an installed service**, so no password each time, and `--detach` with names. | none | e2e for detach, down and status; the service by hand per system, then in CI where the runner allows |
-| 15f | **Names and usual ports on Windows.** Built and checked 2026-12-23 on the owner's Windows machine ("Phase 15f: built and checked"); not pushed. | none | on the owner's Windows machine; smoke test |
+| 15f | **Names and usual ports on Windows.** Built and checked 2026-12-23 on the owner's Windows machine ("Phase 15f: built and checked"); in 0.5.0. | none | on the owner's Windows machine; smoke test |
 | 15g | **A resolver** with per-name rules, where the hosts file isn't enough; the phones need it. | none | unit for the wire format; per system by hand |
 | 15h | **Measure** a connection each against one session; decide with the numbers. | maybe | `scripts/bench` |
 
@@ -2577,6 +2577,10 @@ Windows.
 Two things were not run by anyone: the system's prompt for administrator rights, and a helper that
 writes the system's own hosts file. macOS and Linux share some of the changed code, and nothing was
 compiled there.**
+
+**Since, 2026-12-24: pushed (pull request 4) and in 0.5.0. CI passes on macOS, Linux and Windows
+Server 2022, where its administrator job runs the helper that writes the system's own hosts file.
+The system's prompt itself still hasn't been answered by anyone.**
 
 ### What was tried first
 

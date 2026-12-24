@@ -247,7 +247,10 @@ whether a newer release is available (`newer`, `latest`, `can_upgrade`, `why_not
 agent take over without dropping a connection (`upgraded`, `from`, `to`, `pid`). Don't run
 `--allow-remote`, which lets the server ask this machine to upgrade itself, unless the user asks
 for exactly that. From 0.3.0 to 0.4.0, the README's "From 0.3.0 to 0.4.0" says what changes (the
-server goes first; `--private` and `"visibility"` changed): tell the user before upgrading.
+server goes first; `--private` and `"visibility"` changed): tell the user before upgrading. From
+0.4.0 to 0.5.0 only Windows changes ("From 0.4.0 to 0.5.0"): restart the agent after upgrading it
+(`magicpipes agent stop`), and `magicpipes up` without `--no-admin` or `--no-names` opens the
+system's prompt for administrator rights, which nobody answers in a script.
 
 ## Notes
 

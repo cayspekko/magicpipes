@@ -1172,8 +1172,7 @@ Checking directory...         ✓
   listed, served or archived. Symlinks are followed only if they stay inside the served
   directory (folder symlinks are not followed into archives).
   The check and the read can't be separated: someone who can write to the directory can't swap a
-  file for a symlink at the right moment to leave it (on Windows, only the last part of the path is
-  protected this way).
+  file for a symlink at the right moment to leave it (on Windows since 0.5.0).
 * **Pages can't run scripts unless you say so.** HTML, SVG and XML files open with scripts and
   forms turned off, so a file in a shared folder can't read the rest of it with a visitor's session
   and send it elsewhere. Their own styles and images still load. For a web app or a site you trust,
@@ -1815,7 +1814,8 @@ On Linux and macOS the command isn't built yet and says so (`unsupported`): use 
 ### The system agent: tunnels that start with the computer
 
 For sites that should be up whoever is signed in, or nobody: an agent that belongs to no person.
-Built for Windows so far, and **not yet run by anyone with administrator rights** (see the
+Built for Windows so far. With administrator rights **only the tests in CI have run it** (Windows
+Server 2022), and nobody has restarted a computer with it (see the
 [roadmap](docs/ROADMAP.md#system-install-an-agent-that-outlives-its-users), 16c): try it on a
 machine you can afford to before you rely on it. In a terminal opened as administrator:
 
@@ -1926,6 +1926,30 @@ signature itself, and installs nothing else, so the server can only ask. It take
 at most; after an upgrade that fails and is rolled back, the next ask waits 10 minutes, then twice as
 long after each further failure (up to a day), until the agent restarts or upgrades. Off unless you
 turn it on; `--deny-remote` turns it off again.
+
+#### From 0.4.0 to 0.5.0
+
+* **In any order.** The protocol (17) and the database are 0.4.0's: a 0.4.0 server works with
+  0.5.0 machines and a 0.5.0 server with 0.4.0 ones, and a server goes back to 0.4.0 as it came.
+  On Linux and macOS nothing changes; `magicpipes agent install` and `uninstall` are new and say
+  `unsupported` there.
+* **On Windows, restart the agent** after upgrading it: `magicpipes agent stop`, then any command.
+  Windows has no take-over, and `magicpipes up` says `agent_outdated` to an agent still running
+  from 0.4.0.
+* **`magicpipes up` on Windows** needed `--no-admin` in 0.4.0. Without it, it now gives each app
+  its usual port and its name, and has Windows ask for administrator rights for the names (User
+  Account Control); `up --no-names` asks nothing. With `--no-admin` each app is now at its own
+  address (`127.77.x.y`) where it was at `127.0.0.1`, at a port of its own as before: the list and
+  `--json` say where.
+* **The agent on Windows is for its account alone.** Its pipe admits that account, the system and
+  administrators, and its state folder (`.magicpipes`, or `MAGICPIPES_HOME`) is closed to everyone
+  else at the first command. A state folder that can't be closed (a drive without permissions,
+  another account's folder) is refused, where 0.4.0 used it: set `MAGICPIPES_HOME` to a folder of
+  your own. Another account that used your agent through `MAGICPIPES_SOCKET` no longer can.
+* **New on Windows:** `magicpipes agent install` starts the agent each time you sign in, and
+  `magicpipes agent install --system` installs [one that starts with the
+  computer](#the-system-agent-tunnels-that-start-with-the-computer). A new error code,
+  `install_failed` (exit 1), is theirs.
 
 #### From 0.3.0 to 0.4.0
 

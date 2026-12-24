@@ -1,7 +1,7 @@
 # SEC-050 Windows: a served file swapped for a link after the check is served from outside the folder
 
 - **Severity**: Medium, by reading only (no Windows machine in this audit)
-- **Status**: fixed on a Windows 11 machine on 2026-12-23, outside the audit: reproduced there first, then fixed and tested by the fix's author; not yet reviewed by the auditor, and not pushed. Before that: deferred, since it couldn't be reproduced, nor a fix compiled or tested, without a Windows machine; for the owner (ledger). EXC-11 doesn't cover it as written
+- **Status**: fixed on a Windows 11 machine on 2026-12-23, outside the audit: reproduced there first, then fixed and tested by the fix's author; not yet reviewed by the auditor; in 0.5.0. Before that: deferred, since it couldn't be reproduced, nor a fix compiled or tested, without a Windows machine; for the owner (ledger). EXC-11 doesn't cover it as written
 - **Found**: T05, by the reviewer (candidate T05-R-3); the auditor read the lines
 - **Breaks**: ISO-A2 · `CLAUDE.md` "Static file serving must stay inside the served root, including through symlinks" · ASVS 5.3.2 · CWE-367, CWE-59
 - **Attacker**: another local user, or anyone who can write in the served folder, racing requests they make themselves
