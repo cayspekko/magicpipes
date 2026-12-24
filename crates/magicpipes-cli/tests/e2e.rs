@@ -2475,7 +2475,8 @@ async fn the_system_agent_runs_as_local_service_with_administrator_rights() {
     assert_eq!((&made["installed"], &made["changed"], &made["started"]), (&Value::Bool(true), &Value::Bool(true), &Value::Bool(false)), "{made}");
     assert!(home.is_dir() && programs.join("magicpipes.exe").is_file());
     let (there, xml) = common::os::scheduler(&["/query", "/tn", "MagicPipes system agent", "/xml"]);
-    assert!(there && xml.contains("<BootTrigger>") && xml.contains("S-1-5-19") && !xml.contains("HighestAvailable"), "{xml}");
+    // As the scheduler writes it back: what is as it would be anyway is left out (`<BootTrigger />`).
+    assert!(there && xml.contains("<BootTrigger") && xml.contains("S-1-5-19") && !xml.contains("HighestAvailable"), "{xml}");
     // Only administrators, the system and Local Service open the home.
     let acl = String::from_utf8_lossy(&std::process::Command::new("icacls.exe").arg(&home).output().unwrap().stdout).into_owned();
     assert!(!acl.contains("Users") && !acl.contains("Everyone"), "{acl}");

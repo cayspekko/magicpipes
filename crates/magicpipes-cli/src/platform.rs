@@ -1286,6 +1286,8 @@ pub mod access {
     const DACL_SECURITY_INFORMATION: u32 = 0x4;
     /// The list is all of it: nothing is inherited from the folder above.
     const PROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x8000_0000;
+    /// The list is the file's own entries, and the system adds those of the folder above.
+    const UNPROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x2000_0000;
     const SDDL_REVISION: u32 = 1;
     const STD_ERROR_HANDLE: u32 = -12i32 as u32;
     const ERROR_ALREADY_EXISTS: i32 = 183;
@@ -1449,6 +1451,62 @@ pub mod access {
             return Err(failed(result));
         }
         spelling(&Local(found))
+    }
+
+    /// The entries of `permissions` (as [`permissions_of`] gives them) that are the file's own,
+    /// as a list to set, and whether those of the folder above are kept out. `None` where there
+    /// is no list to keep (a file that anyone may do anything with).
+    fn own_entries(permissions: &str) -> Option<(String, bool)> {
+        let (_, list) = permissions.split_once("D:")?;
+        let (flags, entries) = list.split_at(list.find('(').unwrap_or(list.len()));
+        if flags.contains("NO_ACCESS_CONTROL") {
+            return None;
+        }
+        // One entry is `(type;flags;rights;;;account)`, and a condition in one has brackets too.
+        let (mut own, mut depth, mut start) = (String::from("D:"), 0usize, 0usize);
+        for (i, c) in entries.char_indices() {
+            match c {
+                '(' => {
+                    if depth == 0 {
+                        start = i;
+                    }
+                    depth += 1;
+                }
+                ')' => {
+                    depth = depth.checked_sub(1)?;
+                    let entry = &entries[start..=i];
+                    // `ID`: it came from the folder above, and comes again by itself.
+                    if depth == 0 && !entry.split(';').nth(1)?.contains("ID") {
+                        own.push_str(entry);
+                    }
+                }
+                _ => {}
+            }
+        }
+        (depth == 0).then_some((own, flags.contains('P')))
+    }
+
+    /// Gives `path` the entries of `own` as its own, beside those of the folder above unless
+    /// `closed`; its owner stays.
+    fn set_own_entries(path: &Path, own: &str, closed: bool) -> io::Result<()> {
+        let descriptor = descriptor(own)?;
+        let mut dacl: *mut c_void = std::ptr::null_mut();
+        let (mut present, mut defaulted) = (0i32, 0i32);
+        // SAFETY: the list points into `descriptor`, which outlives its use; `path` is NUL-terminated.
+        unsafe {
+            if GetSecurityDescriptorDacl(descriptor.0, &mut present, &mut dacl, &mut defaulted) == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // No list at all would let anyone do anything: never set.
+            if present == 0 || dacl.is_null() {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "permissions without a list"));
+            }
+            let what = DACL_SECURITY_INFORMATION | if closed { PROTECTED_DACL_SECURITY_INFORMATION } else { UNPROTECTED_DACL_SECURITY_INFORMATION };
+            match SetNamedSecurityInfoW(wide(path.as_os_str()).as_ptr(), SE_FILE_OBJECT, what, std::ptr::null_mut(), std::ptr::null_mut(), dacl, std::ptr::null_mut()) {
+                0 => Ok(()),
+                code => Err(failed(code)),
+            }
+        }
     }
 
     /// Makes the folder `path` with `sddl` as its owner and permissions from the start, so that
@@ -1858,12 +1916,19 @@ pub mod access {
     /// attributes: a new file beside it, written and flushed to disk, then put in its place
     /// (`ReplaceFileW`), so a reader sees the old file or the new one and never half of either.
     /// With no file there, the new one is it.
+    ///
+    /// `ReplaceFileW` carries the permissions over, and not alike everywhere: Windows 11 leaves
+    /// them as they were, Windows Server 2022 left each entry of the folder above twice (once as
+    /// the file's own). So they are read first and compared after, and where they differ the
+    /// file's own entries are set again, which leaves the folder's to the system.
     pub fn replace_regular(path: &Path, data: &[u8]) -> io::Result<()> {
         let exists = match std::fs::symlink_metadata(path) {
             Ok(meta) => regular(&meta, path).map(|()| true)?,
             Err(e) if e.kind() == io::ErrorKind::NotFound => false,
             Err(e) => return Err(e),
         };
+        let list = |text: String| text.split_once("D:").map(|(_, list)| list.to_string());
+        let before = if exists { list(permissions_of(path)?) } else { None };
         let mut tmp = path.as_os_str().to_os_string();
         tmp.push(".magicpipes");
         let tmp = PathBuf::from(tmp);
@@ -1884,6 +1949,12 @@ pub mod access {
                 // SAFETY: two strings that end in a zero and outlive the call.
                 let ok = unsafe { ReplaceFileW(replaced.as_ptr(), replacement.as_ptr(), std::ptr::null(), REPLACEFILE_IGNORE_MERGE_ERRORS, std::ptr::null_mut(), std::ptr::null_mut()) } != 0;
                 if ok {
+                    if let Some(before) = &before
+                        && list(permissions_of(path)?).as_ref() != Some(before)
+                        && let Some((own, closed)) = own_entries(&format!("D:{before}"))
+                    {
+                        set_own_entries(path, &own, closed)?;
+                    }
                     return Ok(());
                 }
                 let e = io::Error::last_os_error();
@@ -1958,6 +2029,55 @@ pub mod access {
             assert!(sid.starts_with("S-1-") && sid.len() > 8 && sid.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'), "{sid}");
             let (ok, said) = run_hidden(&system_program("whoami.exe").unwrap(), &[OsStr::new("/user")], std::time::Duration::from_secs(30)).unwrap();
             assert!(ok && said.split_whitespace().any(|word| word == sid), "{sid} isn't in: {said}");
+        }
+
+        /// A file put in another's place has the permissions that one had, no more and no fewer:
+        /// its own entries, and the folder's once. (`ReplaceFileW` alone left a hosts file with each
+        /// of the folder's entries twice, on Windows Server 2022.)
+        #[test]
+        fn a_replaced_file_has_the_permissions_it_had() {
+            let me = user_sid().unwrap();
+            let root = std::env::temp_dir().join(format!("mp-replace-{}", std::process::id()));
+            std::fs::create_dir_all(&root).unwrap();
+            let icacls = system_program("icacls.exe").unwrap();
+            // The folder's entries, and one of its own beside them.
+            let mixed = root.join("mixed");
+            std::fs::write(&mixed, b"old").unwrap();
+            let (ok, said) = run_hidden(&icacls, &[mixed.as_os_str(), OsStr::new("/grant"), OsStr::new("*S-1-1-0:R")], std::time::Duration::from_secs(30)).unwrap();
+            assert!(ok, "{said}");
+            // Its own entries only, and one that is nothing but the folder's.
+            let closed = root.join("closed");
+            std::fs::write(&closed, b"old").unwrap();
+            set_permissions(&closed, &format!("O:{me}D:P(A;;FA;;;{me})(A;;FR;;;WD)")).unwrap();
+            let plain = root.join("plain");
+            std::fs::write(&plain, b"old").unwrap();
+            for file in [&mixed, &closed, &plain] {
+                let before = permissions_of(file).unwrap();
+                replace_regular(file, b"new").unwrap();
+                replace_regular(file, b"newer").unwrap();
+                assert_eq!(permissions_of(file).unwrap(), before, "{}", file.display());
+                assert_eq!(std::fs::read(file).unwrap(), b"newer");
+            }
+            assert!(permissions_of(&mixed).unwrap().contains(";;;WD)") && permissions_of(&mixed).unwrap().contains(";ID;"), "the control: both kinds were there");
+            // What `ReplaceFileW` left on Windows Server 2022: the folder's entries as the file's
+            // own too. Setting the file's own again undoes it.
+            assert_eq!(own_entries(&permissions_of(&closed).unwrap()).map(|(_, shut)| shut), Some(true));
+            for file in [&mixed, &plain] {
+                let before = permissions_of(file).unwrap();
+                let (own, shut) = own_entries(&before).unwrap();
+                assert!(!shut && !own.contains("ID") && own.contains(";;;WD)") == (file == &mixed), "{own}");
+                let twice = format!("{}{}", before.replace("ID", ""), before.split_once("D:").unwrap().1.split_once('(').map(|(_, e)| format!("({e}")).unwrap_or_default());
+                set_permissions(file, &twice).unwrap();
+                assert_ne!(permissions_of(file).unwrap(), before, "the control: it was changed");
+                set_own_entries(file, &own, shut).unwrap();
+                assert_eq!(permissions_of(file).unwrap(), before, "{}", file.display());
+            }
+            // The entries that aren't the file's own are left out, a condition's brackets and all.
+            assert_eq!(own_entries("O:BAD:AI(A;ID;FA;;;SY)(XA;;FR;;;WD;(Member_of {SID(BA)}))(A;OICIID;FA;;;BA)"), Some(("D:(XA;;FR;;;WD;(Member_of {SID(BA)}))".into(), false)));
+            assert_eq!(own_entries("O:BAD:PAI(A;;FA;;;SY)"), Some(("D:(A;;FA;;;SY)".into(), true)));
+            assert_eq!((own_entries("O:BAD:NO_ACCESS_CONTROL"), own_entries("O:BA"), own_entries("D:(A;;FA;;;SY")), (None, None, None));
+            assert_eq!(own_entries("D:"), Some(("D:".into(), false)));
+            std::fs::remove_dir_all(&root).unwrap();
         }
 
         /// An account as the system writes it in permissions: its short name where it has one.
