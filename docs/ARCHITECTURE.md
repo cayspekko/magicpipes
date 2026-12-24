@@ -1635,8 +1635,9 @@ a connection to the public port that must arrive back at the agent (a warning, n
   (`access::private_dir`, Unix's 0700) gets the same three, for itself and all it holds, with
   nothing passed down from the folder above, which matters where `MAGICPIPES_HOME` is outside the
   profile; one that exists is looked at by each process once and closed if it differs. Where it
-  can't be closed (a drive without permissions, another account's folder) the process warns and
-  goes on, where Unix refuses: such a setup worked before, and nobody could try one here. The
+  can't be closed (another account's folder, or a drive without permissions, which takes them and
+  keeps none) the command refuses, as on Unix (the owner's decision, 2026-12-23); the refusal was
+  tried with a folder whose permissions can't be changed, not with such a drive. The
   system agent's home is left as `agent install --system` made it.
 * **In a container** (`agent run` in the foreground; [KUBERNETES.md](KUBERNETES.md)): tunnels can be
   declared in `MAGICPIPES_TUNNELS` or `MAGICPIPES_TUNNELS_FILE`, one per line as `add` arguments,
@@ -2129,12 +2130,14 @@ place of that minute, so a test can ask past it without waiting.
   an API token (`--api-token`, `--api-token-file`, `MAGICPIPES_API_TOKEN`), `UpRequest.api_token`
   holds it, so that user would be handed it. A browser sign-in sends none: the command keeps the
   pass in `connect.json`, which the agent reads (SEC-051).
-* Windows support is newer and less tested than Unix: CI runs only clippy and the smoke test there
-  (login, `add`, a public request, `up --no-admin` attached and detached, `down`, `agent stop`). The
-  unit tests and the end-to-end suites run on Windows too, by hand; the tests of what it doesn't
-  have (take-over and handover, Unix sockets) are left out. Names there are tested with a helper
+* Windows support is newer and less tested than Unix. The unit tests and the end-to-end suites run
+  there, by hand since 2026-12-23 and in CI from the first run after that (`ci.yml`; not yet seen
+  to pass on a runner when this was written); the release workflow runs the smoke test (login,
+  `add`, a public request, `up --no-admin` attached and detached, `down`, `agent stop`, `agent
+  install`). The tests of what Windows doesn't have (take-over and handover, Unix sockets) are
+  left out. Names there are tested with a helper
   started as it is, writing a file of the test's; the system's prompt and the system's hosts file
-  are in an ignored test, for a terminal run as administrator. The server's `data_dir` on Windows relies on the
+  are in an ignored test, for a terminal run as administrator, which CI's administrator job runs. The server's `data_dir` on Windows relies on the
   permissions of the folder it is in; the agent's state folder has its own (above).
 * One server node, one agent per tunnel; no load balancing. Upgrades hand over without downtime
   (above), but a crash or a plain restart is still an outage until it's back.

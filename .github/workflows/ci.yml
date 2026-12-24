@@ -1,10 +1,12 @@
 # Runs on every push to main and every pull request, unless all it changes is documentation (files
-# under docs/ and Markdown files anywhere, which no build or test reads): clippy and tests on Linux
-# and macOS, a Windows clippy check, the cargo-deny policy (deny.toml: advisories, licenses, bans,
-# sources) and both images from the Dockerfile. The tests run in three jobs per OS, side by side: the
-# trust suite, the e2e suite, and the rest (unit tests, the flood test, doc tests) with clippy; the
-# rest job first checks that every test target is run by one of them. The release workflow repeats
-# the tests and adds builds and smoke tests.
+# under docs/ and Markdown files anywhere, which no build or test reads): clippy and tests on Linux,
+# macOS and Windows, the cargo-deny policy (deny.toml: advisories, licenses, bans, sources) and both
+# images from the Dockerfile. The tests run in three jobs per OS, side by side: the trust suite, the
+# e2e suite, and the rest (unit tests, the flood test, doc tests) with clippy; the rest job first
+# checks that every test target is run by one of them. On Windows one more job runs the two tests
+# that need administrator rights, which a runner has and a developer's terminal usually doesn't; it
+# doesn't fail the run until it has passed once (see the job). The release workflow repeats the
+# tests and adds builds and smoke tests.
 
 name: CI
 
@@ -31,11 +33,12 @@ env:
 jobs:
   test:
     name: Test ${{ matrix.part }} (${{ matrix.os }})
-    timeout-minutes: 30
+    # Windows compiles and starts processes more slowly.
+    timeout-minutes: ${{ matrix.os == 'windows-2022' && 45 || 30 }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-15]
+        os: [ubuntu-24.04, macos-15, windows-2022]
         part: [trust, e2e, rest]
         # What each part gives `cargo test --locked --workspace`. Every part selects the whole
         # workspace, so features resolve alike and each compiles what a plain `cargo test
@@ -82,17 +85,29 @@ jobs:
       - if: matrix.part == 'rest'
         run: cargo test --locked --workspace --doc
 
-  windows:
-    name: Clippy (windows-2022)
-    timeout-minutes: 30
+  # The two end-to-end tests that are ignored elsewhere because they need administrator rights:
+  # the system agent for real (C:\ProgramData, C:\Program Files, a task at startup as Local
+  # Service) and `magicpipes up` writing names to the system's hosts file. A runner is a machine
+  # nobody keeps, and its account is an administrator.
+  #
+  # Added 2026-12-23 and never run before that anywhere: until it has passed, it tells and doesn't
+  # gate (continue-on-error). Take that line out once it has.
+  windows-administrator:
+    name: Administrator tests (windows-2022)
+    timeout-minutes: 45
     runs-on: windows-2022
+    continue-on-error: true
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: dtolnay/rust-toolchain@263313d2989f864a2b8613f97277288638e7d8f8 # 1.99
-        with:
-          components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+        with:
+          key: e2e
+      - run: >
+          cargo test --locked --workspace --test e2e --
+          --ignored --exact --test-threads=1
+          the_system_agent_runs_as_local_service_with_administrator_rights
+          up_gives_apps_names_and_usual_ports_with_administrator_rights
 
   deny:
     name: cargo-deny

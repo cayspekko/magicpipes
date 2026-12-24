@@ -1541,10 +1541,9 @@ pub mod access {
     /// system and administrators may open it and what is in it, and nobody else, whatever the folder
     /// above lets through (Unix's 0700). One that is there already is given the same, with all it
     /// holds. Where that can't be done (a drive without permissions, a folder that is another
-    /// account's) the folder is used as it is, and this process says so once.
+    /// account's) it is refused, as on Unix: the folder holds this machine's identity.
     pub fn private_dir(dir: &Path) -> io::Result<()> {
         static DONE: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
-        static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         let mut done = DONE.lock().unwrap_or_else(|e| e.into_inner());
         if done.as_deref() == Some(dir) {
             return Ok(());
@@ -1554,17 +1553,26 @@ pub mod access {
         if let Some(above) = dir.parent() {
             std::fs::create_dir_all(above)?;
         }
-        match create_dir_with(dir, &wanted) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && dir.is_dir() => {
-                let closed = permissions_of(dir).and_then(|has| if has == spelled(&wanted)? { Ok(()) } else { set_permissions(dir, &wanted) });
-                if let Err(e) = closed
-                    && !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed)
-                {
-                    eprintln!("warning: can't make {} private ({e}): other accounts on this computer may be able to read what is in it, this machine's identity too", dir.display());
-                }
-            }
+        let refused = |why: String| {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("can't keep {} to this account ({why}), and it holds this machine's identity. Set MAGICPIPES_HOME to a folder of your own on a drive that has permissions", dir.display()),
+            )
+        };
+        let spelled = spelled(&wanted)?;
+        let made = match create_dir_with(dir, &wanted) {
+            Ok(()) => true,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && dir.is_dir() => false,
             Err(e) => return Err(e),
+        };
+        let has = |what: &str| permissions_of(dir).map_err(|e| refused(format!("{what}: {e}")));
+        if !made && has("its permissions can't be read")? != spelled {
+            set_permissions(dir, &wanted).map_err(|e| refused(format!("its permissions can't be set: {e}")))?;
+        }
+        // A drive without permissions takes them and keeps none.
+        let kept = has("its permissions can't be read")?;
+        if kept != spelled {
+            return Err(refused(format!("its permissions stay {kept}")));
         }
         *done = Some(dir.to_path_buf());
         Ok(())
@@ -2026,6 +2034,17 @@ pub mod access {
             // A file where the folder should be is an error, as it was.
             std::fs::write(root.join("file"), b"x").unwrap();
             assert!(private_dir(&root.join("file")).is_err());
+            // A folder whose permissions this account may read and not change is refused, and left
+            // as it is: here one whose owner is allowed no more than to read it.
+            let fixed = root.join("fixed");
+            let read_only = format!("O:{me}D:P(A;;0x1200a9;;;OW)(A;OICI;0x1200a9;;;{me})");
+            create_dir_with(&fixed, &read_only).unwrap();
+            let e = private_dir(&fixed).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
+            assert!(e.to_string().contains("can't keep") && e.to_string().contains("can't be set") && e.to_string().contains("MAGICPIPES_HOME"), "{e}");
+            assert_eq!(permissions_of(&fixed).unwrap(), spelled(&read_only).unwrap());
+            assert!(private_dir(&fixed).is_err(), "and again, the next time it is asked");
+            std::fs::remove_dir(&fixed).unwrap();
             std::fs::remove_dir_all(root).unwrap();
         }
 
@@ -2040,7 +2059,9 @@ pub mod access {
             runtime.block_on(async {
                 let (name, server) = helper_pipe(r"\\.\pipe\magicpipes-test-owner-").unwrap();
                 let client = open_pipe(&name).unwrap();
-                assert_eq!(owner_of(client.as_raw_handle()).unwrap(), user_sid().unwrap());
+                // What an administrator's terminal makes is the administrators', as a group.
+                let owner = owner_of(client.as_raw_handle()).unwrap();
+                assert!(owner == user_sid().unwrap() || (is_elevated() && owner == "S-1-5-32-544"), "{owner}");
                 drop(server);
             });
         }

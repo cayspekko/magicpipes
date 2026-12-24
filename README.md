@@ -72,7 +72,8 @@ stands until someone has:
   puts there.
 - The agent's state folder (`.magicpipes` in your profile, or `MAGICPIPES_HOME`) is made for your
   account, the system and administrators only, and one that is there already is closed the same
-  way. Where that can't be done (a drive without permissions), the command says so and goes on.
+  way. Where that can't be done (a drive without permissions, a folder that is another account's),
+  commands refuse to use it and say so: set `MAGICPIPES_HOME` to a folder of your own.
 - The agent's pipe admits those same three and nobody else, and a command looks at who made the
   pipe it found and sends nothing to one another account made. That matters most for an API token
   given to `magicpipes up` (`--api-token`, `--api-token-file`, `MAGICPIPES_API_TOKEN`), which goes
@@ -2273,7 +2274,7 @@ scripts/bench/compare.sh base new
 ### CI and releases
 
 [`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs on every push to `main` and every
-pull request: clippy and the test suite on Linux and macOS, clippy on Windows, `cargo deny
+pull request: clippy and the test suite on Linux, macOS and Windows, `cargo deny
 check`, and a build of both images from the `Dockerfile` (the server, and `--target agent`),
 each of which then runs its binary's `--version`. Images are built, never pushed. A push or pull
 request that changes only documentation (files under `docs/`, and Markdown files anywhere) doesn't
@@ -2283,6 +2284,13 @@ The test suite runs in three jobs per OS at once: the trust suite (`--test trust
 (`--test e2e`), and the rest (every package's unit tests, `--test flood` and the doc tests) with
 clippy. The rest job first checks that every test target is named by one of the three, so a new
 file under `crates/*/tests/` fails CI until it's added to the `tests:` lines of `ci.yml`.
+
+On Windows one more job runs the two end-to-end tests that need administrator rights, which a
+runner's account has: the system agent installed for real, and `magicpipes up` writing names to the
+system's hosts file. The Windows jobs were added on 2026-12-23, after the suites passed on a
+Windows 11 machine by hand, and had not run on a runner when this was written. The administrator
+job in particular had never run anywhere, so it reports and doesn't fail the run
+(`continue-on-error`) until it has passed once.
 
 [`.github/workflows/release.yml`](.github/workflows/release.yml) runs when a GitHub release is
 published:

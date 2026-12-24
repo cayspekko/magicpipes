@@ -36,7 +36,8 @@ cargo deny check
 - Changes to a page: also look at it in a browser, as "UI rules" describes.
 - The code is hand-formatted at roughly 120 columns. Do not run `cargo fmt` over whole files; it
   rewrites hundreds of lines. Match the surrounding style instead.
-- CI (`.github/workflows/ci.yml`) runs the three commands above plus a Windows clippy check.
+- CI (`.github/workflows/ci.yml`) runs the three commands above, the tests and clippy on Windows
+  too, and there the two tests that need administrator rights.
   Report only results you actually ran or saw, and after pushing, look at the result: "passes
   locally" isn't CI passing.
 
