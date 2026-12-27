@@ -2685,6 +2685,12 @@ with `runas`, a helper that is elevated, or the system's hosts file.
 `agent-served-apps`, not committed and not pushed. Nothing was compiled on macOS or Linux, and no
 real `sshd` or VNC server was used: the machines in every test are stand-ins.**
 
+**Since, 2026-12-27: pushed (pull request 5). CI passes on Linux, macOS and Windows Server 2022,
+on the second commit: all twelve checks, `cargo deny` and the administrator job among them. That
+run was the first compile of this on Linux and macOS, and the first time the agent's terminal met
+OpenSSH's own `sshd` (`plan_b_d_against_a_real_sshd`, which on CI fails where it finds none).
+What the first commit's run failed on is under "What was run".**
+
 ### What was built
 
 - **15i, a machine only through `up`.** `add --ssh --private`, and the same for RDP and VNC under
@@ -2780,14 +2786,16 @@ their files were served (read on the build before the last review's fixes).
 
 ### Known gaps
 
-- **No real `sshd`.** `plan_b_d_against_a_real_sshd` runs where one is installed, which is not
-  here; the stand-in reads `cert-authority` lines as OpenSSH documents them. CI's Linux and macOS
-  jobs will be the first to run it, and their first compile of any of this.
+- **A real `sshd` only in CI.** `plan_b_d_against_a_real_sshd` runs where one is installed,
+  which is not here; CI's Linux and macOS jobs run it, and it passes there. It covers who gets a
+  session and the host key. The paste that is sent back, the login limit and the rest ran only
+  against the stand-in, which reads `cert-authority` lines as OpenSSH documents them. Nobody has
+  used the page against a machine of their own yet.
 - **`scripts/bench` was not run.** `agent/forward.rs` gained a branch for the new target and
   `data/terminal.rs` its bounds; neither is on the path of an ordinary request, and neither was
   measured.
-- **`cargo deny check` was not run** (not installed here). `Cargo.lock` gained one line: `russh`
-  as a dependency of two more crates of this workspace, and no new crate.
+- `cargo deny check` was not run here (not installed); CI's passes. `Cargo.lock` gained one
+  line: `russh` as a dependency of two more crates of this workspace, and no new crate.
 - **noVNC is now compiled into the agent too.** It is MPL-2.0, unchanged, with its source in the
   repository; release archives carry its license files, the bare binaries that `--upgrade`
   fetches and the container image don't, as was already so for the server. The owner's to accept.
