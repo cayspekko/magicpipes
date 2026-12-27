@@ -2760,8 +2760,15 @@ On the final tree, Windows 11, as an ordinary user:
   fail, right after the machine had been loaded with those 36 copies: the task hadn't started the
   agent within 20 s. Alone, straight after, it failed five times of eight, mostly because `login`
   returned before the system agent had written its pid file; later it passed six of six, and so
-  did the last full run. Nothing it runs differs from `main`. It is a test of 0.5.0 that depends
-  on timing, and why this machine was slow for those minutes wasn't found.
+  did the last full run. Nothing it runs differs from `main`.
+- **Since, 2026-12-27: that was a fault of 0.5.0, found when CI's administrator job failed the
+  same way on the pull request.** The agent opened its socket and then wrote its pid file, which
+  is synced to disk; a command that started it (`login`, `agent install`) waits for the socket
+  and reads the file, and on a busy disk got there first. The pid file is written first now.
+  With the machine loaded as before, the test passed eight times of eight. CI's Windows e2e job
+  also failed once in `up_gives_apps_names_and_usual_ports_on_windows`, where the test asked
+  `icacls` about the hosts file in the moment it was being replaced; the test asks again now.
+  And the three new test files weren't on a `tests:` line of `ci.yml`, which CI checks.
 - Both pages were looked at in a browser, light and dark, at 1180, 1024 and 320 px.
 
 ### What it costs

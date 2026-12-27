@@ -2533,17 +2533,35 @@ async fn names_and_usual_ports(real: bool) {
             let meta = std::fs::metadata(path).unwrap();
             format!("{:o} {} {}", meta.mode() & 0o7777, meta.uid(), meta.gid())
         };
+        // The file is replaced whole when names change, and for a moment `icacls` or a read finds
+        // none or may not open it ("Failed processing 1 files" on CI): asked again for 3 seconds.
         #[cfg(windows)]
         let who = {
-            let said = String::from_utf8_lossy(&std::process::Command::new("icacls").arg(path).output().unwrap().stdout).into_owned();
-            let said = said.replacen(&path.display().to_string(), "", 1);
-            let mut entries: Vec<String> = said.lines().map(|l| l.trim().replace("(I)", "")).filter(|l| l.contains(":(")).collect();
-            assert!(!entries.is_empty(), "{said}");
-            entries.sort();
-            entries.dedup();
-            entries.join("\n")
+            let mut asked = 0;
+            loop {
+                let said = String::from_utf8_lossy(&std::process::Command::new("icacls").arg(path).output().unwrap().stdout).into_owned();
+                let said = said.replacen(&path.display().to_string(), "", 1);
+                let mut entries: Vec<String> = said.lines().map(|l| l.trim().replace("(I)", "")).filter(|l| l.contains(":(")).collect();
+                if entries.is_empty() && asked < 30 {
+                    asked += 1;
+                    std::thread::sleep(Duration::from_millis(100));
+                    continue;
+                }
+                assert!(!entries.is_empty(), "{said}");
+                entries.sort();
+                entries.dedup();
+                break entries.join("\n");
+            }
         };
-        (std::fs::read(path).unwrap(), who)
+        let mut read = std::fs::read(path);
+        for _ in 0..30 {
+            if read.is_ok() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+            read = std::fs::read(path);
+        }
+        (read.unwrap(), who)
     };
     // Another program listening on a port on every address, as sshd does on 22.
     let wildcard_port = common::free_port();

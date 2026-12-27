@@ -168,6 +168,14 @@ async fn serve(
     #[cfg(not(unix))] joining: Option<std::convert::Infallible>,
 ) -> anyhow::Result<bool> {
     let _ = lock;
+    // Before the socket is there to connect to: a command that starts an agent waits for the
+    // socket and then reads this file (`login`, `agent install`), and the file is synced to disk
+    // as it is written, which on a busy disk takes long enough for the command to get there
+    // first. We hold the lock, so no other agent's pid is in it; if starting fails from here,
+    // `run` removes it.
+    if joining.is_none() {
+        state::write_private(&state::pid_path(), std::process::id().to_string().as_bytes())?;
+    }
     // We hold the lock, so any existing socket is stale; or the agent we take over from handed
     // us its listener.
     #[cfg(unix)]
@@ -182,9 +190,6 @@ async fn serve(
         Some(addr) => Some(tokio::net::TcpListener::bind(addr).await.with_context(|| format!("listening on {addr} ({})", health::HEALTH_ENV))?),
         None => None,
     };
-    if joining.is_none() {
-        state::write_private(&state::pid_path(), std::process::id().to_string().as_bytes())?;
-    }
 
     let shutdown = CancellationToken::new();
     let tunnels = tunnels::Tunnels::load()?;
