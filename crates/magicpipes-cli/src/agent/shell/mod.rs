@@ -49,7 +49,7 @@ use super::serve::{Body, full, method_not_allowed, not_found, text};
 use crate::ipc::ErrorInfo;
 
 /// Largest message accepted from the browser (input or control).
-const MAX_MESSAGE: usize = 1024 * 1024;
+pub(in crate::agent) const MAX_MESSAGE: usize = 1024 * 1024;
 pub const DEFAULT_MAX_CLIENTS: u16 = 5;
 
 /// Whether this agent runs terminals at all: yours does; the system agent only if it was installed
@@ -145,13 +145,21 @@ fn handle(term: Arc<Terminal>, req: Request<Incoming>) -> Response<Body> {
     }
     match path {
         "/" => page_response(&term),
-        "/assets/xterm.mjs" => asset(&req, &XTERM_JS, "text/javascript; charset=utf-8"),
-        "/assets/addon-fit.mjs" => asset(&req, &FIT_JS, "text/javascript; charset=utf-8"),
-        "/assets/addon-unicode11.mjs" => asset(&req, &UNICODE11_JS, "text/javascript; charset=utf-8"),
-        "/assets/xterm.css" => asset(&req, &XTERM_CSS, "text/css; charset=utf-8"),
-        "/assets/symbols-nerd-font-mono.woff2" => asset(&req, &SYMBOLS_FONT, "font/woff2"),
-        _ => not_found(),
+        _ => terminal_asset(&req).unwrap_or_else(not_found),
     }
+}
+
+/// One of the terminal page's vendored files under `/assets/`, if the request names one. Shared
+/// with the SSH terminal the agent serves (`agent::web`).
+pub(in crate::agent) fn terminal_asset(req: &Request<Incoming>) -> Option<Response<Body>> {
+    Some(match req.uri().path() {
+        "/assets/xterm.mjs" => asset(req, &XTERM_JS, "text/javascript; charset=utf-8"),
+        "/assets/addon-fit.mjs" => asset(req, &FIT_JS, "text/javascript; charset=utf-8"),
+        "/assets/addon-unicode11.mjs" => asset(req, &UNICODE11_JS, "text/javascript; charset=utf-8"),
+        "/assets/xterm.css" => asset(req, &XTERM_CSS, "text/css; charset=utf-8"),
+        "/assets/symbols-nerd-font-mono.woff2" => asset(req, &SYMBOLS_FONT, "font/woff2"),
+        _ => return None,
+    })
 }
 
 fn page_response(term: &Terminal) -> Response<Body> {
@@ -163,6 +171,12 @@ fn page_response(term: &Terminal) -> Response<Body> {
         needs_key: term.key.is_some(),
         nonce: &nonce,
     });
+    terminal_page(html, &nonce)
+}
+
+/// A terminal page as a response: never cached, and with a policy that lets it run its own inline
+/// module (by `nonce`), the vendored modules that imports, and a WebSocket back here.
+pub(in crate::agent) fn terminal_page(html: String, nonce: &str) -> Response<Body> {
     let mut resp = Response::new(full(html));
     let h = resp.headers_mut();
     h.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8"));
@@ -181,14 +195,14 @@ fn page_response(term: &Terminal) -> Response<Body> {
 }
 
 /// A vendored file. Text is gzip-compressed once on first use; fonts (WOFF2) already are.
-struct Asset {
+pub(in crate::agent) struct Asset {
     raw: &'static [u8],
     compress: bool,
     gzip: OnceLock<Bytes>,
 }
 
 impl Asset {
-    const fn new(raw: &'static [u8]) -> Self {
+    pub(in crate::agent) const fn new(raw: &'static [u8]) -> Self {
         Self { raw, compress: true, gzip: OnceLock::new() }
     }
 
@@ -214,7 +228,7 @@ static XTERM_CSS: Asset = Asset::new(magicpipes_core::terminal::XTERM_CSS);
 /// Nerd Font icons (private-use code points), a fallback after the viewer's own monospace font.
 static SYMBOLS_FONT: Asset = Asset::compressed(magicpipes_core::terminal::SYMBOLS_FONT);
 
-fn asset(req: &Request<Incoming>, asset: &Asset, content_type: &'static str) -> Response<Body> {
+pub(in crate::agent) fn asset(req: &Request<Incoming>, asset: &Asset, content_type: &'static str) -> Response<Body> {
     let gzip = asset.compress && accepts_gzip(req.headers());
     let body = if gzip { asset.gzip() } else { Bytes::from_static(asset.raw) };
     let mut resp = Response::new(full(if req.method() == Method::HEAD { Bytes::new() } else { body.clone() }));
@@ -245,7 +259,21 @@ fn accepts_gzip(headers: &HeaderMap) -> bool {
 }
 
 /// Answers the WebSocket handshake and runs the session on the upgraded connection.
-fn upgrade(term: Arc<Terminal>, mut req: Request<Incoming>) -> Response<Body> {
+fn upgrade(term: Arc<Terminal>, req: Request<Incoming>) -> Response<Body> {
+    websocket(req, MAX_MESSAGE, move |ws, peer| session::run(ws, term, peer))
+}
+
+/// A browser's WebSocket, from its own page only.
+pub(in crate::agent) type Socket = WebSocketStream<TokioIo<hyper::upgrade::Upgraded>>;
+
+/// Answers a WebSocket handshake from this tunnel's own page and gives `run` the upgraded
+/// connection, with the chain of addresses the request came through. Anything else is refused.
+/// `max_message` is the largest message taken from the page.
+pub(in crate::agent) fn websocket<F, Fut>(mut req: Request<Incoming>, max_message: usize, run: F) -> Response<Body>
+where
+    F: FnOnce(Socket, String) -> Fut + Send + 'static,
+    Fut: Future<Output = ()> + Send,
+{
     let h = req.headers();
     let token = |name: header::HeaderName, want: &str| {
         h.get_all(name).iter().filter_map(|v| v.to_str().ok()).flat_map(|v| v.split(',')).any(|t| t.trim().eq_ignore_ascii_case(want))
@@ -267,9 +295,9 @@ fn upgrade(term: Arc<Terminal>, mut req: Request<Incoming>) -> Response<Body> {
     tokio::spawn(async move {
         match on_upgrade.await {
             Ok(upgraded) => {
-                let config = WebSocketConfig::default().max_message_size(Some(MAX_MESSAGE)).max_frame_size(Some(MAX_MESSAGE));
+                let config = WebSocketConfig::default().max_message_size(Some(max_message)).max_frame_size(Some(max_message));
                 let ws = WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, Some(config)).await;
-                session::run(ws, term, peer).await;
+                run(ws, peer).await;
             }
             Err(e) => tracing::debug!(error = %e, "web terminal upgrade failed"),
         }

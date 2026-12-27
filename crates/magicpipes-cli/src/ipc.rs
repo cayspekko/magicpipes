@@ -42,7 +42,11 @@ pub const MAX_ANSWER: usize = 4 << 20;
 /// `--private` asks for, and `protected`, which an older agent would ignore and let a private name
 /// make a website private that was asked to be protected. 18: `up` with names and usual ports on
 /// Windows (the `pipe` of the `helper` event), which an agent before refuses there as unsupported.
-pub const IPC_VERSION: u32 = 18;
+/// 19: `visibility` `client_only` for an SSH machine or a desktop under the server's own domain
+/// (`--private` on `--ssh`, `--rdp` or `--vnc`), which an older agent would pass on and then keep
+/// and show as protected; and `web` (`--web`), which an older agent would ignore, publishing the
+/// machine's port as a web app.
+pub const IPC_VERSION: u32 = 19;
 
 /// The first [`IPC_VERSION`] whose agent reaches apps as this command asks (`Up`, `Down`).
 pub const UP_VERSION: u32 = 16;
@@ -182,6 +186,10 @@ pub struct AddRequest {
     #[serde(default)]
     pub allow_any: bool,
     pub host: Option<String>,
+    /// Serve a page for the machine at `port` instead of forwarding to it (`--ssh --web`, `--vnc --web`): the
+    /// tunnel is a website (`kind` is HTTP), never public.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web: Option<crate::state::WebApp>,
     /// The app at `port` speaks HTTPS: the agent connects with TLS and keeps its certificate.
     #[serde(default)]
     pub local_https: bool,
@@ -220,6 +228,7 @@ impl AddRequest {
         self.serve.is_some()
             || self.unix.is_some()
             || self.shell.is_some()
+            || self.web.is_some()
             || self.kind != magicpipes_core::proto::Kind::Http
             || self.remote_port.is_some()
             || !self.allow.is_empty()
@@ -414,6 +423,7 @@ mod tests {
             serde_json::json!({ "allow": ["10.0.0.0/8"] }),
             serde_json::json!({ "no_check": true }),
             serde_json::json!({ "allow_cross_site": true }),
+            serde_json::json!({ "web": "ssh" }),
         ] {
             assert!(req(extra.clone()).needs_current_agent(), "{extra}");
         }
@@ -478,5 +488,35 @@ mod tests {
         assert!(matches!(serde_json::from_str::<IpcEvent>(r#"{"event":"notice","text":"x"}"#).unwrap(), IpcEvent::Notice { sign_in: false, .. }));
         // An older agent's answers still parse.
         assert!(matches!(serde_json::from_str::<IpcEvent>(r#"{"event":"ok","data":{"agent_running":true,"tunnels":[]}}"#).unwrap(), IpcEvent::Ok { .. }));
+    }
+
+    /// Test plan `agent-served-terminal.md`, F2: what the command sends for `add 22 --ssh --web`,
+    /// and what an agent from 0.5.0 (IPC 18), whose requests have no `web`, would make of it: a web
+    /// app at sshd's port. So the request says it needs a current agent, which 18 isn't
+    /// (`client::check_agent_understands` then answers `agent_outdated`; `tests/web_apps.rs` runs
+    /// the command against an agent of IPC 18).
+    #[test]
+    fn a_page_for_a_machine_needs_an_agent_that_knows_of_it() {
+        let asked = serde_json::json!({ "port": 22, "host": null, "name": "box", "probe_path": "/", "timeout_secs": 60, "web": "ssh" });
+        let req: AddRequest = serde_json::from_value(asked).unwrap();
+        assert_eq!(req.web, Some(crate::state::WebApp::Ssh));
+        let sent = serde_json::to_value(IpcRequest::Add(Box::new(req.clone()))).unwrap();
+        assert_eq!((sent["op"].as_str(), sent["web"].as_str(), sent["kind"].as_str(), sent["port"].as_u64()), (Some("add"), Some("ssh"), Some("http"), Some(22)), "{sent}");
+        // As 0.5.0's agent reads it: all it knows of, without the field it doesn't.
+        #[derive(Deserialize)]
+        struct Before {
+            port: Option<u16>,
+            #[serde(default)]
+            kind: magicpipes_core::proto::Kind,
+            #[serde(default)]
+            visibility: Option<magicpipes_core::proto::Visibility>,
+        }
+        let before: Before = serde_json::from_value(sent).unwrap();
+        assert_eq!((before.port, before.kind, before.visibility), (Some(22), magicpipes_core::proto::Kind::Http, None), "to it, a web app at sshd's port, as open as the server's default");
+        assert!(req.needs_current_agent(), "so the command asks how old the agent is first");
+        const { assert!(IPC_VERSION > 18, "and 0.5.0's agent, at 18, must not pass for a current one") };
+        // Without `--web` the request is what it was: nothing an older agent hasn't seen.
+        let plain = serde_json::to_value(AddRequest { web: None, ..req }).unwrap();
+        assert!(plain.get("web").is_none(), "{plain}");
     }
 }

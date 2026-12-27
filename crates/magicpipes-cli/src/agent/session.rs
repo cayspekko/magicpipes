@@ -523,6 +523,15 @@ impl Session {
         for id in self.tunnels.list().into_iter().map(|t| t.id) {
             let _lock = self.register_lock.lock().await;
             let Some(t) = self.tunnels.find(|t| t.id == id) else { continue };
+            // A machine kept reached only through `up`, and a server from before it could keep one
+            // so (rolled back, on the same database): that server reads the mark on a website only,
+            // so it refuses this registration and still hands the machine to its SSH gateway and
+            // to browsers. Not served there, whatever it answers.
+            if t.up_only && t.kind.is_machine() && self.server_protocol().is_some_and(|v| v < proto::PRIVATE_MACHINES_PROTOCOL) {
+                tracing::error!(tunnel = %t.name, "the server is older than this tunnel's level (reached only through magicpipes up); no longer serving it");
+                self.tunnels.withdraw(&t.id, "the server is too old to keep it reached only through magicpipes up; it needs a newer magicpipesd".into());
+                continue;
+            }
             let req = RegisterTunnel {
                 id: Some(t.id.clone()),
                 name: Some(t.name.clone()),
@@ -556,10 +565,11 @@ impl Session {
                         tracing::warn!(tunnel = %t.name, error = %e, "could not remove the tunnel on the server");
                     }
                 }
-                // Nor a website kept reached only through `up` come back open to sign-ins from
-                // anywhere: nothing here asks to change its level, so the server changed it.
+                // Nor a tunnel kept reached only through `up` come back open to sign-ins from
+                // anywhere, or to the SSH gateway and the browser: nothing here asks to change its
+                // level, so the server changed it.
                 Ok(RpcResponse::Tunnel(info)) if t.up_only && info.visibility != Some(Visibility::ClientOnly) => {
-                    tracing::error!(tunnel = %t.name, "the server did not keep the website reached only through magicpipes up; no longer serving it");
+                    tracing::error!(tunnel = %t.name, "the server did not keep the tunnel reached only through magicpipes up; no longer serving it");
                     self.tunnels.withdraw(&t.id, "the server no longer keeps it reached only through magicpipes up".into());
                     if let Err(e) = self.rpc(&Rpc::Unregister { id: info.id }, Duration::from_secs(10)).await {
                         tracing::warn!(tunnel = %t.name, error = %e, "could not remove the tunnel on the server");
@@ -592,7 +602,7 @@ impl Session {
                         owner_tag: info.owner_tag,
                         replicas: info.replicas,
                         // As the server keeps it: one kept so before can't be otherwise here (above).
-                        up_only: info.kind.is_http() && info.visibility == Some(Visibility::ClientOnly),
+                        up_only: info.visibility == Some(Visibility::ClientOnly),
                         ..t
                     };
                     self.tunnels.upsert(updated, Registration::Registered);

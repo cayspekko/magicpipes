@@ -73,8 +73,9 @@ pub struct TunnelRow {
     pub title: Option<String>,
     /// A line under its title in Apps.
     pub description: Option<String>,
-    /// Websites: reached only through `magicpipes up` (`client_only`, phase 15d-2), with
-    /// `visibility` private. Read as set when it can't be read: the more closed level.
+    /// A website (phase 15d-2), an SSH machine or a desktop (protocol 18): reached only through
+    /// `magicpipes up` (`client_only`), with `visibility` private. Read as set when it can't be
+    /// read: the more closed level.
     pub client_only: bool,
 }
 

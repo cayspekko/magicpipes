@@ -244,7 +244,7 @@ impl ControlPlane {
         self.data.ssh_ca_public()?;
         let st = self.state.lock().unwrap();
         let t = st.tunnels.values().find(|t| t.row.name == name && t.row.kind == Kind::Ssh)?;
-        // One on a private name is reached only through `magicpipes up`.
+        // One on a private name, or kept private, is reached only through `magicpipes up`.
         if !st.dir.agent_active(&t.row.agent_id) || !st.may(who, Action::Connect, t) || st.up_only(&self.cfg.base_domain, &t.row) {
             return None;
         }

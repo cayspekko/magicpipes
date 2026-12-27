@@ -1662,16 +1662,21 @@ async fn the_words_are_public_protected_and_private() {
     assert!(!out.status.success() && said.contains("use --private"), "{out:?}");
     let db = add_json(&env, &[&echo.port.to_string(), "--tcp", "--name", "db", "--private"]).await;
     assert_eq!(db["visibility"].as_str(), Some("private"), "{db}");
-    // Nor can an SSH machine or a desktop under the server's own domain be private, since the
-    // gateway or the browser reaches it: refused as a usage error (exit 2, nothing on stdout) before
-    // anything is registered, naming both ways out.
-    for kind in ["--ssh", "--rdp", "--vnc"] {
-        let out = env.cli(&["add", &echo.port.to_string(), kind, "--private", "--name", "box", "--json"]).await;
-        let said = String::from_utf8_lossy(&out.stderr).into_owned();
-        assert!(out.status.code() == Some(2) && out.stdout.is_empty() && said.contains("use --protected, or --hostname"), "{kind}: {out:?}");
+    // An SSH machine or a desktop under the server's own domain takes --private too (protocol 18):
+    // only through `magicpipes up`, at its name and usual port, and said in the same word.
+    for (kind, name, at) in [("--ssh", "box", 22), ("--rdp", "pc", 3389), ("--vnc", "pi", 5900)] {
+        let t = add_json(&env, &[&echo.port.to_string(), kind, "--private", "--name", name]).await;
+        assert_eq!((t["visibility"].as_str(), t["up_only"].as_bool()), (Some("private"), Some(true)), "{kind}: {t}");
+        assert_eq!(t["public_url"].as_str(), Some(format!("{name}.{BASE}:{at}").as_str()), "{kind}: {t}");
     }
     let list: Value = serde_json::from_slice(&env.cli_ok(&["list", "--json"]).await.stdout).unwrap();
-    assert!(list["tunnels"].as_array().unwrap().iter().all(|t| t["name"] != "box"), "nothing registered: {list}");
+    for name in ["box", "pc", "pi"] {
+        assert_eq!(listed(&list, name)["visibility"].as_str(), Some("private"), "{list}");
+    }
+    // Never opened wider in place: --protected over it is refused, with what to do.
+    let out = env.cli(&["add", &echo.port.to_string(), "--ssh", "--protected", "--name", "box", "--json"]).await;
+    let e = last_json(&out)["error"].clone();
+    assert!(!out.status.success() && e["message"].as_str().unwrap_or_default().contains("remove it first"), "{out:?}");
     env.cli_ok(&["agent", "stop"]).await;
 }
 
@@ -8043,11 +8048,20 @@ async fn ssh_tunnels_need_a_gateway() {
     let app = common::tcp_echo_app().await;
     let (code, error, message) = add_fails(&env, &[&app.port.to_string(), "--ssh"]).await;
     assert_eq!((code, error.as_str()), (6, "ssh_disabled"), "{message}");
+    assert!(message.contains("--private"), "the way that needs no gateway: {message}");
+    // One reached only through `magicpipes up` never passes through a gateway, so it needs none.
+    let shell = add_json(&env, &[&app.port.to_string(), "--ssh", "--private", "--name", "shell"]).await;
+    assert_eq!((shell["visibility"].as_str(), shell["up_only"].as_bool()), (Some("private"), Some(true)), "{shell}");
+    assert_eq!(shell["public_url"].as_str(), Some(format!("shell.{BASE}:22").as_str()), "{shell}");
+    // And it can't be opened to a gateway the server lacks, or to one it gets later, in place.
+    let (code, _, message) = add_fails(&env, &[&app.port.to_string(), "--ssh", "--protected", "--name", "shell"]).await;
+    assert!(code != 0 && message.contains("remove it first"), "{message}");
     let admin = env.admin_token();
     let body = serde_json::json!({ "email": "ann@example.com", "password": "correct horse battery" });
     env.api_json("POST", "/api/v1/users", Some(&admin), body).await;
     let cookie = sign_in(&env, "ann@example.com", "correct horse battery").await;
     assert!(!env.ui("/account", Some(&cookie), None).await.html.contains("SSH keys"));
+    env.cli_ok(&["agent", "stop"]).await;
 }
 
 

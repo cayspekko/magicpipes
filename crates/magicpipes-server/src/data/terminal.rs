@@ -23,9 +23,10 @@ use std::time::Duration;
 use futures_util::{SinkExt, StreamExt};
 use magicpipes_core::error::ErrorCode;
 use magicpipes_core::proto::ServerOpen;
+use magicpipes_core::sshcert::certificate;
+pub use magicpipes_core::sshcert::valid_login;
 use russh::client::{self, AuthResult, Handle};
-use russh::keys::ssh_key::certificate::{Builder, CertType};
-use russh::keys::{Certificate, HashAlg, PrivateKey, PublicKeyOrCertificate};
+use russh::keys::{HashAlg, PublicKeyOrCertificate};
 use russh::{ChannelMsg, Disconnect, SshId};
 use serde::Deserialize;
 use serde_json::json;
@@ -34,7 +35,7 @@ use tokio::sync::Semaphore;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 
-use super::ssh::{Report, new_key, random};
+use super::ssh::Report;
 use super::{DataPlane, Route, RouteTable, ports};
 
 /// Open browser terminals, in all and per person; the same again for remote desktops.
@@ -43,11 +44,13 @@ pub(super) const MAX_PER_PERSON: usize = 8;
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 /// Reaching the machine, logging in and starting a shell, all of it.
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(20);
-/// How long a certificate is good for. It's only used to log in, once, right away; a little before
-/// now as well, for a machine whose clock is behind.
-const CERTIFICATE_SECS: u64 = 300;
-const CLOCK_SKEW_SECS: u64 = 60;
 const PING_EVERY: Duration = Duration::from_secs(30);
+/// Keystrokes the machine doesn't take for this long end the session.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Telling the machine a session is over, and a size it should know before the first keystroke.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+/// A connection the machine sends nothing on for this long is ended.
+const QUIET_TIMEOUT: Duration = Duration::from_secs(120);
 /// Output is sent to the browser in messages of at most this size.
 const MAX_CHUNK: usize = 64 * 1024;
 
@@ -127,13 +130,6 @@ fn size(cols: u16, rows: u16) -> (u32, u32) {
     (u32::from(cols.clamp(2, 500)), u32::from(rows.clamp(2, 300)))
 }
 
-/// A user name sshd could take: what POSIX allows, and nothing a shell or a log would misread.
-pub fn valid_login(login: &str) -> bool {
-    (1..=32).contains(&login.len())
-        && !login.starts_with('-')
-        && login.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-}
-
 /// Why a session couldn't start, for the page.
 struct Refusal {
     code: &'static str,
@@ -167,20 +163,6 @@ impl client::Handler for Machine {
         *self.seen.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(fingerprint);
         Ok(ok)
     }
-}
-
-/// A key made for this session, and a certificate for it naming `principal`.
-fn certificate(ca: &PrivateKey, principal: &str, key_id: &str) -> anyhow::Result<(PrivateKey, Certificate)> {
-    let key = new_key("")?;
-    let now = magicpipes_core::unix_now().max(0) as u64;
-    let mut cert = Builder::new(random::<32>()?.to_vec(), key.public_key().key_data().clone(), now.saturating_sub(CLOCK_SKEW_SECS), now + CERTIFICATE_SECS)?;
-    cert.serial(u64::from_be_bytes(random()?))?;
-    cert.cert_type(CertType::User)?;
-    cert.key_id(key_id)?;
-    cert.valid_principal(principal)?;
-    // A terminal, and nothing else: no forwarding, no agent, no X11.
-    cert.extension("permit-pty", "")?;
-    Ok((key, cert.sign(ca)?))
 }
 
 /// Serves one browser terminal until it ends.
@@ -236,12 +218,18 @@ where
         }
     };
     if let Some((cols, rows)) = resized {
-        let _ = channel.window_change(cols, rows, 0, 0).await;
+        let _ = tokio::time::timeout(CLOSE_TIMEOUT, channel.window_change(cols, rows, 0, 0)).await;
     }
     tracing::info!(user = %o.user_id, tunnel = %o.tunnel_id, %login, client = %o.client, "browser terminal opened");
     dp.report(Report::Terminal { user_id: o.user_id.clone(), tunnel_id: o.tunnel_id.clone(), login, client: o.client });
     let last = pump(&dp, &mut ws, &mut channel, &o).await;
-    let _ = handle.disconnect(Disconnect::ByApplication, "", "").await;
+    // The channel goes before the connection is told to end, and that isn't waited for without an
+    // end: russh's session may be waiting to hand the channel output, and takes nothing else (this
+    // request included) until that is read or dropped. Otherwise this session would keep its place
+    // among the person's, and its login on the machine, for good.
+    drop(channel);
+    let _ = tokio::time::timeout(CLOSE_TIMEOUT, handle.disconnect(Disconnect::ByApplication, "", "")).await;
+    drop(handle);
     if let Some(msg) = last {
         finish(ws, msg).await;
     }
@@ -265,7 +253,9 @@ async fn log_in(dp: &DataPlane, o: &Opening, login: &str, (cols, rows): (u32, u3
     let seen = Arc::new(Seen::default());
     let config = Arc::new(client::Config {
         client_id: SshId::Standard("SSH-2.0-magicpipes".into()),
-        inactivity_timeout: None,
+        // Keepalives go out once logged in and their answers count, so this ends only a machine
+        // that went quiet: also before logging in, where nothing else would.
+        inactivity_timeout: Some(QUIET_TIMEOUT),
         keepalive_interval: Some(PING_EVERY),
         keepalive_max: 3,
         ..client::Config::default()
@@ -294,7 +284,7 @@ async fn log_in(dp: &DataPlane, o: &Opening, login: &str, (cols, rows): (u32, u3
         }
     };
     let (key, cert) = certificate(&ca, &o.email, &format!("magicpipes {} {}", o.user_id, o.name)).map_err(|e| {
-        tracing::error!(error = %format!("{e:#}"), "could not make a certificate");
+        tracing::error!(error = %e, "could not make a certificate");
         refusal(ErrorCode::Internal, "The server couldn't make a certificate. Its log says why.")
     })?;
     let auth = handle.authenticate_openssh_cert(login, Arc::new(key), cert).await;
@@ -365,14 +355,19 @@ where
             }
             msg = ws.next() => match msg {
                 Some(Ok(Message::Binary(data))) => {
-                    if channel.data_bytes(data).await.is_err() {
-                        return ended("The machine closed the connection.");
+                    // The machine takes input as its window allows, and a program that reads none
+                    // never opens it again: not waited for without an end, or this session would
+                    // outlast its person's access and the browser's leaving.
+                    if !matches!(tokio::time::timeout(WRITE_TIMEOUT, channel.data_bytes(data)).await, Ok(Ok(()))) {
+                        return ended("The machine stopped taking input, or closed the connection.");
                     }
                 }
                 Some(Ok(Message::Text(t))) => {
                     if let Ok(Control::Resize { cols, rows }) = serde_json::from_str(&t) {
                         let (cols, rows) = size(cols, rows);
-                        let _ = channel.window_change(cols, rows, 0, 0).await;
+                        if tokio::time::timeout(WRITE_TIMEOUT, channel.window_change(cols, rows, 0, 0)).await.is_err() {
+                            return ended("The machine stopped taking input, or closed the connection.");
+                        }
                     }
                 }
                 Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return None,
@@ -424,34 +419,6 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use russh::keys::ssh_key::certificate::CertType;
-
-    #[test]
-    fn user_names_are_plain() {
-        for ok in ["doug", "deploy-bot", "a.b_c", "x", &"a".repeat(32)] {
-            assert!(valid_login(ok), "{ok}");
-        }
-        for bad in ["", "-oProxyCommand=x", "root@host", "a b", "dou\ng", "ü", &"a".repeat(33), "a;b", "$(id)"] {
-            assert!(!valid_login(bad), "{bad:?}");
-        }
-    }
-
-    #[test]
-    fn a_certificate_is_brief_and_for_a_terminal_only() {
-        let ca = new_key("ca").unwrap();
-        let (key, cert) = certificate(&ca, "ann@example.com", "magicpipes us_a dev").unwrap();
-        assert_eq!(cert.public_key(), key.public_key().key_data());
-        assert_eq!(cert.cert_type(), CertType::User);
-        assert_eq!(cert.valid_principals(), ["ann@example.com"]);
-        assert_eq!(cert.key_id(), "magicpipes us_a dev");
-        assert_eq!(cert.valid_before() - cert.valid_after(), CERTIFICATE_SECS + CLOCK_SKEW_SECS);
-        assert!(cert.critical_options().is_empty());
-        assert_eq!(cert.extensions().keys().collect::<Vec<_>>(), ["permit-pty"]);
-        assert_eq!(cert.signature_key(), ca.public_key().key_data());
-        // A new key every time.
-        let (other, _) = certificate(&ca, "ann@example.com", "x").unwrap();
-        assert_ne!(other.public_key(), key.public_key());
-    }
 
     #[test]
     fn a_person_has_a_few_terminals_and_the_server_a_few_hundred() {

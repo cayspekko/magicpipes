@@ -38,8 +38,8 @@ holding `dev` too (only tags the user holds; still behind a sign-in), `--tag use
 with one person (their personal tag, as the user gives it to you), `--private` for only through
 `magicpipes up`, or `--public` for a link anyone can open; without any, the server applies the
 machine's default. On `--tcp`/`--udp`, `--private` is as before (no public port) and `--protected`
-is refused. A website made private can't be made protected or public by another `add`: remove it
-first. With `--json`, a protected or private tunnel's `access` lists the tags that let people in
+is refused. A website, SSH machine or desktop made private can't be made protected or public by
+another `add`: remove it first. With `--json`, a protected or private tunnel's `access` lists the tags that let people in
 and `owner_tag` is the user's own.
 
 Use `--name <label>` for a stable, readable hostname (`https://<label>.<base domain>`), or
@@ -116,10 +116,27 @@ machine or the user's keys (Docker's, an SSH agent's). Only pass `--allow-sensit
 user asked for that exact socket after being told what it gives away.
 
 To reach this machine's sshd through the server, use `magicpipes add 22 --ssh --json`. It is
-protected (`--private` is refused without a private `--hostname`; `--public` always), and
-`public_url` is the `ssh -J` command to give people. They also need a public key on their
-account, and the machine's own `authorized_keys` still applies. `ssh_disabled` means the server has no
+protected (`--public` is refused), and `public_url` is the `ssh -J` command to give people. They
+also need a public key on their account, and the machine's own `authorized_keys` still applies.
+With `--private` (also on `--rdp` and `--vnc`; needs `magicpipes` and a server newer than 0.5.0,
+else `server_outdated`) the gateway and the browser don't know it: the JSON has
+`"visibility": "private"` and `"up_only": true`, and `public_url` is its name and port
+(`dev-box.t.example.com:22`), reached only while `magicpipes up` runs on the computer of someone
+it's shared with. `ssh_disabled` means the server has no
 gateway: tell the user, and don't fall back to `--tcp --allow-any` unless they ask.
+
+`magicpipes add 22 --ssh --web --json` instead publishes a terminal page the agent itself serves:
+a website (`"kind": "http"`, `public_url` is its `https://` address), protected by default,
+`--private` for `magicpipes up` only, never public, and needing no gateway. People it's shared
+with open it and type an account. The JSON has `ssh_ca`, the agent's certificate authority: tell
+the user that an account lets someone in with the line
+`cert-authority,principals="<their sign-in address>" <ssh_ca>` in its `~/.ssh/authorized_keys`
+(don't add it yourself unless asked: it decides who can log in). `host_key` is the machine's
+host key as kept. If the machine later shows another one, sessions are refused: that is what a
+reinstalled machine looks like, and also what something sitting in between looks like, so ask the
+user before running the same `add` again, which keeps whatever key the machine shows then
+(`replaced_host_key` says which one went). `local_unreachable` means the port isn't an SSH
+server's.
 
 To open a Windows machine's Remote Desktop in the browser, use `magicpipes add 3389 --rdp --json`
 (with `--host <address>` for another machine on this network, and `--tag` for who may open it). It
@@ -131,7 +148,10 @@ while `magicpipes up` runs on their computer (see below). Windows must have Remo
 For a VNC server (Linux desktops, Macs with Screen Sharing on, Raspberry Pis), use
 `magicpipes add 5900 --vnc --json` the same way: protected, `public_url` is the page that
 opens it, the VNC server's own password (if any) is typed there, and viewers reach it at
-`<name>.<domain>:5900` while `magicpipes up` runs on their computer.
+`<name>.<domain>:5900` while `magicpipes up` runs on their computer. `--vnc --web` instead
+publishes the desktop as a website the agent serves (`"kind": "http"`, `public_url` its
+`https://` address; protected, or `--private`; never public); `local_unreachable` then means the
+port isn't a VNC server's. `--rdp --web` doesn't exist.
 
 ## Databases and other non-HTTP services
 

@@ -1,5 +1,6 @@
-// The VNC desktop page: noVNC, connected through this server's WebSocket to the tunnel's machine
-// (`data::desktop::relay`), which carries its bytes and nothing else. The page opens the socket
+// The VNC desktop page: noVNC, connected through a WebSocket of whoever serves the page to the
+// tunnel's machine (the server's `data::desktop::relay`, or the agent's `agent::web::vnc`), which
+// carries its bytes and nothing else. The page opens the socket
 // itself to read why the server closed it. If the VNC server asks for a password, it goes to noVNC
 // here and on to that server.
 import RFB from "./novnc/core/rfb.js";
@@ -28,7 +29,7 @@ function say(text, problem = false) {
   $("nt").setAttribute("role", problem ? "alert" : "status");
 }
 
-/// Why the server closed the desktop's socket: 4000 and an HTTP status (`data::desktop::Refusal`).
+/// Why the desktop's socket was closed: 4000 and an HTTP status (`Refusal`, on either side).
 function refused(code) {
   switch (code) {
     case 4404:

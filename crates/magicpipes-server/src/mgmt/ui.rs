@@ -607,13 +607,19 @@ fn detail_body(t: &TunnelView, agent: &str, csrf: &str, people: &HashMap<String,
     dl.push_str(&field("Target", &format!("<code>{}</code>", esc(&t.target))));
     dl.push_str(&field("Machine", &format!(r#"<a href="/machines/{id}">{}</a> <code class="sub">{id}</code>"#, esc(agent), id = esc(&t.agent_id))));
     // SSH tunnels and desktops are never public, and what's on a private name is private: only
-    // their tags change. A website reached only through `up` opens no further in place.
-    let change = if t.kind == Kind::Ssh || t.kind.is_desktop() || (t.up_only && !t.kind.is_http()) {
+    // their tags change, and a protected machine can be kept to `up`. Anything reached only
+    // through `up` opens no further in place.
+    let change = if t.kind.is_machine() && !t.up_only {
+        r#"<p class="note">To change who, run the same <code>magicpipes add</code> on that machine with <code>--tag</code>. With <code>--private</code>, only <code>magicpipes up</code> reaches it.</p>"#
+    } else if t.kind.is_machine() || (t.up_only && !t.kind.is_http()) {
         r#"<p class="note">To change it, run the same <code>magicpipes add</code> on that machine with <code>--tag</code>.</p>"#
     } else if t.kind.has_port() {
         r#"<p class="note">To change it, run the same <code>magicpipes add</code> on that machine with <code>--private</code>, <code>--public</code> or <code>--tag</code>.</p>"#
     } else if t.up_only {
         r#"<p class="note">To change who, run the same <code>magicpipes add</code> on that machine with <code>--tag</code>. To let people sign in to it from anywhere, remove it first.</p>"#
+    } else if t.target.starts_with("terminal:") || t.target.starts_with("desktop:") {
+        // A machine's page that its agent serves is never public.
+        r#"<p class="note">To change it, run the same <code>magicpipes add</code> on that machine with <code>--private</code>, <code>--protected</code> or <code>--tag</code>.</p>"#
     } else {
         r#"<p class="note">To change it, run the same <code>magicpipes add</code> on that machine with <code>--private</code>, <code>--protected</code>, <code>--public</code> or <code>--tag</code>.</p>"#
     };
@@ -642,7 +648,8 @@ fn detail_body(t: &TunnelView, agent: &str, csrf: &str, people: &HashMap<String,
             dl.push_str(&field(clients, &up_address(&t.hostname, crate::control::apps::usual_port(t.kind, &t.target))));
         }
     } else if t.up_only {
-        // An SSH machine or a desktop on a private name: only native clients, through `up`.
+        // An SSH machine or a desktop on a private name, or kept private: only native clients,
+        // through `up`.
         let clients = match t.kind {
             Kind::Ssh => "SSH clients",
             Kind::Vnc => "VNC viewers",

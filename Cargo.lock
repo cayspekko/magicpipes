@@ -1681,6 +1681,7 @@ dependencies = [
  "hyper-util",
  "libc",
  "ring",
+ "russh",
  "rustls",
  "rustls-pki-types",
  "serde",

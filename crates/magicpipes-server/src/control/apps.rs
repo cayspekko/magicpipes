@@ -168,6 +168,10 @@ impl ControlPlane {
         let (category, glyph) = match row.kind {
             Kind::Http if row.target.starts_with("static:") => (Category::Files, Glyph::Files),
             Kind::Http if row.target.starts_with("shell:") => (Category::Terminal, Glyph::Terminal),
+            // A terminal the machine's agent serves, which logs in over SSH (`add --ssh --web`).
+            Kind::Http if row.target.starts_with("terminal:") => (Category::Terminal, Glyph::Ssh),
+            // And a VNC desktop it serves (`add --vnc --web`).
+            Kind::Http if row.target.starts_with("desktop:") => (Category::Desktop, Glyph::Vnc),
             Kind::Http => (Category::Web, Glyph::Web),
             Kind::Ssh => (Category::Terminal, Glyph::Ssh),
             Kind::Rdp => (Category::Desktop, Glyph::Rdp),
@@ -177,7 +181,7 @@ impl ControlPlane {
             Kind::Udp => (Category::Port, Glyph::Udp),
         };
         let (url, command) = match row.kind {
-            // A private name's: nothing to open in a browser, an address for `up`'s clients.
+            // Reached only through `up`: nothing to open in a browser, an address for its clients.
             _ if up_only => (None, Some(public_url)),
             Kind::Http if writable_shell => (None, None),
             Kind::Http => (Some(public_url), None),

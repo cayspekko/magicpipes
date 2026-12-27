@@ -35,7 +35,7 @@ use super::tunnels::{Registration, Tunnels};
 use super::unix;
 use crate::ipc::{AddRequest, ErrorInfo, IpcEvent, Step, StepState};
 use crate::platform;
-use crate::state::{LocalTunnel, Target, address, target_url};
+use crate::state::{LocalTunnel, Target, WebApp, address, target_url};
 
 pub struct Agent {
     /// The machine's connection to its server; `None` in an agent of a machine not enrolled, which
@@ -130,6 +130,19 @@ impl Agent {
                 }),
             _ => None,
         };
+        // And the host key kept for this machine before.
+        let kept_host_key = match &target {
+            Target::Web { host_key: Some(_), .. } => {
+                // The tunnel this one replaces, if it is named; else any for the same machine.
+                let same = |t: &LocalTunnel| t.kind.is_http() && t.target.same_destination(&target);
+                let named = req.name.as_ref().and_then(|name| self.tunnels.find(|t| &t.name == name && same(t)));
+                named.or_else(|| self.tunnels.find(same)).and_then(|t| match t.target {
+                    Target::Web { host_key, .. } => host_key,
+                    _ => None,
+                })
+            }
+            _ => None,
+        };
 
         // 2. Server session.
         ev.step(Step::Connect, StepState::Running).await;
@@ -193,7 +206,19 @@ impl Agent {
                 out["replaced_certificate"] = json!(old);
             }
         }
-        // A website only through `magicpipes up` (step 15d-2): private, and opened at its address there.
+        if let Target::Web { web: WebApp::Ssh, host_key: Some(key), .. } = &tunnel.target {
+            out["host_key"] = json!(key);
+            if let Some(old) = kept_host_key.filter(|old| old != key) {
+                out["replaced_host_key"] = json!(old);
+            }
+            // What an account on the machine trusts to let this page's people log in: made before
+            // the tunnel was registered (`local_target`), read here.
+            if let Ok(Ok(line)) = tokio::task::spawn_blocking(|| super::web::ssh::authority().and_then(|ca| super::web::ssh::authority_line(&ca))).await {
+                out["ssh_ca"] = json!(line);
+            }
+        }
+        // Only through `magicpipes up` (a website, step 15d-2; a machine kept private, protocol 18):
+        // private, and opened at its address there.
         if up_only {
             out["up_only"] = json!(true);
         }
@@ -230,7 +255,7 @@ impl Agent {
     }
 
     /// Also returns the domain and certificate of the server's CA that issues its certificate,
-    /// if one does, and whether it is a website reached only through `magicpipes up`.
+    /// if one does, and whether it is a website or a machine kept reached only through `magicpipes up`.
     async fn register(&self, req: &AddRequest, mut target: Target) -> Result<(LocalTunnel, bool, Option<(String, String)>, bool), ErrorInfo> {
         // Serializes the find-or-register step so concurrent `add`s of one port don't duplicate,
         // and keeps it apart from restoring tunnels after a reconnect.
@@ -261,6 +286,22 @@ impl Agent {
                 format!("tunnel '{}' is served at {}; remove it first to serve it at {h}", t.name, t.hostname),
             ));
         }
+        // A page the agent serves for a machine lets people in to it: never public, and a new one
+        // asked nothing is protected, whatever this machine's default is. (The page also starts
+        // nothing for a request the server didn't put a person's name on: `agent::web`.)
+        let web = matches!(target, Target::Web { .. });
+        if web && req.visibility == Some(Visibility::Public) {
+            return Err(ErrorInfo::new(ErrorCode::InvalidRequest, "a page for a machine (--web) is never public: use --protected, --private or --tag"));
+        }
+        // (Nor does one take the place of a public website in passing: named over one and asked
+        // nothing, it is protected from then on.)
+        let protected_by_default;
+        let req = if web && req.visibility.is_none() && !existing.as_ref().is_some_and(|t| t.visibility == Some(Visibility::Private)) {
+            protected_by_default = AddRequest { visibility: Some(Visibility::Private), ..req.clone() };
+            &protected_by_default
+        } else {
+            req
+        };
         // An older server would ignore the hostname and serve it at <name>.<base domain>.
         if hostname.is_some() && self.session()?.server_protocol().is_some_and(|v| v < 4) {
             return Err(ErrorInfo::new(ErrorCode::ServerOutdated, "the server does not support custom hostnames; it needs a newer magicpipesd"));
@@ -362,32 +403,48 @@ impl Agent {
         // copy may name tags deleted since); a new one gets the machine's default from the server.
         // If the server lost the tunnel, it is registered again with our copy, less the personal
         // tag, which the server adds itself.
-        // A website kept reached only through `up` is asked for at that level again, never protected.
+        // One kept reached only through `up` (a website, or a machine kept private) is asked for at
+        // that level again, never protected.
         let kept = |t: &LocalTunnel| -> (Option<Visibility>, Vec<String>) {
             let visibility = if t.up_only { Some(Visibility::ClientOnly) } else { t.visibility };
             (visibility, t.tags.iter().filter(|tag| Some(*tag) != t.owner_tag.as_ref()).cloned().collect())
         };
-        // `--protected` over a website reached only through `up` would open it to sign-ins from
-        // anywhere: never in place (the server refuses it too).
+        // `--protected` over a tunnel reached only through `up` would open a website to sign-ins
+        // from anywhere, and a machine to the SSH gateway and the browser: never in place (the
+        // server refuses it too).
         if let Some(t) = existing.as_ref().filter(|t| req.protected && t.up_only) {
+            let wider = if t.kind.is_http() { "let people sign in to it from anywhere" } else { "open it to the SSH gateway or a browser again" };
             return Err(ErrorInfo::new(
                 ErrorCode::InvalidRequest,
                 format!(
-                    "tunnel '{}' is private, reached only through magicpipes up; to let people sign in to it from anywhere, remove it first (`magicpipes remove {}`) and add it again with --protected",
+                    "tunnel '{}' is private, reached only through magicpipes up; to {wider}, remove it first (`magicpipes remove {}`) and add it again with --protected",
                     t.name, t.name
                 ),
             ));
         }
-        // A `--tag` alone says nothing of the level, so a website kept reached only through `up`
+        // A `--tag` alone says nothing of the level, so a tunnel kept reached only through `up`
         // stays so; only `--protected` (refused above) would ask otherwise.
         let asked = match (req.visibility, &existing) {
             (Some(Visibility::Private), Some(t)) if t.up_only && !req.protected => Some(Visibility::ClientOnly),
             (v, _) => v,
         };
-        if asked == Some(Visibility::ClientOnly) && self.session()?.server_protocol().is_some_and(|v| v < proto::PRIVATE_WEBSITES_PROTOCOL) {
+        if asked == Some(Visibility::ClientOnly) && req.kind.is_http() && self.session()?.server_protocol().is_some_and(|v| v < proto::PRIVATE_WEBSITES_PROTOCOL) {
             return Err(ErrorInfo::new(
                 ErrorCode::ServerOutdated,
                 "the server does not support websites reached only through magicpipes up (--private); it needs a newer magicpipesd, or use --protected",
+            ));
+        }
+        // A server before this would refuse the word for a machine, or before 17 not read it.
+        // (Asked for, or one kept so and asked nothing: an older server answers that with words about
+        // sign-ins.)
+        let wants_up_only = asked == Some(Visibility::ClientOnly) || (asked.is_none() && existing.as_ref().is_some_and(|t| t.up_only));
+        if wants_up_only && req.kind.is_machine() && self.session()?.server_protocol().is_some_and(|v| v < proto::PRIVATE_MACHINES_PROTOCOL) {
+            let what = if req.kind == Kind::Ssh { "SSH machines" } else { "desktops" };
+            return Err(ErrorInfo::new(
+                ErrorCode::ServerOutdated,
+                format!(
+                    "the server does not support {what} reached only through magicpipes up (--private) under its own domain; it needs a newer magicpipesd, or use --protected, or --hostname with a name under a private hostname"
+                ),
             ));
         }
         let (visibility, tags) = match asked {
@@ -403,7 +460,7 @@ impl Agent {
             (None, Some(t)) => t.visibility == Some(Visibility::Private),
             (None, None) => false,
         };
-        // Reached only through `up`: asked for, or an existing website kept so and asked nothing.
+        // Reached only through `up`: asked for, or an existing tunnel kept so and asked nothing.
         let expect_up_only = match (asked, &existing) {
             (Some(v), _) => v == Visibility::ClientOnly,
             (None, Some(t)) => t.up_only,
@@ -459,8 +516,9 @@ impl Agent {
             // It predates private tunnels, so this one came out public: never leave that.
             Some("the server does not support private tunnels; it needs a newer magicpipesd".to_string())
         } else if (expect_up_only || rpc_req.visibility == Some(Visibility::ClientOnly)) && info.visibility != Some(Visibility::ClientOnly) {
-            // Nor a website meant only for `up` left open to sign-ins from anywhere.
-            Some("the server did not keep the website reached only through magicpipes up; it needs a newer magicpipesd".to_string())
+            // Nor a website meant only for `up` left open to sign-ins from anywhere, or a machine
+            // to the SSH gateway and the browser.
+            Some("the server did not keep the tunnel reached only through magicpipes up; it needs a newer magicpipesd".to_string())
         } else {
             None
         };
@@ -468,14 +526,16 @@ impl Agent {
         // never an address (SEC-049): only the tunnel's own hostname will do.
         let kept_hostname = existing.as_ref().filter(|t| t.custom_hostname).map(|t| t.hostname.as_str());
         let (custom, base_domain) = (hostname.as_deref().or(kept_hostname), &self.session()?.config().base_domain);
-        // A website only through `up` is opened at 443 on the computer reaching it, whatever port the
-        // server's own listener uses.
-        let up_only = info.kind.is_http() && info.visibility == Some(Visibility::ClientOnly);
+        // Reached only through `up`, as the server keeps it: a website, or (protocol 18) an SSH
+        // machine or a desktop under the server's own domain. A website so is opened at 443 on the
+        // computer reaching it, whatever port the server's own listener uses.
+        let up_only = info.visibility == Some(Visibility::ClientOnly);
         let public_port = self.session()?.public_port().filter(|_| !up_only);
         let foreign = req.kind.is_http().then(|| foreign_address(&info, custom, base_domain, public_port)).flatten();
         // `--protected` on a private name: the server keeps every website there reached only
-        // through `up`, whatever was asked, so it is refused here, with the reason.
-        let narrowed = (req.protected && up_only).then(|| {
+        // through `up`, whatever was asked, so it is refused here, with the reason. (A machine there
+        // is answered `private`, and the command refuses --protected with a --hostname itself.)
+        let narrowed = (req.protected && up_only && info.kind.is_http()).then(|| {
             format!(
                 "{} is on a private hostname, so it is private: people reach it only with magicpipes up. Leave out --protected, or use a hostname that isn't private",
                 info.hostname
@@ -640,7 +700,7 @@ impl Agent {
                 t.name == selector
                     || t.id == selector
                     || match &t.target {
-                        Target::Port { port: p, .. } => port == Some(*p),
+                        Target::Port { port: p, .. } | Target::Web { port: p, .. } => port == Some(*p),
                         Target::Unix { unix } => unix.as_os_str() == selector,
                         _ => false,
                     }
@@ -820,6 +880,33 @@ impl Agent {
 async fn local_target(req: &AddRequest) -> Result<Target, ErrorInfo> {
     if req.local_https && (!req.kind.is_http() || req.port.is_none() || req.serve.is_some() || req.shell.is_some() || req.unix.is_some()) {
         return Err(ErrorInfo::new(ErrorCode::InvalidRequest, "--local-https is for a web app on a local port"));
+    }
+    if let Some(app) = req.web {
+        let plain = req.kind.is_http() && req.unix.is_none() && req.serve.is_none() && req.shell.is_none() && !req.local_https;
+        let Some(port) = req.port.filter(|_| plain) else {
+            return Err(ErrorInfo::new(ErrorCode::InvalidRequest, "--web serves a page for a machine's own port, as in: magicpipes add 22 --ssh --web"));
+        };
+        let host = resolve_local(req.host.as_deref(), port, if app == WebApp::Ssh { Kind::Ssh } else { Kind::Vnc }).await?;
+        let host_key = match app {
+            WebApp::Vnc => {
+                if !super::web::vnc::greets(&host, port).await {
+                    let at = address("vnc", &host, port);
+                    return Err(ErrorInfo::new(ErrorCode::LocalUnreachable, format!("{at} did not answer as a VNC server. Is screen sharing turned on there?")));
+                }
+                None
+            }
+            WebApp::Ssh => {
+                // The authority people's certificates come from, made now if this is the first such
+                // tunnel: a tunnel whose page could log nobody in isn't worth registering.
+                tokio::task::spawn_blocking(super::web::ssh::authority)
+                    .await
+                    .map_err(|e| e.to_string())
+                    .and_then(|made| made)
+                    .map_err(|e| ErrorInfo::new(ErrorCode::Internal, format!("the agent's SSH certificate authority can't be used: {e}")))?;
+                Some(super::web::ssh::host_key(&host, port).await?)
+            }
+        };
+        return Ok(Target::Web { web: app, host, port, host_key });
     }
     if let Some(path) = &req.unix {
         // A socket here is a stream: UDP has nothing to send datagrams to.

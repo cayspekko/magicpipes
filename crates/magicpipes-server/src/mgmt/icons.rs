@@ -48,6 +48,9 @@ pub fn tunnel_kind(kind: magicpipes_core::proto::Kind, target: &str) -> (&'stati
         Kind::Vnc => (MONITOR, "Remote desktop (VNC)"),
         Kind::Http if target.starts_with("static:") => (FOLDER, "Shared files"),
         Kind::Http if target.starts_with("shell:") => (TERMINAL, "Web terminal"),
+        // A machine's page that its agent serves (`add --ssh --web`, `--vnc --web`).
+        Kind::Http if target.starts_with("terminal:") => (TERMINAL, "Terminal page (SSH)"),
+        Kind::Http if target.starts_with("desktop:") => (MONITOR, "Desktop page (VNC)"),
         Kind::Http => (APP_WINDOW, "Web app"),
     }
 }

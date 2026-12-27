@@ -883,7 +883,7 @@ which, in these words:
 |---|---|---|
 | **public** | anyone who has its address | websites, folders, terminals; ports with an allow-list |
 | **protected** | people it's shared with, after signing in to the management UI | websites, folders, terminals, SSH (the gateway), desktops (in the browser) |
-| **private** | people it's shared with, only through [`magicpipes up`](#private-ones-with-magicpipes-up) on their computer | websites, ports, and anything on a [private name](#your-own-hostnames) |
+| **private** | people it's shared with, only through [`magicpipes up`](#private-ones-with-magicpipes-up) on their computer | websites, ports, SSH machines, desktops, and anything on a [private name](#your-own-hostnames) |
 
 People it's shared with are those who share a tag with it that grants access: its owner through
 their personal tag, and others through the tags it was given. Machines enrolled before the server
@@ -907,16 +907,18 @@ isn't public, still makes a website protected, as before. Tunnels that exist kee
 show a sign-in page). Lines of `MAGICPIPES_TUNNELS` and the Kubernetes annotation
 `magicpipes.io/visibility` are typed words too, so `--private` (or `private`) there makes a private
 website after the agent's upgrade, and the agent's log says which level each tunnel got. An SSH or
-desktop tunnel under the server's own domain is protected, since the gateway and the browser reach
-it: `--ssh`, `--rdp` or `--vnc` with `--private` is refused unless a `--hostname` puts it at a
-[private name](#your-own-hostnames).
+desktop tunnel is protected unless asked otherwise, reached through the server's gateway or a page
+in the browser; with `--private` (0.5.0 and earlier refused it without a `--hostname` at a
+[private name](#your-own-hostnames)) only `magicpipes up` reaches it, and the gateway and the
+browser answer for it as for a name nobody has.
 `~/.magicpipes/tunnels.json` isn't typed words: what it holds keeps its meaning. A server too old
 for private websites answers `--private` on a website with `server_outdated` before anything is
 registered.
 
 `--protected`, `--private` or `--tag` over a public tunnel closes it at once, and `--private` over
-a protected website narrows it to `up`. The other way round is refused (`public_not_allowed`, or
-for a private website `invalid_request`, "remove it first"): an `add` never opens a tunnel wider, so
+a protected website, SSH machine or desktop narrows it to `up`, ending what was open through the
+gateway or a browser. The other way round is refused (`public_not_allowed`, or
+for a private one `invalid_request`, "remove it first"): an `add` never opens a tunnel wider, so
 that a copy of the machine's token can't either. Removing it and adding it again with `--public` is refused too
 while its name is kept (below): publish the application under another name, or remove the tunnel
 and ask an administrator to release the name first.
@@ -1091,7 +1093,7 @@ ones. Each tile opens its app in a new tab:
 
 | Tunnel | Opens |
 |---|---|
-| Web app, `--serve`, a read-only `--shell` | its address |
+| Web app, `--serve`, a read-only `--shell`, a terminal or desktop the machine serves (`--ssh --web`, `--vnc --web`) | its address |
 | SSH | the browser terminal, where the server's SSH authority is on; otherwise the `ssh -J` command to copy |
 | RDP, VNC | the desktop in the browser |
 | TCP, UDP | nothing to open: the address to copy, which for a private one works while `magicpipes up` runs on your computer |
@@ -1335,9 +1337,17 @@ $ ssh -J mp.example.com:2222 doug@dev-box
   rsync, git and port forwarding all work, the server holds no credentials for your machines, and it
   sees only encrypted traffic. Your `ssh` checks the machine's host key as it would anywhere, so the
   first connection asks about it. The gateway's own key is on the Account page.
-* **It's protected,** never public: `--public` is refused, and so is `--private`, since the
-  gateway reaches it. For a port anyone can reach, use `--tcp`; for one only `magicpipes up`
-  reaches, `--hostname` with a [private name](#your-own-hostnames).
+* **It's protected,** never public: `--public` is refused. For a port anyone can reach, use
+  `--tcp`.
+* **Or private,** with `--private`: then the gateway doesn't know it (no `ssh -J`, not in its
+  list) and no terminal opens in the browser. People it's shared with run
+  [`magicpipes up`](#private-ones-with-magicpipes-up) and `ssh dev-box.t.example.com`, and the
+  server passes on bytes it can't read. `--private` over a protected one narrows it and ends the
+  sessions open through the gateway; back to protected means removing it first. A private one
+  needs no `[ssh]` gateway on the server (a protected one answers `ssh_disabled` without it),
+  and nor does one on a [private name](#your-own-hostnames). It needs `magicpipes` and
+  `magicpipesd` newer than 0.5.0 (`server_outdated` or `agent_outdated` otherwise); on older
+  ones a private name does the same, where the server has a gateway.
 * **The gateway does nothing else.** It runs no commands and forwards nothing back in. Plain
   `ssh -p 2222 mp.example.com` lists the machines you can reach, and
   `ssh -p 2222 mp.example.com config >> ~/.ssh/config` makes plain `ssh dev-box` work. A machine you
@@ -1387,6 +1397,60 @@ $ echo 'ann@example.com' >> ~/.ssh/authorized_principals
   their address there can take on an address an account lists, unless an account already has it.
 * Opened terminals appear in the audit log as `ssh.terminal`.
 
+#### A terminal this machine serves
+
+`--web` makes the terminal a website of its own, served by the machine's agent instead of the
+server:
+
+```console
+$ magicpipes add 22 --ssh --web --name dev-box
+```
+
+It is at `https://dev-box.t.example.com`, on [Apps](#apps) among the terminals, and it has a
+website's [levels](#public-protected-and-private): protected unless you say `--private`, shared
+with the people who hold one of its tags, never public. Whoever opens it types the account to log
+in as, as with the server's terminal. It needs no `[ssh]` gateway on the server, and nothing but
+this command on the machine.
+
+Here the agent is the certificate authority. It makes its key the first time
+(`~/.magicpipes/ssh-user-ca`), and for each session a key and a five-minute certificate naming the
+person by the address the server signed them in with. The command prints the line that makes an
+account trust it for one person, which the account's owner adds, with no root and no change to
+sshd:
+
+```console
+$ echo 'cert-authority,principals="ann@example.com" ssh-ed25519 AAAA… magicpipes-agent' >> ~/.ssh/authorized_keys
+```
+
+Several addresses go in one line, separated by commas. Someone the account doesn't list is told
+the line to ask for. (For every account at once, root can instead give sshd the same key as
+`TrustedUserCAKeys` together with an `AuthorizedPrincipalsFile`, as for
+[the server's terminal](#terminals-in-the-browser); the key alone lets nobody in, since no
+account is named like an address.)
+
+* **What can log in stays on the machine.** The server holds no key the machine trusts: it says
+  who is asking, and the agent refuses a session nobody is named for. It still terminates the
+  browser's connection, so it can read a session, and someone controlling it could pose as a person
+  an account lists. It could not log in to the machines of every agent, as with its own authority.
+* **The machine's host key is kept** when the tunnel is added (`host_key` in the JSON), and a
+  machine showing another one is refused: it may be something in between. Any later `add` for the
+  tunnel keeps the key the machine shows then, so after reinstalling the machine, run the same
+  `add` again (`replaced_host_key` says which one went), from where you trust the way to it.
+* **Access follows the tunnel,** like any protected or private website: losing its tag or being
+  disabled ends the session, and `--private` keeps the page off the internet, for
+  [`magicpipes up`](#private-ones-with-magicpipes-up) only. Each person may have 8 sessions open on
+  a machine's agent, which holds 64 in all.
+* **Addresses are principals,** as for the server's terminal: with `trust_email` on for a sign-in
+  provider, someone who can choose their address there can take on one an account lists. A line
+  outlives the person it names, so take it out when they leave. An address with characters other
+  than letters, digits and `@ . _ + -` can't be named in a certificate, and its person is told so.
+* **Only certificates.** A password, or a key of the person's own, isn't offered: for those, use
+  `ssh -J` or `magicpipes up`. Six logins a machine refuses is all a person gets in a minute.
+* Sessions are in the agent's log (`magicpipes logs`), with who opened them and as which account.
+
+It needs `magicpipes` newer than 0.5.0 on the machine; any server that has protected websites will
+do.
+
 ### Remote desktop
 
 A Windows machine's Remote Desktop opens in the browser, from the server's management site, with
@@ -1423,9 +1487,12 @@ have buttons of their own, since the browser keeps them.
 * **The machine's certificate is kept** the first time a desktop opens, and a different one is
   refused, since that would mean something is in between. After reinstalling Windows or changing
   its certificate, the tunnel's owner forgets the old one on the tunnel's page.
-* **It's protected,** never public: `--public` is refused, and so is `--private`, since the
-  browser reaches it. For a port anyone can reach, use `--tcp`; for one only `magicpipes up`
-  reaches, `--hostname` with a [private name](#your-own-hostnames).
+* **It's protected,** never public: `--public` is refused. For a port anyone can reach, use
+  `--tcp`.
+* **Or private,** with `--private`: then no page opens it in the browser, so the server never does
+  the TLS step and can't read the session. People it's shared with run `magicpipes up` and connect
+  a Remote Desktop client. `--private` over a protected one narrows it and closes the desktops
+  open in browsers; back to protected means removing it first.
 * **Access follows your account:** losing the tag, being disabled or signing out everywhere closes
   the desktop. Each person may have 8 open.
 * **With a Remote Desktop client**, run `magicpipes up` and connect the client to
@@ -1456,11 +1523,30 @@ VNC viewers reach it at studio.t.example.com:5900 while magicpipes up runs on th
 * **No certificate is kept,** since VNC servers rarely have one. Classic VNC passwords are at most 8
   characters and weak against anyone who sees the exchange; a server with its own user accounts
   (VeNCrypt) is better.
-* **It's protected,** as for RDP (`--public` and `--private` refused), and access follows your
+* **It's protected,** as for RDP (`--public` refused), or private with `--private` (no page in
+  the browser, only a VNC viewer through `magicpipes up`), and access follows your
   account. Desktops of both kinds count toward the 8 each person may have open. Opened desktops
   appear in the audit log as `vnc.desktop`.
 * **With a VNC viewer** (TigerVNC, RealVNC, macOS Screen Sharing), run `magicpipes up` and connect
   it to `studio.t.example.com`.
+
+With `--web` the machine's agent serves the page itself, as a website of its own, the way
+[`--ssh --web`](#a-terminal-this-machine-serves) does for a terminal:
+
+```console
+$ magicpipes add 5900 --vnc --web --name studio
+```
+
+It is at `https://studio.t.example.com`: protected unless you say `--private`, shared through its
+tags, never public, and on [Apps](#apps) among the desktops (among the web apps, with a server
+of 0.5.0 or older). The page is the same noVNC, and the
+agent carries its bytes to the VNC server, which still checks its own password. The agent opens a
+desktop only for someone the server names, 8 at a time each. The server still carries the bytes,
+so what the list above says of reading sessions holds here too; what changes is that the desktop
+has an address and a level of its own, and `--private` keeps even its page off the internet. It
+needs `magicpipes` newer than 0.5.0 on the machine. (`--rdp --web` isn't offered: the RDP client
+is 6 MB, too much for an agent to carry. A Windows desktop opens from the server's page, or in its
+own client through `magicpipes up`.)
 
 ### TCP and UDP ports
 
@@ -1927,6 +2013,27 @@ at most; after an upgrade that fails and is rolled back, the next ask waits 10 m
 long after each further failure (up to a day), until the agent restarts or upgrades. Off unless you
 turn it on; `--deny-remote` turns it off again.
 
+#### After 0.5.0 (not yet released)
+
+* **Server first, then the machines,** as always; each still works with the other's 0.5.0. The
+  protocol is 18 and the database is 0.5.0's.
+* **Restart each agent** after upgrading it where there is no take-over (Windows: `magicpipes
+  agent stop`, then any command): `add --private` on a machine and `add --web` say
+  `agent_outdated` to an agent still running from 0.5.0.
+* **`--private` on `--ssh`, `--rdp` and `--vnc`** was refused without a private hostname. It now
+  makes the machine [private](#public-protected-and-private): reached only through `magicpipes up`,
+  with no entry at the SSH gateway and no page in the browser. It needs this release on both
+  sides (`server_outdated`, `agent_outdated` otherwise). Machines already made are untouched.
+* **A private SSH machine needs no `[ssh]` gateway,** under the server's own domain or a private
+  name: 0.5.0 answered `ssh_disabled` for one at a private name on a server without a gateway.
+* **Going back to 0.5.0:** a machine made private is a protected one to a 0.5.0 server, which
+  would hand it to the gateway and the pages again. An agent of this release doesn't register
+  it there and shows why; remove it and add it again as `--protected` to use it with that server,
+  and don't run a 0.5.0 agent for it.
+* **New:** [`add <port> --ssh --web`](#a-terminal-this-machine-serves) and `add <port> --vnc
+  --web`: a machine's terminal or desktop as a website of its own, protected or private, which
+  the agent serves. No server setting, and any server version serves it.
+
 #### From 0.4.0 to 0.5.0
 
 * **In any order.** The protocol (17) and the database are 0.4.0's: a 0.4.0 server works with
@@ -1966,7 +2073,7 @@ turn it on; `--deny-remote` turns it off again.
   isn't public, means protected in both. Tunnels that exist keep their level. [Public, protected and
   private](#public-protected-and-private) has the details.
 * **`add --ssh`, `--rdp` or `--vnc` with `--private`** is refused unless `--hostname` puts it at a
-  private name: under the server's own domain these are protected.
+  private name: under the server's own domain these are protected. (Versions after 0.5.0 take it.)
 * **`"visibility"` reads `"protected"`** where it read `"private"` (a website, SSH or a desktop
   behind a sign-in), in `add --json` and `list --json` and in the API. Scripts that compare the word
   need changing.
@@ -2399,10 +2506,15 @@ crates/magicpipes-cli      magicpipes: CLI commands, client.rs (agent lifecycle)
 
 ## License
 
-MIT ([LICENSE](LICENSE)). For the web terminal, the `magicpipes` binary embeds xterm.js and its
+MIT ([LICENSE](LICENSE)). For the web terminal, both binaries embed xterm.js and its
 fit and unicode11 addons (MIT, © the xterm.js authors) and Symbols Nerd Font Mono from Nerd Fonts
 (MIT, © Ryan L McIntyre); their licenses ship as `LICENSE-xterm.js`, `LICENSE-xterm-addon-fit`,
-`LICENSE-xterm-addon-unicode11` and `LICENSE-nerd-fonts` in release archives. The management UI
+`LICENSE-xterm-addon-unicode11` and `LICENSE-nerd-fonts` in release archives. For the VNC desktop
+page, both binaries embed noVNC 1.7.0, unchanged (MPL-2.0, © the noVNC authors; its `core/des.js`
+is under BSD-style licenses, as its `LICENSE.txt` says) and pako (MIT); the source
+is in [crates/magicpipes-core/assets/vnc](crates/magicpipes-core/assets/vnc) and at
+<https://github.com/novnc/noVNC>, and the licenses ship as `LICENSE-novnc`, `LICENSE-novnc-MPL-2.0`,
+`LICENSE-novnc-BSD-2-Clause`, `LICENSE-novnc-BSD-3-Clause` and `LICENSE-pako`. The management UI
 uses icons from Lucide (ISC, © Lucide Contributors, with portions © Cole Bemis as part of Feather);
 its license ships as `LICENSE-lucide`.
 

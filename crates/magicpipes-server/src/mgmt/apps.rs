@@ -321,7 +321,9 @@ pub async fn index(user: UiUser, State(app): State<AppState>, Query(query): Quer
         String::new()
     };
     // Said once, where an address on the page needs it: those work while `up` runs.
-    let via = if shown[..limit].iter().any(|a| a.reach && a.kind.has_port() && a.command.is_some()) {
+    // (A port, and a machine kept private: its address is all there is to it.)
+    let private = magicpipes_core::level::Level::Private.as_str();
+    let via = if shown[..limit].iter().any(|a| a.reach && a.command.is_some() && (a.kind.has_port() || (a.kind.is_machine() && a.level == private))) {
         r#"<p class="note below-section">Addresses work while <code>magicpipes up</code> runs on your computer.</p>"#
     } else {
         ""

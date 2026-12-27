@@ -39,6 +39,7 @@ mod tunnels;
 mod udp;
 mod unix;
 mod upgrades;
+mod web;
 
 pub(crate) use ops::a_domain_name;
 

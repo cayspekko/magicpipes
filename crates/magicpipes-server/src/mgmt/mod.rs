@@ -27,7 +27,6 @@ pub(crate) use html::esc;
 mod icons;
 mod machine;
 mod notify;
-mod novnc;
 mod oidc;
 mod picker;
 mod proxy_auth;

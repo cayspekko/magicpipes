@@ -673,8 +673,9 @@ order its certificate, which fails and backs off.
 `Visibility::ClientOnly` on the wire (`client_only`, protocol 17), stored as `visibility = private`
 with `tunnels.client_only = 1` (migration 23; a value that can't be read counts as set). Every
 website on a private registration has it, whatever was asked except `public`, which is refused; a
-machine may also ask for it under the base domain. It is refused for a port, SSH or desktop tunnel
-(they already are reached only through `up` when private), under a public registration (its name
+machine may also ask for it under the base domain. It is refused for a port (it already is reached
+only through `up` when private; an SSH machine or a desktop may ask for it since protocol 18, see
+"Private machines" below), under a public registration (its name
 is in public DNS and its certificate is ordered publicly; nothing in the code would break if it were
 allowed, but the level would promise more than such a name keeps), and for an agent below 17, which
 is never sent the word (`agent_outdated`, also when it registers such a tunnel again by id). A
@@ -736,6 +737,33 @@ why, which the pages and `add` show, and takes no order slot or daily allowance.
   a private (protected) one: signed in to from anywhere, by the same people. It may order its
   certificate as for any website. Writing such a row it keeps the mark (its updates don't name the
   column).
+
+**Private machines** (protocol 18, IPC 19). An SSH machine or a desktop under the server's own
+domain may ask for `client_only` too (`add --ssh|--rdp|--vnc --private`, with tags or without).
+It takes the same column and the same switch: `State::up_only` is true for it, so `publish` leaves
+it out of `by_ssh`, which the gateway's jump, its list of machines and the browser terminal read,
+and marks its `by_connect` entry, which the desktop pages' relay refuses; what is left is the
+relay `magicpipes up` dials. So a private SSH machine needs no `[ssh]` gateway (the `ssh_disabled`
+refusal is for machines the gateway would serve), and nothing on the server's own pages opens it:
+its row in Apps gives the address that works while `up` runs. Until then `--private` on a machine
+without a private name was refused (PRIVATE-CLIENT.md, decision 15, reversed at the owner's word
+on 2026-12-26: a person who types `--private` means "not through the browser or the gateway
+either", and only a refusal told them otherwise).
+
+* **Never wider in place.** As for a website, a registration never takes the mark away
+  (`public_not_allowed`), whatever it asks; making a protected machine private is allowed, and
+  ends what was open through the gateway and the pages, since their routes go.
+* **Older peers.** An agent below 18 is never sent the word, and one that registers a marked
+  machine again by id is refused (`agent_outdated`), since it would serve and show it as
+  protected. The agent refuses to ask a server below 18 (`server_outdated`, before anything is
+  registered, also when re-adding a machine it keeps marked). On reconnecting to one (a rollback
+  to an earlier release, which reads the row as a protected machine and hands it to the gateway),
+  it doesn't register the tunnel at all and shows it as failed with the reason; to a server of
+  this protocol that answers anything but `client_only` (a backup from before), it removes the
+  tunnel there, as for a website. An earlier release on the migrated database still serves such a
+  machine as protected to the people it is shared with while no agent of this release objects:
+  the same limit as for private websites, above.
+* **`tunnels.json`** keeps `visibility: private` plus `up_only: true` for it, as for a website.
 
 **The words** (15d-3, decision 11). People and scripts are told a level in three words, from one
 function, `magicpipes_core::level::Level::of(kind, visibility, up_only)`, which both binaries use:
@@ -1081,10 +1109,10 @@ sessions; `magicpipes up` with a native client stays end to end. ROADMAP.md has 
 client and not a fork that would keep the server to ciphertext.
 
 * **The agent changes nothing** beyond accepting the kind (protocol 7, IPC 9): it dials the target its
-  user configured, as for a TCP tunnel. RDP tunnels are never public (protected, or private on a
-  private name; `add --rdp --private` without one is refused, since the browser reaches it) and have
-  no port on the server; they're in `by_connect`, so `magicpipes up` reaches them like a private TCP
-  tunnel.
+  user configured, as for a TCP tunnel. RDP tunnels are never public (protected, or private: on a
+  private name, or with `add --rdp --private` since protocol 18, which this page then doesn't open)
+  and have no port on the server; they're in `by_connect`, so `magicpipes up` reaches them like a
+  private TCP tunnel.
 * **Where to go** comes from the tunnel. The client's `destination` and `proxy_auth` are ignored
   (the session cookie is the authentication), and a preconnection blob (Hyper-V's console) is refused.
 * **The machine's certificate** is checked against the first one seen: the SHA-256 of its public key
@@ -1115,8 +1143,9 @@ client and not a fork that would keep the server to ciphertext.
 
 ### VNC desktops (`add --vnc`, `data::desktop::relay`)
 
-noVNC 1.7.0, vendored unchanged in `mgmt/assets/vnc/novnc/` (README there), on the same
-`/desktop/{name}` page with its own script. noVNC speaks RFB itself, so the server is a plain relay,
+noVNC 1.7.0, vendored unchanged in `magicpipes-core/assets/vnc/novnc/` (README there; in core
+because the agent serves the same page for `--vnc --web`, see "Pages for machines, served by the
+agent"), on the same `/desktop/{name}` page with its own script. noVNC speaks RFB itself, so the server is a plain relay,
 as websockify would be: the WebSocket's binary messages to an ordinary `ServerOpen::Data` stream and
 back. Unlike RDP there's no step the server must do, and the agent changes nothing beyond the kind
 (protocol 8, IPC 10).
@@ -1134,10 +1163,88 @@ back. Unlike RDP there's no step the server must do, and the agent changes nothi
   the same limit of 256 desktops and 8 per person (RDP and VNC together), the same pump.
 * **The page's CSP** is the RDP one without `'wasm-unsafe-eval'` and `data:` connections; `data:`
   images stay, for JPEG rectangles and the cursor. Its files are versioned like RDP's
-  (`/assets/vnc/<version>/`); `mgmt/novnc.rs` lists them, and a test keeps the list equal to the
-  folder.
+  (`/assets/vnc/<version>/`); `magicpipes_core::vnc` lists them, and a test keeps the list equal to
+  the folder.
 * **Tests:** `vnc_desktops` runs a stand-in that greets as a VNC server (or, switched, as something
   else) and echoes.
+
+## Pages for machines, served by the agent (`add --ssh --web`, `--vnc --web`, `agent/web/`)
+
+The server's browser terminal and desktop pages are the server's: it holds the credential or reads
+the session, they hang off the management host, and a machine is opened by whoever its tags admit
+there, never "only through `up`". `--web` makes the same page an app of its own. The tunnel is an
+ordinary website (`TunnelKind::Http`) whose local target is `Target::Web { web, host, port,
+host_key }`: the agent serves the page and its files itself, as it does for `--serve` and
+`--shell`, and connects to the machine from where it runs. So everything a website has applies
+with no new code on the server: tags, protected or private, a hostname, private registrations,
+certificates, the Apps list, `magicpipes up`. Nothing in the wire protocol changed for it, and a
+server of any version serves it; `needs_current_agent` keeps an agent from before IPC 19 from
+being asked (it would ignore `web` and publish the machine's port as a web app).
+
+* **Never public.** `register` refuses `--web` with `--public`, and with no level asked it asks
+  for protected, unless the tunnel it replaces already is: the page hands out a login or a screen,
+  and the server's word for who is asking is all the agent has.
+* **Who is asking** is `X-MagicPipes-User` and `X-MagicPipes-User-Id`, which the server sets on
+  every request to a protected or private website and strips from what clients send
+  (`data/proxy.rs`). `web::person` takes exactly one of each, an id of plain characters and a
+  printable address (UTF-8, so an address with letters outside ASCII is one); without them `/ws`
+  answers 403, so a tunnel that somehow isn't protected opens no session. The agent trusts the server for this, as every protected website's app does:
+  a server that lies about who is asking can open a session as anyone. What it can't do is choose
+  the machine, the account's trust, or the host key.
+* **The terminal** (`agent/web/ssh.rs`) is the server's (`data/terminal.rs`) moved to the agent:
+  the page is `magicpipes_core::terminal`'s with a login form, and the agent is the SSH client
+  (russh). It logs in with a certificate from an authority of its own, `~/.magicpipes/ssh-user-ca`
+  (Ed25519, made on first use by `add`, 0600, never replaced on its own; `ssh_ca` in `add`'s JSON
+  is its public key). `magicpipes_core::sshcert` signs for both binaries: a new key per session, five
+  minutes, the person's address as the only principal, `permit-pty` and nothing else. The machine
+  decides who gets in: an account's `authorized_keys` line `cert-authority,principals="<address>"
+  <ca>` needs no root, and a refused login is told the exact line. An address a certificate can't
+  carry safely (`valid_principal`) is told so on the page instead. Six logins a minute per person
+  that the machine refuses or never answers (`web::Refused`, at most 4,096 people remembered): a
+  login counts when it starts and is taken back when it succeeds or fails for another reason, so
+  logins started side by side can't all be tried before the first is refused, and it is taken
+  back only from the minute it was counted in. Each refusal is logged. It slows guessing of account names; it isn't a reason to give the authority's line to
+  an account that shouldn't have it.
+* **A session's loop** (`ssh::pump`) holds one write to the machine at a time and goes on taking
+  the machine's output while that write waits. russh hands output to a channel through a queue
+  of 8 and takes nothing from the client meanwhile, so a loop that awaited a write inline would
+  stop both: a paste the machine echoes ended that way, and kept its place of the 8. The page's
+  next message waits for the write, which is the backpressure. When the loop ends the channel is
+  dropped before the connection is closed, and the close has 5 s. The server's own terminal
+  (`data/terminal.rs`) got the same order of teardown and the same bounds, not the new loop.
+* **The host key** is read once, at `add`, and kept in the target (`host_key`, SHA-256; in
+  `tunnels.json`, so the format's unknown-`web` fallback, a plain port, never carries a key
+  nobody checks). Every session's handshake must show it; another one is refused and the page
+  says how to accept it (run the same `add` again, which says which key it replaced). The same
+  rule as `--local-https`'s kept certificate.
+* **The desktop** (`agent/web/vnc.rs`) is the server's VNC page with the agent as the relay:
+  `magicpipes_core::vnc` holds noVNC, the page's script, markup, style and CSP for both, the
+  files are compiled into the agent and served under `/assets/vnc/<version>/` (one digest for
+  both, `vnc::version`; cached for good, where the page is `no-store`, as the terminal's is),
+  and `/ws` is piped to the machine once it greets as an RFB server (4502 otherwise, 4429 without
+  a free place), with `COPY_BUFFER` and a 30 s write timeout. The machine is read while it is
+  written to, for the same reason as the terminal's loop: a VNC server sending a screen reads
+  nothing until that is taken. A desktop page serves none of the terminal's files but the font
+  its style names. `add` checks the greeting too (`local_unreachable`).
+  Most VNC servers don't encrypt, so the server still reads the session, as with its own page;
+  what `--web` adds is the level, not secrecy from the server.
+* **RDP** isn't offered (`--rdp --web` is an argument error): its page needs the server-side
+  RDCleanPath step and a 6 MB WebAssembly client, which the agent doesn't carry. A private
+  desktop over RDP is `add --rdp --private` with a native client through `up`.
+* **Bounds:** 64 sessions in all of an agent's pages and 8 per person (`web::Limits`), a
+  WebSocket message of 1 MiB for the terminal (a paste) and 64 KiB for a desktop (noVNC sends
+  10 KiB at most), 10 s for the first message and 20 s to log in, 30 s for a write the machine or
+  the browser doesn't take (`web::to_browser`, for output and pings alike), 120 s for an SSH connection on which nothing moves (before the login
+  too, where keepalives don't run), 8 buffered messages of output per SSH session, and every
+  session ends with its tunnel's token, as a `--shell` session does.
+* **Tests:** `tests/web_apps.rs` (the terminal) and `tests/web_vnc.rs` (the desktop) run the pages
+  against stand-ins (`common/certsshd.rs` reads `cert-authority` lines as sshd does), and
+  `tests/private_machines.rs` the levels of a machine; `docs/test-plans/` has the plans they
+  implement. `a_large_paste_that_is_echoed_comes_back_whole` and
+  `the_machine_is_read_while_it_is_written_to` fail on a loop that writes without reading. The
+  SSH stand-in takes 32 KiB of input at a time: russh, on either side, reads nothing while it
+  writes to the socket, so two of them with megabytes allowed each way can wait for each other,
+  which OpenSSH's sshd, reading and writing at once, doesn't do.
 
 ## Reaching private apps from a computer (`data/connect.rs`)
 
@@ -1464,7 +1571,7 @@ connect-pass connection (above), through `connect::Link` and its loops (`connect
 Defined in `magicpipes-core/src/proto.rs`. It is a yamux session over the upgraded connection.
 
 * **Handshake**: the agent's upgrade request and the server's `101` carry
-  `X-MagicPipes-Protocol: <version>` (`PROTOCOL_VERSION`, now 17: 2 added the handshake and
+  `X-MagicPipes-Protocol: <version>` (`PROTOCOL_VERSION`, now 18: 2 added the handshake and
   answers to unknown messages, 3 visibility and tags, 4 custom hostnames, 5 SSH tunnels, 6 private TCP
   and UDP tunnels, 7 RDP tunnels, 8 VNC tunnels, 9 several connections per agent, 10 why an app
   couldn't be reached, 11 replicas, 12 upgrades: see "Upgrades without downtime", 13 the CA that issues a
@@ -1474,7 +1581,8 @@ Defined in `magicpipes-core/src/proto.rs`. It is a yamux session over the upgrad
   hostname for TCP, UDP, SSH, RDP and VNC tunnels, and `host` in the Apps list for a client that
   says 16, see "Private registrations", 17 private websites: `Visibility::ClientOnly`, which the
   server never sends to an agent below 17, and a website with `reach` and port 443 in the Apps list
-  for a client that says 17, see "Private websites"). A peer without the header is
+  for a client that says 17, see "Private websites", 18 `client_only` for an SSH machine or a
+  desktop under the server's own domain, see "Private machines"). A peer without the header is
   version 1. Each side knows the other's version before sending anything, so a new feature can
   be skipped or refused with `server_outdated` / `agent_outdated` instead of misbehaving. Bump
   the version when a peer must know about a new request, stream type or field before using it,

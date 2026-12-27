@@ -11,6 +11,7 @@ use http::{HeaderValue, StatusCode, header};
 use hyper_util::rt::TokioIo;
 use magicpipes_core::proto::Kind;
 use magicpipes_core::terminal;
+use magicpipes_core::vnc;
 use magicpipes_core::theme::{GLYPH, STYLE};
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
@@ -21,7 +22,6 @@ use super::html::esc;
 use super::terminal::same_origin;
 use super::ui::{not_there, server_url};
 use super::{AppState, ClientIp};
-use super::novnc;
 use crate::data::desktop::{relay, run};
 use crate::data::terminal::Opening;
 
@@ -33,7 +33,6 @@ fn version_of<'a>(files: impl Iterator<Item = &'a str>) -> String {
     digest[..16].to_string()
 }
 static RDP_VERSION: LazyLock<String> = LazyLock::new(|| version_of([PAGE_JS, COMPONENT_JS, RDP_JS].into_iter()));
-static VNC_VERSION: LazyLock<String> = LazyLock::new(|| version_of(std::iter::once(VNC_PAGE_JS).chain(novnc::FILES.iter().map(|(_, f)| *f))));
 /// Largest message accepted from the browser: input, and clipboard contents.
 const MAX_MESSAGE: usize = 4 * 1024 * 1024;
 
@@ -41,24 +40,15 @@ const MAX_MESSAGE: usize = 4 * 1024 * 1024;
 /// `data:` URL it fetches; its web component injects styles, and draws cursors from `data:` images.
 const RDP_CSP: &str = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; font-src 'self'; \
                        connect-src 'self' data:; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
-/// noVNC is plain script: it draws JPEG rectangles and its cursor from `data:` images.
-const VNC_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; \
-                       connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
 const PAGE_JS: &str = include_str!("assets/desktop/page.mjs");
 const COMPONENT_JS: &str = include_str!("assets/desktop/iron-remote-desktop.js");
 const RDP_JS: &str = include_str!("assets/desktop/iron-remote-desktop-rdp.js");
-const VNC_PAGE_JS: &str = include_str!("assets/vnc/page.mjs");
 
-/// What the desktop page adds to the terminal page's layout.
+/// What the RDP page adds to a desktop page's layout (`vnc::STYLE`, shared with the page an agent
+/// serves).
 const DESKTOP_STYLE: &str = r#"
-.screen.desk{padding:0;background:#000;display:flex}
 .screen.desk iron-remote-desktop{flex:1;min-width:0;min-height:0;display:block}
-.screen.desk .vnc{flex:1;min-width:0;min-height:0;display:flex}
-.login .field{display:flex;align-items:center;gap:8px;min-width:0}.login .field[hidden]{display:none}
-.login input.pw{font-family:inherit}
-.keys{display:flex;gap:8px;flex-wrap:wrap}.keys[hidden],.login[hidden]{display:none}
-.keys .btn{padding:6px 12px;font-size:13px}
 "#;
 
 /// The address of the remote desktop of an RDP or VNC tunnel.
@@ -72,7 +62,7 @@ pub async fn page(user: UiUser, State(app): State<AppState>, Path(name): Path<St
     };
     let host = app.control.config().hostname_for(&t.name);
     let (html, csp) = match kind {
-        Kind::Vnc => (vnc_page(&t.name, &format!("{host}:5900")), VNC_CSP),
+        Kind::Vnc => (vnc_page(&t.name, &format!("{host}:5900")), vnc::CSP),
         _ => (rdp_page(&t.name, &format!("{host}:3389")), RDP_CSP),
     };
     let mut resp = Response::new(Body::from(html));
@@ -88,7 +78,7 @@ fn desktop_page(name: &str, address: &str, badge: &str, cmd: &str, screen: &str,
     format!(
         r##"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="color-scheme" content="light dark"><meta name="referrer" content="no-referrer"><title>{name} · MagicPipes</title>
-<style>{STYLE}{term_style}{DESKTOP_STYLE}</style></head>
+<style>{STYLE}{term_style}{desk_style}{DESKTOP_STYLE}</style></head>
 <body data-ws="/desktop/{name}/ws" data-name="{name}">
 <header class="top"><div class="top-in"><h1 class="brand"><a href="/" aria-label="Back to Apps">{GLYPH}</a><span class="nm">{name}</span></h1>
 <div class="side"><span class="status" id="st" role="status">Not connected</span><span class="badge rw">{badge}</span></div></div></header>
@@ -102,6 +92,7 @@ fn desktop_page(name: &str, address: &str, badge: &str, cmd: &str, screen: &str,
         name = esc(name),
         address = esc(address),
         term_style = terminal::style(super::terminal::ASSETS),
+        desk_style = vnc::STYLE,
     )
 }
 
@@ -118,12 +109,7 @@ fn rdp_page(name: &str, address: &str) -> String {
 /// The VNC server may ask for nothing, a password, or a user name and password: the form shows
 /// what it asks for, once it does.
 fn vnc_page(name: &str, address: &str) -> String {
-    let cmd = r#"<form class="login" id="go"><button class="btn primary">Connect</button></form>
-<form class="login" id="login" hidden><span class="field" id="f-user" hidden><label for="vu">User</label><input id="vu" type="text" name="user" autocomplete="username" autocapitalize="none" spellcheck="false" maxlength="256"></span>
-<span class="field"><label for="vp">Password</label><input id="vp" class="pw" type="password" name="password" autocomplete="current-password" maxlength="512" required></span><button class="btn primary">Sign in</button></form>
-<div class="keys" id="keys" hidden><button class="btn" id="cad" type="button">Ctrl+Alt+Del</button><button class="btn" id="bye" type="button">Disconnect</button></div>
-<span class="hint">The VNC server checks its own password; MagicPipes doesn't keep it</span>"#;
-    desktop_page(name, address, "VNC", cmd, r#"<div class="vnc" id="vnc"></div>"#, &format!("/assets/vnc/{}/page.mjs", *VNC_VERSION))
+    desktop_page(name, address, "VNC", vnc::TOOLBAR, vnc::SCREEN, &format!("/assets/vnc/{}/page.mjs", vnc::version()))
 }
 
 /// The RDP page's script and IronRDP's web client. They're public: anyone can get them from npm.
@@ -143,12 +129,12 @@ pub async fn asset(Path((version, file)): Path<(String, String)>) -> Response {
 
 /// The VNC page's script and noVNC's, under `novnc/`. Public too.
 pub async fn vnc_asset(Path((version, path)): Path<(String, String)>) -> Response {
-    if version != *VNC_VERSION {
+    if version != vnc::version() {
         return StatusCode::NOT_FOUND.into_response();
     }
     let body = match path.as_str() {
-        "page.mjs" => VNC_PAGE_JS,
-        _ => match path.strip_prefix("novnc/").and_then(|p| novnc::FILES.iter().find(|(f, _)| *f == p)) {
+        "page.mjs" => vnc::PAGE_JS,
+        _ => match path.strip_prefix("novnc/").and_then(|p| vnc::FILES.iter().find(|(f, _)| *f == p)) {
             Some((_, body)) => body,
             None => return StatusCode::NOT_FOUND.into_response(),
         },

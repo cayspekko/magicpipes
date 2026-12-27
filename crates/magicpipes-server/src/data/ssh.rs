@@ -22,7 +22,6 @@ use std::time::Duration;
 
 use magicpipes_core::proto::ServerOpen;
 use russh::keys::ssh_key::LineEnding;
-use russh::keys::ssh_key::private::{Ed25519Keypair, KeypairData};
 use russh::keys::{HashAlg, PrivateKey};
 use russh::server::{Auth, ChannelOpenHandle, Config, Handler, Msg, Session, VerifiedPublicKey};
 use russh::{Channel, ChannelId, ChannelOpenFailure, MethodKind, MethodSet, Pty, SshId};
@@ -76,16 +75,9 @@ pub enum Report {
     Desktop { user_id: String, tunnel_id: String, client: std::net::IpAddr, kind: magicpipes_core::proto::Kind },
 }
 
-/// Random bytes from the system.
-pub(super) fn random<const N: usize>() -> anyhow::Result<[u8; N]> {
-    let mut bytes = [0u8; N];
-    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut bytes).map_err(|_| anyhow::anyhow!("no system randomness"))?;
-    Ok(bytes)
-}
-
 /// A new Ed25519 key.
 pub(super) fn new_key(comment: &str) -> anyhow::Result<PrivateKey> {
-    Ok(PrivateKey::new(KeypairData::Ed25519(Ed25519Keypair::from_seed(&random()?)), comment)?)
+    magicpipes_core::sshcert::new_key(comment).map_err(anyhow::Error::msg)
 }
 
 /// A key kept in `<data_dir>/<file>` in OpenSSH's format, so `ssh-keygen -lf` reads it: the

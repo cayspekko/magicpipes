@@ -115,6 +115,13 @@ async fn handle(mut stream: MuxStream, tunnels: Arc<Tunnels>, reasons: bool, ask
             // it; for a raw one, its removal only.
             let over = |ended: CancellationToken| if kind.is_http() { ended } else { removed };
             match target {
+                Target::Web { web, host, port, host_key } => {
+                    if StreamStatus::Ok.write(&mut stream).await.is_err() {
+                        return;
+                    }
+                    counter.fetch_add(1, Ordering::Relaxed);
+                    super::web::serve(stream, Arc::new(super::web::App { app: web, tunnel_id, host, port, host_key, ended })).await;
+                }
                 Target::Port { host, port, https: Some(pin) } => {
                     let connecting = local_tls::connect(&host, port, &pin);
                     let log = |e: &std::io::Error| {

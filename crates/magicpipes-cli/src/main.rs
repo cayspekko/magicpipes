@@ -161,22 +161,30 @@ Run it again with other options to change a tunnel.")]
         #[arg(long, conflicts_with_all = ["serve", "shell", "udp"])]
         tcp: bool,
         /// Reach this machine's sshd through the server's SSH gateway (`ssh -J`). Protected: you,
-        /// and people sharing a --tag with it, who then log in to sshd as usual. Private (only
-        /// through `magicpipes up`) at a private --hostname.
+        /// and people sharing a --tag with it, who then log in to sshd as usual. With --private, or
+        /// at a private --hostname: only through `magicpipes up`, with no gateway and no browser
+        /// terminal.
         #[arg(long, conflicts_with_all = ["serve", "shell", "udp", "tcp", "unix", "public", "no_verify"])]
         ssh: bool,
         /// Open this machine's (or --host's) Remote Desktop in the browser, from the server's
         /// management page. Protected: you, and people sharing a --tag with it, who then sign in to
-        /// Windows as usual. Remote Desktop clients reach it with `magicpipes up`. Private (only
-        /// through `magicpipes up`) at a private --hostname.
+        /// Windows as usual. Remote Desktop clients reach it with `magicpipes up`. With --private,
+        /// or at a private --hostname: only so, with no page in the browser.
         #[arg(long, conflicts_with_all = ["serve", "shell", "udp", "tcp", "ssh", "unix", "public", "no_verify"])]
         rdp: bool,
         /// Open this machine's (or --host's) VNC server in the browser, from the server's
         /// management page. Protected: you, and people sharing a --tag with it, then the VNC
-        /// server's own password if it has one. VNC viewers reach it with `magicpipes up`. Private
-        /// (only through `magicpipes up`) at a private --hostname.
+        /// server's own password if it has one. VNC viewers reach it with `magicpipes up`. With
+        /// --private, or at a private --hostname: only so, with no page in the browser.
         #[arg(long, conflicts_with_all = ["serve", "shell", "udp", "tcp", "ssh", "rdp", "unix", "public", "no_verify"])]
         vnc: bool,
+        /// With --ssh or --vnc: serve the page from this machine instead of the server's, at an
+        /// address of its own like any website (protected, or --private). With --ssh it is a
+        /// terminal: people it's shared with log in to sshd as an account that trusts this agent's
+        /// certificates for their sign-in address, and the command prints the line that does it.
+        /// With --vnc it is the desktop, and the VNC server checks its own password.
+        #[arg(long, conflicts_with_all = ["local_https", "allow_cross_site"])]
+        web: bool,
         /// Publish a UDP port (udp://host:port); datagrams go to the local UDP port.
         #[arg(long, conflicts_with_all = ["serve", "shell"])]
         udp: bool,
@@ -225,8 +233,10 @@ Run it again with other options to change a tunnel.")]
         command: Vec<String>,
         /// Only you, and people sharing a --tag with it, and only through `magicpipes up`: a
         /// website's address answers nobody else, signed in or not. A --tcp/--udp tunnel gets no
-        /// public port. --ssh, --rdp and --vnc take it only with a private --hostname. (In 0.3.0 and
-        /// earlier, --private on a website meant what --protected means now.)
+        /// public port. An --ssh, --rdp or --vnc tunnel is left out of the server's SSH gateway and
+        /// its browser terminal and desktop. (In 0.3.0 and earlier, --private on a website meant
+        /// what --protected means now; in 0.5.0 and earlier, --ssh, --rdp and --vnc took it only
+        /// with a private --hostname.)
         #[arg(long, conflicts_with_all = ["public", "protected", "remote_port", "allow_cidr", "allow_any"])]
         private: bool,
         /// Only you, and people sharing a --tag with it, after signing in: a website, --serve,
@@ -666,6 +676,7 @@ fn add_args_problem(cmd: &Command) -> Option<(clap::error::ErrorKind, &'static s
         ssh,
         rdp,
         vnc,
+        web,
         remote_port,
         allow_cidr,
         allow_any,
@@ -678,7 +689,6 @@ fn add_args_problem(cmd: &Command) -> Option<(clap::error::ErrorKind, &'static s
         write,
         max_clients,
         command,
-        private,
         public,
         protected,
         hostname,
@@ -687,6 +697,13 @@ fn add_args_problem(cmd: &Command) -> Option<(clap::error::ErrorKind, &'static s
     else {
         return None;
     };
+    // A page for a machine: a terminal for its sshd, or its VNC desktop.
+    if *web && *rdp {
+        return Some((ErrorKind::ArgumentConflict, "--web serves a page for --ssh or --vnc; a Windows desktop opens from the server's management page, or in its own client through magicpipes up"));
+    }
+    if *web && !*ssh && !*vnc {
+        return Some((ErrorKind::MissingRequiredArgument, "--web goes with --ssh or --vnc, as in: magicpipes add 22 --ssh --web"));
+    }
     if port.is_none() && unix.is_none() && serve.is_none() && !shell {
         return Some((ErrorKind::MissingRequiredArgument, "give a local <PORT>, --unix <PATH>, --serve <DIR> or --shell"));
     }
@@ -722,17 +739,9 @@ fn add_args_problem(cmd: &Command) -> Option<(clap::error::ErrorKind, &'static s
             "--protected means behind a sign-in, and a --tcp or --udp port can't show one: use --private, and people reach it with magicpipes up",
         ));
     }
-    // Under the server's own domain an SSH machine or a desktop is also reached through the SSH
-    // gateway, the browser terminal or the browser desktop, behind a sign-in: protected, never
-    // private. Only a private hostname makes one private.
-    if *private && hostname.is_none() && (*ssh || *rdp || *vnc) {
-        return Some((
-            ErrorKind::ArgumentConflict,
-            "--private means only through magicpipes up, and an --ssh, --rdp or --vnc tunnel under the server's own domain is also reached through the server's gateway or a browser: use --protected, or --hostname with a name under a private hostname",
-        ));
-    }
     // A port, SSH or desktop tunnel on a hostname is private: reached only with `magicpipes up`.
-    if hostname.is_some() && (*tcp || *udp || *ssh || *rdp || *vnc) && (*public || *protected || remote_port.is_some() || !allow_cidr.is_empty() || *allow_any) {
+    // (A page for a machine, `--web`, is a website there like any other.)
+    if hostname.is_some() && !*web && (*tcp || *udp || *ssh || *rdp || *vnc) && (*public || *protected || remote_port.is_some() || !allow_cidr.is_empty() || *allow_any) {
         return Some((
             ErrorKind::ArgumentConflict,
             "with --hostname, a --tcp, --udp, --ssh, --rdp or --vnc tunnel is private, reached with magicpipes up: leave out --public, --protected, --remote-port, --allow-cidr and --allow-any",
@@ -752,6 +761,7 @@ fn add_request(cmd: Command) -> Option<(AddRequest, Output)> {
         ssh,
         rdp,
         vnc,
+        web,
         remote_port,
         allow_cidr,
         allow_any,
@@ -782,7 +792,14 @@ fn add_request(cmd: Command) -> Option<(AddRequest, Output)> {
     else {
         return None;
     };
+    // A page the agent serves for a machine is a website, with a website's levels.
+    let web = match (web, ssh, vnc) {
+        (true, true, _) => Some(state::WebApp::Ssh),
+        (true, _, true) => Some(state::WebApp::Vnc),
+        _ => None,
+    };
     let kind = match (tcp, udp, ssh, rdp, vnc) {
+        _ if web.is_some() => Kind::Http,
         (true, ..) => Kind::Tcp,
         (_, true, ..) => Kind::Udp,
         (_, _, true, ..) => Kind::Ssh,
@@ -790,7 +807,7 @@ fn add_request(cmd: Command) -> Option<(AddRequest, Output)> {
         (.., true) => Kind::Vnc,
         _ => Kind::Http,
     };
-    let visibility = level_asked(kind, private, protected, public, !tags.is_empty());
+    let visibility = level_asked(kind, private, protected, public, !tags.is_empty(), hostname.is_some());
     let req = AddRequest {
         port,
         unix,
@@ -809,6 +826,7 @@ fn add_request(cmd: Command) -> Option<(AddRequest, Output)> {
         writable: write,
         max_clients,
         host,
+        web,
         local_https,
         name,
         probe_path,
@@ -824,14 +842,17 @@ fn add_request(cmd: Command) -> Option<(AddRequest, Output)> {
     Some((req, out))
 }
 
-/// The level an `add` asks the agent for, in the wire's words (decision 11): `--private` on a website
-/// is only through `magicpipes up` (`client_only`); on a port, SSH or a desktop it is `private`, as
-/// before. `--protected` is `private` on the wire, behind a sign-in. A `--tag` alone asks for
-/// `private` too: saying nothing more keeps the level a website had (the agent keeps one reached
-/// only through `up` so). Nothing: the server's default, or no change.
-fn level_asked(kind: Kind, private: bool, protected: bool, public: bool, tagged: bool) -> Option<Visibility> {
+/// The level an `add` asks the agent for, in the wire's words (decision 11): `--private` on a
+/// website is only through `magicpipes up` (`client_only`), and so it is on an SSH machine or a
+/// desktop under the server's own domain (protocol 18: no gateway, no browser). On a port it is
+/// `private`, as before, and on a machine at a --hostname (`named`) too: a private name already
+/// keeps it to `up`, on servers that never heard of the mark. `--protected` is `private` on the
+/// wire, behind a sign-in. A `--tag` alone asks for `private` too: saying nothing more keeps the
+/// level a tunnel had (the agent keeps one reached only through `up` so). Nothing: the server's
+/// default, or no change.
+fn level_asked(kind: Kind, private: bool, protected: bool, public: bool, tagged: bool, named: bool) -> Option<Visibility> {
     match () {
-        _ if private && kind.is_http() => Some(Visibility::ClientOnly),
+        _ if private && (kind.is_http() || (kind.is_machine() && !named)) => Some(Visibility::ClientOnly),
         _ if private || protected || tagged => Some(Visibility::Private),
         _ if public => Some(Visibility::Public),
         _ => None,
@@ -1265,6 +1286,15 @@ impl Progress {
     }
 }
 
+/// What comes after opening a page the agent serves for a machine, to end the sentence that says
+/// who can open it.
+fn then(web: state::WebApp) -> &'static str {
+    match web {
+        state::WebApp::Ssh => ", and then log in to the machine",
+        state::WebApp::Vnc => ", and then give the VNC server its own password, if it has one",
+    }
+}
+
 async fn add(mut req: AddRequest, out: Output) -> Result<(), ErrorInfo> {
     client::require_login()?;
     resolve_paths(&mut req)?;
@@ -1274,6 +1304,7 @@ async fn add(mut req: AddRequest, out: Output) -> Result<(), ErrorInfo> {
     // Only worth a word if it's about a page people will actually open.
     let pages_without_scripts = !req.site && serving.as_ref().is_some_and(|dir| dir.join("index.html").is_file());
     let shell = req.shell.as_ref().map(|argv| (state::command_line(argv), req.writable, req.cwd.clone().unwrap_or_default()));
+    let web = req.web;
     let socket = req.unix.is_some();
     let spawned = client::ensure_agent().await?;
     if !spawned {
@@ -1285,6 +1316,8 @@ async fn add(mut req: AddRequest, out: Output) -> Result<(), ErrorInfo> {
         Some("Checking program...")
     } else if socket {
         Some("Checking socket...")
+    } else if web.is_some() {
+        Some("Checking machine...")
     } else {
         None
     };
@@ -1313,6 +1346,7 @@ async fn add(mut req: AddRequest, out: Output) -> Result<(), ErrorInfo> {
             Kind::Ssh => "SSH:   ",
             Kind::Rdp | Kind::Vnc => "Desktop:",
             _ if by_command => "Reach: ",
+            _ if web.is_some() => "Page:  ",
             _ => "URL:   ",
         };
         println!("  {address} {}", shown(data["share_url"].as_str().or(data["public_url"].as_str()).unwrap_or_default()));
@@ -1349,8 +1383,8 @@ async fn add(mut req: AddRequest, out: Output) -> Result<(), ErrorInfo> {
                     who.push(format!("people with {}", shown(&groups.join(" or "))));
                 }
                 let who = if who.is_empty() { "nobody (give it a --tag)".to_string() } else { who.join(", ") };
-                if (kind == Kind::Ssh || kind.is_desktop()) && data["visibility"] == "private" {
-                    // On a private name: no gateway and no browser, only `magicpipes up`.
+                if kind.is_machine() && data["visibility"] == "private" {
+                    // Kept private, or on a private name: no gateway and no browser, only `magicpipes up`.
                     println!("Tunnel active in background. Private: only {who} can reach it, at {} while magicpipes up runs on their computer.", shown_str(&data["public_url"]));
                 } else if kind == Kind::Ssh {
                     println!("Tunnel active in background. Protected: only {who} can reach it, using an SSH key on an account.");
@@ -1365,7 +1399,9 @@ async fn add(mut req: AddRequest, out: Output) -> Result<(), ErrorInfo> {
                 } else if data["up_only"] == true {
                     let name = data["name"].as_str().unwrap_or_default();
                     println!("Tunnel active in background. {} is private: open {} while magicpipes up is running.", shown(name), shown_str(&data["public_url"]));
-                    println!("Only {who} can open it.");
+                    println!("Only {who} can open it{}.", web.map(then).unwrap_or_default());
+                } else if let Some(web) = web {
+                    println!("Tunnel active in background. Protected: only {who} can open it, after signing in{}.", then(web));
                 } else {
                     println!("Tunnel active in background. Protected: only {who} can open it, after signing in.");
                 }
@@ -1375,6 +1411,19 @@ async fn add(mut req: AddRequest, out: Output) -> Result<(), ErrorInfo> {
             None if kind.is_http() => println!("Tunnel active in background. Anyone with the URL can reach it."),
             None if open_to_anyone => println!("Tunnel active in background. Anyone who finds the port can connect."),
             None => println!("Tunnel active in background. Only the allowed networks can connect."),
+        }
+        if let Some(ca) = data["ssh_ca"].as_str() {
+            println!();
+            println!("To let someone log in as an account, add a line to that account's ~/.ssh/authorized_keys on the machine,");
+            println!("with the address they sign in to MagicPipes with in place of EMAIL:");
+            println!();
+            println!("  cert-authority,principals=\"EMAIL\" {}", shown(ca));
+            println!();
+            match (data["host_key"].as_str(), data["replaced_host_key"].is_string()) {
+                (Some(key), true) => println!("The machine showed a new host key, which is kept now instead of the old one ({}).", shown(key)),
+                (Some(key), false) => println!("The machine's host key is kept, and only a machine showing it is reached ({}). After it changes, run this command again.", shown(key)),
+                (None, _) => {}
+            }
         }
         if let Some(pin) = data["local_certificate"].as_str() {
             if data["replaced_certificate"].is_string() {
@@ -1802,26 +1851,85 @@ mod tests {
         }
     }
 
-    /// --private on an SSH or desktop tunnel: only at a private --hostname, since under the server's
-    /// own domain the gateway or the browser reaches it too. --protected, a --tag alone and nothing
-    /// are as before.
+    /// --private on an SSH or desktop tunnel: reached only through `up`, asked for by the word
+    /// under the server's own domain, and by the name alone at a private --hostname. --protected, a
+    /// --tag alone and nothing are as before.
     #[test]
-    fn ssh_and_desktops_are_private_only_at_a_private_name() {
+    fn ssh_and_desktops_take_private_with_or_without_a_private_name() {
         let problem = |args: &[&str]| {
             let cli = Cli::try_parse_from(["magicpipes", "add"].iter().chain(args).copied()).map_err(|e| e.to_string())?;
             Ok::<_, String>(add_args_problem(cli.command.as_ref().unwrap()))
         };
+        let asked = |args: &[&str]| {
+            let cli = Cli::try_parse_from(["magicpipes", "add"].iter().chain(args).copied()).unwrap();
+            add_request(cli.command.unwrap()).unwrap().0.visibility
+        };
         for (port, kind) in [("22", "--ssh"), ("3389", "--rdp"), ("5900", "--vnc")] {
-            let refused = problem(&[port, kind, "--private"]).unwrap();
-            assert!(
-                refused.is_some_and(|(k, m)| k == clap::error::ErrorKind::ArgumentConflict && m.contains("--protected") && m.contains("--hostname")),
-                "{kind} --private"
-            );
-            assert!(problem(&[port, kind, "--private", "--tag", "team:dev", "--name", "box"]).unwrap().is_some(), "{kind} --private --tag");
-            for ok in [&[port, kind, "--private", "--hostname", "box.home.example"][..], &[port, kind, "--protected"], &[port, kind, "--tag", "team:dev"], &[port, kind]] {
+            for ok in [
+                &[port, kind, "--private"][..],
+                &[port, kind, "--private", "--tag", "team:dev", "--name", "box"],
+                &[port, kind, "--private", "--hostname", "box.home.example"],
+                &[port, kind, "--protected"],
+                &[port, kind, "--tag", "team:dev"],
+                &[port, kind],
+            ] {
                 assert_eq!(problem(ok), Ok(None), "{ok:?}");
             }
+            // Under the server's own domain: the mark that keeps the gateway and the browser out.
+            assert_eq!(asked(&[port, kind, "--private"]), Some(Visibility::ClientOnly), "{kind} --private");
+            assert_eq!(asked(&[port, kind, "--private", "--tag", "team:dev"]), Some(Visibility::ClientOnly), "{kind} --private --tag");
+            // At a hostname the name does it, on servers from before the mark too.
+            assert_eq!(asked(&[port, kind, "--private", "--hostname", "box.home.example"]), Some(Visibility::Private), "{kind} at a name");
+            assert_eq!(asked(&[port, kind, "--hostname", "box.home.example"]), None, "{kind} at a name, nothing typed");
+            // Everything else is as it was: behind the gateway or a sign-in.
+            assert_eq!(asked(&[port, kind, "--protected"]), Some(Visibility::Private), "{kind} --protected");
+            assert_eq!(asked(&[port, kind, "--tag", "team:dev"]), Some(Visibility::Private), "{kind} --tag");
+            assert_eq!(asked(&[port, kind]), None, "{kind}");
+            // Never public, as before.
+            assert!(Cli::try_parse_from(["magicpipes", "add", port, kind, "--public"]).is_err(), "{kind} --public");
         }
+        // A port's --private is the word it always was: it has no public port, and no mark.
+        assert_eq!(asked(&["5432", "--tcp", "--private"]), Some(Visibility::Private));
+        assert_eq!(asked(&["53", "--udp", "--private"]), Some(Visibility::Private));
+        assert_eq!(asked(&["8080", "--private"]), Some(Visibility::ClientOnly));
+    }
+
+    /// --web with --ssh is a website the agent serves: a website's kind and levels, never public,
+    /// and not (yet) for a desktop or anything else.
+    #[test]
+    fn a_page_for_a_machine_is_a_website_that_is_never_public() {
+        let request = |args: &[&str]| {
+            let cli = Cli::try_parse_from(["magicpipes", "add"].iter().chain(args).copied()).unwrap();
+            assert_eq!(add_args_problem(cli.command.as_ref().unwrap()), None, "{args:?}");
+            add_request(cli.command.unwrap()).unwrap().0
+        };
+        let r = request(&["22", "--ssh", "--web"]);
+        assert_eq!((r.kind, r.web, r.port, r.visibility), (Kind::Http, Some(state::WebApp::Ssh), Some(22), None), "protected is the agent's to ask for");
+        assert!(r.needs_current_agent(), "an older agent would publish sshd's port as a web app");
+        assert_eq!(request(&["22", "--ssh", "--web", "--protected"]).visibility, Some(Visibility::Private));
+        assert_eq!(request(&["22", "--ssh", "--web", "--tag", "team:dev"]).visibility, Some(Visibility::Private));
+        assert_eq!(request(&["22", "--ssh", "--web", "--private"]).visibility, Some(Visibility::ClientOnly));
+        // At a hostname it is a website there, with a website's levels: not a machine's rule.
+        let named = request(&["22", "--ssh", "--web", "--protected", "--hostname", "box.example.com", "--host", "10.0.0.5"]);
+        assert_eq!((named.kind, named.visibility, named.host.as_deref()), (Kind::Http, Some(Visibility::Private), Some("10.0.0.5")));
+        // Without --web nothing changes.
+        assert_eq!((request(&["22", "--ssh"]).kind, request(&["22", "--ssh"]).web), (Kind::Ssh, None));
+
+        use clap::error::ErrorKind;
+        let problem = |args: &[&str]| {
+            let cli = Cli::try_parse_from(["magicpipes", "add"].iter().chain(args).copied()).map_err(|e| e.kind())?;
+            Ok::<_, ErrorKind>(add_args_problem(cli.command.as_ref().unwrap()).map(|(kind, _)| kind))
+        };
+        assert_eq!(problem(&["22", "--ssh", "--web", "--public"]), Err(ErrorKind::ArgumentConflict));
+        assert_eq!(problem(&["8080", "--web"]), Ok(Some(ErrorKind::MissingRequiredArgument)));
+        assert_eq!(problem(&["5432", "--tcp", "--web"]), Ok(Some(ErrorKind::MissingRequiredArgument)));
+        assert_eq!(problem(&["3389", "--rdp", "--web"]), Ok(Some(ErrorKind::ArgumentConflict)));
+        assert_eq!(problem(&["5900", "--vnc", "--web", "--public"]), Err(ErrorKind::ArgumentConflict));
+        // A VNC desktop's page is the same kind of website.
+        let desk = request(&["5900", "--vnc", "--web", "--private"]);
+        assert_eq!((desk.kind, desk.web, desk.port, desk.visibility), (Kind::Http, Some(state::WebApp::Vnc), Some(5900), Some(Visibility::ClientOnly)));
+        assert_eq!((request(&["5900", "--vnc"]).kind, request(&["5900", "--vnc"]).web), (Kind::Vnc, None));
+        assert_eq!(problem(&["22", "--ssh", "--web", "--local-https"]), Err(ErrorKind::ArgumentConflict));
     }
 
     #[test]
@@ -1847,5 +1955,129 @@ mod tests {
         assert!(message("TLS handshake with mp.example.com:443: invalid peer certificate: UnknownIssuer").contains("--ca-cert"));
         assert!(message("connecting to mp.example.com:443: Connection refused (os error 61)").contains("URL and port"));
         assert_eq!(message("the server answered 500"), "the server answered 500.");
+    }
+
+    /// A6 of docs/test-plans/private-machines.md, the combination
+    /// `ssh_and_desktops_take_private_with_or_without_a_private_name` leaves out: --private with
+    /// both a --tag and a --hostname. No usage error; the name does it, so the request asks for
+    /// plain private, and carries the tag and the hostname.
+    #[test]
+    fn a6_private_with_a_tag_and_a_hostname_asks_for_plain_private() {
+        for (port, kind) in [("22", "--ssh"), ("3389", "--rdp"), ("5900", "--vnc")] {
+            let line = ["magicpipes", "add", port, kind, "--private", "--tag", "team:dev", "--hostname", "box.home.example"];
+            let cli = Cli::try_parse_from(line).unwrap_or_else(|e| panic!("{kind}: {e}"));
+            assert_eq!(add_args_problem(cli.command.as_ref().unwrap()), None, "{kind}");
+            let req = add_request(cli.command.unwrap()).unwrap().0;
+            assert_eq!((req.visibility, req.protected, req.hostname.as_deref()), (Some(Visibility::Private), false, Some("box.home.example")), "{kind}");
+            assert_eq!(req.tags, ["team:dev"], "{kind}");
+        }
+    }
+
+    /// Test plan `agent-served-terminal.md`, A3: every way of asking for a page that isn't
+    /// `--ssh --web` on a port, protected or private, is a usage error, clap's own or
+    /// `add_args_problem`'s, which `check_add_args` ends the command with: exit code 2, before the
+    /// agent is asked anything (`tests/web_apps.rs` runs the commands).
+    #[test]
+    fn a_page_is_asked_for_with_ssh_and_nothing_that_contradicts_it() {
+        use clap::CommandFactory;
+        let refused = |args: &[&str]| match Cli::try_parse_from(["magicpipes", "add"].iter().chain(args).copied()) {
+            Err(e) => Some(e.exit_code()),
+            Ok(cli) => add_args_problem(cli.command.as_ref().unwrap()).map(|(kind, message)| Cli::command().error(kind, message).exit_code()),
+        };
+        let usage_errors: [&[&str]; 13] = [
+            &["22", "--ssh", "--web", "--public"],
+            &["8080", "--web"],
+            &["5432", "--tcp", "--web"],
+            &["53", "--udp", "--web"],
+            &["3389", "--rdp", "--web"],
+            &["--serve", ".", "--web"],
+            &["--shell", "--web"],
+            // The same with `--ssh` beside them, and `--ssh --web` with no port at all.
+            &["22", "--ssh", "--web", "--tcp"],
+            &["22", "--ssh", "--web", "--rdp"],
+            &["22", "--ssh", "--web", "--vnc"],
+            &["--ssh", "--web", "--serve", "."],
+            &["--ssh", "--web", "--shell"],
+            &["--ssh", "--web"],
+        ];
+        for args in usage_errors {
+            assert_eq!(refused(args), Some(2), "{args:?}");
+        }
+        // The controls: what is a page.
+        for args in [&["22", "--ssh", "--web"][..], &["22", "--ssh", "--web", "--protected"], &["22", "--ssh", "--web", "--private"], &["22", "--ssh", "--web", "--tag", "team:dev"]] {
+            assert_eq!(refused(args), None, "{args:?}");
+        }
+    }
+
+    /// A2 of docs/test-plans/agent-served-vnc.md: `--vnc --web --public`, `--rdp --web`,
+    /// `--vnc --web --serve <dir>` and `--vnc --web --local-https` are each refused as a usage error:
+    /// by the parser, or by the check `main` makes before anything is asked of an agent, which ends
+    /// the same way (`clap`'s exit code for an error is 2; the e2e half sees that code).
+    #[test]
+    fn a2_a_desktop_page_is_not_public_not_rdp_not_a_folder_and_not_local_https() {
+        use clap::CommandFactory;
+        use clap::error::ErrorKind;
+        // The kind of usage error a command line is refused with, or `None` if it is taken.
+        let refused = |args: &[&str]| match Cli::try_parse_from(["magicpipes", "add"].iter().chain(args).copied()) {
+            Err(e) => Some(e.kind()),
+            Ok(cli) => add_args_problem(cli.command.as_ref().unwrap()).map(|(kind, _)| kind),
+        };
+        // What they are refused beside: the page itself, at each level it has, is taken.
+        for taken in [&["5900", "--vnc", "--web"][..], &["5900", "--vnc", "--web", "--protected"], &["5900", "--vnc", "--web", "--private"], &["5900", "--vnc", "--web", "--tag", "team:dev"]] {
+            assert_eq!(refused(taken), None, "{taken:?}");
+        }
+        for (args, as_a) in [
+            (&["5900", "--vnc", "--web", "--public"][..], ErrorKind::ArgumentConflict),
+            (&["5900", "--vnc", "--public", "--web"], ErrorKind::ArgumentConflict),
+            (&["3389", "--rdp", "--web"], ErrorKind::ArgumentConflict),
+            (&["--rdp", "--web", "3389", "--private"], ErrorKind::ArgumentConflict),
+            (&["--vnc", "--web", "--serve", "./public"], ErrorKind::ArgumentConflict),
+            (&["5900", "--vnc", "--web", "--serve", "./public"], ErrorKind::ArgumentConflict),
+            (&["5900", "--vnc", "--web", "--local-https"], ErrorKind::ArgumentConflict),
+            (&["5900", "--local-https", "--web", "--vnc", "--private"], ErrorKind::ArgumentConflict),
+        ] {
+            assert_eq!(refused(args), Some(as_a), "{args:?}");
+        }
+        // Both of clap's kinds here leave with its usage code.
+        for kind in [ErrorKind::ArgumentConflict, ErrorKind::MissingRequiredArgument] {
+            assert_eq!(Cli::command().error(kind, "x").exit_code(), 2);
+        }
+    }
+
+    /// E2 of docs/test-plans/agent-served-vnc.md, as far as it is the command's own: the request
+    /// `add 5900 --vnc --web` makes is one only a current agent may be given, for `web` alone. An
+    /// agent still running from 0.5.0 (IPC 18) doesn't know `web`: what it would read of the request
+    /// is a plain web app at the VNC server's port. So the command asks the agent's version first
+    /// and says `agent_outdated` (`client::check_agent_understands`; with an agent answering as
+    /// 0.5.0 does, that is `an_agent_from_0_5_0_is_not_asked_for_a_desktop_page` in
+    /// tests/web_vnc.rs).
+    #[test]
+    fn e2_a_desktop_page_is_asked_only_of_an_agent_that_knows_web() {
+        let request = |args: &[&str]| {
+            let cli = Cli::try_parse_from(["magicpipes", "add"].iter().chain(args).copied()).unwrap();
+            assert_eq!(add_args_problem(cli.command.as_ref().unwrap()), None, "{args:?}");
+            add_request(cli.command.unwrap()).unwrap().0
+        };
+        // With no other option, and with each that goes with it.
+        for args in [&["5900", "--vnc", "--web"][..], &["5900", "--vnc", "--web", "--name", "pi"], &["5900", "--vnc", "--web", "--private"], &["5900", "--vnc", "--web", "--host", "192.168.1.20"]] {
+            let r = request(args);
+            assert_eq!((r.kind, r.web, r.port), (Kind::Http, Some(state::WebApp::Vnc), Some(5900)), "{args:?}");
+            assert!(r.needs_current_agent(), "{args:?}: an older agent would be given it");
+        }
+        // The version it asks for is later than 0.5.0's, whose agent says 18.
+        const IPC_OF_0_5_0: u32 = 18;
+        const { assert!(ipc::IPC_VERSION > IPC_OF_0_5_0, "an agent from 0.5.0 would pass for a current one") };
+
+        // What goes over the socket, and what an agent that ignores `web` makes of it: the request
+        // without that field is `add 5900`, a plain web app, which any agent may be given. It is
+        // `web`, and nothing else in the request, that holds it back.
+        let sent = serde_json::to_value(request(&["5900", "--vnc", "--web"])).unwrap();
+        assert_eq!((sent["web"].as_str(), sent["kind"].as_str(), sent["port"].as_u64()), (Some("vnc"), Some("http"), Some(5900)), "{sent}");
+        let mut as_0_5_0_reads_it = sent.clone();
+        as_0_5_0_reads_it.as_object_mut().unwrap().remove("web");
+        let read: ipc::AddRequest = serde_json::from_value(as_0_5_0_reads_it.clone()).unwrap();
+        assert_eq!((read.kind, read.web, read.port), (Kind::Http, None, Some(5900)));
+        assert!(!read.needs_current_agent(), "nothing but `web` keeps it from an older agent");
+        assert_eq!(as_0_5_0_reads_it, serde_json::to_value(request(&["5900"])).unwrap(), "to an agent from 0.5.0 it is `add 5900`");
     }
 }

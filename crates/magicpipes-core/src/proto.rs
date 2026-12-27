@@ -106,7 +106,20 @@ pub const PROTOCOL_HEADER: &str = "x-magicpipes-protocol";
 ///   (but `public`, refused), where 16 refused it. `GET` [`APPS_PATH`] with [`PROTOCOL_HEADER`] at
 ///   17 or more offers such a website (`reach`, its `host`, port 443); to a client that says less
 ///   it gives one as websites are given (`reach: false`).
-pub const PROTOCOL_VERSION: u32 = 17;
+/// * 18: private SSH machines and desktops under the server's own domain.
+///   [`Visibility::ClientOnly`] for [`Kind::Ssh`], [`Kind::Rdp`] and [`Kind::Vnc`] too: such a
+///   tunnel is reached only through `magicpipes up`, and the SSH gateway, the browser terminal and
+///   the browser desktop answer for it as for a name nobody has, as they do for one on a private
+///   hostname (16). A server at 17 refuses the word for these kinds (`invalid_request`), so the
+///   agent checks the server's version before asking; the server answers with the word for these
+///   kinds only to an agent at 18, and a registration by an older agent that would get it is
+///   `agent_outdated`. One on a private hostname is answered `private`, as before.
+pub const PROTOCOL_VERSION: u32 = 18;
+
+/// The first protocol version that keeps an SSH machine or a desktop under the server's own domain
+/// reached only through `magicpipes up` ([`Visibility::ClientOnly`] for those kinds; see
+/// [`PROTOCOL_VERSION`]).
+pub const PRIVATE_MACHINES_PROTOCOL: u32 = 18;
 
 /// The first protocol version that knows private websites: [`Visibility::ClientOnly`], and such
 /// websites in the Apps list (see [`PROTOCOL_VERSION`]).
@@ -253,6 +266,13 @@ impl Kind {
         matches!(self, Kind::Rdp | Kind::Vnc)
     }
 
+    /// Is it an SSH machine or a remote desktop: never public, and besides `magicpipes up` reached
+    /// through the server's SSH gateway or a page of its management site, unless it is kept to
+    /// `up` alone (on a private hostname, or `client_only` from protocol 18)?
+    pub fn is_machine(&self) -> bool {
+        matches!(self, Kind::Ssh | Kind::Rdp | Kind::Vnc)
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Kind::Http => "http",
@@ -293,9 +313,12 @@ pub enum Visibility {
     /// Only people who share a tag with it that grants access (its owner through their personal
     /// tag), after signing in.
     Private,
-    /// Protocol 17, websites only: the people `Private` admits, and only through `magicpipes up`,
-    /// which carries who they are; from anywhere else its address answers as one with no tunnel,
-    /// and there's no sign-in page. Stored as `Private` with a mark of its own.
+    /// Protocol 17 for websites, 18 for SSH machines and desktops: the people `Private` admits,
+    /// and only through `magicpipes up`, which carries who they are. From anywhere else a website's
+    /// address answers as one with no tunnel, with no sign-in page, and the SSH gateway, the
+    /// browser terminal and the browser desktop answer for a machine as for a name nobody has.
+    /// Never a TCP or UDP port: one without a public port is `Private`, and already reached so.
+    /// Stored as `Private` with a mark of its own.
     ClientOnly,
 }
 
@@ -759,6 +782,15 @@ mod tests {
         assert!(serde_json::from_str::<Before17>(r#""client_only""#).is_err() && serde_json::from_str::<Before17>(r#""private""#).is_ok());
         assert_eq!(serde_json::to_string(&Visibility::Private).unwrap(), r#""private""#, "what every peer reads is unchanged");
         const { assert!(PRIVATE_WEBSITES_PROTOCOL <= PROTOCOL_VERSION && PRIVATE_WEBSITES_PROTOCOL > PRIVATE_NAMES_PROTOCOL) };
+        // Protocol 18: the same word for an SSH machine or a desktop under the server's own domain.
+        // Nothing new is on the wire: a peer at 17 reads the request and the answer, and a server at
+        // 17 refuses the word for these kinds, so the agent checks the version before asking.
+        for kind in ["ssh", "rdp", "vnc"] {
+            let r = r_register(&format!(r#"{{"op":"register","id":null,"name":"box","target":"x","kind":"{kind}","visibility":"client_only"}}"#));
+            assert!(r.kind.is_machine() && r.visibility == Some(Visibility::ClientOnly), "{kind}");
+        }
+        assert!(!Kind::Http.is_machine() && !Kind::Tcp.is_machine() && !Kind::Udp.is_machine());
+        const { assert!(PRIVATE_MACHINES_PROTOCOL <= PROTOCOL_VERSION && PRIVATE_MACHINES_PROTOCOL > PRIVATE_WEBSITES_PROTOCOL) };
         // Protocol 7: like SSH, an older peer can't read this kind.
         let r: Request = serde_json::from_str(r#"{"op":"register","id":null,"name":"pc","target":"x","kind":"rdp"}"#).unwrap();
         assert!(matches!(r, Request::Register(RegisterTunnel { kind: Kind::Rdp, .. })));
@@ -779,6 +811,46 @@ mod tests {
         let r: Request = serde_json::from_str(r#"{"op":"register","id":null,"name":"pi","target":"x","kind":"vnc"}"#).unwrap();
         assert!(matches!(r, Request::Register(RegisterTunnel { kind: Kind::Vnc, .. })));
         assert!(serde_json::to_string(&Kind::Vnc).unwrap() == r#""vnc""# && Kind::parse("vnc") == Some(Kind::Vnc) && !Kind::Vnc.has_port() && Kind::Vnc.is_desktop());
+    }
+
+    /// E3 of docs/test-plans/private-machines.md. Protocol 18 puts nothing new on the wire: the
+    /// word a website has had since 17 goes with an SSH machine or a desktop, in the register
+    /// request and in the tunnel answer, and both parse; every other word is what it was.
+    /// (`old_peers_still_parse` reads the request for these kinds, and the answer for a website.)
+    #[test]
+    fn e3_the_word_for_up_only_goes_with_machines_and_no_other_word_changed() {
+        for (kind, word, at) in [(Kind::Ssh, "ssh", "box.t.example.com:22"), (Kind::Rdp, "rdp", "box.t.example.com:3389"), (Kind::Vnc, "vnc", "box.t.example.com:5900")] {
+            // The request, as an agent at 18 writes it and the server reads it.
+            let asked = r_register(&format!(r#"{{"op":"register","id":null,"name":"box","target":"127.0.0.1:22","kind":"{word}","visibility":"client_only","tags":["team:a"]}}"#));
+            assert_eq!((asked.kind, asked.visibility, asked.hostname.as_deref()), (kind, Some(Visibility::ClientOnly), None));
+            let sent = serde_json::to_value(Request::Register(asked.clone())).unwrap();
+            assert_eq!((sent["op"].as_str(), sent["kind"].as_str(), sent["visibility"].as_str()), (Some("register"), Some(word), Some("client_only")), "{sent}");
+            assert_eq!(r_register(&sent.to_string()), asked);
+            // The answer, as the server writes it for that agent and the agent reads it.
+            let json = format!(r#"{{"result":"tunnel","id":"tn_1","name":"box","hostname":"box.t.example.com","public_url":"{at}","created":true,"kind":"{word}","visibility":"client_only"}}"#);
+            let Response::Tunnel(t) = serde_json::from_str::<Response>(&json).unwrap() else { panic!("{json}") };
+            assert_eq!((t.kind, t.visibility, t.public_url.as_str()), (kind, Some(Visibility::ClientOnly), at));
+            let back = serde_json::to_value(Response::Tunnel(t)).unwrap();
+            assert_eq!((back["result"].as_str(), back["kind"].as_str(), back["visibility"].as_str()), (Some("tunnel"), Some(word), Some("client_only")), "{back}");
+            // A protected one, and one on a private name, are answered in the word they always were.
+            let Response::Tunnel(t) = serde_json::from_str::<Response>(&json.replace("client_only", "private")).unwrap() else { panic!("{json}") };
+            assert_eq!((t.kind, t.visibility), (kind, Some(Visibility::Private)));
+            // A request that says nothing of the level says nothing, as before.
+            let r = r_register(&format!(r#"{{"op":"register","id":null,"name":"box","target":"x","kind":"{word}"}}"#));
+            assert_eq!((r.kind, r.visibility), (kind, None));
+        }
+        // The words themselves: three, each written and read as it was.
+        for (level, word) in [(Visibility::Public, "public"), (Visibility::Private, "private"), (Visibility::ClientOnly, "client_only")] {
+            assert_eq!(serde_json::to_string(&level).unwrap(), format!("\"{word}\""));
+            assert_eq!(serde_json::from_str::<Visibility>(&format!("\"{word}\"")).unwrap(), level);
+            assert_eq!((level.as_str(), Visibility::parse(word)), (word, Some(level)));
+        }
+        for unknown in ["protected", "up_only", "client-only", ""] {
+            assert!(serde_json::from_str::<Visibility>(&format!("\"{unknown}\"")).is_err() && Visibility::parse(unknown).is_none(), "{unknown:?} is no word on the wire");
+        }
+        // And as a machine keeps it, and people are told it: a kind of private.
+        assert_eq!((Visibility::ClientOnly.kept(), Visibility::Private.kept(), Visibility::Public.kept()), (Visibility::Private, Visibility::Private, Visibility::Public));
+        const { assert!(PRIVATE_MACHINES_PROTOCOL == 18 && PRIVATE_WEBSITES_PROTOCOL == 17) };
     }
 
     fn r_register(json: &str) -> RegisterTunnel {

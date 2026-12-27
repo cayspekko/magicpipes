@@ -21,7 +21,8 @@ pub enum Level {
 
 impl Level {
     /// The word for a tunnel of `kind` stored at `visibility`, `up_only` when it is reached only
-    /// through `magicpipes up` (on a private name, or a website kept `client_only`). A port has no
+    /// through `magicpipes up` (on a private name, or a website, an SSH machine or a desktop kept
+    /// `client_only`). A port has no
     /// sign-in of its own, so a port that isn't public is reached only through `up` too.
     pub fn of(kind: Kind, visibility: Visibility, up_only: bool) -> Level {
         match visibility {

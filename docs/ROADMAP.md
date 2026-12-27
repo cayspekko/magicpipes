@@ -39,10 +39,10 @@ What you expose, and every way people can reach it:
 | Static files | `add --serve ./dist` | ✅ today | — | — | via its hostname (listing) |
 | Any TCP service | `add 5432 --tcp` | later (TLS SNI routing on 443) | ✅ today (TCP); private: `magicpipes connect` | — | — |
 | Any UDP service | `add 53 --udp` | — | ✅ today (UDP); private: `magicpipes connect` | — | — |
-| SSH | `add 22 --ssh` | — | ✅ TCP (`add 22 --tcp`) | ✅ today | 🖥 terminal (server-side SSH client); 📁 files over SFTP (planned) |
+| SSH | `add 22 --ssh` | with `--web`: a terminal page of its own (agent-side SSH client), protected or private | ✅ TCP (`add 22 --tcp`) | ✅ today | 🖥 terminal (server-side SSH client); 📁 files over SFTP (planned) |
 | Shell (no sshd) | `add --shell [-- prog]` | ✅ today (terminal page) | — | — | 🖥 via its hostname (agent-side pty) |
 | RDP | `add 3389 --rdp` | — | ✅ TCP (`add 3389 --tcp`); native clients through `magicpipes connect` | — | 🖥 desktop (IronRDP), today |
-| VNC | `add 5900 --vnc` | — | ✅ TCP (`add 5900 --tcp`); native viewers through `magicpipes connect` | — | 🖥 desktop (noVNC), today |
+| VNC | `add 5900 --vnc` | with `--web`: a desktop page of its own (served by the agent), protected or private | ✅ TCP (`add 5900 --tcp`); native viewers through `magicpipes connect` | — | 🖥 desktop (noVNC), today |
 | SPICE (QEMU VMs) | `add 5900 --spice` (planned) | — | ✅ TCP today (`--tcp --private`); remote-viewer through `magicpipes connect` | — | 🖥 later, maybe (spice-html5) |
 
 `--host somehost` (and a `host:port` positional shorthand) works on every row except static
@@ -372,6 +372,34 @@ accept only TLS. Looked into 2026-11-09, for libvirt and Proxmox.
 * **Not Rust:** `spice-client` builds to WebAssembly but is GPL-3.0, which this project can't bundle;
   Shaken Fist's `shakenfist-spice-*` crates (Apache-2.0) are protocol and decompression pieces, months
   from a client.
+
+### A machine's page as an app of its own (`--web`)
+
+The pages above belong to the server: one list on the management host, opened by whoever a
+machine's tags admit, with the server holding the credential (SSH) or doing the handshake (RDP).
+Two things followed that people didn't expect (2026-12-26). `--private` couldn't mean for a
+machine what it means for a website, since the gateway and these pages reached it anyway; and a
+terminal or desktop wasn't something to share, name or keep private the way any other web app is.
+
+* **Private machines** (15i): `add --ssh|--rdp|--vnc --private` is taken, and means what the word
+  says: only through `magicpipes up`, with no gateway entry and no page. It reverses decision 15
+  of PRIVATE-CLIENT.md, which refused it.
+* **`add <port> --ssh --web`, `--vnc --web`** (15j): the agent serves the terminal or desktop
+  page itself, as it does `--shell`'s, on a hostname of its own. To the server it is a website
+  and nothing else, so tags, protected or private, hostnames, private names and `up` all apply
+  with no code there. For SSH the agent, not the server, holds the authority that signs login
+  certificates, and an account trusts it with one `authorized_keys` line: no root on the machine,
+  and no credential for it on the server. The server still names who is asking, as it does for
+  every protected website.
+* **Chosen against:** a "kind" of its own with server-side support (every level and name rule
+  again, for a page); caching the server's page assets at the edge (the page would still be the
+  server's, and the session with it); the server's authority for the agent's terminal (the agent
+  would need the server's key, or the server would again decide who logs in where).
+* **RDP isn't carried:** its page needs the RDCleanPath step, which is server-side code, and a
+  6 MB client. The agent stays small; `--rdp --private` with a native client covers a private
+  desktop. Asked for, it would be IronRDP's connector in the agent: a decision for then.
+* **Later, maybe:** the server's own terminal and desktop pages becoming these (one way to do
+  each thing), once `--web` has been lived with; SFTP files on the same page.
 
 ## Prerequisite for browser access and the SSH gateway: users
 
@@ -1079,11 +1107,13 @@ Each phase ships on its own with end-to-end tests and a case in the cross-platfo
 | 15b | One process: reaching apps is a role of the agent (IPC `up` and `down`, and their part of `list` and `status`); the command signs in, starts the helper and hands it over; the agent starts on a computer never enrolled; a take-over carries it on; `up --detach` without administrator rights | none | done |
 | 15c | One list, one wording: the Apps list answers a pass, with each app's port and how it's reached; `up` with no names; SSH tunnels through `connect`; the pages and messages name `up`; `magicpipes connect` retired; `up --no-admin` on Windows | yes, small | built; checked on macOS and Linux; the Windows part passes the lint and the smoke test on a Windows runner (2026-12-17): the next row has what is left |
 | 15c, Windows | The Windows part of 15c, run on Windows: the smoke test with `up --no-admin`, attached and detached, and `down` on a Windows runner (**passed 2026-12-17** in the release workflow's dry run, which publishes nothing), then on a Windows machine (**2026-12-23**, Windows 11: the smoke test and the unit, e2e, trust and flood suites; trying it by hand is not done). No release before this: 0.3.0 reaches private apps from Windows with `connect`, which 15c retires. With it, for the owner: whether an API token may go to the agent's pipe as it is ([findings still open](#outstanding)) | none | outstanding |
-| 15d | Three levels of access: a website reached only through the client, the words public, protected and private everywhere, and private names: a registered hostname or domain, marked private and unknown to public DNS, for any private app | yes | done, and on `main` since 2026-12-18 with 15a to 15c; released in 0.4.0 on 2026-12-21 (its upgrade note is in the README, "From 0.3.0 to 0.4.0"). Designed 2026-12-17 in [PRIVATE-CLIENT.md](PRIVATE-CLIENT.md) and built in three steps, each with its record there: 15d-1, private names for ports, SSH and desktops; 15d-2, private websites on the server; 15d-3, private websites in `magicpipes up` and the words (`add --protected`; `--private` on a website now means only through `up`, and on an SSH machine or a desktop it is refused without a private hostname, decision 15). Left: HTTP/2 inside the connection (a browser takes five to seven of a person's 64 places for a page), `up` with a password on macOS, and by hand on Windows |
+| 15d | Three levels of access: a website reached only through the client, the words public, protected and private everywhere, and private names: a registered hostname or domain, marked private and unknown to public DNS, for any private app | yes | done, and on `main` since 2026-12-18 with 15a to 15c; released in 0.4.0 on 2026-12-21 (its upgrade note is in the README, "From 0.3.0 to 0.4.0"). Designed 2026-12-17 in [PRIVATE-CLIENT.md](PRIVATE-CLIENT.md) and built in three steps, each with its record there: 15d-1, private names for ports, SSH and desktops; 15d-2, private websites on the server; 15d-3, private websites in `magicpipes up` and the words (`add --protected`; `--private` on a website now means only through `up`, and on an SSH machine or a desktop it is refused without a private hostname, decision 15, reversed in 15i). Left: HTTP/2 inside the connection (a browser takes five to seven of a person's 64 places for a page), `up` with a password on macOS, and by hand on Windows |
 | 15e | The helper as an installed service: no password each time, and `--detach` with names; installed by the same `agent install` command as phase 16 | none | planned |
 | 15f | Names and usual ports on Windows: the agent opens each app's address and usual port itself, which needs no rights there, and a helper started through the system's prompt writes the names to the hosts file; `up --no-names` asks nothing | none | built and checked on Windows 11 on 2026-12-23, in 0.5.0 ([PRIVATE-CLIENT.md](PRIVATE-CLIENT.md), "Phase 15f: built and checked"). The elevated helper and the system's hosts file are run by CI's administrator job since 2026-12-24 (Windows Server 2022), and CI passes on macOS and Linux. Left: the system's prompt itself, answered by a person |
 | 15g | A resolver with per-name rules, where the hosts file isn't enough | none | planned |
 | 15h | Measure a connection each against one session for the client | maybe | planned |
+| 15i | Private machines: `--private` on `--ssh`, `--rdp` and `--vnc` under the server's own domain means only through `magicpipes up` (no gateway entry, no page, no `[ssh]` needed) | yes (protocol 18) | built 2026-12-26, with its [test plan](test-plans/private-machines.md); not yet released |
+| 15j | A machine's page as an app of its own: `add <port> --ssh --web` (terminal, certificates from the agent's own authority) and `--vnc --web` (noVNC), served by the agent as a protected or private website | none | built 2026-12-26, with test plans ([terminal](test-plans/agent-served-terminal.md), [desktop](test-plans/agent-served-vnc.md)); not yet released. `--rdp --web` not built, on purpose |
 | 16a | Your agent at every login: `magicpipes agent install` and `uninstall` (a systemd user unit, a LaunchAgent, a task at log on), with `--dry-run` ([plan](#system-install-an-agent-that-outlives-its-users)) | none | Windows built (next row); the systemd user unit and the LaunchAgent are planned, and the command says `unsupported` there until then |
 | 16a, Windows | The task at log on: made without administrator rights, runs `magicpipes agent start` as you with no window, starts the agent at once through the task when the machine is enrolled, changes only what differs when run again, `--dry-run`, `uninstall` | none | built and checked on Windows 11 on 2026-12-23, in 0.5.0: the unit tests, an end-to-end test that makes a real task, has the scheduler run it and removes it, and the smoke test. Left: an actual sign-in (the tests have the scheduler run the task instead), and an account that isn't an administrator's |
 | 16b | The system agent on Linux: `sudo magicpipes agent install --system` (the account, the folders, a hardened unit, enrolling as a service agent), `--system` on every command, a socket that admits root, `--shell` refused unless allowed at install | none | planned |

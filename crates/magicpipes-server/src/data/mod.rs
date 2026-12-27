@@ -79,7 +79,7 @@ pub struct Route {
     /// as the visitor (`add --allow-cross-site`); off, [`gate::from_another_origin`] refuses them.
     pub cross_site: bool,
     /// Reached only through `magicpipes up` (`data/connect.rs`): a tunnel on a private name, or a
-    /// website at the `client_only` level. Set by `ControlPlane::publish` from one function
+    /// website, an SSH machine or a desktop at the `client_only` level. Set by `ControlPlane::publish` from one function
     /// (`State::up_only`); browser desktops refuse it, such an SSH tunnel isn't in
     /// [`RouteTable::by_ssh`] at all, and the public listener answers for such a website as for a
     /// name nobody has, unless the connection came through `up` ([`connect::Through`]).
@@ -203,11 +203,12 @@ pub struct RouteTable {
     /// Port tunnels, by protocol and public port.
     pub by_port: HashMap<(Kind, u16), Arc<Route>>,
     /// SSH tunnels, by name, which the gateway, browser terminals and `magicpipes up` reach. Not
-    /// one on a private name ([`Route::up_only`]): that one is in `by_connect`.
+    /// one on a private name or kept private ([`Route::up_only`]): that one is in `by_connect`.
     pub by_ssh: HashMap<String, Arc<Route>>,
     /// Private TCP and UDP tunnels, which `magicpipes up` reaches, and desktops, which it and
-    /// browser desktops do, by name; and SSH tunnels on a private name and websites reached only
-    /// through `up` (the same route as in `by_host`), which only `up` reaches.
+    /// browser desktops do, by name; and SSH tunnels and desktops on a private name or kept private,
+    /// and websites reached only through `up` (the same route as in `by_host`), which only `up`
+    /// reaches.
     pub by_connect: HashMap<String, (Kind, Arc<Route>)>,
     /// Active users, by id, for private tunnels: who a tunnel cookie stands for now.
     pub users: HashMap<String, TunnelUser>,
