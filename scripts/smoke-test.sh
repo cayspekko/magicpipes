@@ -93,7 +93,7 @@ export MAGICPIPES_HOME
 MAGICPIPES_HOME=$(native "$WORK/home")
 export MAGICPIPES_PROBE_ADDR=127.0.0.1
 
-SRV="" APPPID="" ECHOPID="" SOCKPID="" HTTPSAPP="" PODPID="" UPPID="" AT_SIGN_IN=""
+SRV="" APPPID="" ECHOPID="" SOCKPID="" HTTPSAPP="" VNCAPP="" PODPID="" UPPID="" AT_SIGN_IN=""
 cleanup() {
   status=$?
   trap - EXIT
@@ -104,6 +104,7 @@ cleanup() {
   stop_pid "$ECHOPID"
   stop_pid "$SOCKPID"
   stop_pid "$HTTPSAPP"
+  stop_pid "$VNCAPP"
   stop_pid "$PODPID"
   stop_pid "$UPPID"
   if [[ $status -ne 0 ]]; then
@@ -552,6 +553,58 @@ cp cmd.out up-smoke-vnc.out
 run "$PY" ports.py tcp "$(at smoke-vnc up-smoke-vnc.out)" "smoke over vnc"
 run "$MP" down --json
 run "$MP" remove smoke-vnc --json
+
+step "a machine's page served by the agent"
+# `--web` makes a machine's terminal or desktop a website of its own, which the agent serves:
+# private here, and fetched through `magicpipes up` like the private website above. The server's
+# SSH gateway stands in for an sshd (it shows a host key, which is all `add` asks of one; logging
+# in is in the end-to-end tests), and a few lines of Python for a VNC server.
+run "$MP" add 39510 --ssh --web --private --tag smoke --name smoke-term --json --timeout 60
+grep -q '"kind": "http"' cmd.out
+grep -q '"visibility": "private"' cmd.out
+grep -q '"host_key": "SHA256:' cmd.out
+grep -q '"ssh_ca": "ssh-ed25519 ' cmd.out
+rc=0
+run "$MP" add 39510 --ssh --web --public --name smoke-open --json || rc=$?
+[[ $rc -ne 0 ]] || { echo "a terminal page was made public"; exit 1; }
+rc=0
+run "$MP" add "$ECHO_TCP" --vnc --web --tag smoke --name smoke-mute --json --timeout 60 || rc=$?
+[[ $rc -ne 0 ]] || { echo "a desktop page was made for a port that isn't a VNC server's"; exit 1; }
+grep -q 'local_unreachable' cmd.out
+cat > vncapp.py <<'PYEOF'
+import socket, sys, threading
+srv = socket.create_server(("127.0.0.1", int(sys.argv[1])))
+def greet(conn):
+    with conn:
+        conn.sendall(b"RFB 003.008\n")
+        while conn.recv(4096):
+            pass
+while True:
+    threading.Thread(target=greet, args=(srv.accept()[0],), daemon=True).start()
+PYEOF
+"$PY" vncapp.py 39097 > vncapp.log 2>&1 < /dev/null &
+VNCAPP=$!
+for _ in $(seq 1 50); do "$PY" -c "import socket; socket.create_connection(('127.0.0.1', 39097), 1)" 2>/dev/null && break; sleep 0.1; done
+run "$MP" add 39097 --vnc --web --private --tag smoke --name smoke-screen --json --timeout 60
+grep -q '"kind": "http"' cmd.out
+grep -q '"visibility": "private"' cmd.out
+MAGICPIPES_API_TOKEN=$SMOKE_TOKEN run "$MP" up smoke-term smoke-screen --no-admin --detach --json
+cp cmd.out up-smoke-pages.out
+page() { "${CURL[@]}" -f --cacert server/dev-ca/ca.crt --connect-to "$1.t.test:443:$(at "$1" up-smoke-pages.out)" "https://$1.t.test$2"; }
+run page smoke-term /
+grep -q 'data-access="login"' cmd.out
+page smoke-term /assets/xterm.mjs > asset.out
+[[ $(wc -c < asset.out) -gt 100000 ]] || { echo "the terminal page's client is missing from the agent"; exit 1; }
+run page smoke-screen /
+VNC_AT=$(sed -n 's/.*src="\(\/assets\/vnc\/[0-9a-f]\{16\}\)\/page.mjs".*/\1/p' cmd.out | head -n 1)
+[[ -n "$VNC_AT" ]] || { echo "the desktop page names no script"; exit 1; }
+page smoke-screen "$VNC_AT/novnc/core/rfb.js" > asset.out
+[[ $(wc -c < asset.out) -gt 50000 ]] || { echo "the desktop page's client is missing from the agent"; exit 1; }
+run "$MP" down --json
+run "$MP" remove smoke-term --json
+run "$MP" remove smoke-screen --json
+stop_pid "$VNCAPP"
+VNCAPP=""
 
 step "an app that only speaks HTTPS"
 # The dev CA's own certificate and key stand in for an app's self-signed ones: the agent speaks

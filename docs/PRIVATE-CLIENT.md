@@ -894,6 +894,10 @@ throwaway trial?" and answered "Yes, start the trial", so each stands as recomme
     hostname be refused?", the owner answered "Refuse it". So `--private` never makes something a
     browser or the SSH gateway can open: for these kinds it takes `--hostname` under a private
     name, and `--protected` is the word for behind a sign-in.
+    **Reversed 2026-12-26**, at the owner's word ("lift the refusal: raw SSH only through
+    `magicpipes up`"): `--private` on these kinds is taken and makes the machine private, which
+    the server now can keep (protocol 18; ARCHITECTURE.md, "Private machines"). What the decision
+    protected still holds: `--private` never makes something a browser or the gateway can open.
 
 ## Phases
 
@@ -2675,6 +2679,133 @@ with `runas`, a helper that is elevated, or the system's hosts file.
 - `--detach` still needs `--no-admin`, on Windows too.
 - CI has no job that runs the tests on Windows: only the lint and the smoke test.
 
+## Phases 15i and 15j: built and checked
+
+**Status, 2026-12-26: built and checked on the owner's Windows 11 machine, on the branch
+`agent-served-apps`, not committed and not pushed. Nothing was compiled on macOS or Linux, and no
+real `sshd` or VNC server was used: the machines in every test are stand-ins.**
+
+**Since, 2026-12-27: pushed (pull request 5). CI passes on Linux, macOS and Windows Server 2022,
+on the second commit: all twelve checks, `cargo deny` and the administrator job among them. That
+run was the first compile of this on Linux and macOS, and the first time the agent's terminal met
+OpenSSH's own `sshd` (`plan_b_d_against_a_real_sshd`, which on CI fails where it finds none).
+What the first commit's run failed on is under "What was run".**
+
+### What was built
+
+- **15i, a machine only through `up`.** `add --ssh --private`, and the same for RDP and VNC under
+  the base domain, is no longer refused (decision 15, reversed at the owner's word). The server
+  keeps such a machine out of its gateway, its browser terminal and its desktop pages
+  (`State::up_only`), and `magicpipes up` reaches it by name. Protocol 18 carries it; an agent
+  withdraws a marked machine from a server below 18 instead of letting it become protected there.
+- **15j, a machine's page as an app of its own.** `add <port> --ssh --web` and `add <port> --vnc
+  --web`: the agent serves the terminal or the desktop page and connects to the machine itself,
+  and the tunnel is an ordinary website, so tags, protected or private, a hostname and `up` apply
+  with nothing new on the server. ARCHITECTURE.md, "Pages for machines, served by the agent", has
+  the design: an authority of the agent's own for SSH certificates, the host key kept at `add`,
+  never public, who is asking taken from the server's two headers.
+- **RDP's page is not served by the agent** (`--rdp --web` is an argument error). It needs the
+  server-side RDCleanPath step and a 6 MB WebAssembly client. A private desktop over RDP is
+  `add --rdp --private` with a native client through `up`. Whether the agent should carry that
+  client is the owner's to decide.
+
+### What the reviews found
+
+Four reviews by readers given the code and nothing else: one after each step, a second look at
+the terminal after the third, and a last one of the session loops as they ended up. What they
+found and what was done:
+
+- The terminal's loop awaited a write to the machine without reading its output, so a paste the
+  machine echoed stopped the session for good and kept its place of the 8. Rebuilt to hold one
+  write and keep reading; the desktop's relay had the same shape and got the same change.
+- Nothing bounded an SSH connection before its login. 120 s without traffic now ends one, in the
+  agent and in the server's own terminal, which also closes in a bounded order.
+- The login limit counted refusals after the fact, so logins started together all ran. An attempt
+  now counts when it starts.
+- An address with letters outside ASCII was refused as nobody. Read as UTF-8 now.
+- noVNC's files were cached for a day under addresses that didn't change with the build. They are
+  under a digest now, and both pages are `no-store`.
+- A desktop page served the terminal's files. It serves its own and the one font it names.
+- A desktop took messages of 1 MiB. 64 KiB now (noVNC sends 10 KiB at most).
+- Nothing bounded a send to a browser that had stopped reading, so its session and place stayed
+  for as long as its connection did. 30 s now, for output and pings.
+- A good login that ended in the minute after the one it was counted in took a count away from
+  that later minute. It is taken back only from its own.
+- A machine that closed a session without starting a shell was shown as a shell that exited with
+  0. The page now says the machine closed it.
+
+Left as they are, and the owner's to weigh:
+
+- **A desktop has no limit on how often it is opened**, only on how many at once (8 a person).
+  The agent relays a VNC login without seeing how it went, so someone the tunnel is shared with
+  can try passwords as fast as desktops open, or trip the VNC server's own lockout for everyone.
+  The server's own desktop page is the same.
+- A session whose paste is on its way holds up to 1 MiB of it: 64 MiB for an agent with every
+  place taken, against "the agent stays small".
+- A machine that never finishes the key exchange keeps a connection for up to 120 s after its
+  login was given up.
+
+### What was run
+
+On the final tree, Windows 11, as an ordinary user:
+
+- `cargo clippy --locked --workspace --all-targets -- -D warnings`: clean.
+- Unit tests: `magicpipes` 159 passed and 1 ignored, `magicpipes-core` 61, `magicpipesd` 369 and
+  3 ignored.
+- End to end: `e2e` 99 passed (17 ignored), `trust` 133 (11 ignored), `flood` 3, `web_apps` 16,
+  `web_vnc` 9, `private_machines` 16. The last three are new, written from the plans in
+  `docs/test-plans/` by test writers given the plan and the binaries, not the design.
+- `scripts/smoke-test.sh` on release binaries, with its new step for both pages through `up`.
+- Two tests were checked against the fault they guard: with the terminal's loop put back to
+  writing without reading, `a_large_paste_that_is_echoed_comes_back_whole` failed three times of
+  three, and as built it passed 36 of 36 with twelve copies running at once. Before the stand-in
+  was changed it failed a third of such runs: the stand-in, itself russh, and the agent's client
+  each waited for the other to read. That is the stand-in's fault and not one OpenSSH has, but
+  nothing here could show that against a real `sshd`.
+- One run of `e2e` in four had `the_system_agent_is_installed_started_by_its_task_and_commanded_with_system`
+  fail, right after the machine had been loaded with those 36 copies: the task hadn't started the
+  agent within 20 s. Alone, straight after, it failed five times of eight, mostly because `login`
+  returned before the system agent had written its pid file; later it passed six of six, and so
+  did the last full run. Nothing it runs differs from `main`.
+- **Since, 2026-12-27: that was a fault of 0.5.0, found when CI's administrator job failed the
+  same way on the pull request.** The agent opened its socket and then wrote its pid file, which
+  is synced to disk; a command that started it (`login`, `agent install`) waits for the socket
+  and reads the file, and on a busy disk got there first. The pid file is written first now.
+  With the machine loaded as before, the test passed eight times of eight. CI's Windows e2e job
+  also failed once in `up_gives_apps_names_and_usual_ports_on_windows`, where the test asked
+  `icacls` about the hosts file in the moment it was being replaced; the test asks again now.
+  And the three new test files weren't on a `tests:` line of `ci.yml`, which CI checks.
+- Both pages were looked at in a browser, light and dark, at 1180, 1024 and 320 px.
+
+### What it costs
+
+The agent on Windows is 18.4 MB on disk where 0.5.0 is 14.4 MB (noVNC, the SSH client and the
+certificate code), and the server 33.5 MB where it was 32.8 MB. An idle agent's private memory is
+5,900 KB, as 0.5.0's is at the same point of the smoke test, and 5,888 KB after both pages and
+their files were served (read on the build before the last review's fixes).
+
+### Known gaps
+
+- **A real `sshd` only in CI.** `plan_b_d_against_a_real_sshd` runs where one is installed,
+  which is not here; CI's Linux and macOS jobs run it, and it passes there. It covers who gets a
+  session and the host key. The paste that is sent back, the login limit and the rest ran only
+  against the stand-in, which reads `cert-authority` lines as OpenSSH documents them. Nobody has
+  used the page against a machine of their own yet.
+- **`scripts/bench` was not run.** `agent/forward.rs` gained a branch for the new target and
+  `data/terminal.rs` its bounds; neither is on the path of an ordinary request, and neither was
+  measured.
+- `cargo deny check` was not run here (not installed); CI's passes. `Cargo.lock` gained one
+  line: `russh` as a dependency of two more crates of this workspace, and no new crate.
+- **noVNC is now compiled into the agent too.** It is MPL-2.0, unchanged, with its source in the
+  repository; release archives carry its license files, the bare binaries that `--upgrade`
+  fetches and the container image don't, as was already so for the server. The owner's to accept.
+- The server's own terminal still writes to the machine without reading (the fault found in the
+  agent's). It got the bounds, not the new loop: it can't be tried against a real `sshd` here.
+- An agent older than this one that rewrites `tunnels.json` drops a page's `web` and `host_key`
+  and keeps a plain port.
+- The page's title shows the machine's address as the agent sees it (`127.0.0.1:22`).
+- The headless-Chrome tests and the two that need administrator rights were not run.
+
 ## Not yet proven
 
 Settled by 15b ("Phase 15b: built and checked"): a take-over with `up` active, with and without
@@ -2694,7 +2825,8 @@ For the revision of 2026-12-15, none of it tried:
 
 - Level 3 for a website: designed and built since (15d-1 to 15d-3). A machine's "private by
   default" setting now means protected for a website and private for a port. `--private` for a
-  desktop or an SSH tunnel without a private hostname is refused (decision 15).
+  desktop or an SSH tunnel without a private hostname was refused (decision 15) until 2026-12-26,
+  and makes it private since (ROADMAP.md, 15i).
 
 From before, still open:
 

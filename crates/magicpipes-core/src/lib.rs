@@ -24,11 +24,13 @@ pub mod names;
 pub mod proto;
 pub mod release;
 pub mod secret;
+pub mod sshcert;
 pub mod tags;
 pub mod terminal;
 pub mod theme;
 pub mod upgrade;
 pub mod url;
+pub mod vnc;
 
 /// Seconds since the Unix epoch.
 pub fn unix_now() -> i64 {

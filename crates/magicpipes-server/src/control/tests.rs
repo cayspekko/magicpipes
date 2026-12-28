@@ -1014,6 +1014,8 @@ async fn private_names_share_first_labels_and_answer_only_up() {
     use crate::authz::Role;
     use crate::control::EnrollmentOptions;
     let f = fixture_in(fixture().stop(), "[ssh]\nlisten = \"127.0.0.1:0\"");
+    // Browser terminals are on, as where the gateway runs: without their authority no name gets one.
+    f.data.set_ssh_ca(magicpipes_core::sshcert::new_key("test").unwrap());
     let admin = Principal::AdminToken;
     let (ann, _) = f.cp.create_user(&admin, "ann@example.com", "", Role::Member, Some("correct horse battery")).await.unwrap();
     // Her machines (the fixture lets each have two tunnels).
@@ -1050,10 +1052,10 @@ async fn private_names_share_first_labels_and_answer_only_up() {
     assert!(table.by_ssh.contains_key("gw-box") && matches!(table.by_connect.get("desk"), Some((_, r)) if !r.up_only));
     assert!(gw.public_url.starts_with("ssh -J ") && desk.public_url.ends_with("/desktop/desk"), "{gw:?} {desk:?}");
 
-    // Browser terminals and desktops: as for a name nobody has. (The gateway's CA is on.)
+    // Browser terminals and desktops: as for a name nobody has.
     let her = Principal::User { id: ann.id.clone(), role: Role::Member, tags: ann.personal_tag.clone().into_iter().collect() };
     assert!(f.cp.desktop(&her, "desk").is_some(), "the control");
-    assert_eq!(f.cp.terminal(&her, "gw-box").is_some(), f.data.ssh_ca_public().is_some(), "the control: a terminal where the CA is on");
+    assert!(f.cp.terminal(&her, "gw-box").is_some(), "the control: a protected machine has a terminal");
     assert_eq!((f.cp.terminal(&her, "shell").is_none(), f.cp.terminal(&her, "ghost").is_none()), (true, true));
     assert_eq!((f.cp.desktop(&her, "pc").is_none(), f.cp.desktop(&her, "ghost").is_none()), (true, true));
     // Apps: an address to copy, nothing to open.
@@ -1066,6 +1068,141 @@ async fn private_names_share_first_labels_and_answer_only_up() {
     let views = f.cp.tunnels(&her);
     let view = |n: &str| views.iter().find(|t| t.name == n).unwrap();
     assert!(view("shell").up_only && view("pc").up_only && !view("desk").up_only && !view("gw-box").up_only);
+}
+
+/// Protocol 18: an SSH machine or a desktop under the server's own domain whose machine asks for it
+/// is reached only through `magicpipes up`, as one on a private name is. It is told so in the word
+/// a website is, published where only the connect upgrade looks, refused by the gateway's table and
+/// by browser terminals and desktops as a name nobody has, never opened again in place, and never
+/// given to an agent that doesn't know it. A port is never marked.
+#[tokio::test]
+async fn a_machine_kept_private_answers_only_up() {
+    use magicpipes_core::mux::{self, Mode};
+    use magicpipes_core::proto::{Kind, Visibility};
+
+    use crate::authz::Role;
+    use crate::control::EnrollmentOptions;
+    let f = fixture_in(fixture().stop(), "[ssh]\nlisten = \"127.0.0.1:0\"");
+    // Browser terminals are on, as where the gateway runs: without their authority no name gets one.
+    f.data.set_ssh_ca(magicpipes_core::sshcert::new_key("test").unwrap());
+    let admin = Principal::AdminToken;
+    let (ann, _) = f.cp.create_user(&admin, "ann@example.com", "", Role::Member, Some("correct horse battery")).await.unwrap();
+    let machine = || {
+        let opts = EnrollmentOptions { owner_user_id: Some(ann.id.clone()), ..Default::default() };
+        f.cp.enroll(&EnrollRequest { enrollment_token: f.cp.create_enrollment(&admin, opts).unwrap(), agent_name: "m".into() }).unwrap().agent_id
+    };
+    let (first, second, third, fourth) = (machine(), machine(), machine(), machine());
+    let of = |kind: Kind, name: &str, level: Option<Visibility>| {
+        let target = match kind {
+            Kind::Ssh => "127.0.0.1:22",
+            Kind::Rdp => "127.0.0.1:3389",
+            _ => "127.0.0.1:5900",
+        };
+        RegisterTunnel { name: Some(name.into()), kind, target: target.into(), visibility: level, ..http("x") }
+    };
+    let private = Some(Visibility::ClientOnly);
+
+    // Asked for when it is made: told so, and shown where `up` puts it, not as `ssh -J` or a page.
+    let shell = f.cp.register(&first, None, &of(Kind::Ssh, "shell", private)).unwrap();
+    let pc = f.cp.register(&first, None, &of(Kind::Rdp, "pc", private)).unwrap();
+    let pi = f.cp.register(&second, None, &of(Kind::Vnc, "pi", private)).unwrap();
+    for (t, at) in [(&shell, "shell.t.example.test:22"), (&pc, "pc.t.example.test:3389"), (&pi, "pi.t.example.test:5900")] {
+        assert_eq!((t.visibility, t.public_url.as_str(), t.created), (Some(Visibility::ClientOnly), at, true), "{t:?}");
+    }
+    // The controls: protected ones, where they always were.
+    let gw = f.cp.register(&second, None, &of(Kind::Ssh, "gw-box", None)).unwrap();
+    let desk = f.cp.register(&third, None, &of(Kind::Rdp, "desk", Some(Visibility::Private))).unwrap();
+    assert_eq!((gw.visibility, desk.visibility), (Some(Visibility::Private), Some(Visibility::Private)));
+    assert!(gw.public_url.starts_with("ssh -J ") && desk.public_url.ends_with("/desktop/desk"), "{gw:?} {desk:?}");
+
+    let table = f.data.table();
+    assert!(!table.by_ssh.contains_key("shell") && table.by_ssh.contains_key("gw-box"), "the gateway's jump, its list and browser terminals read by_ssh");
+    assert!(matches!(table.by_connect.get("shell"), Some((Kind::Ssh, r)) if r.up_only));
+    assert!(matches!(table.by_connect.get("pc"), Some((Kind::Rdp, r)) if r.up_only));
+    assert!(matches!(table.by_connect.get("pi"), Some((Kind::Vnc, r)) if r.up_only));
+    assert!(matches!(table.by_connect.get("desk"), Some((Kind::Rdp, r)) if !r.up_only));
+
+    // Browser terminals and desktops: as for a name nobody has.
+    let her = Principal::User { id: ann.id.clone(), role: Role::Member, tags: ann.personal_tag.clone().into_iter().collect() };
+    assert!(f.cp.desktop(&her, "desk").is_some(), "the control");
+    assert!(f.cp.terminal(&her, "gw-box").is_some(), "the control: a protected machine has a terminal");
+    assert_eq!((f.cp.terminal(&her, "shell").is_none(), f.cp.terminal(&her, "ghost").is_none()), (true, true));
+    assert_eq!((f.cp.desktop(&her, "pc").is_none(), f.cp.desktop(&her, "pi").is_none(), f.cp.desktop(&her, "ghost").is_none()), (true, true, true));
+    // Apps and the tunnel views: an address to copy, nothing to open, and the word private.
+    let apps = f.cp.apps(&her);
+    let app = |n: &str| apps.iter().find(|a| a.name == n).unwrap();
+    assert_eq!((app("shell").url.as_deref(), app("shell").command.as_deref(), app("shell").level, app("shell").reach), (None, Some("shell.t.example.test:22"), "private", true));
+    assert_eq!((app("pi").url.as_deref(), app("pi").command.as_deref(), app("pi").level), (None, Some("pi.t.example.test:5900"), "private"));
+    // The controls: a jump command, or a terminal where the CA is on, and a page to open.
+    assert!(app("gw-box").level == "protected" && app("gw-box").command.as_deref().is_none_or(|c| c.starts_with("ssh -J ")));
+    assert!(app("desk").url.is_some() && app("desk").level == "protected");
+    let views = f.cp.tunnels(&her);
+    let view = |n: &str| views.iter().find(|t| t.name == n).unwrap();
+    assert!(view("shell").up_only && view("pc").up_only && view("pi").up_only && !view("desk").up_only && !view("gw-box").up_only);
+    assert_eq!((view("shell").level, view("gw-box").level), ("private", "protected"));
+
+    // Asked nothing, or with other tags, it keeps its level; asked to be behind the gateway again,
+    // it is refused: never opened wider in place.
+    let again = f.cp.register(&first, None, &RegisterTunnel { id: Some(shell.id.clone()), ..of(Kind::Ssh, "shell", None) }).unwrap();
+    assert_eq!((again.created, again.visibility), (false, Some(Visibility::ClientOnly)));
+    let e = f.cp.register(&first, None, &RegisterTunnel { id: Some(shell.id.clone()), ..of(Kind::Ssh, "shell", Some(Visibility::Private)) }).unwrap_err();
+    assert!(e.is(ErrorCode::PublicNotAllowed) && e.message.contains("remove it first") && e.message.contains("SSH gateway"), "{e:?}");
+    assert!(!f.data.table().by_ssh.contains_key("shell"), "and it stayed where it was");
+    assert!(f.cp.register(&first, None, &RegisterTunnel { id: Some(pc.id.clone()), ..of(Kind::Rdp, "pc", Some(Visibility::Public)) }).is_err(), "never public");
+
+    // A protected one is narrowed in place: out of the gateway's table and the browser at once.
+    let narrowed = f.cp.register(&second, None, &RegisterTunnel { id: Some(gw.id.clone()), ..of(Kind::Ssh, "gw-box", private) }).unwrap();
+    assert_eq!((narrowed.id.as_str(), narrowed.created, narrowed.visibility), (gw.id.as_str(), false, Some(Visibility::ClientOnly)));
+    let table = f.data.table();
+    assert!(!table.by_ssh.contains_key("gw-box") && matches!(table.by_connect.get("gw-box"), Some((Kind::Ssh, r)) if r.up_only));
+    assert!(f.cp.terminal(&her, "gw-box").is_none());
+    let narrowed = f.cp.register(&third, None, &RegisterTunnel { id: Some(desk.id.clone()), ..of(Kind::Rdp, "desk", private) }).unwrap();
+    assert_eq!(narrowed.visibility, Some(Visibility::ClientOnly));
+    assert!(f.cp.desktop(&her, "desk").is_none() && matches!(f.data.table().by_connect.get("desk"), Some((Kind::Rdp, r)) if r.up_only));
+
+    // A port is never marked: one without a public port is reached so already.
+    let port = RegisterTunnel { name: Some("db".into()), kind: Kind::Tcp, target: "tcp://127.0.0.1:5432".into(), visibility: private, ..http("x") };
+    let e = f.cp.register(&fourth, None, &port).unwrap_err();
+    assert!(e.is(ErrorCode::InvalidRequest) && e.message.contains("no public port"), "{e:?}");
+
+    // The mark is kept across a restart, and the tunnel with it.
+    let f = fixture_in(f.stop(), "[ssh]\nlisten = \"127.0.0.1:0\"");
+    let table = f.data.table();
+    assert!(!table.by_ssh.contains_key("shell") && !table.by_ssh.contains_key("gw-box"));
+    assert!(matches!(table.by_connect.get("shell"), Some((Kind::Ssh, r)) if r.up_only) && matches!(table.by_connect.get("pi"), Some((Kind::Vnc, r)) if r.up_only));
+
+    // An agent before protocol 18 is never given one: not a new one, nor one it had.
+    let (x, y) = tokio::io::duplex(1 << 16);
+    let (handle, _) = mux::spawn(x, Mode::Server);
+    let _peer = mux::spawn(y, Mode::Client);
+    f.cp.attach_session(&fourth, handle, "127.0.0.1:1".parse().unwrap(), 17, None);
+    let e = f.cp.register(&fourth, None, &of(Kind::Ssh, "late", private)).unwrap_err();
+    assert!(e.is(ErrorCode::AgentOutdated) && e.message.contains("SSH machine"), "{e:?}");
+    let (x, y) = tokio::io::duplex(1 << 16);
+    let (handle, _) = mux::spawn(x, Mode::Server);
+    let _peer2 = mux::spawn(y, Mode::Client);
+    f.cp.attach_session(&second, handle, "127.0.0.1:1".parse().unwrap(), 17, None);
+    let e = f.cp.register(&second, None, &RegisterTunnel { id: Some(pi.id.clone()), ..of(Kind::Vnc, "pi", None) }).unwrap_err();
+    assert!(e.is(ErrorCode::AgentOutdated) && e.message.contains("desktop"), "{e:?}");
+    // One that isn't marked, it is given as before.
+    assert!(f.cp.register(&fourth, None, &of(Kind::Ssh, "plain", None)).is_ok());
+
+    // A server with no gateway takes an SSH machine kept to `up`, which never passes through one,
+    // and no other: not a protected one, and not the private one opened to a gateway it lacks.
+    let f = fixture();
+    let (ann, _) = f.cp.create_user(&admin, "ann@example.com", "", Role::Member, Some("correct horse battery")).await.unwrap();
+    let opts = EnrollmentOptions { owner_user_id: Some(ann.id.clone()), ..Default::default() };
+    let hers = f.cp.enroll(&EnrollRequest { enrollment_token: f.cp.create_enrollment(&admin, opts).unwrap(), agent_name: "m".into() }).unwrap().agent_id;
+    for protected in [None, Some(Visibility::Private)] {
+        let e = f.cp.register(&hers, None, &of(Kind::Ssh, "gw-box", protected)).unwrap_err();
+        assert!(e.is(ErrorCode::SshDisabled) && e.message.contains("--private"), "{e:?}");
+    }
+    let shell = f.cp.register(&hers, None, &of(Kind::Ssh, "shell", private)).unwrap();
+    assert_eq!((shell.visibility, shell.public_url.as_str()), (Some(Visibility::ClientOnly), "shell.t.example.test:22"));
+    assert!(matches!(f.data.table().by_connect.get("shell"), Some((Kind::Ssh, r)) if r.up_only) && f.data.table().by_ssh.is_empty());
+    assert!(f.cp.register(&hers, None, &RegisterTunnel { id: Some(shell.id.clone()), ..of(Kind::Ssh, "shell", None) }).is_ok(), "asked nothing, it stays");
+    let e = f.cp.register(&hers, None, &RegisterTunnel { id: Some(shell.id.clone()), ..of(Kind::Ssh, "shell", Some(Visibility::Private)) }).unwrap_err();
+    assert!(e.is(ErrorCode::PublicNotAllowed), "{e:?}");
 }
 
 #[tokio::test]
@@ -2421,4 +2558,297 @@ async fn a_machines_registrations_have_a_rate() {
     f.cp.state.lock().unwrap().registrations.get_mut(&m).unwrap().at -= Duration::from_secs(16);
     f.cp.register(&m, None, &http("later")).expect("the allowance comes back");
     assert!(f.cp.register(&m, None, &http("later-2")).unwrap_err().is(ErrorCode::RateLimited));
+}
+
+/// C7 of docs/test-plans/private-machines.md: a TCP or UDP tunnel that asks to be reached only
+/// through `magicpipes up` is refused as an invalid request: new, with a public port asked for,
+/// or over one that exists. Nothing is registered, and one that exists stays as it was. (A private
+/// port is reached so already; `a_machine_kept_private_answers_only_up` asks it of a new TCP
+/// tunnel only.)
+#[tokio::test]
+async fn c7_a_port_is_never_marked_reached_only_through_up() {
+    use magicpipes_core::proto::{Kind, Visibility};
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let f = fixture_in(fixture().stop(), &format!("[ports]\nrange = \"{port}-{port}\"\nbind = \"127.0.0.1\""));
+    let agent = f.agent("svc");
+    let of = |kind: Kind, name: &str, level: Visibility| {
+        let target = if kind == Kind::Udp { "udp://127.0.0.1:5353" } else { "tcp://127.0.0.1:5432" };
+        RegisterTunnel { name: Some(name.into()), kind, target: target.into(), visibility: Some(level), ..http("x") }
+    };
+    let shown = |name: &str| f.cp.tunnels(&Principal::AdminToken).into_iter().find(|t| t.name == name).map(|t| (t.id, t.visibility, t.level, t.up_only, t.public_url, t.public_port));
+    for kind in [Kind::Tcp, Kind::Udp] {
+        let asked = of(kind, "db", Visibility::ClientOnly);
+        for req in [asked.clone(), RegisterTunnel { remote_port: Some(port), ..asked.clone() }, RegisterTunnel { allow: vec!["10.0.0.0/8".into()], ..asked.clone() }] {
+            let e = f.cp.register(&agent, None, &req).unwrap_err();
+            assert!(e.is(ErrorCode::InvalidRequest) && e.message.contains("magicpipes up"), "{kind}: {e:?}");
+        }
+        assert!(f.cp.tunnels(&Principal::AdminToken).is_empty() && f.data.table().by_connect.is_empty(), "{kind}: nothing was registered");
+        assert!(f.data.lookup_port(kind, port).is_none(), "{kind}: and no port opened");
+
+        // Over a private one: refused, and it stays what it was, which `up` reaches already.
+        let private = f.cp.register(&agent, None, &of(kind, "db", Visibility::Private)).unwrap();
+        assert_eq!((private.visibility, private.public_port), (Some(Visibility::Private), None), "{private:?}");
+        let before = shown("db");
+        assert!(matches!(&before, Some((_, Visibility::Private, "private", ..))), "{before:?}");
+        let e = f.cp.register(&agent, None, &RegisterTunnel { id: Some(private.id.clone()), ..asked.clone() }).unwrap_err();
+        assert!(e.is(ErrorCode::InvalidRequest), "{kind}, over a private one: {e:?}");
+        assert_eq!(shown("db"), before, "{kind}: it stayed as it was");
+        assert!(matches!(f.data.table().by_connect.get("db"), Some((k, _)) if *k == kind), "{kind}: and where `up` finds it");
+
+        // Over an open one: refused, and its port stays open.
+        let open = f.cp.register(&agent, None, &of(kind, "open", Visibility::Public)).unwrap();
+        assert_eq!((open.visibility, open.public_port), (Some(Visibility::Public), Some(port)), "{open:?}");
+        let before = shown("open");
+        let e = f.cp.register(&agent, None, &RegisterTunnel { id: Some(open.id.clone()), ..of(kind, "open", Visibility::ClientOnly) }).unwrap_err();
+        assert!(e.is(ErrorCode::InvalidRequest), "{kind}, over an open one: {e:?}");
+        assert_eq!(shown("open"), before, "{kind}: it stayed as it was");
+        assert!(f.data.lookup_port(kind, port).is_some(), "{kind}: its port is still open");
+
+        for id in [&private.id, &open.id] {
+            f.cp.unregister(&agent, None, id).unwrap();
+        }
+        let_go(port).await;
+    }
+}
+
+/// D4 of docs/test-plans/private-machines.md: a database from before this change holds protected
+/// SSH machines and desktops with no mark on them (`client_only` at its default, where every
+/// release before left it for these kinds; the change adds no migration). A server of this build
+/// that opens it keeps them protected: in the gateway's table, with their browser terminal and
+/// desktop, shown with their `ssh -J` command and their page, and answered to their agents, of this
+/// version or an earlier one, in the word they always were.
+#[tokio::test]
+async fn d4_machines_in_a_database_from_before_stay_protected() {
+    use magicpipes_core::mux::{self, Mode};
+    use magicpipes_core::proto::{Kind, Visibility};
+
+    use crate::authz::Role;
+    use crate::control::EnrollmentOptions;
+    const GATEWAY: &str = "[ssh]\nlisten = \"127.0.0.1:0\"";
+    let f = fixture_in(fixture().stop(), GATEWAY);
+    let admin = Principal::AdminToken;
+    let (ann, _) = f.cp.create_user(&admin, "ann@example.com", "", Role::Member, Some("correct horse battery")).await.unwrap();
+    let machine = || {
+        let opts = EnrollmentOptions { owner_user_id: Some(ann.id.clone()), ..Default::default() };
+        f.cp.enroll(&EnrollRequest { enrollment_token: f.cp.create_enrollment(&admin, opts).unwrap(), agent_name: "m".into() }).unwrap().agent_id
+    };
+    let (first, second) = (machine(), machine());
+    let of = |kind: Kind, name: &str, level: Option<Visibility>| {
+        let target = match kind {
+            Kind::Ssh => "127.0.0.1:22",
+            Kind::Rdp => "127.0.0.1:3389",
+            _ => "127.0.0.1:5900",
+        };
+        RegisterTunnel { name: Some(name.into()), kind, target: target.into(), visibility: level, ..http("x") }
+    };
+    // As an agent of any release before asked for them: saying nothing, or `private`.
+    let gw = f.cp.register(&first, None, &of(Kind::Ssh, "gw-box", None)).unwrap();
+    let desk = f.cp.register(&first, None, &of(Kind::Rdp, "desk", Some(Visibility::Private))).unwrap();
+    let pi = f.cp.register(&second, None, &of(Kind::Vnc, "pi", None)).unwrap();
+    let dir = f.stop();
+
+    // What the database holds is what those releases wrote: `private`, and no mark.
+    let db = rusqlite::Connection::open(dir.join("db.sqlite")).unwrap();
+    let kept: Vec<(String, String, String, i64)> = db
+        .prepare("SELECT name, kind, visibility, client_only FROM tunnels ORDER BY name")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    let row = |name: &str, kind: &str| (name.to_string(), kind.to_string(), "private".to_string(), 0);
+    assert_eq!(kept, [row("desk", "rdp"), row("gw-box", "ssh"), row("pi", "vnc")]);
+    drop(db);
+
+    let f = fixture_in(dir.clone(), GATEWAY);
+    // The certificate authority browser terminals sign in with, loaded as the server loads it at
+    // its start (the fixture starts no gateway).
+    f.data.set_ssh_ca(crate::data::ssh::load_key(&dir, "ssh-user-ca", "magicpipes user CA").unwrap());
+    let her = Principal::User { id: ann.id.clone(), role: Role::Member, tags: ann.personal_tag.clone().into_iter().collect() };
+    let protected = |f: &Fixture, when: &str| {
+        // The gateway's jump, its list and browser terminals read `by_ssh`; browser desktops read
+        // `by_connect`, and refuse what is marked there.
+        let table = f.data.table();
+        assert!(table.by_ssh.get("gw-box").is_some_and(|r| !r.up_only), "{when}: the gateway's table has the SSH machine");
+        assert!(!table.by_connect.contains_key("gw-box"), "{when}: and it is not among those only `up` reaches");
+        assert!(matches!(table.by_connect.get("desk"), Some((Kind::Rdp, r)) if !r.up_only), "{when}");
+        assert!(matches!(table.by_connect.get("pi"), Some((Kind::Vnc, r)) if !r.up_only), "{when}");
+        assert!(f.data.ssh_ca_public().is_some() && f.cp.terminal(&her, "gw-box").is_some(), "{when}: its browser terminal");
+        assert!(f.cp.desktop(&her, "desk").is_some() && f.cp.desktop(&her, "pi").is_some(), "{when}: their browser desktops");
+        let views = f.cp.tunnels(&her);
+        for name in ["gw-box", "desk", "pi"] {
+            let view = views.iter().find(|t| t.name == name).unwrap();
+            assert_eq!((view.level, view.up_only, view.visibility), ("protected", false, Visibility::Private), "{when}: {name}");
+        }
+        let view = |n: &str| views.iter().find(|t| t.name == n).unwrap();
+        assert!(view("gw-box").public_url.starts_with("ssh -J ") && view("desk").public_url.ends_with("/desktop/desk") && view("pi").public_url.ends_with("/desktop/pi"), "{when}");
+        let apps = f.cp.apps(&her);
+        let app = |n: &str| apps.iter().find(|a| a.name == n).unwrap();
+        assert!(app("desk").url.as_deref().is_some_and(|u| u.ends_with("/desktop/desk")) && app("pi").url.is_some(), "{when}: a page to open");
+        assert!((app("gw-box").level, app("desk").level, app("pi").level) == ("protected", "protected", "protected"), "{when}");
+    };
+    protected(&f, "opened by this build");
+
+    // Their agents come back and register them again, asking nothing, as agents do: one of this
+    // version, and one still at 17. Each is answered `private`, with what it had.
+    let (x, y) = tokio::io::duplex(1 << 16);
+    let (handle, _) = mux::spawn(x, Mode::Server);
+    let _peer = mux::spawn(y, Mode::Client);
+    assert!(matches!(f.cp.attach_session(&second, handle, "127.0.0.1:1".parse().unwrap(), 17, None), super::Attached::Yes(_)));
+    for (agent, t, kind) in [(&first, &gw, Kind::Ssh), (&first, &desk, Kind::Rdp), (&second, &pi, Kind::Vnc)] {
+        let again = f.cp.register(agent, None, &RegisterTunnel { id: Some(t.id.clone()), ..of(kind, &t.name, None) }).unwrap();
+        assert_eq!((again.id.as_str(), again.created, again.visibility, again.public_url.as_str()), (t.id.as_str(), false, Some(Visibility::Private), t.public_url.as_str()), "{again:?}");
+    }
+    protected(&f, "registered again");
+}
+
+/// E2 of docs/test-plans/private-machines.md: an agent before protocol 18 doesn't know a machine
+/// kept to `magicpipes up`, so it gets none: not a new SSH machine or desktop it asks for in that
+/// word, and not one marked so that it registers again, whatever it asks of the level. Each
+/// refusal is `agent_outdated` (asking for it protected again is refused as it is for any agent),
+/// and the tunnel is never handed to it as a protected one: it stays out of the gateway's table
+/// and away from the browser. (`a_machine_kept_private_answers_only_up` asks this of a new SSH
+/// machine and of a VNC desktop registered again asking nothing.)
+#[tokio::test]
+async fn e2_an_agent_before_18_is_never_handed_a_machine_kept_to_up() {
+    use magicpipes_core::mux::{self, Mode};
+    use magicpipes_core::proto::{Kind, Visibility};
+
+    use crate::authz::Role;
+    use crate::control::EnrollmentOptions;
+    let f = fixture_in(fixture().stop(), "[ssh]\nlisten = \"127.0.0.1:0\"");
+    let admin = Principal::AdminToken;
+    let (ann, _) = f.cp.create_user(&admin, "ann@example.com", "", Role::Member, Some("correct horse battery")).await.unwrap();
+    let machine = || {
+        let opts = EnrollmentOptions { owner_user_id: Some(ann.id.clone()), ..Default::default() };
+        f.cp.enroll(&EnrollRequest { enrollment_token: f.cp.create_enrollment(&admin, opts).unwrap(), agent_name: "m".into() }).unwrap().agent_id
+    };
+    let (first, second, third) = (machine(), machine(), machine());
+    let of = |kind: Kind, name: &str, level: Option<Visibility>| {
+        let target = match kind {
+            Kind::Ssh => "127.0.0.1:22",
+            Kind::Rdp => "127.0.0.1:3389",
+            _ => "127.0.0.1:5900",
+        };
+        RegisterTunnel { name: Some(name.into()), kind, target: target.into(), visibility: level, ..http("x") }
+    };
+    let private = Some(Visibility::ClientOnly);
+    let her = Principal::User { id: ann.id.clone(), role: Role::Member, tags: ann.personal_tag.clone().into_iter().collect() };
+    // Browser terminals are on, as on a server whose gateway runs (the fixture starts none).
+    f.data.set_ssh_ca(crate::data::ssh::load_key(&f.dir, "ssh-user-ca", "magicpipes user CA").unwrap());
+    // Made by agents of this version.
+    let shell = f.cp.register(&first, None, &of(Kind::Ssh, "shell", private)).unwrap();
+    let pc = f.cp.register(&first, None, &of(Kind::Rdp, "pc", private)).unwrap();
+    let pi = f.cp.register(&second, None, &of(Kind::Vnc, "pi", private)).unwrap();
+    // Then the machines run an earlier release: 17, and 16.
+    let mut peers = Vec::new();
+    for (agent, protocol) in [(&first, 17), (&second, 16), (&third, 17)] {
+        let (x, y) = tokio::io::duplex(1 << 16);
+        let (handle, _) = mux::spawn(x, Mode::Server);
+        peers.push(mux::spawn(y, Mode::Client));
+        assert!(matches!(f.cp.attach_session(agent, handle, "127.0.0.1:1".parse().unwrap(), protocol, None), super::Attached::Yes(_)));
+    }
+
+    // A new one, asked for in the word.
+    for (kind, name, what) in [(Kind::Ssh, "late", "SSH machine"), (Kind::Rdp, "late-pc", "desktop"), (Kind::Vnc, "late-pi", "desktop")] {
+        let e = f.cp.register(&third, None, &of(kind, name, private)).unwrap_err();
+        assert!(e.is(ErrorCode::AgentOutdated) && e.message.contains(what), "{name}: {e:?}");
+        let table = f.data.table();
+        assert!(!table.by_connect.contains_key(name) && !table.by_ssh.contains_key(name), "{name}: nothing was registered");
+    }
+    assert_eq!(f.cp.tunnels(&admin).len(), 3, "nothing was registered");
+
+    // One it had. Asked nothing is what an agent sends when it connects again.
+    for (agent, t, kind) in [(&first, &shell, Kind::Ssh), (&first, &pc, Kind::Rdp), (&second, &pi, Kind::Vnc)] {
+        for level in [None, private] {
+            let e = f.cp.register(agent, None, &RegisterTunnel { id: Some(t.id.clone()), ..of(kind, &t.name, level) }).unwrap_err();
+            assert!(e.is(ErrorCode::AgentOutdated), "{} again, asking {level:?}: {e:?}", t.name);
+        }
+        // Asked for as the protected one an older agent takes it for: no more than any agent gets.
+        let e = f.cp.register(agent, None, &RegisterTunnel { id: Some(t.id.clone()), ..of(kind, &t.name, Some(Visibility::Private)) }).unwrap_err();
+        assert!(e.is(ErrorCode::AgentOutdated) || (e.is(ErrorCode::PublicNotAllowed) && e.message.contains("remove it first")), "{} again, asking for protected: {e:?}", t.name);
+
+        // It is where it was: nothing for the gateway or a browser, and still marked.
+        let table = f.data.table();
+        assert!(!table.by_ssh.contains_key(&t.name), "{}: not in the gateway's table", t.name);
+        assert!(matches!(table.by_connect.get(&t.name), Some((k, r)) if *k == kind && r.up_only), "{}: still only for `up`", t.name);
+        assert!(f.cp.terminal(&her, &t.name).is_none() && f.cp.desktop(&her, &t.name).is_none(), "{}: no browser terminal or desktop", t.name);
+        let views = f.cp.tunnels(&her);
+        let view = views.iter().find(|v| v.id == t.id).unwrap();
+        assert_eq!((view.level, view.up_only, view.public_url.as_str()), ("private", true, t.public_url.as_str()), "{}", t.name);
+        assert!(f.cp.state.lock().unwrap().tunnels.get(&t.id).is_some_and(|kept| kept.row.client_only), "{}: the mark is kept", t.name);
+    }
+
+    // The control: what isn't marked, an agent at 17 gets as it always did.
+    let plain = f.cp.register(&third, None, &of(Kind::Ssh, "plain", None)).unwrap();
+    assert_eq!(plain.visibility, Some(Visibility::Private));
+    assert!(plain.public_url.starts_with("ssh -J ") && f.data.table().by_ssh.contains_key("plain"), "{plain:?}");
+    assert!(f.cp.terminal(&her, "plain").is_some(), "and it has its browser terminal");
+    drop(peers);
+}
+
+/// E5 of docs/test-plans/private-machines.md: an SSH machine and a desktop at a private hostname,
+/// the way to keep one to `magicpipes up` that existed before. Unchanged: private through its
+/// name, with no mark, never in the gateway's table or the browser, and answered to its agent as
+/// `private`, the word agents at 16 and 17 read, whether the agent is at 16, at 17 or at this
+/// version, and whether it asked for `private` or nothing.
+/// (`private_names_share_first_labels_and_answer_only_up` checks where they are published, not
+/// the word they are answered in.)
+#[tokio::test]
+async fn e5_a_machine_on_a_private_name_is_answered_private_as_before() {
+    use magicpipes_core::mux::{self, Mode};
+    use magicpipes_core::proto::{Kind, Visibility};
+
+    use crate::authz::Role;
+    use crate::control::EnrollmentOptions;
+    let f = fixture_in(fixture().stop(), "[ssh]\nlisten = \"127.0.0.1:0\"");
+    let admin = Principal::AdminToken;
+    let (ann, _) = f.cp.create_user(&admin, "ann@example.com", "", Role::Member, Some("correct horse battery")).await.unwrap();
+    let machine = || {
+        let opts = EnrollmentOptions { owner_user_id: Some(ann.id.clone()), ..Default::default() };
+        f.cp.enroll(&EnrollRequest { enrollment_token: f.cp.create_enrollment(&admin, opts).unwrap(), agent_name: "m".into() }).unwrap().agent_id
+    };
+    f.cp.create_hostname(&admin, "*.home.example", Some(&ann.id), None, true).unwrap();
+    let her = Principal::User { id: ann.id.clone(), role: Role::Member, tags: ann.personal_tag.clone().into_iter().collect() };
+    // Browser terminals are on, as on a server whose gateway runs (the fixture starts none).
+    f.data.set_ssh_ca(crate::data::ssh::load_key(&f.dir, "ssh-user-ca", "magicpipes user CA").unwrap());
+    let mut peers = Vec::new();
+    for (protocol, desktop, usual) in [(None, Kind::Rdp, 3389), (Some(17), Kind::Vnc, 5900), (Some(16), Kind::Rdp, 3389)] {
+        let agent = machine();
+        let said = protocol.map_or("this version".to_string(), |p: u32| format!("protocol {p}"));
+        if let Some(protocol) = protocol {
+            let (x, y) = tokio::io::duplex(1 << 16);
+            let (handle, _) = mux::spawn(x, Mode::Server);
+            peers.push(mux::spawn(y, Mode::Client));
+            assert!(matches!(f.cp.attach_session(&agent, handle, "127.0.0.1:1".parse().unwrap(), protocol, None), super::Attached::Yes(_)));
+        }
+        let label = protocol.unwrap_or(0);
+        // The SSH machine says nothing of its level; the desktop asks for `private`, as
+        // `--private --hostname` does.
+        for (kind, name, port, asked) in [(Kind::Ssh, format!("box{label}"), 22, None), (desktop, format!("pc{label}"), usual, Some(Visibility::Private))] {
+            let host = format!("{name}.home.example");
+            let req = RegisterTunnel { name: None, kind, target: format!("127.0.0.1:{port}"), hostname: Some(host.clone()), visibility: asked, ..http("x") };
+            let t = f.cp.register(&agent, None, &req).unwrap();
+            assert_eq!((t.name.as_str(), t.hostname.as_str(), t.created), (name.as_str(), host.as_str(), true), "{said}: {t:?}");
+            assert_eq!((t.visibility, t.public_url.clone()), (Some(Visibility::Private), format!("{host}:{port}")), "{said}: answered in the word every agent reads, with no ssh -J and no page");
+            // Registered again, as when its agent connects again: the same answer.
+            let again = f.cp.register(&agent, None, &RegisterTunnel { id: Some(t.id.clone()), visibility: None, ..req.clone() }).unwrap();
+            assert_eq!((again.created, again.visibility, again.public_url.as_str()), (false, Some(Visibility::Private), t.public_url.as_str()), "{said}: {again:?}");
+            // Where it always was: only where `up` looks, through its name, with no mark.
+            let table = f.data.table();
+            assert!(!table.by_ssh.contains_key(&name), "{said}: {name} is not in the gateway's table");
+            assert!(matches!(table.by_connect.get(&name), Some((k, r)) if *k == kind && r.up_only), "{said}: {name} is only for `up`");
+            assert!(f.cp.terminal(&her, &name).is_none() && f.cp.desktop(&her, &name).is_none(), "{said}: {name} has no browser terminal or desktop");
+            assert!(f.cp.state.lock().unwrap().tunnels.get(&t.id).is_some_and(|kept| !kept.row.client_only && kept.row.visibility == Visibility::Private), "{said}: {name} is stored private, unmarked");
+            let views = f.cp.tunnels(&her);
+            let view = views.iter().find(|v| v.id == t.id).unwrap();
+            assert_eq!((view.level, view.up_only, view.visibility), ("private", true, Visibility::Private), "{said}: {name}");
+        }
+    }
+    // The control: under the server's own domain, a machine that asks nothing is behind the gateway
+    // and in the browser, so what keeps the ones above out is their name.
+    let agent = machine();
+    let gw = f.cp.register(&agent, None, &RegisterTunnel { name: Some("gw-box".into()), kind: Kind::Ssh, target: "127.0.0.1:22".into(), ..http("x") }).unwrap();
+    assert!(gw.public_url.starts_with("ssh -J ") && f.data.table().by_ssh.contains_key("gw-box") && f.cp.terminal(&her, "gw-box").is_some(), "{gw:?}");
+    drop(peers);
 }

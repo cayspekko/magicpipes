@@ -63,7 +63,7 @@ enum Refusal {
 }
 
 /// The tunnel's route, if the person may still use it as a desktop of this kind. Never one reached
-/// only through `magicpipes up` (a private name's).
+/// only through `magicpipes up` (a private name's, or one kept private).
 fn admitted<'t>(table: &'t RouteTable, o: &Opening, kind: Kind) -> Option<&'t Arc<Route>> {
     let user = table.users.get(&o.user_id).filter(|u| crate::tunnel_auth::outlives(o.signed_in_at, u.valid_after))?;
     table
@@ -388,9 +388,6 @@ where
     let _ = tokio::time::timeout(Duration::from_secs(5), ws.close(None)).await;
 }
 
-/// The greeting a VNC server opens with: `RFB 003.008\n`.
-const RFB_GREETING: usize = 12;
-
 /// Serves one VNC desktop until it ends. noVNC speaks RFB itself inside the WebSocket, so this
 /// side only carries bytes, as websockify would; it checks only that the machine greets as a VNC
 /// server, so that the page can say so when it doesn't. A refusal closes the WebSocket with
@@ -405,9 +402,9 @@ where
     };
     let reached = async {
         let (_, mut stream) = open_stream(&dp, &o, Kind::Vnc).await?;
-        let mut greeting = [0u8; RFB_GREETING];
+        let mut greeting = [0u8; magicpipes_core::vnc::RFB_GREETING];
         stream.read_exact(&mut greeting).await.map_err(|_| Refusal::Unreachable)?;
-        if !greeting.starts_with(b"RFB ") {
+        if !magicpipes_core::vnc::greets(&greeting) {
             tracing::debug!(tunnel = %o.tunnel_id, "the machine didn't greet as a VNC server");
             return Err(Refusal::Unreachable);
         }

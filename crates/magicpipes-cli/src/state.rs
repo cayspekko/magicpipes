@@ -248,7 +248,8 @@ pub struct LocalTunnel {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub replicas: bool,
     /// Reached only through `magicpipes up` (a website the server keeps `client_only`, under the
-    /// base domain or on a private name), as the server confirmed. `visibility` stays `private`
+    /// base domain or on a private name; from protocol 18 an SSH machine or a desktop it keeps so
+    /// under the base domain), as the server confirmed. `visibility` stays `private`
     /// beside it, which an older release reads as it always did and which this narrows. Absent in
     /// files from before.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -280,10 +281,51 @@ impl LocalTunnel {
     }
 }
 
+/// A page the agent serves itself for a machine it reaches (`add <port> --ssh --web`, or
+/// `--vnc --web`).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum WebApp {
+    /// A terminal in the browser that logs in to the machine's sshd.
+    Ssh,
+    /// The machine's VNC desktop in the browser.
+    Vnc,
+}
+
+impl WebApp {
+    /// The machine's own protocol, as an address's scheme.
+    pub fn scheme(self) -> &'static str {
+        match self {
+            WebApp::Ssh => "ssh",
+            WebApp::Vnc => "vnc",
+        }
+    }
+
+    /// What the page is, in a word: the first part of how the tunnel's target is described.
+    pub fn page(self) -> &'static str {
+        match self {
+            WebApp::Ssh => "terminal",
+            WebApp::Vnc => "desktop",
+        }
+    }
+}
+
 /// Where a tunnel's data streams go.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(untagged)]
 pub enum Target {
+    /// A page the agent serves itself for the machine at `host:port` (`--ssh --web`); `web` says
+    /// which. An SSH terminal keeps the machine's host key as it showed it when the tunnel was
+    /// added (`host_key`, a SHA-256 fingerprint) and reaches only a machine that still shows it.
+    /// First here: variants are tried in order, and this one has a `host` and a `port` too. (An
+    /// agent from before reads it as a web app at that port, which answers nobody anything.)
+    Web {
+        web: WebApp,
+        host: String,
+        port: u16,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host_key: Option<String>,
+    },
     /// A local port; `host` is `127.0.0.1`, `::1` or the `--host` given. TCP, except for a UDP
     /// tunnel, whose datagrams go to this UDP port. `https`: the app speaks HTTPS
     /// (`--local-https`), and this is the fingerprint of the certificate it showed when added,
@@ -326,6 +368,7 @@ impl Target {
     /// Shown to the local user; `kind` picks the scheme of a port.
     pub fn describe(&self, kind: Kind) -> String {
         match self {
+            Target::Web { web, host, port, .. } => format!("{}:{}", web.page(), address(web.scheme(), host, *port)),
             Target::Port { host, port, https: Some(_) } if kind.is_http() => address("https", host, *port),
             Target::Port { host, port, .. } if kind.is_http() => target_url(host, *port),
             Target::Port { host, port, .. } => address(kind.as_str(), host, *port),
@@ -352,7 +395,7 @@ impl Target {
             Target::Unix { unix } => {
                 format!("unix:{}", unix.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| display_path(unix)))
             }
-            Target::Port { .. } => self.describe(kind),
+            Target::Port { .. } | Target::Web { .. } => self.describe(kind),
         }
     }
 
@@ -371,6 +414,7 @@ impl Target {
             (Target::Static { serve: a, .. }, Target::Static { serve: b, .. }) => a == b,
             (Target::Shell { shell: a, cwd: ca, .. }, Target::Shell { shell: b, cwd: cb, .. }) => a == b && ca == cb,
             (Target::Unix { unix: a }, Target::Unix { unix: b }) => a == b,
+            (Target::Web { web: w1, host: h1, port: p1, .. }, Target::Web { web: w2, host: h2, port: p2, .. }) => w1 == w2 && h1 == h2 && p1 == p2,
             _ => false,
         }
     }
@@ -556,6 +600,40 @@ mod tests {
         assert_eq!(again[0].target, list[0].target);
     }
 
+    /// A page the agent serves for a machine (`--ssh --web`): kept with the machine's host key, and
+    /// never read as the plain port it also names.
+    #[test]
+    fn a_page_for_a_machine_is_kept_with_its_host_key() {
+        let t = Target::Web { web: WebApp::Ssh, host: "127.0.0.1".into(), port: 22, host_key: Some("SHA256:abc".into()) };
+        let json = serde_json::to_string(&t).unwrap();
+        assert_eq!(json, r#"{"web":"ssh","host":"127.0.0.1","port":22,"host_key":"SHA256:abc"}"#);
+        assert_eq!(serde_json::from_str::<Target>(&json).unwrap(), t);
+        assert_eq!(t.describe(Kind::Http), "terminal:ssh://127.0.0.1:22");
+        assert_eq!(t.server_description(Kind::Http), "terminal:ssh://127.0.0.1:22");
+        assert_eq!(t.share_url("https://box.t.test"), "https://box.t.test");
+        let v6 = Target::Web { web: WebApp::Ssh, host: "::1".into(), port: 2222, host_key: None };
+        assert_eq!(v6.describe(Kind::Http), "terminal:ssh://[::1]:2222");
+        assert_eq!(serde_json::to_string(&v6).unwrap(), r#"{"web":"ssh","host":"::1","port":2222}"#);
+        // The same machine with another key is the same destination (a re-add keeps the tunnel);
+        // the machine's port as a plain web app is not.
+        assert!(t.same_destination(&Target::Web { web: WebApp::Ssh, host: "127.0.0.1".into(), port: 22, host_key: None }));
+        assert!(!t.same_destination(&Target::Web { web: WebApp::Ssh, host: "127.0.0.1".into(), port: 2222, host_key: None }));
+        assert!(!t.same_destination(&Target::Port { host: "127.0.0.1".into(), port: 22, https: None }));
+        // A plain port, as every older file has it, is still a plain port. A page this build doesn't
+        // know reads as one too (the format's fallback, and what an older agent makes of this one):
+        // a web app at a port that speaks no HTTP, which answers nobody anything.
+        assert_eq!(serde_json::from_str::<Target>(r#"{"host":"127.0.0.1","port":22}"#).unwrap(), Target::Port { host: "127.0.0.1".into(), port: 22, https: None });
+        let unknown = serde_json::from_str::<Target>(r#"{"web":"telnet","host":"127.0.0.1","port":23}"#);
+        assert!(matches!(unknown, Ok(Target::Port { .. })), "{unknown:?}");
+
+        // A whole tunnel, as tunnels.json holds it.
+        let text = r#"[{"id":"tn_1","name":"box","hostname":"box.t.test","public_url":"https://box.t.test","web":"ssh","host":"127.0.0.1","port":22,"host_key":"SHA256:abc","created_at":1}]"#;
+        let list: Vec<LocalTunnel> = serde_json::from_str(text).unwrap();
+        assert_eq!((list[0].target.clone(), list[0].kind), (t, Kind::Http));
+        let again: Vec<LocalTunnel> = serde_json::from_str(&serde_json::to_string(&list).unwrap()).unwrap();
+        assert_eq!(again, list);
+    }
+
     #[test]
     fn older_sites_keep_their_scripts() {
         let old: Target = serde_json::from_str(r#"{"serve":"/srv/site","list":true}"#).unwrap();
@@ -568,5 +646,133 @@ mod tests {
     fn command_lines_quote_where_needed() {
         let argv: Vec<String> = ["tail", "-f", "my log.txt", "it's"].map(String::from).to_vec();
         assert_eq!(command_line(&argv), r"tail -f 'my log.txt' 'it'\''s'");
+    }
+
+    /// D3 of docs/test-plans/private-machines.md: `tunnels.json` as 0.5.0 wrote it for a protected
+    /// SSH machine and protected desktops, with no `up_only` in it. It loads, each is still
+    /// protected, and it is written back as it was read: nothing marks them private.
+    #[test]
+    fn d3_machines_in_a_file_from_before_are_still_protected() {
+        use magicpipes_core::level::Level;
+        use magicpipes_core::proto::Visibility;
+        let before = r#"[
+  {"id":"tn_s","name":"box","hostname":"box.t.test","public_url":"ssh -J gw.t.test:2222 box","host":"127.0.0.1","port":22,"created_at":1767225600,"kind":"ssh","visibility":"private","tags":["team:a","u:alice"],"access":["team:a","u:alice"],"owner_tag":"u:alice"},
+  {"id":"tn_r","name":"pc","hostname":"pc.t.test","public_url":"https://mp.t.test/desktop/pc","host":"127.0.0.1","port":3389,"created_at":1767225601,"kind":"rdp","visibility":"private","tags":["u:alice"],"access":["u:alice"],"owner_tag":"u:alice"},
+  {"id":"tn_v","name":"pi","hostname":"pi.t.test","public_url":"https://mp.t.test/desktop/pi","host":"192.168.1.20","port":5900,"created_at":1767225602,"kind":"vnc","visibility":"private","tags":["u:alice"],"access":["u:alice"],"owner_tag":"u:alice"}
+]"#;
+        let list: Vec<LocalTunnel> = serde_json::from_str(before).unwrap();
+        assert_eq!(list.iter().map(|t| (t.name.as_str(), t.kind)).collect::<Vec<_>>(), [("box", Kind::Ssh), ("pc", Kind::Rdp), ("pi", Kind::Vnc)]);
+        for t in &list {
+            assert_eq!((t.visibility, t.up_only, t.custom_hostname), (Some(Visibility::Private), false, false), "{}", t.name);
+            assert_eq!(t.level(), Some(Level::Protected), "{} is still protected", t.name);
+            let json = serde_json::to_value(t).unwrap();
+            assert_eq!((json["visibility"].as_str(), json.get("up_only")), (Some("private"), None), "{}: written back unmarked", t.name);
+        }
+        assert_eq!(list[0].target, Target::Port { host: "127.0.0.1".into(), port: 22, https: None });
+        assert_eq!(serde_json::to_value(&list).unwrap(), serde_json::from_str::<serde_json::Value>(before).unwrap(), "the file is written back as it was read");
+        // What tells a private one from these is the mark alone, which that file never has.
+        for t in &list {
+            let marked = LocalTunnel { up_only: true, ..t.clone() };
+            assert_eq!((marked.level(), marked.visibility), (Some(Level::Private), Some(Visibility::Private)), "{}", t.name);
+            assert_eq!(serde_json::to_value(&marked).unwrap()["up_only"], true);
+        }
+    }
+
+    /// Test plan `agent-served-terminal.md`, F1 (and the file D3 starts from): a `tunnels.json`
+    /// with a terminal page among tunnels of every older shape. Each loads as it was written, and
+    /// the file written back says the same; the page keeps its host key, and one whose host key
+    /// was taken out by hand is still a page, with none.
+    #[test]
+    fn a_file_with_a_terminal_page_loads_as_written_beside_older_tunnels() {
+        let text = r#"[
+            {"id":"tn_1","name":"a","hostname":"a.t.test","public_url":"https://a.t.test","host":"127.0.0.1","port":8080,"created_at":1},
+            {"id":"tn_2","name":"box","hostname":"box.t.test","public_url":"https://box.t.test","web":"ssh","host":"127.0.0.1","port":22,"host_key":"SHA256:abc","created_at":2,"visibility":"private","tags":["team:dev"]},
+            {"id":"tn_3","name":"sshd","hostname":"sshd.t.test","public_url":"ssh -J gw sshd","host":"127.0.0.1","port":22,"created_at":3,"kind":"ssh","visibility":"private"},
+            {"id":"tn_4","name":"files","hostname":"files.t.test","public_url":"https://files.t.test","serve":"/srv/site","list":true,"created_at":4},
+            {"id":"tn_5","name":"top","hostname":"top.t.test","public_url":"https://top.t.test","shell":["htop"],"cwd":"/home/u","writable":false,"max_clients":5,"created_at":5},
+            {"id":"tn_6","name":"db","hostname":"db.t.test","public_url":"tcp://db.t.test:20001","host":"127.0.0.1","port":5432,"created_at":6,"kind":"tcp","public_port":20001},
+            {"id":"tn_7","name":"vault","hostname":"vault.t.test","public_url":"https://vault.t.test","web":"ssh","host":"10.0.0.5","port":2222,"created_at":7,"visibility":"private","up_only":true}
+        ]"#;
+        let list: Vec<LocalTunnel> = serde_json::from_str(text).unwrap();
+        let targets: Vec<(Kind, String)> = list.iter().map(|t| (t.kind, t.describe())).collect();
+        let want = [
+            (Kind::Http, "http://127.0.0.1:8080"),
+            (Kind::Http, "terminal:ssh://127.0.0.1:22"),
+            (Kind::Ssh, "ssh://127.0.0.1:22"),
+            (Kind::Http, "static:/srv/site"),
+            (Kind::Http, "shell:htop (read-only)"),
+            (Kind::Tcp, "tcp://127.0.0.1:5432"),
+            (Kind::Http, "terminal:ssh://10.0.0.5:2222"),
+        ];
+        assert_eq!(targets, want.map(|(kind, target)| (kind, target.to_string())));
+        assert_eq!(list[1].target, Target::Web { web: WebApp::Ssh, host: "127.0.0.1".into(), port: 22, host_key: Some("SHA256:abc".into()) });
+        // The same machine's port without `web` is its plain SSH tunnel, as before.
+        assert_eq!(list[2].target, Target::Port { host: "127.0.0.1".into(), port: 22, https: None });
+        // No host key in the file: a page still, never the plain port, and with none to hold the
+        // machine to (which a session refuses: `agent::web::ssh`).
+        assert_eq!(list[6].target, Target::Web { web: WebApp::Ssh, host: "10.0.0.5".into(), port: 2222, host_key: None });
+        assert!(list[6].up_only && !list[1].up_only);
+        // Written back, the pages and the ports beside them are as they were, value for value (a
+        // site gains the setting it had no word for), and it loads as the same list.
+        let (written, was) = (serde_json::to_value(&list).unwrap(), serde_json::from_str::<serde_json::Value>(text).unwrap());
+        for same in [0, 1, 2, 5, 6] {
+            assert_eq!(written[same], was[same]);
+        }
+        assert_eq!(serde_json::from_value::<Vec<LocalTunnel>>(written).unwrap(), list);
+    }
+
+    /// E1 of docs/test-plans/agent-served-vnc.md: `tunnels.json` with a desktop page in it
+    /// (`add 5900 --vnc --web`). It loads as written and is written back the same; it says it is a
+    /// desktop for `vnc://host:port`; adding it again for the same machine is the same destination;
+    /// the same port as a plain web app, or as an SSH terminal page, is not.
+    #[test]
+    fn e1_a_desktop_page_is_kept_as_written_and_is_no_other_page_at_that_port() {
+        let text = r#"[{"id":"tn_1","name":"pi","hostname":"pi.t.test","public_url":"https://pi.t.test","web":"vnc","host":"192.168.1.20","port":5900,"created_at":1,"visibility":"private","tags":["u:alice"],"access":["u:alice"],"owner_tag":"u:alice"}]"#;
+        let list: Vec<LocalTunnel> = serde_json::from_str(text).unwrap();
+        let desk = Target::Web { web: WebApp::Vnc, host: "192.168.1.20".into(), port: 5900, host_key: None };
+        assert_eq!((list[0].target.clone(), list[0].kind), (desk.clone(), Kind::Http), "a desktop page, which is a website");
+        assert_eq!((list[0].visibility, list[0].up_only), (Some(magicpipes_core::proto::Visibility::Private), false));
+        assert_eq!(list[0].level(), Some(magicpipes_core::level::Level::Protected));
+        // Written back as it was read, and read again as the same tunnel.
+        assert_eq!(serde_json::to_value(&list).unwrap(), serde_json::from_str::<serde_json::Value>(text).unwrap());
+        let again: Vec<LocalTunnel> = serde_json::from_str(&serde_json::to_string(&list).unwrap()).unwrap();
+        assert_eq!(again, list);
+        // The target alone, and what it says it is. No host key: a VNC server has none.
+        assert_eq!(serde_json::to_string(&desk).unwrap(), r#"{"web":"vnc","host":"192.168.1.20","port":5900}"#);
+        assert_eq!(serde_json::from_str::<Target>(r#"{"web":"vnc","host":"192.168.1.20","port":5900}"#).unwrap(), desk);
+        assert_eq!(list[0].describe(), "desktop:vnc://192.168.1.20:5900");
+        assert_eq!(desk.describe(Kind::Http), "desktop:vnc://192.168.1.20:5900");
+        assert_eq!(desk.server_description(Kind::Http), "desktop:vnc://192.168.1.20:5900");
+        let v6 = Target::Web { web: WebApp::Vnc, host: "::1".into(), port: 5901, host_key: None };
+        assert_eq!(v6.describe(Kind::Http), "desktop:vnc://[::1]:5901");
+        assert_eq!(desk.share_url("https://pi.t.test"), "https://pi.t.test");
+
+        // Added again for the same machine: the same destination, so the tunnel is kept.
+        assert!(desk.same_destination(&Target::Web { web: WebApp::Vnc, host: "192.168.1.20".into(), port: 5900, host_key: None }));
+        assert!(desk.same_destination(&list[0].target) && list[0].target.same_destination(&desk));
+        // Another machine or another port is another destination.
+        assert!(!desk.same_destination(&Target::Web { web: WebApp::Vnc, host: "192.168.1.21".into(), port: 5900, host_key: None }));
+        assert!(!desk.same_destination(&Target::Web { web: WebApp::Vnc, host: "192.168.1.20".into(), port: 5901, host_key: None }));
+        // The same port as a plain web app, or as an SSH terminal page, is not the same, either way
+        // round and whatever else they carry.
+        let others = [
+            Target::Port { host: "192.168.1.20".into(), port: 5900, https: None },
+            Target::Port { host: "192.168.1.20".into(), port: 5900, https: Some("AB:CD".into()) },
+            Target::Web { web: WebApp::Ssh, host: "192.168.1.20".into(), port: 5900, host_key: None },
+            Target::Web { web: WebApp::Ssh, host: "192.168.1.20".into(), port: 5900, host_key: Some("SHA256:abc".into()) },
+        ];
+        for other in &others {
+            assert!(!desk.same_destination(other) && !other.same_destination(&desk), "{other:?}");
+            assert_ne!(&desk, other);
+        }
+        // And each of them, in the file, is read as what it is: never as this page, nor this page as one.
+        let plain: Target = serde_json::from_str(r#"{"host":"192.168.1.20","port":5900}"#).unwrap();
+        let terminal: Target = serde_json::from_str(r#"{"web":"ssh","host":"192.168.1.20","port":5900}"#).unwrap();
+        assert_eq!((plain, terminal), (others[0].clone(), others[2].clone()));
+        // A plain `--vnc` tunnel to the same VNC server is a tunnel of another kind at a plain port.
+        let server_page = r#"{"id":"tn_v","name":"pi","hostname":"pi.t.test","public_url":"https://mp.t.test/desktop/pi","host":"192.168.1.20","port":5900,"created_at":1,"kind":"vnc"}"#;
+        let server_page: LocalTunnel = serde_json::from_str(server_page).unwrap();
+        assert_eq!((server_page.kind, server_page.target.clone()), (Kind::Vnc, others[0].clone()));
+        assert!(!server_page.target.same_destination(&desk));
     }
 }

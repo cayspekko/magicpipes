@@ -130,15 +130,17 @@ impl State {
 
     /// Whether a tunnel is reached only through `magicpipes up` (the connect upgrade,
     /// `data/connect.rs`): a port, SSH or desktop tunnel on a private registration, or a website
-    /// marked `client_only` or on a private registration (step 15d-2). Nothing else answers for it:
+    /// (step 15d-2), an SSH machine or a desktop (protocol 18) marked `client_only` or on a private
+    /// registration. A port is never marked: one without a public port is reached so already, and
+    /// one with a public port must not count as closed. Nothing else answers for it:
     /// not the public listeners, the SSH gateway, a browser terminal or desktop, or a sign-in. Fails
     /// closed: a tunnel at a hostname other than `<name>.<base domain>` whose registration can't be
     /// found counts as reached only through `up`. The one place this is decided: `publish` makes
     /// the route table from it, and what people are shown follows it.
     pub(super) fn up_only(&self, base_domain: &str, row: &TunnelRow) -> bool {
         match row.kind {
-            Kind::Http => row.client_only || self.on_private_name(base_domain, row),
-            _ => self.on_private_name(base_domain, row),
+            Kind::Http | Kind::Ssh | Kind::Rdp | Kind::Vnc => row.client_only || self.on_private_name(base_domain, row),
+            Kind::Tcp | Kind::Udp => self.on_private_name(base_domain, row),
         }
     }
 

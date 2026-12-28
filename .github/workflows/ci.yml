@@ -49,7 +49,7 @@ jobs:
           - part: e2e
             tests: --test e2e
           - part: rest
-            tests: --lib --bins --test flood
+            tests: --lib --bins --test flood --test web_apps --test web_vnc --test private_machines
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4

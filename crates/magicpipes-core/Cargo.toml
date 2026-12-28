@@ -29,6 +29,8 @@ rustls.workspace = true
 tokio-rustls.workspace = true
 rustls-pki-types.workspace = true
 webpki-roots.workspace = true
+# Certificates for terminals that log in over SSH (`sshcert`): the server's and the agent's.
+russh.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true

@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use magicpipes_core::error::ErrorCode;
-use magicpipes_core::proto::{self, CertState, ErrorBody, Kind, PRIVATE_WEBSITES_PROTOCOL, RegisterTunnel, ServerOpen, StreamStatus, TunnelInfo, Visibility};
+use magicpipes_core::proto::{self, CertState, ErrorBody, Kind, PRIVATE_MACHINES_PROTOCOL, PRIVATE_WEBSITES_PROTOCOL, RegisterTunnel, ServerOpen, StreamStatus, TunnelInfo, Visibility};
 use magicpipes_core::mux::MuxHandle;
 use magicpipes_core::{cidr, names, secret, tags, unix_now};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -226,22 +226,25 @@ impl ControlPlane {
         Ok((visibility, list))
     }
 
-    /// Whether a website is reached only through `magicpipes up` (`client_only`, step 15d-2): any
-    /// website on a private name (`private_name`), whatever was asked (`public` is refused by
-    /// [`Self::requested_access`]); one whose machine asked for it, under the base domain; and an
-    /// existing one asked nothing. Asked of a port, SSH or desktop tunnel, or of a website on a public
-    /// hostname, it is refused with the reason. A registration never takes it away (it would open
-    /// the website to sign-ins from anywhere), and an agent older than
-    /// [`PRIVATE_WEBSITES_PROTOCOL`] gets none of it: it couldn't read the answer.
+    /// Whether a tunnel is marked reached only through `magicpipes up` (`client_only`): any website
+    /// on a private name (`private_name`), whatever was asked (`public` is refused by
+    /// [`Self::requested_access`]); a website (step 15d-2), an SSH machine or a desktop (protocol
+    /// 18) whose machine asked for it, under the base domain; and an existing one asked nothing. An
+    /// SSH machine or a desktop on a private name is reached so without the mark
+    /// ([`State::up_only`]), as before. Asked of a port, or of a website on a public hostname, it is
+    /// refused with the reason. A registration never takes it away (it would open a website to
+    /// sign-ins from anywhere, and a machine to the SSH gateway and the browser), and an agent
+    /// older than the kind's protocol version gets none of it: it wouldn't know what it serves.
+    /// An SSH machine that isn't kept to `up` needs the server's gateway (`ssh_disabled`).
     fn level(&self, protocol: u32, req: &RegisterTunnel, existing: Option<&TunnelRow>, custom: Option<&str>, private_name: bool) -> Result<bool, ErrorBody> {
         let asked = req.visibility == Some(Visibility::ClientOnly);
-        if asked && !req.kind.is_http() {
+        if asked && req.kind.has_port() {
             return Err(err(
                 ErrorCode::InvalidRequest,
-                format!("only a website can be reached only through `magicpipes up`; a private {} tunnel already is", req.kind),
+                format!("a {} port can't be marked reached only through `magicpipes up`; a private one already is, since it has no public port", req.kind),
             ));
         }
-        if let Some(h) = custom.filter(|_| asked && !private_name) {
+        if let Some(h) = custom.filter(|_| asked && !private_name && req.kind.is_http()) {
             return Err(err(
                 ErrorCode::InvalidRequest,
                 format!(
@@ -250,24 +253,35 @@ impl ControlPlane {
                 ),
             ));
         }
-        let client_only = req.kind.is_http()
+        let client_only = !req.kind.has_port()
             && match (req.visibility, existing) {
-                _ if private_name => true,
+                // A machine there is reached so through its name, and keeps the mark it has.
+                _ if private_name && req.kind.is_http() => true,
                 (Some(Visibility::ClientOnly), _) => true,
                 (None, Some(row)) => row.client_only,
                 _ => false,
             };
         if let Some(row) = existing.filter(|r| r.client_only && !client_only) {
+            let wider = if req.kind.is_http() { "let people sign in to it from anywhere" } else { "open it to the SSH gateway or a browser again" };
             return Err(err(
                 ErrorCode::PublicNotAllowed,
-                format!(
-                    "tunnel '{}' is reached only through `magicpipes up`; to let people sign in to it from anywhere, remove it first (`magicpipes remove {}`) and add it again",
-                    row.name, row.name
-                ),
+                format!("tunnel '{}' is reached only through `magicpipes up`; to {wider}, remove it first (`magicpipes remove {}`) and add it again", row.name, row.name),
             ));
         }
-        if client_only && protocol < PRIVATE_WEBSITES_PROTOCOL {
+        if client_only && req.kind.is_http() && protocol < PRIVATE_WEBSITES_PROTOCOL {
             return Err(err(ErrorCode::AgentOutdated, "a website reached only through `magicpipes up` needs a newer magicpipes on this machine"));
+        }
+        if client_only && req.kind.is_machine() && protocol < PRIVATE_MACHINES_PROTOCOL {
+            let what = if req.kind == Kind::Ssh { "an SSH machine" } else { "a desktop" };
+            return Err(err(ErrorCode::AgentOutdated, format!("{what} reached only through `magicpipes up` needs a newer magicpipes on this machine")));
+        }
+        // The gateway is how a protected SSH machine is reached. One kept to `up`, by its mark or
+        // its private name, never passes through it, and can't be opened to it in place.
+        if req.kind == Kind::Ssh && self.cfg.ssh.is_none() && !client_only && !private_name {
+            return Err(err(
+                ErrorCode::SshDisabled,
+                "this server does not offer SSH (its configuration has no [ssh] gateway); a machine reached only through magicpipes up (--private) needs none",
+            ));
         }
         Ok(client_only)
     }
@@ -287,9 +301,6 @@ impl ControlPlane {
         match req.kind {
             Kind::Http | Kind::Ssh | Kind::Rdp | Kind::Vnc if req.remote_port.is_some() || !allow.is_empty() => {
                 return Err(err(ErrorCode::InvalidRequest, "a remote port and an allow-list apply only to TCP and UDP tunnels"));
-            }
-            Kind::Ssh if self.cfg.ssh.is_none() => {
-                return Err(err(ErrorCode::SshDisabled, "this server does not offer SSH (its configuration has no [ssh] gateway)"));
             }
             _ => {}
         }
@@ -679,7 +690,10 @@ impl ControlPlane {
             kind: row.kind,
             public_port: row.public_port,
             // Only to an agent that knows the word: [`Self::level`] refuses older ones.
-            visibility: Some(if row.kind.is_http() && up_only { Visibility::ClientOnly } else { row.visibility }),
+            // The word for a website reached only through `up`, however it came to be, and for a
+            // machine marked so (protocol 18, which its agent then speaks: `level`). A machine on a
+            // private name is answered `private`, as agents at 16 and 17 read it.
+            visibility: Some(if up_only && (row.kind.is_http() || row.client_only) { Visibility::ClientOnly } else { row.visibility }),
             tags: row.tags.clone(),
             access,
             owner_tag,

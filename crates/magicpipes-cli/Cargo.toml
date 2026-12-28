@@ -39,6 +39,8 @@ flate2.workspace = true
 tokio-tungstenite.workspace = true
 futures-util.workspace = true
 portable-pty.workspace = true
+# The SSH terminal the agent serves (`add --ssh --web`): the agent is the SSH client.
+russh.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
@@ -50,8 +52,6 @@ rusqlite.workspace = true
 base64.workspace = true
 sha2.workspace = true
 rcgen.workspace = true
-# The hostile SSH server of the trust tests (SEC-034); the server already depends on it.
-russh.workspace = true
 # Not used by these tests: core and the server ask for it in theirs, and asking here too makes
 # `cargo test -p magicpipes-cli` resolve tokio as `cargo test --workspace` does, so the
 # `magicpipesd` the tests build (`common::bin`) reuses what either already compiled.

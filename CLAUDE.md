@@ -5,9 +5,9 @@ background agent on the user's machine). Read [docs/ARCHITECTURE.md](docs/ARCHIT
 changing behavior, and [docs/ROADMAP.md](docs/ROADMAP.md) before adding a feature.
 
 ```text
-crates/magicpipes-core     wire protocol (proto.rs), yamux helpers, secrets, names, CIDR, theme, url
+crates/magicpipes-core     wire protocol (proto.rs), yamux helpers, secrets, names, CIDR, theme, url, sshcert, terminal and vnc pages
 crates/magicpipes-server   magicpipesd: control/ (registry), data/ (proxy, ports), certs/, mgmt/, gateway.rs, store.rs
-crates/magicpipes-cli      magicpipes: CLI (main.rs), client.rs, ipc.rs, platform.rs, agent/ (session, forward, ops, serve, shell, udp)
+crates/magicpipes-cli      magicpipes: CLI (main.rs), client.rs, ipc.rs, platform.rs, agent/ (session, forward, ops, serve, shell, web, udp)
 crates/magicpipes-bench    load generator and test application for scripts/bench; never shipped
 ```
 
@@ -118,8 +118,9 @@ trusted with each other's tunnels), and, from the agent's side, the server.
   that came over a socket, a file the user didn't write, or an HTTP request.
 - **HTML**: the management UI, file listings and the web terminal page are server-rendered;
   escape every interpolated value. Keep the CSPs tight; don't add inline event handlers or
-  third-party origins. Vendored browser assets live in `magicpipes-core/assets/terminal/` with a README
-  (source, version) and their license file, which `release.yml` must copy into archives.
+  third-party origins. Vendored browser assets live in `magicpipes-core/assets/` (`terminal/`,
+  `vnc/`) with a README (source, version) and their license file, which `release.yml` must copy
+  into archives.
 - **Management UI**: state-changing requests need the session cookie *and* the CSRF token, so a
   handler takes `Posted<T>` or `AdminPosted<T>` (`mgmt/extract.rs`), never a bare `Form`. A
   form submission never redirects off the management host (browsers apply `form-action 'self'`
