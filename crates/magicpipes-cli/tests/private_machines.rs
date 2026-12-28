@@ -1411,7 +1411,14 @@ async fn a_private_machine_is_withdrawn_from_a_server_that_no_longer_keeps_it_pr
         assert_eq!(again.iter().any(|r| r["id"] == box_id.as_str()), !earlier, "{what}: {again:?}");
         assert_eq!(removed(&box_id), !earlier, "{what}: an earlier release keeps the tunnel for the one that can keep it private");
         assert!(!removed(&jump_id), "{what}: the protected machine was removed too");
-        let tunnels = list().await;
+        // The agent registers its machines one after the other, so `box` can have its answer while
+        // `jump` is still "connecting" (seen on CI's Linux machine): wait for `jump`'s own.
+        let mut tunnels = list().await;
+        while tunnels.iter().any(|t| t["name"] == "jump" && t["status"] == "connecting") {
+            assert!(start.elapsed() < Duration::from_secs(30), "{what}: jump is still connecting: {tunnels:?}\n{}", server.agent_log());
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            tunnels = list().await;
+        }
         let of = |name: &str| tunnels.iter().find(|t| t["name"] == name).cloned().unwrap_or(Value::Null);
         assert_eq!((of("jump")["visibility"].as_str(), of("jump")["status"].as_str()), (Some("protected"), Some("connected")), "{what}: the control: {tunnels:?}");
         // Not served, not shown as a protected machine, and the reason is there to read.
