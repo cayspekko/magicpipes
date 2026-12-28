@@ -2033,6 +2033,10 @@ turn it on; `--deny-remote` turns it off again.
 * **New:** [`add <port> --ssh --web`](#a-terminal-this-machine-serves) and `add <port> --vnc
   --web`: a machine's terminal or desktop as a website of its own, protected or private, which
   the agent serves. No server setting, and any server version serves it.
+* **Fixed on Windows:** `--upgrade` could end on `upgrade_not_possible`, "being used by another
+  process", when something held the new binary open for a moment; nothing was changed, and a
+  second try worked. It waits up to a second now. And `login` or `agent install` could return a
+  moment before the agent's pid file was there.
 
 #### From 0.4.0 to 0.5.0
 

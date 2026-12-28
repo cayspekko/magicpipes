@@ -409,6 +409,31 @@ pub fn self_test(path: &Path, binary: &str) -> Result<String, UpgradeError> {
 #[cfg(not(unix))]
 const MAX_ASIDE: usize = 8;
 
+/// How many times [`rename_when_free`] tries, 50 ms apart: a second in all.
+#[cfg(not(unix))]
+const RENAME_TRIES: u32 = 20;
+
+/// Renames, trying again for a second while Windows says the file is in use or refuses it. A
+/// program that has just been written and run (the new binary, by its own test) is held open for
+/// a moment by whatever looks at new programs there, and a rename in that moment fails with a
+/// sharing violation: on CI, one server upgrade in a handful ended on "The process cannot access
+/// the file because it is being used by another process".
+#[cfg(not(unix))]
+fn rename_when_free(from: &Path, to: &Path) -> std::io::Result<()> {
+    const ERROR_ACCESS_DENIED: i32 = 5;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    let mut tries = 1;
+    loop {
+        match std::fs::rename(from, to) {
+            Err(e) if tries < RENAME_TRIES && matches!(e.raw_os_error(), Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION)) => {
+                tries += 1;
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            done => return done,
+        }
+    }
+}
+
 /// Puts `staged` in place of `exe`, keeping the binary it replaces at [`kept_path`]. The path
 /// never lacks a binary: on Unix the new one is renamed over the old, which a running process
 /// keeps using; on Windows the running binary is renamed aside first, which Windows allows, and so
@@ -441,8 +466,8 @@ pub fn swap(exe: &Path, staged: &Path) -> std::io::Result<()> {
         {
             std::fs::rename(&kept, aside.iter().find(|p| !p.exists()).ok_or(e)?)?;
         }
-        std::fs::rename(exe, &kept)?;
-        std::fs::rename(staged, exe).inspect_err(|_| {
+        rename_when_free(exe, &kept)?;
+        rename_when_free(staged, exe).inspect_err(|_| {
             let _ = std::fs::rename(&kept, exe);
         })
     }
@@ -556,6 +581,39 @@ mod tests {
         std::fs::write(staged_path(&exe), version(4)).unwrap();
         swap(&exe, &staged_path(&exe)).unwrap();
         assert_eq!(std::fs::read_dir(&d).unwrap().count(), 2);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// Something that has the new binary open for a moment (a scanner, on CI) doesn't fail the
+    /// upgrade; something that keeps it open does, and the old binary is back in its place.
+    #[cfg(windows)]
+    #[test]
+    fn a_swap_waits_for_a_binary_that_is_open_for_a_moment() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let d = dir();
+        let exe = d.join("magicpipes.exe");
+        let staged = staged_path(&exe);
+        std::fs::write(&exe, b"old").unwrap();
+        std::fs::write(&staged, b"new").unwrap();
+        // Open and shared with nobody, so a rename is a sharing violation while it is held.
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&staged).unwrap();
+        assert_eq!(std::fs::rename(&staged, d.join("elsewhere")).unwrap_err().raw_os_error(), Some(32), "the control: held, it can't be renamed");
+        let (opened, let_go) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let _ = let_go.recv_timeout(Duration::from_millis(300));
+            drop(held);
+        });
+        swap(&exe, &staged).unwrap();
+        holder.join().unwrap();
+        drop(opened);
+        assert_eq!(std::fs::read(&exe).unwrap(), b"new");
+        assert_eq!(std::fs::read(kept_path(&exe)).unwrap(), b"old");
+
+        std::fs::write(&staged, b"newer").unwrap();
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&staged).unwrap();
+        assert_eq!(swap(&exe, &staged).unwrap_err().raw_os_error(), Some(32), "held for good");
+        drop(held);
+        assert_eq!(std::fs::read(&exe).unwrap(), b"new", "the binary from before is back in place");
         std::fs::remove_dir_all(&d).unwrap();
     }
 
